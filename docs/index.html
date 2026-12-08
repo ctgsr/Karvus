@@ -45,6 +45,7 @@
   .bar nav { display: flex; gap: 28px; font-size: 15px; }
   .bar nav a { color: var(--dim); text-decoration: none; }
   .bar nav a:hover { color: var(--text); }
+  footer a { color: inherit; }
 
   /* ---------- hero ---------- */
   .hero { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 56px; align-items: center; padding: 48px 0 88px; }
@@ -165,6 +166,7 @@
     <a href="#video">Video</a>
     <a href="#plugins">Plugins</a>
     <a href="#run">Run it</a>
+    <a href="https://github.com/ctgsr/Karvus">Source</a>
   </nav>
 </header>
 
@@ -292,7 +294,10 @@
         <p class="intro">Karvus runs on Linux. The Nix shell provides ALSA, X11 and Wayland, GL, Rubber Band and ffmpeg, and bakes their paths into the binary.</p>
       </div>
       <div>
-<pre><code><span class="c"># build inside the shell</span>
+<pre><code><span class="c"># get the source</span>
+<span class="p">$ </span>git clone https://github.com/ctgsr/Karvus && cd Karvus
+
+<span class="c"># build inside the shell</span>
 <span class="p">$ </span>nix-shell --run 'cargo build --release'
 
 <span class="c"># open a sample, a project, or nothing</span>
@@ -315,7 +320,7 @@
 </main>
 
 <footer class="wrap">
-  <span>Karvus 0.1.0</span>
+  <span>Karvus 0.1.0 · <a href="https://github.com/ctgsr/Karvus">GitHub</a> · GPL-3.0-or-later</span>
   <span>Note names follow FL Studio: C5 is middle C.</span>
 </footer>
 
