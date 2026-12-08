@@ -17,10 +17,14 @@ pub enum FlipMode {
     Cycle,
     /// Notes above the root face one way, notes below it the other.
     ByPitch,
+    /// Mirrored on every other beat of the song (by where the note starts, not by count).
+    ByBeat,
+    /// Mirrored on every other bar.
+    ByBar,
 }
 
 impl FlipMode {
-    pub const ALL: [FlipMode; 5] = [Self::Off, Self::AlternateH, Self::AlternateV, Self::Cycle, Self::ByPitch];
+    pub const ALL: [FlipMode; 7] = [Self::Off, Self::AlternateH, Self::AlternateV, Self::Cycle, Self::ByPitch, Self::ByBeat, Self::ByBar];
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
@@ -28,16 +32,22 @@ impl FlipMode {
             Self::AlternateV => "Alternate up/down",
             Self::Cycle => "Cycle all four",
             Self::ByPitch => "By pitch (above/below root)",
+            Self::ByBeat => "Every other beat (by position)",
+            Self::ByBar => "Every other bar (by position)",
         }
     }
-    /// (flip horizontally, flip vertically) for the `index`th note of a track.
-    pub fn flips(self, index: u32, key: u8, root: f64) -> (bool, bool) {
+    /// (flip horizontally, flip vertically) for the `index`th note of a track, starting at
+    /// song beat `beat` (bars of `bpb` beats).
+    pub fn flips(self, index: u32, key: u8, root: f64, beat: f64, bpb: f64) -> (bool, bool) {
         match self {
             Self::Off => (false, false),
             Self::AlternateH => (index % 2 == 1, false),
             Self::AlternateV => (false, index % 2 == 1),
             Self::Cycle => [(false, false), (true, false), (true, true), (false, true)][index as usize % 4],
             Self::ByPitch => ((key as f64) < root.round(), false),
+            // a hair of slack so notes a tick early still count as on the beat
+            Self::ByBeat => ((beat + 1e-3).floor() as i64 % 2 == 1, false),
+            Self::ByBar => (((beat + 1e-3) / bpb.max(1.0)).floor() as i64 % 2 == 1, false),
         }
     }
 }
@@ -52,16 +62,51 @@ pub enum NoteEnd {
     Play,
     /// Show nothing until the next note.
     Hide,
+    /// Freeze through the short rests inside a phrase, go blank in the long rests between
+    /// phrases (the track's own rhythm decides which is which).
+    Smart,
+    /// Like Smart, but keep playing through the short rests.
+    SmartPlay,
 }
 
 impl NoteEnd {
-    pub const ALL: [NoteEnd; 3] = [Self::Hold, Self::Play, Self::Hide];
+    pub const ALL: [NoteEnd; 5] = [Self::Hold, Self::Play, Self::Hide, Self::Smart, Self::SmartPlay];
     pub fn label(self) -> &'static str {
         match self {
             Self::Hold => "Freeze on the last frame",
             Self::Play => "Keep playing",
             Self::Hide => "Hide",
+            Self::Smart => "Smart: freeze in short rests, hide in long ones",
+            Self::SmartPlay => "Smart: play in short rests, hide in long ones",
         }
+    }
+}
+
+/// The longest rest (in beats) that still counts as part of a phrase, from the lengths of
+/// a track's rests: sort them and cut at the widest jump between neighbouring lengths (at
+/// least 2×, the longer one at least a beat). Without such a jump: all rests are held when
+/// they are all under a beat, otherwise those under a bar.
+pub fn phrase_gap(mut gaps: Vec<f64>) -> f64 {
+    gaps.retain(|g| *g > 1e-6 && g.is_finite());
+    if gaps.is_empty() {
+        return f64::INFINITY;
+    }
+    gaps.sort_by(f64::total_cmp);
+    let mut best: Option<(f64, f64)> = None;
+    for w in gaps.windows(2) {
+        let (lo, hi) = (w[0].max(1.0 / 16.0), w[1]);
+        if hi < 1.0 {
+            continue;
+        }
+        let ratio = hi / lo;
+        if ratio >= 2.0 && best.is_none_or(|(r, _)| ratio > r) {
+            best = Some((ratio, (lo * hi).sqrt()));
+        }
+    }
+    match best {
+        Some((_, cut)) => cut,
+        None if *gaps.last().unwrap() < 1.0 => f64::INFINITY,
+        None => 4.0,
     }
 }
 
@@ -132,11 +177,11 @@ pub struct TrackVideo {
 
 impl Default for TrackVideo {
     fn default() -> Self {
-        Self { legacy_source: None, enabled: true, sync_sampler: true, offset: 0.0, speed: Speed::Auto, flip: FlipMode::Off, end: NoteEnd::Hold, fit: Fit::Cover, fx: Vec::new() }
+        Self { legacy_source: None, enabled: true, sync_sampler: true, offset: 0.0, speed: Speed::Auto, flip: FlipMode::AlternateH, end: NoteEnd::Smart, fit: Fit::Cover, fx: Vec::new() }
     }
 }
 
-/// A track's place in a scene, in grid cells. Later slots draw on top.
+/// A track's place in a grid, in cells. Later slots draw on top.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Slot {
     pub track: u64,
@@ -144,28 +189,60 @@ pub struct Slot {
     pub row: u32,
     pub w: u32,
     pub h: u32,
+    /// 0: the track's latest note. k ≥ 1: only the notes of voice k, so a chord (or any
+    /// overlapping notes) spreads over several cells. Voice 1 takes the lowest note.
+    #[serde(default)]
+    pub voice: u32,
+    /// Trail: show the track this many beats late (an echo of the cell).
+    #[serde(default)]
+    pub delay: f64,
+    #[serde(default = "one")]
+    pub opacity: f32,
 }
 
-/// A grid layout.
+fn one() -> f32 {
+    1.0
+}
+
+impl Slot {
+    pub fn new(track: u64, col: u32, row: u32, w: u32, h: u32) -> Self {
+        Self { track, col, row, w, h, voice: 0, delay: 0.0, opacity: 1.0 }
+    }
+}
+
+/// Cells and the tracks placed on them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Scene {
-    pub id: u64,
-    pub name: String,
+pub struct Grid {
     pub cols: u32,
     pub rows: u32,
     /// Space around cells, as a fraction of a cell.
     pub gap: f32,
-    pub bg: [u8; 3],
     pub slots: Vec<Slot>,
 }
 
-impl Scene {
-    /// Canvas rectangle (x0, y0, x1, y1) of a slot on a `w`×`h` canvas.
-    pub fn slot_rect(&self, s: &Slot, w: f32, h: f32) -> [f32; 4] {
+impl Default for Grid {
+    fn default() -> Self {
+        Self { cols: 1, rows: 1, gap: 0.0, slots: Vec::new() }
+    }
+}
+
+impl Grid {
+    pub fn new(cols: u32, rows: u32) -> Self {
+        Self { cols: cols.clamp(1, 16), rows: rows.clamp(1, 16), gap: 0.0, slots: Vec::new() }
+    }
+
+    /// Rectangle (x0, y0, x1, y1) of a slot when the grid covers `area` (x0, y0, x1, y1).
+    pub fn slot_rect_in(&self, s: &Slot, area: [f32; 4]) -> [f32; 4] {
+        let (w, h) = (area[2] - area[0], area[3] - area[1]);
         let cw = w / self.cols.max(1) as f32;
         let ch = h / self.rows.max(1) as f32;
         let g = self.gap.clamp(0.0, 0.45) * cw.min(ch) * 0.5;
-        [s.col as f32 * cw + g, s.row as f32 * ch + g, (s.col + s.w) as f32 * cw - g, (s.row + s.h) as f32 * ch - g]
+        [area[0] + s.col as f32 * cw + g, area[1] + s.row as f32 * ch + g, area[0] + (s.col + s.w) as f32 * cw - g, area[1] + (s.row + s.h) as f32 * ch - g]
+    }
+
+    /// Rectangle of a slot on a `w`×`h` canvas the grid fills.
+    pub fn slot_rect(&self, s: &Slot, w: f32, h: f32) -> [f32; 4] {
+        self.slot_rect_in(s, [0.0, 0.0, w, h])
     }
 
     /// Topmost slot covering a cell.
@@ -173,19 +250,10 @@ impl Scene {
         self.slots.iter().rposition(|s| col >= s.col && col < s.col + s.w && row >= s.row && row < s.row + s.h)
     }
 
-    /// A near-square grid with one cell per track, in order.
-    pub fn auto(id: u64, name: &str, tracks: &[u64]) -> Self {
-        let n = tracks.len().max(1) as u32;
-        let cols = (n as f64).sqrt().ceil() as u32;
-        let rows = n.div_ceil(cols);
-        let slots = tracks.iter().enumerate().map(|(i, t)| Slot { track: *t, col: i as u32 % cols, row: i as u32 / cols, w: 1, h: 1 }).collect();
-        Self { id, name: name.to_string(), cols, rows, gap: 0.0, bg: [0, 0, 0], slots }
-    }
-
     /// Resize the grid, dropping slots that no longer fit.
     pub fn set_size(&mut self, cols: u32, rows: u32) {
-        self.cols = cols.clamp(1, 12);
-        self.rows = rows.clamp(1, 12);
+        self.cols = cols.clamp(1, 16);
+        self.rows = rows.clamp(1, 16);
         let (c, r) = (self.cols, self.rows);
         self.slots.retain(|s| s.col < c && s.row < r);
         for s in self.slots.iter_mut() {
@@ -201,7 +269,141 @@ impl Scene {
         let w = (c0.max(c1).min(self.cols - 1) - col) + 1;
         let h = (r0.max(r1).min(self.rows - 1) - row) + 1;
         self.slots.retain(|s| !(s.col >= col && s.row >= row && s.col + s.w <= col + w && s.row + s.h <= row + h));
-        self.slots.push(Slot { track, col, row, w, h });
+        self.slots.push(Slot::new(track, col, row, w, h));
+    }
+
+    /// Change each slot's track with `f`; slots it maps to None are dropped.
+    pub fn map_tracks(&mut self, mut f: impl FnMut(u64) -> Option<u64>) {
+        self.slots.retain_mut(|x| match f(x.track) {
+            Some(t) => {
+                x.track = t;
+                true
+            }
+            None => false,
+        });
+    }
+
+    /// A near-square grid with one cell per track, in order.
+    pub fn auto(tracks: &[u64]) -> Self {
+        let n = tracks.len().max(1) as u32;
+        let cols = (n as f64).sqrt().ceil() as u32;
+        let rows = n.div_ceil(cols);
+        let slots = tracks.iter().enumerate().map(|(i, t)| Slot::new(*t, i as u32 % cols, i as u32 / cols, 1, 1)).collect();
+        Self { cols, rows, gap: 0.0, slots }
+    }
+}
+
+/// A sub-scene: another grid drawn on top of the scene's own, over part or all of the
+/// frame. Its empty cells are see-through, so a full-frame video can sit behind a 3×3 of
+/// samples with a 4×4 above that.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SubScene {
+    pub id: u64,
+    pub name: String,
+    #[serde(flatten)]
+    pub grid: Grid,
+    /// Where it sits, as fractions of the frame (x0, y0, x1, y1).
+    #[serde(default = "full")]
+    pub area: [f32; 4],
+    #[serde(default = "one")]
+    pub opacity: f32,
+    #[serde(default = "yes")]
+    pub visible: bool,
+    /// Fill its area with a colour first (otherwise the layers below show through).
+    #[serde(default)]
+    pub bg: Option<[u8; 3]>,
+}
+
+fn full() -> [f32; 4] {
+    [0.0, 0.0, 1.0, 1.0]
+}
+fn yes() -> bool {
+    true
+}
+
+/// One thing to draw: a slot's track (with its cell rectangle and opacity), or a colour fill.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cell {
+    pub slot: Option<Slot>,
+    pub fill: [u8; 3],
+    pub rect: [f32; 4],
+    pub alpha: f32,
+    /// Which layer (0 = the base grid, then the sub-scenes): transitions match cells by
+    /// track, voice and layer.
+    pub layer: usize,
+}
+
+/// A scene: a grid layout, with sub-scenes on top.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Scene {
+    pub id: u64,
+    pub name: String,
+    /// The base grid (it always fills the frame).
+    #[serde(flatten)]
+    pub grid: Grid,
+    pub bg: [u8; 3],
+    /// Drawn above the base grid, in order.
+    #[serde(default)]
+    pub layers: Vec<SubScene>,
+}
+
+impl Scene {
+    /// A near-square grid with one cell per track, in order.
+    pub fn auto(id: u64, name: &str, tracks: &[u64]) -> Self {
+        Self { id, name: name.to_string(), grid: Grid::auto(tracks), bg: [0, 0, 0], layers: Vec::new() }
+    }
+
+    /// The base grid (`None`) or sub-scene `i`.
+    pub fn grid_mut(&mut self, layer: Option<usize>) -> Option<&mut Grid> {
+        match layer {
+            None => Some(&mut self.grid),
+            Some(i) => self.layers.get_mut(i).map(|l| &mut l.grid),
+        }
+    }
+
+    /// Everything to draw on a `w`×`h` canvas, bottom to top (the background not included).
+    pub fn cells(&self, w: f32, h: f32) -> Vec<Cell> {
+        let mut out: Vec<Cell> = self.grid.slots.iter().map(|s| Cell { slot: Some(*s), fill: [0; 3], rect: self.grid.slot_rect(s, w, h), alpha: s.opacity, layer: 0 }).collect();
+        for (li, l) in self.layers.iter().enumerate().filter(|(_, l)| l.visible && l.opacity > 0.0) {
+            let a = l.area;
+            let area = [a[0].min(a[2]) * w, a[1].min(a[3]) * h, a[0].max(a[2]) * w, a[1].max(a[3]) * h];
+            if let Some(bg) = l.bg {
+                out.push(Cell { slot: None, fill: bg, rect: area, alpha: l.opacity, layer: li + 1 });
+            }
+            for s in &l.grid.slots {
+                out.push(Cell { slot: Some(*s), fill: [0; 3], rect: l.grid.slot_rect_in(s, area), alpha: s.opacity * l.opacity, layer: li + 1 });
+            }
+        }
+        out
+    }
+
+    /// Change every slot's track with `f` (base grid and sub-scenes); None drops the slot.
+    pub fn map_tracks(&mut self, mut f: impl FnMut(u64) -> Option<u64>) {
+        self.grid.map_tracks(&mut f);
+        for l in self.layers.iter_mut() {
+            l.grid.map_tracks(&mut f);
+        }
+    }
+
+    /// This scene as sub-scenes to stack on another one: its grid over the whole frame
+    /// (filled with its background), then its own sub-scenes. `id` gives each a new id.
+    pub fn to_layers(&self, mut id: impl FnMut() -> u64) -> Vec<SubScene> {
+        let base = SubScene { id: id(), name: self.name.clone(), grid: self.grid.clone(), area: full(), opacity: 1.0, visible: true, bg: None };
+        let mut out = vec![base];
+        out.extend(self.layers.iter().map(|l| SubScene { id: id(), name: format!("{} {}", self.name, l.name), ..l.clone() }));
+        out
+    }
+
+    /// A sub-scene as a scene of its own (its grid over the whole frame).
+    pub fn from_layer(id: u64, l: &SubScene) -> Self {
+        Self { id, name: l.name.clone(), grid: l.grid.clone(), bg: l.bg.unwrap_or([0, 0, 0]), layers: Vec::new() }
+    }
+
+    /// Add a sub-scene over the whole frame.
+    pub fn add_layer(&mut self, id: u64, cols: u32, rows: u32) -> usize {
+        let n = self.layers.len() + 1;
+        self.layers.push(SubScene { id, name: format!("Layer {n}"), grid: Grid::new(cols, rows), area: full(), opacity: 1.0, visible: true, bg: None });
+        self.layers.len() - 1
     }
 }
 
@@ -217,10 +419,13 @@ pub enum Transition {
     Wipe,
     /// Cut with a white flash that fades out.
     Flash,
+    /// Like Morph, but cells that are new fly in from the nearest edge (and the ones that
+    /// leave fly out).
+    Land,
 }
 
 impl Transition {
-    pub const ALL: [Transition; 7] = [Self::Cut, Self::Crossfade, Self::Morph, Self::PushLeft, Self::PushUp, Self::Wipe, Self::Flash];
+    pub const ALL: [Transition; 8] = [Self::Cut, Self::Crossfade, Self::Morph, Self::Land, Self::PushLeft, Self::PushUp, Self::Wipe, Self::Flash];
     pub fn label(self) -> &'static str {
         match self {
             Self::Cut => "Cut",
@@ -230,6 +435,7 @@ impl Transition {
             Self::PushUp => "Push up",
             Self::Wipe => "Wipe",
             Self::Flash => "Flash",
+            Self::Land => "Land (cells fly in)",
         }
     }
 }
@@ -286,19 +492,16 @@ impl VideoSettings {
     /// Remove a track from every scene.
     pub fn forget_track(&mut self, track: u64) {
         for s in self.scenes.iter_mut() {
-            s.slots.retain(|x| x.track != track);
+            s.grid.slots.retain(|x| x.track != track);
+            for l in s.layers.iter_mut() {
+                l.grid.slots.retain(|x| x.track != track);
+            }
         }
     }
     /// Map track ids (saving: id -> index, loading: index -> id).
     pub fn map_tracks(&mut self, f: impl Fn(u64) -> Option<u64>) {
         for s in self.scenes.iter_mut() {
-            s.slots.retain_mut(|x| match f(x.track) {
-                Some(t) => {
-                    x.track = t;
-                    true
-                }
-                None => false,
-            });
+            s.map_tracks(&f);
         }
     }
 }
@@ -309,17 +512,17 @@ mod tests {
 
     #[test]
     fn place_and_resize() {
-        let mut s = Scene::auto(1, "A", &[10, 11, 12]);
+        let mut s = Scene::auto(1, "A", &[10, 11, 12]).grid;
         assert_eq!((s.cols, s.rows), (2, 2));
         // a 2x1 slot over the top row replaces the two 1x1 slots there
         s.place(12, 1, 0, 0, 0);
         assert_eq!(s.slots.len(), 2);
-        assert_eq!(s.slots.last().copied(), Some(Slot { track: 12, col: 0, row: 0, w: 2, h: 1 }));
+        assert_eq!(s.slots.last().copied(), Some(Slot::new(12, 0, 0, 2, 1)));
         assert_eq!(s.slot_at(1, 0).map(|i| s.slots[i].track), Some(12));
         // a track may sit in several cells (clones)
         assert_eq!(s.slot_at(0, 1).map(|i| s.slots[i].track), Some(12));
         s.set_size(1, 1);
-        assert_eq!(s.slots, vec![Slot { track: 12, col: 0, row: 0, w: 1, h: 1 }]);
+        assert_eq!(s.slots, vec![Slot::new(12, 0, 0, 1, 1)]);
     }
 
     /// Old projects stored the video on the track; it's read (to move it to the sampler)
@@ -334,9 +537,55 @@ mod tests {
 
     #[test]
     fn flips() {
-        assert_eq!((0..4).map(|i| FlipMode::Cycle.flips(i, 60, 60.0)).collect::<Vec<_>>(), vec![(false, false), (true, false), (true, true), (false, true)]);
-        assert_eq!(FlipMode::AlternateH.flips(3, 60, 60.0), (true, false));
-        assert_eq!(FlipMode::ByPitch.flips(0, 59, 60.0), (true, false));
-        assert_eq!(FlipMode::ByPitch.flips(0, 64, 60.0), (false, false));
+        assert_eq!((0..4).map(|i| FlipMode::Cycle.flips(i, 60, 60.0, 0.0, 4.0)).collect::<Vec<_>>(), vec![(false, false), (true, false), (true, true), (false, true)]);
+        assert_eq!(FlipMode::AlternateH.flips(3, 60, 60.0, 0.0, 4.0), (true, false));
+        assert_eq!(FlipMode::ByPitch.flips(0, 59, 60.0, 0.0, 4.0), (true, false));
+        assert_eq!(FlipMode::ByPitch.flips(0, 64, 60.0, 0.0, 4.0), (false, false));
+        // by position: two notes on the same beat face the same way, whatever their count
+        assert_eq!([0.0, 0.5, 1.0, 1.999, 2.0].map(|b| FlipMode::ByBeat.flips(7, 60, 60.0, b, 4.0).0), [false, false, true, false, false]);
+        assert_eq!([0.0, 3.5, 4.0, 8.0].map(|b| FlipMode::ByBar.flips(0, 60, 60.0, b, 4.0).0), [false, false, true, false]);
+    }
+
+    /// Sub-scenes draw above the base grid, inside their area, with their opacity; old
+    /// project files (no layers, no slot extras) still load, and the file keeps its shape.
+    #[test]
+    fn sub_scenes() {
+        let old = r#"{"id":3,"name":"S","cols":2,"rows":1,"gap":0.0,"bg":[0,0,0],"slots":[{"track":7,"col":1,"row":0,"w":1,"h":1}]}"#;
+        let mut s: Scene = serde_json::from_str(old).unwrap();
+        assert_eq!((s.grid.cols, s.layers.len(), s.grid.slots[0].opacity), (2, 0, 1.0));
+        // a full-frame video behind a 3x3 in the right half, half transparent, with a fill
+        s.grid.set_size(1, 1);
+        s.grid.place(7, 0, 0, 0, 0);
+        let li = s.add_layer(9, 3, 3);
+        let l = &mut s.layers[li];
+        l.area = [0.5, 0.0, 1.0, 1.0];
+        l.opacity = 0.5;
+        l.bg = Some([10, 20, 30]);
+        l.grid.place(8, 2, 2, 2, 2);
+        let c = s.cells(300.0, 300.0);
+        assert_eq!(c.len(), 3);
+        assert_eq!((c[0].slot.map(|x| x.track), c[0].rect), (Some(7), [0.0, 0.0, 300.0, 300.0]));
+        assert_eq!((c[1].slot, c[1].fill, c[1].rect, c[1].alpha), (None, [10, 20, 30], [150.0, 0.0, 300.0, 300.0], 0.5));
+        assert_eq!((c[2].slot.map(|x| x.track), c[2].rect, c[2].layer), (Some(8), [250.0, 200.0, 300.0, 300.0], 1));
+        s.layers[0].visible = false;
+        assert_eq!(s.cells(300.0, 300.0).len(), 1);
+        // the base grid's fields stay at the top level of the file
+        let j = serde_json::to_value(&s).unwrap();
+        assert_eq!(j["cols"], 1);
+        assert_eq!(j["layers"][0]["cols"], 3);
+        let back: Scene = serde_json::from_value(j).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn phrase_gaps() {
+        // eighth rests inside phrases, two-bar rests between them: cut in between
+        let cut = phrase_gap(vec![0.5, 0.5, 8.0, 0.5, 8.0, 0.25]);
+        assert!(cut > 0.5 && cut < 8.0, "{cut}");
+        // all short: hold everything
+        assert_eq!(phrase_gap(vec![0.25, 0.5]), f64::INFINITY);
+        // all the same length, a bar or more: hold under a bar
+        assert_eq!(phrase_gap(vec![4.0, 4.0]), 4.0);
+        assert_eq!(phrase_gap(vec![]), f64::INFINITY);
     }
 }

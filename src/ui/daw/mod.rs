@@ -11,9 +11,9 @@ pub mod render;
 pub mod video;
 
 use super::theme::*;
-use crate::app::App;
+use crate::app::{App, Pending};
 use crate::daw::Win;
-use egui::{Color32, Key, KeyboardShortcut, Modifiers, RichText, Ui};
+use egui::{Color32, Id, Key, KeyboardShortcut, Modifiers, RichText, Ui};
 use std::path::PathBuf;
 
 pub const TRACK_COLORS: [Color32; 8] = [
@@ -142,20 +142,20 @@ fn window_buttons(app: &mut App, ui: &mut Ui) {
 pub fn menus(app: &mut App, ui: &mut Ui) {
     ui.menu_button("Project", |ui| {
         if ui.button("New project").clicked() {
-            app.daw.new_project();
+            replace_project(app, Pending::New);
         }
         if ui.button("Open project…  (Ctrl+O)").clicked() {
-            open_project_dialog(app);
+            replace_project(app, Pending::OpenDialog);
         }
         if ui.button("Save project  (Ctrl+S)").clicked() {
-            save_project(app, false);
+            let _ = save_project(app, false);
         }
         if ui.button("Save project as…  (Ctrl+Shift+S)").clicked() {
-            save_project(app, true);
+            let _ = save_project(app, true);
         }
         ui.separator();
         if ui.button("Import FL Studio project (.flp)…").on_hover_text("Open an FL Studio project as a new Karvus project: channels, patterns, playlist and samples").clicked() {
-            import_flp_dialog(app);
+            replace_project(app, Pending::ImportFlpDialog);
         }
         if ui.button("Import audio / video as clip…").clicked() {
             if let Some(files) = rfd::FileDialog::new().add_filter("Audio or video", &MEDIA_EXT).pick_files() {
@@ -215,13 +215,13 @@ fn shortcuts(app: &mut App, ui: &mut Ui) {
     let cmd = |k: Key| KeyboardShortcut::new(Modifiers::COMMAND, k);
     let cmd_shift = |k: Key| KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, k);
     if ui.input_mut(|i| i.consume_shortcut(&cmd_shift(Key::S))) {
-        save_project(app, true);
+        let _ = save_project(app, true);
     }
     if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::S))) {
-        save_project(app, false);
+        let _ = save_project(app, false);
     }
     if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::O))) {
-        open_project_dialog(app);
+        replace_project(app, Pending::OpenDialog);
     }
     let typing = ui.memory(|m| m.focused().is_some());
     if typing {
@@ -508,7 +508,7 @@ fn browser(app: &mut App, ui: &mut Ui) {
         d.browser_dir = p;
     }
     if let Some(p) = open_project {
-        open_project_path(app, &p);
+        replace_project(app, Pending::Open(p));
     }
 }
 
@@ -525,7 +525,106 @@ pub fn import_audio(app: &mut App, path: &std::path::Path, track: Option<u64>, b
     }
 }
 
-fn save_project(app: &mut App, save_as: bool) {
+/// Do `p` now, or first ask whether to save the changes it would lose.
+pub fn replace_project(app: &mut App, p: Pending) {
+    if app.needs_save(&p) {
+        app.confirm = Some(p);
+    } else {
+        run_pending(app, p);
+    }
+}
+
+fn run_pending(app: &mut App, p: Pending) {
+    match p {
+        Pending::Quit => {
+            app.allow_close = true;
+            app.quit_requested = true;
+        }
+        Pending::New => {
+            app.daw.new_project();
+            app.daw.status = Some("New project".into());
+        }
+        Pending::Open(path) => open_project_path(app, &path),
+        Pending::OpenDialog => open_project_dialog(app),
+        Pending::ImportFlpDialog => import_flp_dialog(app),
+    }
+}
+
+/// "Save changes?" before quitting, a new project or opening another one.
+pub fn confirm_dialog(app: &mut App, ui: &mut Ui) {
+    let Some(p) = app.confirm.clone() else {
+        app.confirm_project = None;
+        return;
+    };
+    // (the check saves every plugin's state: once, not every frame)
+    let project = match app.confirm_project {
+        Some(v) => v,
+        None => *app.confirm_project.insert(app.daw.unsaved()),
+    };
+    let sample = p == Pending::Quit && app.dirty && !app.buf.is_empty();
+    let mut choice = None;
+    let m = egui::Modal::new(Id::NULL.with("save_changes")).show(ui.ctx(), |ui| {
+        ui.set_width(340.0);
+        let what = match &p {
+            Pending::Quit => "before closing",
+            Pending::New => "before starting a new project",
+            _ => "before opening another project",
+        };
+        let name = if app.daw.project.path.is_some() { format!("“{}”", app.daw.project.name) } else { "this project".into() };
+        if project {
+            ui.label(RichText::new(format!("Save the changes to {name} {what}?")).strong());
+        } else {
+            ui.label(RichText::new(format!("Save the sample editor's sample {what}?")).strong());
+        }
+        if project && sample {
+            ui.label("The sample in the sample editor has unsaved changes too.");
+        }
+        ui.label(RichText::new("Your changes are lost if you don't save them.").color(TEXT_DIM));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button(RichText::new("Save").strong()).clicked() {
+                choice = Some(0);
+            }
+            if ui.button("Don't save").clicked() {
+                choice = Some(1);
+            }
+            if ui.button("Cancel").clicked() {
+                choice = Some(2);
+            }
+        });
+    });
+    if m.should_close() && choice.is_none() {
+        choice = Some(2);
+    }
+    match choice {
+        Some(0) => {
+            // anything not saved (a cancelled file dialog, an error) keeps the question open
+            if project {
+                if !save_project(app, false) {
+                    return;
+                }
+                app.confirm_project = Some(false);
+            }
+            if sample {
+                app.save(false);
+                if app.dirty {
+                    return;
+                }
+            }
+            app.confirm = None;
+            run_pending(app, p);
+        }
+        Some(1) => {
+            app.confirm = None;
+            run_pending(app, p);
+        }
+        Some(_) => app.confirm = None,
+        None => {}
+    }
+}
+
+/// Save the project (asking for a file when it has none). False when cancelled or failed.
+pub fn save_project(app: &mut App, save_as: bool) -> bool {
     let path = match (&app.daw.project.path, save_as) {
         (Some(p), false) => p.clone(),
         _ => match rfd::FileDialog::new().add_filter("Karvus project", &["karvus"]).set_file_name(format!("{}.karvus", app.daw.project.name)).save_file() {
@@ -535,7 +634,7 @@ fn save_project(app: &mut App, save_as: bool) {
                 }
                 p
             }
-            None => return,
+            None => return false,
         },
     };
     match crate::daw::file::save(&app.daw, &path) {
@@ -543,8 +642,13 @@ fn save_project(app: &mut App, save_as: bool) {
             app.daw.project.name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             app.daw.project.path = Some(path.clone());
             app.daw.status = Some(format!("Saved {}", path.display()));
+            app.daw.mark_saved();
+            true
         }
-        Err(e) => app.daw.status = Some(format!("Save failed: {e:#}")),
+        Err(e) => {
+            app.daw.status = Some(format!("Save failed: {e:#}"));
+            false
+        }
     }
 }
 
@@ -569,8 +673,14 @@ pub fn open_project_path(app: &mut App, p: &std::path::Path) {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         match crate::daw::flp::import(&mut app.daw, p, Some(&mut app.browser.db)) {
-            Ok(w) if w.is_empty() => app.daw.status = Some(format!("Imported {}", p.display())),
-            Ok(w) => app.daw.status = Some(format!("Imported {}. {}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), w.join(". "))),
+            Ok(w) if w.is_empty() => {
+                app.daw.saved = 0; // an import is not a saved project yet
+                app.daw.status = Some(format!("Imported {}", p.display()))
+            }
+            Ok(w) => {
+                app.daw.saved = 0;
+                app.daw.status = Some(format!("Imported {}. {}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), w.join(". ")))
+            }
             Err(e) => app.daw.status = Some(format!("Import failed: {e:#}")),
         }
         return;

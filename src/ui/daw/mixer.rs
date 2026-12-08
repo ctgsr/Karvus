@@ -12,6 +12,12 @@ enum Action {
     Move(Option<u64>, usize, i32),
     Edit(Option<u64>, u64),
     Select(Option<u64>, u64),
+    /// Copy one effect (or the whole chain with None).
+    Copy(Option<u64>, Option<u64>),
+    /// Paste the copied effects: (track, replace the chain).
+    Paste(Option<u64>, bool),
+    /// Copy effects straight onto another track: (from track, effect or chain, to track).
+    CopyTo(Option<u64>, Option<u64>, Option<u64>),
 }
 
 const PANEL_W: f32 = 460.0;
@@ -72,6 +78,27 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             app.daw.snap_dirty = true;
         }
         Some(Action::Select(t, id)) => app.daw.fx_sel = Some((t, id)),
+        Some(Action::Copy(t, id)) => {
+            app.daw.fx_clipboard = app.daw.copy_fx(t, id);
+            let n = app.daw.fx_clipboard.len();
+            app.daw.status = Some(match (id, n) {
+                (Some(_), _) => format!("Copied {}", app.daw.fx_clipboard.first().map(|c| c.r.name.as_str()).unwrap_or("effect")),
+                (None, n) => format!("Copied the FX chain ({n} effect{})", if n == 1 { "" } else { "s" }),
+            });
+        }
+        Some(Action::Paste(t, replace)) => {
+            let fx = app.daw.fx_clipboard.clone();
+            let n = app.daw.paste_fx(t, &fx, replace);
+            if n > 0 {
+                app.daw.status = Some(format!("Pasted {n} effect{}", if n == 1 { "" } else { "s" }));
+            }
+        }
+        Some(Action::CopyTo(from, id, to)) => {
+            let fx = app.daw.copy_fx(from, id);
+            let n = app.daw.paste_fx(to, &fx, false);
+            let dest = to.and_then(|t| app.daw.project.track(t)).map(|t| t.name.clone()).unwrap_or("Master".into());
+            app.daw.status = Some(format!("Copied {n} effect{} to {dest}", if n == 1 { "" } else { "s" }));
+        }
         Some(Action::Edit(t, id)) => {
             let list = match t {
                 Some(tid) => app.daw.project.track(tid).map(|t| &t.fx),
@@ -100,6 +127,12 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
         Some(id) => app.daw.meters.get(&id).copied().unwrap_or([0.0; 2]),
         None => app.daw.master_meter,
     };
+    // where "Copy to" can send effects: every other track and the master
+    let mut dests: Vec<(Option<u64>, String)> = app.daw.project.tracks.iter().filter(|t| Some(t.id) != track).map(|t| (Some(t.id), t.name.clone())).collect();
+    if track.is_some() {
+        dests.push((None, "Master".into()));
+    }
+    let clip_names: Vec<String> = app.daw.fx_clipboard.iter().map(|c| c.r.name.clone()).collect();
     egui::Frame::new()
         .fill(if selected { BG_RAISED } else { egui::Color32::from_rgb(28, 29, 37) })
         .corner_radius(6.0)
@@ -154,7 +187,31 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                     d.snap_dirty = true;
                 }
                 ui.separator();
-                ui.label(RichText::new("FX").small().color(TEXT_DIM));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("FX").small().color(TEXT_DIM));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let paste = ui.add_enabled(!clip_names.is_empty(), egui::Button::new(RichText::new("Paste").small()));
+                        let paste = paste.on_hover_text(format!("Add the copied effects to this chain: {}. Right-click to replace the chain.", clip_names.join(", ")));
+                        if paste.clicked() {
+                            *action = Some(Action::Paste(track, false));
+                        }
+                        paste.context_menu(|ui| {
+                            if ui.button("Add to the chain").clicked() {
+                                *action = Some(Action::Paste(track, false));
+                                ui.close();
+                            }
+                            if ui.button("Replace the chain").clicked() {
+                                *action = Some(Action::Paste(track, true));
+                                ui.close();
+                            }
+                        });
+                        let copy = ui.small_button("Copy").on_hover_text("Copy this whole FX chain, with each effect's settings (right-click: copy to a track)");
+                        if copy.clicked() {
+                            *action = Some(Action::Copy(track, None));
+                        }
+                        copy.context_menu(|ui| copy_to_menu(ui, &dests, track, None, action));
+                    });
+                });
                 let fx_sel = d.fx_sel;
                 let list = match track {
                     Some(id) => d.project.track_mut(id).map(|t| &mut t.fx),
@@ -174,12 +231,24 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                             let w = ui.available_width() - if has_ed { 34.0 } else { 0.0 };
                             let name = RichText::new(&slot.name).small().color(if sel { egui::Color32::WHITE } else { egui::Color32::from_rgb(215, 218, 230) });
                             let r = ui.add_sized([w.max(40.0), 18.0], egui::Button::new(name).selected(sel).truncate());
-                            let r = r.on_hover_text("Show parameters (double-click: open the plugin window)");
+                            let r = r.on_hover_text("Show parameters (double-click: open the plugin window; right-click: copy)");
                             if r.double_clicked() && has_ed {
                                 *action = Some(Action::Edit(track, slot.id));
                             } else if r.clicked() {
                                 *action = Some(Action::Select(track, slot.id));
                             }
+                            r.context_menu(|ui| {
+                                if ui.button("Copy").on_hover_text("Then Paste on any FX chain").clicked() {
+                                    *action = Some(Action::Copy(track, Some(slot.id)));
+                                    ui.close();
+                                }
+                                copy_to_menu(ui, &dests, track, Some(slot.id), action);
+                                ui.separator();
+                                if ui.button("Remove").clicked() {
+                                    *action = Some(Action::RemoveFx(track, slot.id));
+                                    ui.close();
+                                }
+                            });
                             if has_ed && ui.add(egui::Button::new(RichText::new(if open { "Hide" } else { "Edit" }).small()).selected(open)).on_hover_text("Open / close the plugin's own window").clicked() {
                                 *action = Some(Action::Edit(track, slot.id));
                             }
@@ -213,6 +282,18 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                 });
             });
         });
+}
+
+/// "Copy to ▸ track": effect `fx` (or the chain) of `from` onto another track's chain.
+fn copy_to_menu(ui: &mut Ui, dests: &[(Option<u64>, String)], from: Option<u64>, fx: Option<u64>, action: &mut Option<Action>) {
+    ui.menu_button(if fx.is_some() { "Copy to" } else { "Copy chain to" }, |ui| {
+        for (to, name) in dests {
+            if ui.button(name).clicked() {
+                *action = Some(Action::CopyTo(from, fx, *to));
+                ui.close();
+            }
+        }
+    });
 }
 
 /// Editor panel for the selected FX: plugin window button, bypass, dry/wet and every parameter.

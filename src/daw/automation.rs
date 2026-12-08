@@ -1,13 +1,21 @@
-//! Automation lanes and LFO modulators.
+//! Automation lanes and modulators (Bitwig style).
 //!
 //! Every target is a normalised 0..1 value: an automation lane (breakpoints over the song)
-//! sets it, otherwise its static value does; each LFO routed to it then adds its output
+//! sets it, otherwise its static value does; each modulator routed to it then adds its output
 //! times the route's amount (−1..1), and the sum is clamped to 0..1.
+//!
+//! A modulator (`Lfo`, kept as the name for old projects) is an LFO, an ADSR envelope, a step
+//! sequence or a note expression (velocity, key, gate). LFOs and steps run free along the
+//! song, or restart on every note of their source tracks (`Trigger::Note`), or play one
+//! cycle per note and hold (`Trigger::Single`), with an optional delay and fade-in. The engine
+//! keeps the note state (`NoteState`) and evaluates them with `Lfo::output`.
 //!
 //! The UI owns `Automation`; the engine gets an `AutoSnap` inside the project snapshot and
 //! evaluates it at the start and end of every block (gains ramp across the block).
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Highest linear gain of the volume targets (track, slot and master volume).
 pub const VOL_MAX: f32 = 1.5;
@@ -159,6 +167,96 @@ pub const SYNC_RATES: [(f64, &str); 12] = [
     (64.0, "16 bars"),
 ];
 
+/// What a modulator is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    #[default]
+    Lfo,
+    /// Attack / decay / sustain / release, opened by notes.
+    Envelope,
+    /// A sequence of values, one per step.
+    Steps,
+    /// A value from the last note: velocity, key or gate.
+    Expression,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 4] = [Kind::Lfo, Kind::Envelope, Kind::Steps, Kind::Expression];
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Lfo => "LFO",
+            Kind::Envelope => "ADSR",
+            Kind::Steps => "Steps",
+            Kind::Expression => "Expression",
+        }
+    }
+    /// Whether it needs notes at all.
+    pub fn uses_notes(self, trigger: Trigger) -> bool {
+        !matches!(self, Kind::Lfo | Kind::Steps) || trigger != Trigger::Free
+    }
+}
+
+/// When an LFO or step sequence (re)starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Trigger {
+    /// Runs along the song (or free time); notes don't matter.
+    #[default]
+    Free,
+    /// Restarts on every note.
+    Note,
+    /// Plays one cycle per note, then holds its last value.
+    Single,
+}
+
+impl Trigger {
+    pub const ALL: [Trigger; 3] = [Trigger::Free, Trigger::Note, Trigger::Single];
+    pub fn label(self) -> &'static str {
+        match self {
+            Trigger::Free => "Free",
+            Trigger::Note => "Retrigger",
+            Trigger::Single => "Single",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Expr {
+    #[default]
+    Velocity,
+    /// The key, around middle C (C5 = 60): ±1 over five octaves.
+    Key,
+    /// 1 while a note is held.
+    Gate,
+}
+
+impl Expr {
+    pub const ALL: [Expr; 3] = [Expr::Velocity, Expr::Key, Expr::Gate];
+    pub fn label(self) -> &'static str {
+        match self {
+            Expr::Velocity => "Velocity",
+            Expr::Key => "Key",
+            Expr::Gate => "Gate",
+        }
+    }
+}
+
+/// The notes a modulator hears, kept by the engine. Times are on the engine's clock (seconds
+/// that always run, also while stopped).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NoteState {
+    /// Last note-on.
+    pub on: Option<f64>,
+    /// When the last held note was released (None while held).
+    pub off: Option<f64>,
+    pub held: u32,
+    /// Velocity 0..1 and key of the last note-on.
+    pub vel: f32,
+    pub key: u8,
+    /// Envelope level when the last note started / the gate closed.
+    pub start_level: f32,
+    pub release_level: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Route {
     pub target: Target,
@@ -191,11 +289,54 @@ pub struct Lfo {
     /// −1..1 output (centred on the target's value) or 0..1 (only adds).
     pub bipolar: bool,
     pub routes: Vec<Route>,
+    pub kind: Kind,
+    pub trigger: Trigger,
+    /// Notes come from this track; None: from the tracks it modulates (any track when it
+    /// only modulates the master).
+    pub source: Option<u64>,
+    /// After a note: silence for `delay`, then fade in over `fade` (beats when synced,
+    /// seconds otherwise).
+    pub delay: f32,
+    pub fade: f32,
+    /// Envelope, in seconds (sustain 0..1).
+    pub attack: f32,
+    pub decay: f32,
+    pub sustain: f32,
+    pub release: f32,
+    /// Steps: values 0..1, one step every `beats` beats (or 1/`hz` s); `glide` 0..1 smooths
+    /// between steps.
+    pub steps: Vec<f32>,
+    pub glide: f32,
+    pub expr: Expr,
 }
 
 impl Default for Lfo {
     fn default() -> Self {
-        Self { id: 0, name: "LFO".into(), enabled: true, shape: Shape::Sine, sync: true, beats: 1.0, hz: 1.0, phase: 0.0, skew: 0.5, bipolar: true, routes: Vec::new() }
+        Self {
+            id: 0,
+            name: "LFO".into(),
+            enabled: true,
+            shape: Shape::Sine,
+            sync: true,
+            beats: 1.0,
+            hz: 1.0,
+            phase: 0.0,
+            skew: 0.5,
+            bipolar: true,
+            routes: Vec::new(),
+            kind: Kind::Lfo,
+            trigger: Trigger::Free,
+            source: None,
+            delay: 0.0,
+            fade: 0.0,
+            attack: 0.01,
+            decay: 0.3,
+            sustain: 0.6,
+            release: 0.3,
+            steps: vec![1.0, 0.25, 0.75, 0.0, 0.5, 0.25, 1.0, 0.5],
+            glide: 0.0,
+            expr: Expr::Velocity,
+        }
     }
 }
 
@@ -237,10 +378,138 @@ impl Lfo {
         }
     }
 
-    /// Output: −1..1 when bipolar, 0..1 otherwise.
-    pub fn value(&self, beat: f64, secs: f64) -> f32 {
-        let v = self.shape_at(self.cycles(beat, secs));
+    /// Step value 0..1 at `cycles` (counted in steps).
+    pub fn step_at(&self, cycles: f64) -> f32 {
+        let n = self.steps.len().max(1) as i64;
+        if self.steps.is_empty() {
+            return 0.0;
+        }
+        let k = cycles.floor() as i64;
+        let a = self.steps[k.rem_euclid(n) as usize];
+        let f = cycles.rem_euclid(1.0) as f32;
+        let g = self.glide.clamp(0.0, 1.0);
+        if g <= 0.0 || f < 1.0 - g {
+            return a;
+        }
+        let b = self.steps[(k + 1).rem_euclid(n) as usize];
+        let t = (f - (1.0 - g)) / g;
+        a + (b - a) * (0.5 - 0.5 * (t * std::f32::consts::PI).cos())
+    }
+
+    /// The cyclic shape (LFO or steps) at `cycles`, 0..1.
+    pub fn cyclic_at(&self, cycles: f64) -> f32 {
+        if self.kind == Kind::Steps { self.step_at(cycles) } else { self.shape_at(cycles) }
+    }
+
+    fn to_out(&self, v: f32) -> f32 {
         if self.bipolar { v * 2.0 - 1.0 } else { v }
+    }
+
+    /// Free-running output at a song position: −1..1 when bipolar, 0..1 otherwise. Ignores notes.
+    pub fn value(&self, beat: f64, secs: f64) -> f32 {
+        self.to_out(self.cyclic_at(self.cycles(beat, secs)))
+    }
+
+    /// Seconds of `x` beats-or-seconds (beats when synced).
+    fn secs_of(&self, x: f32, bpm: f64) -> f64 {
+        if self.sync { x as f64 * 60.0 / bpm.max(1.0) } else { x as f64 }
+    }
+
+    /// Envelope level 0..1 at clock time `now`.
+    pub fn env_level(&self, n: &NoteState, now: f64) -> f32 {
+        let Some(on) = n.on else { return 0.0 };
+        let (a, d, s, r) = (self.attack.max(0.0005) as f64, self.decay.max(0.0005) as f64, self.sustain.clamp(0.0, 1.0), self.release.max(0.0005) as f64);
+        match n.off {
+            Some(off) if n.held == 0 && off >= on => {
+                let t = ((now - off) / r).clamp(0.0, 1.0) as f32;
+                n.release_level * (1.0 - t) * (1.0 - t)
+            }
+            _ => {
+                let t = (now - on).max(0.0);
+                if t < a {
+                    let x = (t / a) as f32;
+                    n.start_level + (1.0 - n.start_level) * x
+                } else {
+                    let x = ((t - a) / d).min(1.0) as f32;
+                    s + (1.0 - s) * (1.0 - x) * (1.0 - x)
+                }
+            }
+        }
+    }
+
+    /// Cycle position (for the display) and output at clock time `now`, song position `beat` /
+    /// free time `secs`, with the notes heard so far.
+    pub fn output(&self, n: &NoteState, beat: f64, secs: f64, now: f64, bpm: f64) -> (f64, f32) {
+        match self.kind {
+            Kind::Envelope => (0.0, self.env_level(n, now)),
+            Kind::Expression => (
+                0.0,
+                match self.expr {
+                    Expr::Velocity => if n.on.is_some() { n.vel } else { 0.0 },
+                    Expr::Key => if n.on.is_some() { ((n.key as f32 - 60.0) / 60.0).clamp(-1.0, 1.0) } else { 0.0 },
+                    Expr::Gate => if n.held > 0 { 1.0 } else { 0.0 },
+                },
+            ),
+            Kind::Lfo | Kind::Steps => {
+                if self.trigger == Trigger::Free {
+                    let c = self.cycles(beat, secs);
+                    return (c, self.to_out(self.cyclic_at(c)));
+                }
+                let Some(on) = n.on else { return (self.phase as f64, 0.0) };
+                let dt = (now - on).max(0.0) - self.secs_of(self.delay, bpm);
+                if dt < 0.0 {
+                    return (self.phase as f64, 0.0);
+                }
+                let rate = if self.sync { bpm / 60.0 / self.beats.max(1e-3) } else { self.hz as f64 };
+                let mut c = dt * rate;
+                if self.trigger == Trigger::Single {
+                    let len = if self.kind == Kind::Steps { self.steps.len().max(1) as f64 } else { 1.0 };
+                    c = c.min(len - 1e-6);
+                }
+                c += self.phase as f64;
+                let fade = self.secs_of(self.fade, bpm);
+                let g = if fade > 0.0 { (dt / fade).min(1.0) as f32 } else { 1.0 };
+                (c, self.to_out(self.cyclic_at(c)) * g)
+            }
+        }
+    }
+
+    /// Track ids whose notes reach this modulator (empty: every track).
+    pub fn note_sources(&self) -> Vec<u64> {
+        if let Some(t) = self.source {
+            return vec![t];
+        }
+        let mut v: Vec<u64> = self.routes.iter().filter_map(|r| r.target.track()).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+}
+
+/// Apply one note event (at clock time `t`) to a modulator's note state.
+pub fn note_event(l: &Lfo, n: &mut NoteState, t: f64, on: bool, key: u8, vel: u8) {
+    if on {
+        n.start_level = if l.kind == Kind::Envelope { l.env_level(n, t) } else { 0.0 };
+        n.on = Some(t);
+        n.off = None;
+        n.held += 1;
+        n.vel = vel as f32 / 127.0;
+        n.key = key;
+    } else if n.held > 0 {
+        if n.held == 1 {
+            n.release_level = l.env_level(n, t);
+            n.off = Some(t);
+        }
+        n.held -= 1;
+    }
+}
+
+/// Clear held notes (all notes off), releasing the envelope.
+pub fn notes_off(l: &Lfo, n: &mut NoteState, t: f64) {
+    if n.held > 0 {
+        n.release_level = l.env_level(n, t);
+        n.off = Some(t);
+        n.held = 0;
     }
 }
 
@@ -250,6 +519,19 @@ pub struct Automation {
     pub lanes: Vec<Lane>,
     pub lfos: Vec<Lfo>,
     pub next_id: u64,
+    /// The engine's modulator outputs (shared with every snapshot).
+    #[serde(skip)]
+    pub out: OutHandle,
+}
+
+/// `Arc<ModOut>` that compares equal and clones as the same handle.
+#[derive(Clone, Debug, Default)]
+pub struct OutHandle(pub Arc<ModOut>);
+
+impl PartialEq for OutHandle {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl Automation {
@@ -277,6 +559,7 @@ impl Automation {
             None => false,
         });
         for lfo in self.lfos.iter_mut() {
+            lfo.source = lfo.source.and_then(&track);
             lfo.routes.retain_mut(|r| match r.target.map(&track, &plugin) {
                 Some(t) => {
                     r.target = t;
@@ -303,11 +586,51 @@ pub struct TargetSnap {
 pub struct AutoSnap {
     pub targets: Vec<TargetSnap>,
     pub lfos: Vec<Lfo>,
+    /// Per modulator: None when it ignores notes, else the tracks it hears (empty: all).
+    pub sources: Vec<Option<Vec<u64>>>,
+    /// Where the engine reports each modulator's output, for the displays.
+    pub out: Arc<ModOut>,
+}
+
+/// Number of modulators whose output the displays can show.
+pub const MOD_OUT: usize = 64;
+
+/// Modulator outputs, written by the engine and read by the UI (lock-free).
+pub struct ModOut {
+    ids: [AtomicU64; MOD_OUT],
+    vals: [AtomicU32; MOD_OUT],
+    cycles: [AtomicU64; MOD_OUT],
+}
+
+impl Default for ModOut {
+    fn default() -> Self {
+        Self { ids: std::array::from_fn(|_| AtomicU64::new(0)), vals: std::array::from_fn(|_| AtomicU32::new(0)), cycles: std::array::from_fn(|_| AtomicU64::new(0)) }
+    }
+}
+
+impl std::fmt::Debug for ModOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ModOut")
+    }
+}
+
+impl ModOut {
+    pub fn set(&self, slot: usize, id: u64, cycles: f64, v: f32) {
+        if slot < MOD_OUT {
+            self.ids[slot].store(id, Ordering::Relaxed);
+            self.vals[slot].store(v.to_bits(), Ordering::Relaxed);
+            self.cycles[slot].store(cycles.to_bits(), Ordering::Relaxed);
+        }
+    }
+    /// (cycles, output) of modulator `id`, if the engine has run it.
+    pub fn get(&self, id: u64) -> Option<(f64, f32)> {
+        (0..MOD_OUT).find(|&i| self.ids[i].load(Ordering::Relaxed) == id).map(|i| (f64::from_bits(self.cycles[i].load(Ordering::Relaxed)), f32::from_bits(self.vals[i].load(Ordering::Relaxed))))
+    }
 }
 
 impl AutoSnap {
     /// `base` gives the static value of a target (from the project).
-    pub fn build(a: &Automation, base: impl Fn(Target) -> Option<f32>) -> Self {
+    pub fn build(a: &Automation, out: Arc<ModOut>, base: impl Fn(Target) -> Option<f32>) -> Self {
         let lfos: Vec<Lfo> = a.lfos.iter().filter(|l| l.enabled && !l.routes.is_empty()).cloned().collect();
         let mut targets: Vec<TargetSnap> = Vec::new();
         let entry = |t: Target, fallback: f32, targets: &mut Vec<TargetSnap>| -> usize {
@@ -330,17 +653,25 @@ impl AutoSnap {
                 targets[i].mods.push((li, r.amount));
             }
         }
-        AutoSnap { targets, lfos }
+        let sources = lfos.iter().map(|l| if l.kind.uses_notes(l.trigger) { Some(l.note_sources()) } else { None }).collect();
+        AutoSnap { targets, lfos, sources, out }
     }
 
-    /// Value of target `i` at song beat `beat` (and free-running time `secs`).
-    pub fn value(&self, i: usize, beat: f64, secs: f64) -> f32 {
+    /// Value of target `i` at song beat `beat`, with the modulators' outputs `mods`.
+    pub fn value_with(&self, i: usize, beat: f64, mods: &[f32]) -> f32 {
         let t = &self.targets[i];
         let mut v = t.lane.as_deref().and_then(|p| envelope(p, beat)).unwrap_or(t.base);
         for (li, amt) in &t.mods {
-            v += self.lfos[*li].value(beat, secs) * amt;
+            v += mods.get(*li).copied().unwrap_or(0.0) * amt;
         }
         v.clamp(0.0, 1.0)
+    }
+
+    /// Value of target `i` with free-running modulators (no notes).
+    #[cfg(test)]
+    pub fn value(&self, i: usize, beat: f64, secs: f64) -> f32 {
+        let mods: Vec<f32> = self.lfos.iter().map(|l| l.value(beat, secs)).collect();
+        self.value_with(i, beat, &mods)
     }
 
     pub fn index(&self, t: Target) -> Option<usize> {
@@ -389,14 +720,43 @@ mod tests {
         a.lanes.push(Lane { id: 1, target: Target::TrackVolume(7), enabled: true, points: vec![Point { beat: 0.0, value: 0.4, curve: 0.0 }] });
         let route = Route { target: Target::TrackVolume(7), amount: 0.5, base: 0.5 };
         a.lfos.push(Lfo { id: 2, shape: Shape::Square, skew: 0.5, routes: vec![route], ..Default::default() });
-        let s = AutoSnap::build(&a, |_| Some(0.9));
+        let s = AutoSnap::build(&a, Default::default(), |_| Some(0.9));
         let i = s.index(Target::TrackVolume(7)).unwrap();
         // square high (+1) in the first half of the cycle: 0.4 + 0.5
         assert!((s.value(i, 0.1, 0.0) - 0.9).abs() < 1e-6);
         assert!((s.value(i, 0.6, 0.0) - 0.0).abs() < 1e-6, "0.4 - 0.5 clamps to 0");
         // without the lane the static value is the centre
         a.lanes.clear();
-        let s = AutoSnap::build(&a, |_| Some(0.3));
+        let s = AutoSnap::build(&a, Default::default(), |_| Some(0.3));
         assert!((s.value(0, 0.1, 0.0) - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn triggers_steps_and_envelope() {
+        let bpm = 120.0;
+        // saw up, one cycle per beat (0.5 s), single shot: holds near the top after a cycle
+        let l = Lfo { shape: Shape::SawUp, trigger: Trigger::Single, bipolar: false, ..Default::default() };
+        let mut n = NoteState::default();
+        assert_eq!(l.output(&n, 0.0, 0.0, 1.0, bpm).1, 0.0, "silent before any note");
+        note_event(&l, &mut n, 10.0, true, 60, 100);
+        assert!((l.output(&n, 0.0, 0.0, 10.25, bpm).1 - 0.5).abs() < 1e-3);
+        assert!(l.output(&n, 0.0, 0.0, 12.0, bpm).1 > 0.99, "holds the end");
+        // retrigger with a 1-beat delay and a 1-beat fade-in
+        let l = Lfo { shape: Shape::Square, trigger: Trigger::Note, bipolar: false, delay: 1.0, fade: 1.0, ..Default::default() };
+        assert_eq!(l.output(&n, 0.0, 0.0, 10.4, bpm).1, 0.0, "delayed");
+        // 0.1 s after the delay: the square is high, faded in to 0.1 / 0.5
+        assert!((l.output(&n, 0.0, 0.0, 10.6, bpm).1 - 0.2).abs() < 1e-3, "fading in");
+        // steps: one per 1/16 (0.125 s), glide off
+        let l = Lfo { kind: Kind::Steps, beats: 0.25, trigger: Trigger::Note, bipolar: false, steps: vec![0.0, 1.0, 0.5], ..Default::default() };
+        let v: Vec<f32> = [10.05, 10.15, 10.3, 10.4].iter().map(|t| l.output(&n, 0.0, 0.0, *t, bpm).1).collect();
+        assert_eq!(v, vec![0.0, 1.0, 0.5, 0.0]);
+        // envelope: attack, sustain, release
+        let l = Lfo { kind: Kind::Envelope, attack: 0.1, decay: 0.1, sustain: 0.5, release: 0.2, ..Default::default() };
+        let mut n = NoteState::default();
+        note_event(&l, &mut n, 1.0, true, 60, 100);
+        assert!((l.env_level(&n, 1.05) - 0.5).abs() < 1e-3, "half way up");
+        assert!((l.env_level(&n, 2.0) - 0.5).abs() < 1e-3, "sustain");
+        note_event(&l, &mut n, 2.0, false, 60, 0);
+        assert!(l.env_level(&n, 2.1) < 0.5 && l.env_level(&n, 2.3) == 0.0, "released");
     }
 }

@@ -15,6 +15,16 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use crate::video::timemap::TimeMap;
 
+/// Something that throws the current project away: asks to save first when it changed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pending {
+    Quit,
+    New,
+    Open(PathBuf),
+    OpenDialog,
+    ImportFlpDialog,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Daw,
@@ -152,6 +162,14 @@ pub struct App {
     pub meta: SampleMeta,
     pub path: Option<PathBuf>,
     pub dirty: bool,
+    /// Waiting for Save / Don't save / Cancel before doing this.
+    pub confirm: Option<Pending>,
+    /// Whether the project had changes when the question opened (computed once).
+    pub confirm_project: Option<bool>,
+    /// The window may close (nothing to save, or the user chose).
+    pub allow_close: bool,
+    /// Close the window on the next frame (after "Don't save" or a save).
+    pub quit_requested: bool,
     pub undo: Vec<(Arc<AudioBuf>, SampleMeta, String, TimeMap)>,
     pub redo: Vec<(Arc<AudioBuf>, SampleMeta, String, TimeMap)>,
     pub clipboard: Option<AudioBuf>,
@@ -217,6 +235,10 @@ impl App {
             meta: SampleMeta::default(),
             path: None,
             dirty: false,
+            confirm: None,
+            confirm_project: None,
+            allow_close: false,
+            quit_requested: false,
             undo: Vec::new(),
             redo: Vec::new(),
             clipboard: None,
@@ -302,6 +324,12 @@ impl App {
                 // GUI checks: with the piano roll open, show the first pattern in it
                 if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("pianoroll")).unwrap_or(false) {
                     app.daw.selected_clip = app.daw.patterns().first().map(|p| p.first_clip);
+                }
+                // ... with "Scenes", the video editor's scene page and the top layer of the first scene
+                if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("scenes")).unwrap_or(false) {
+                    app.daw.video.page = 1;
+                    app.daw.video.scene = app.daw.project.video.scenes.first().map(|s| s.id);
+                    app.daw.video.layer = app.daw.project.video.scenes.first().and_then(|s| s.layers.len().checked_sub(1));
                 }
                 // ... and with the mixer open, the first effect's panel
                 if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("mixer")).unwrap_or(false) {
@@ -480,6 +508,12 @@ impl App {
         if let Some(p) = d.pick_file() {
             self.open(p);
         }
+    }
+
+    /// Doing `p` would lose unsaved work: the DAW project, and for quitting also the sample
+    /// editor's sample.
+    pub fn needs_save(&self, p: &Pending) -> bool {
+        self.daw.unsaved() || (*p == Pending::Quit && self.dirty && !self.buf.is_empty())
     }
 
     pub fn save(&mut self, save_as: bool) {
@@ -978,6 +1012,19 @@ fn root_suffix(m: &SampleMeta, conv: OctaveConvention) -> String {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_job();
+        // the window's close button (and Quit): ask to save unsaved work first
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            if self.confirm.is_none() && !self.needs_save(&Pending::Quit) {
+                self.allow_close = true;
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.confirm.get_or_insert(Pending::Quit);
+            }
+        }
+        if self.allow_close && self.confirm.is_none() && !ctx.input(|i| i.viewport().close_requested()) && self.quit_requested {
+            self.quit_requested = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         // DAW: editors, sampler rebuilds, snapshot, meters
         let pointer_down = ctx.input(|i| i.pointer.any_down());
         if self.daw.update(pointer_down) {
@@ -1039,5 +1086,6 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         ui::layout::draw(self, ui);
+        ui::daw::confirm_dialog(self, ui);
     }
 }

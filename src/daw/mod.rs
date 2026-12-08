@@ -156,8 +156,42 @@ pub struct ExportJob {
     pub progress: Arc<AtomicU32>,
 }
 
+/// A copied effect: which plugin, its bypass / mix and its state.
+#[derive(Clone)]
+pub struct FxCopy {
+    pub r: PluginRef,
+    pub enabled: bool,
+    pub mix: f32,
+    pub state: Option<Vec<u8>>,
+    pub params: Vec<f64>,
+}
+
+impl FxCopy {
+    pub fn of(s: &PluginSlot) -> Self {
+        let mut p = s.plugin.lock();
+        let state = p.save_state();
+        let params = (0..p.param_count()).filter_map(|i| p.param_info(i).map(|x| x.value)).collect();
+        Self { r: s.r.clone(), enabled: s.enabled, mix: s.mix, state, params }
+    }
+
+    /// Give a freshly loaded instance this copy's settings (like loading a project).
+    pub fn apply(&self, slot: &mut PluginSlot) {
+        slot.enabled = self.enabled;
+        slot.mix = self.mix;
+        let mut p = slot.plugin.lock();
+        let restored = self.state.as_ref().is_some_and(|d| p.load_state(d));
+        if !restored {
+            for (i, v) in self.params.iter().enumerate() {
+                p.set_param(i, *v);
+            }
+        }
+    }
+}
+
 pub struct DawState {
     pub project: Project,
+    /// `file::fingerprint` of the project as last saved / opened (0: never saved).
+    pub saved: u64,
     pub engine: Engine,
     pub snap_dirty: bool,
     pub selected_track: Option<u64>,
@@ -177,6 +211,8 @@ pub struct DawState {
     pub plugin_filter: String,
     /// FX shown in the mixer's editor panel: (track or None = master, fx id).
     pub fx_sel: Option<(Option<u64>, u64)>,
+    /// Copied effects (one or a whole chain), pasted as new instances with the same state.
+    pub fx_clipboard: Vec<FxCopy>,
     pub sampler_tx: Sender<SamplerJob>,
     pub sampler_rx: Receiver<SamplerJob>,
     pub export: Option<ExportJob>,
@@ -244,6 +280,36 @@ pub struct VideoUi {
     pub page: usize,
     /// Layout grid drag: first cell.
     pub grid_drag: Option<(u32, u32)>,
+    /// Layer of the scene being edited: None = the base grid, Some(i) = sub-scene i.
+    pub layer: Option<usize>,
+    /// A copied scene or sub-scene.
+    pub clipboard: Option<SceneCopy>,
+}
+
+/// What a scene copy holds.
+#[derive(Clone, Debug)]
+pub enum SceneItem {
+    Scene(crate::video::model::Scene),
+    Layer(crate::video::model::SubScene),
+}
+
+/// A copied scene or sub-scene, with the names of the tracks it shows (to find them again
+/// after opening another project).
+#[derive(Clone, Debug)]
+pub struct SceneCopy {
+    pub item: SceneItem,
+    pub tracks: Vec<(u64, String)>,
+}
+
+/// Where a pasted scene / sub-scene goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScenePaste {
+    /// A scene of its own, after the selected one.
+    NewScene,
+    /// On top of the selected scene, as sub-scenes.
+    Layers,
+    /// In place of the selected scene (or the selected sub-scene).
+    Replace,
 }
 
 impl DawState {
@@ -252,6 +318,7 @@ impl DawState {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
         let mut d = DawState {
             project: Project::default(),
+            saved: 0,
             engine: Engine::new(),
             snap_dirty: true,
             selected_track: None,
@@ -283,6 +350,7 @@ impl DawState {
             master_meter: [0.0; 2],
             plugin_filter: String::new(),
             fx_sel: None,
+            fx_clipboard: Vec::new(),
             sampler_tx,
             sampler_rx,
             export: None,
@@ -307,7 +375,7 @@ impl DawState {
             clip_clipboard: None,
             pattern_filter: String::new(),
             pattern_rename: None,
-            video: VideoUi { tex: None, frame: None, scene: None, paint: None, eraser: false, page: 0, grid_drag: None },
+            video: VideoUi { tex: None, frame: None, scene: None, paint: None, eraser: false, page: 0, grid_drag: None, layer: None, clipboard: None },
         };
         d.new_project();
         // GUI checks: KARVUS_WINDOWS=Video,Preview opens those windows instead
@@ -364,6 +432,17 @@ impl DawState {
         self.redo.clear();
         self.snap_dirty = true;
         self.forget_unused_video();
+        self.mark_saved();
+    }
+
+    /// The project as it is now counts as saved.
+    pub fn mark_saved(&mut self) {
+        self.saved = file::fingerprint(self);
+    }
+
+    /// Changed since it was last saved or opened (a fresh empty project is unchanged).
+    pub fn unsaved(&self) -> bool {
+        file::fingerprint(self) != self.saved
     }
 
     /// Stop decoding (and free) video files the project no longer uses.
@@ -456,6 +535,19 @@ impl DawState {
         self.selected_track = Some(id);
         self.snap_dirty = true;
         id
+    }
+
+    /// Move track `id` next to track `anchor`: before it, or after it with `after`.
+    pub fn move_track(&mut self, id: u64, anchor: u64, after: bool) {
+        let tracks = &mut self.project.tracks;
+        if id == anchor {
+            return;
+        }
+        let Some(i) = tracks.iter().position(|t| t.id == id) else { return };
+        let t = tracks.remove(i);
+        let j = tracks.iter().position(|t| t.id == anchor).map(|j| j + after as usize).unwrap_or(tracks.len());
+        tracks.insert(j, t);
+        self.snap_dirty = true;
     }
 
     pub fn remove_track(&mut self, id: u64) {
@@ -844,6 +936,155 @@ impl DawState {
             }
             Err(e) => self.status = Some(format!("Could not load {}: {e}", r.name)),
         }
+    }
+
+    /// Copy scene `sid` (`layer` None) or one of its sub-scenes.
+    pub fn copy_scene(&mut self, sid: u64, layer: Option<usize>) {
+        let Some(sc) = self.project.video.scene(sid) else { return };
+        let item = match layer {
+            None => SceneItem::Scene(sc.clone()),
+            Some(i) => match sc.layers.get(i) {
+                Some(l) => SceneItem::Layer(l.clone()),
+                None => return,
+            },
+        };
+        let tracks = self.project.tracks.iter().map(|t| (t.id, t.name.clone())).collect();
+        self.status = Some(match &item {
+            SceneItem::Scene(s) => format!("Copied scene {}", s.name),
+            SceneItem::Layer(l) => format!("Copied {}", l.name),
+        });
+        self.video.clipboard = Some(SceneCopy { item, tracks });
+    }
+
+    /// Paste the copied scene / sub-scene `how`, relative to the selected scene and layer.
+    pub fn paste_scene(&mut self, how: ScenePaste) {
+        use crate::video::model::{Scene, SubScene};
+        let Some(c) = self.video.clipboard.clone() else { return };
+        // the same track if it is still here, else one with the same name
+        let names: Vec<(u64, String)> = self.project.tracks.iter().map(|t| (t.id, t.name.clone())).collect();
+        let map = |id: u64| -> Option<u64> {
+            let name = c.tracks.iter().find(|t| t.0 == id).map(|t| t.1.as_str());
+            names.iter().find(|t| t.0 == id && name.is_none_or(|n| n == t.1)).or_else(|| name.and_then(|n| names.iter().find(|t| t.1 == n))).or_else(|| names.iter().find(|t| t.0 == id)).map(|t| t.0)
+        };
+        let mut item = c.item;
+        match &mut item {
+            SceneItem::Scene(s) => s.map_tracks(map),
+            SceneItem::Layer(l) => l.grid.map_tracks(map),
+        }
+        let sel = self.video.scene;
+        let layer = self.video.layer;
+        let v = &mut self.project.video;
+        let at = sel.and_then(|id| v.scenes.iter().position(|s| s.id == id));
+        match how {
+            ScenePaste::NewScene => {
+                let id = v.new_id();
+                let mut sc = match item {
+                    SceneItem::Scene(s) => Scene { id, ..s },
+                    SceneItem::Layer(l) => Scene::from_layer(id, &l),
+                };
+                for l in sc.layers.iter_mut() {
+                    l.id = v.new_id();
+                }
+                if v.scenes.iter().any(|s| s.name == sc.name) {
+                    sc.name = format!("{} copy", sc.name);
+                }
+                let i = at.map(|i| i + 1).unwrap_or(v.scenes.len());
+                v.scenes.insert(i, sc);
+                self.video.scene = Some(id);
+                self.video.layer = None;
+            }
+            ScenePaste::Layers => {
+                let Some(i) = at else { return };
+                let new: Vec<SubScene> = match item {
+                    SceneItem::Scene(s) => s.to_layers(|| v.new_id()),
+                    SceneItem::Layer(l) => vec![SubScene { id: v.new_id(), ..l }],
+                };
+                let sc = &mut v.scenes[i];
+                sc.layers.extend(new);
+                self.video.layer = Some(sc.layers.len() - 1);
+            }
+            ScenePaste::Replace => {
+                let Some(i) = at else { return };
+                if let SceneItem::Scene(s) = &mut item {
+                    for l in s.layers.iter_mut() {
+                        l.id = v.new_id();
+                    }
+                }
+                let sc = &mut v.scenes[i];
+                match (layer.filter(|l| *l < sc.layers.len()), item) {
+                    // the scene keeps its id (cues) and name, takes the copy's layout
+                    (None, SceneItem::Scene(s)) => {
+                        sc.grid = s.grid;
+                        sc.bg = s.bg;
+                        sc.layers = s.layers;
+                    }
+                    (None, SceneItem::Layer(l)) => {
+                        sc.grid = l.grid;
+                        if let Some(bg) = l.bg {
+                            sc.bg = bg;
+                        }
+                    }
+                    // a sub-scene keeps its place (area), name and switch, takes the cells
+                    (Some(k), SceneItem::Layer(l)) => {
+                        let t = &mut sc.layers[k];
+                        t.grid = l.grid;
+                        t.bg = l.bg;
+                        t.opacity = l.opacity;
+                    }
+                    (Some(k), SceneItem::Scene(s)) => {
+                        let t = &mut sc.layers[k];
+                        t.grid = s.grid;
+                    }
+                }
+            }
+        }
+        self.snap_dirty = true;
+    }
+
+    /// The FX chain of a track (None: the master).
+    pub fn fx_list(&self, track: Option<u64>) -> Option<&Vec<PluginSlot>> {
+        match track {
+            Some(id) => self.project.track(id).map(|t| &t.fx),
+            None => Some(&self.project.master_fx),
+        }
+    }
+
+    /// Snapshot effects for pasting: `fx_id`, or the whole chain with None.
+    pub fn copy_fx(&self, track: Option<u64>, fx_id: Option<u64>) -> Vec<FxCopy> {
+        let Some(list) = self.fx_list(track) else { return Vec::new() };
+        list.iter().filter(|s| fx_id.is_none_or(|id| s.id == id)).map(FxCopy::of).collect()
+    }
+
+    /// Add copies of `fx` to the end of a chain (or in place of it, with `replace`).
+    /// Returns how many could be loaded.
+    pub fn paste_fx(&mut self, track: Option<u64>, fx: &[FxCopy], replace: bool) -> usize {
+        let mut slots = Vec::new();
+        for c in fx {
+            match self.load_plugin(&c.r) {
+                Ok(mut slot) => {
+                    c.apply(&mut slot);
+                    slots.push(slot);
+                }
+                Err(e) => self.status = Some(format!("Could not load {}: {e}", c.r.name)),
+            }
+        }
+        let n = slots.len();
+        if replace {
+            let old: Vec<u64> = self.fx_list(track).map(|l| l.iter().map(|s| s.id).collect()).unwrap_or_default();
+            for id in old {
+                self.remove_fx(track, id);
+            }
+        }
+        let list = match track {
+            Some(id) => match self.project.track_mut(id) {
+                Some(t) => &mut t.fx,
+                None => return 0,
+            },
+            None => &mut self.project.master_fx,
+        };
+        list.extend(slots);
+        self.snap_dirty = true;
+        n
     }
 
     pub fn remove_fx(&mut self, track: Option<u64>, fx_id: u64) {
@@ -1382,6 +1623,86 @@ mod tests {
         assert!(off < 0.02 && on > 0.1, "lfo gate");
     }
 
+    /// A note-triggered LFO restarts on every note (a free one follows the song), and an ADSR
+    /// modulator opens on each note.
+    #[test]
+    fn note_triggered_modulators() {
+        use crate::daw::automation::*;
+        let sr = 44100u32;
+        let ch: Vec<f32> = (0..sr as usize * 6).map(|i| (i as f64 * 2.0 * std::f64::consts::PI * 261.63 / sr as f64).sin() as f32 * 0.5).collect();
+        let buf = Arc::new(AudioBuf { channels: vec![ch], sample_rate: sr });
+        let mut d = DawState::new();
+        d.project.bpm = 120.0;
+        let tid = d.project.tracks.iter().find(|t| t.kind == TrackKind::Instrument).unwrap().id;
+        d.load_sample_into(tid, None, buf, "tone", None, Some((60, 0.0)));
+        d.add_midi_clip(tid, 0.0, 8.0).unwrap();
+        // two notes; the second starts off the beat grid, at beat 1.3 (0.65 s)
+        let notes = d.selected_notes_mut().unwrap();
+        notes.push(Note { start: 0.0, len: 0.75, key: 60, vel: 127, selected: false, slide: false });
+        notes.push(Note { start: 1.3, len: 1.5, key: 60, vel: 64, selected: false, slide: false });
+        d.update(false);
+        let render = |d: &DawState| {
+            let shared = engine::Shared::offline(sr);
+            shared.render_offline(&d.project.snapshot(), sr as u64 * 2, &|_| {}).channels[0].clone()
+        };
+        let pk = |x: &[f32], a: f64, b: f64| x[(a * sr as f64) as usize..(b * sr as f64) as usize].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        // a 1/4-note square, muting the first half of its cycle
+        let gate = Lfo { id: 2, shape: Shape::Square, beats: 1.0, skew: 0.5, routes: vec![Route { target: Target::TrackVolume(tid), amount: -1.0, base: 0.5 }], ..Default::default() };
+        d.project.automation.lfos = vec![Lfo { trigger: Trigger::Note, ..gate.clone() }];
+        let o = render(&d);
+        // retriggered at 0.65 s: muted until 0.9 s, open until 1.15 s
+        let (muted, open) = (pk(&o, 0.7, 0.86), pk(&o, 0.95, 1.1));
+        println!("note LFO: muted {muted:.3} open {open:.3}");
+        assert!(muted < 0.02 && open > 0.1, "note-triggered gate");
+        // free: the song's grid instead (open from beat 1.5 = 0.75 s to 1.0 s)
+        d.project.automation.lfos = vec![gate.clone()];
+        let o = render(&d);
+        let (open, muted) = (pk(&o, 0.78, 0.95), pk(&o, 1.03, 1.2));
+        println!("free LFO: open {open:.3} muted {muted:.3}");
+        assert!(open > 0.1 && muted < 0.02, "free gate");
+        // ADSR: a short pluck on the track volume (static volume 0)
+        d.project.track_mut(tid).unwrap().volume = 0.0;
+        let env = Lfo { id: 3, kind: Kind::Envelope, attack: 0.002, decay: 0.08, sustain: 0.0, release: 0.05, bipolar: false, routes: vec![Route { target: Target::TrackVolume(tid), amount: 1.0, base: 0.0 }], ..Default::default() };
+        d.project.automation.lfos = vec![env];
+        d.snap_dirty = true;
+        d.update(false);
+        let o = render(&d);
+        let (hit1, gap, hit2) = (pk(&o, 0.0, 0.05), pk(&o, 0.3, 0.6), pk(&o, 0.65, 0.7));
+        println!("adsr: {hit1:.3} {gap:.3} {hit2:.3}");
+        assert!(hit1 > 0.1 && hit2 > 0.1 && gap < 0.01, "plucks on each note");
+        // velocity: the second note (64) opens the gate about half as wide
+        // (the sampler itself also plays the softer note quieter: divide that out)
+        d.project.automation.lfos.clear();
+        d.project.track_mut(tid).unwrap().volume = 1.0;
+        d.snap_dirty = true;
+        d.update(false);
+        let o = render(&d);
+        let plain = pk(&o, 0.8, 1.0) / pk(&o, 0.1, 0.3);
+        d.project.track_mut(tid).unwrap().volume = 0.0;
+        let vel = Lfo { id: 4, kind: Kind::Expression, expr: Expr::Velocity, bipolar: false, routes: vec![Route { target: Target::TrackVolume(tid), amount: 1.0, base: 0.0 }], ..Default::default() };
+        d.project.automation.lfos = vec![vel];
+        d.snap_dirty = true;
+        d.update(false);
+        let o = render(&d);
+        let (a, b) = (pk(&o, 0.1, 0.3), pk(&o, 0.8, 1.0));
+        let ratio = b / a / plain;
+        println!("velocity: {a:.3} {b:.3} (x{ratio:.3} beyond the sampler's own)");
+        assert!((ratio - 64.0 / 127.0).abs() < 0.05, "velocity scales: {ratio}");
+        // KARVUS_MOD_PROJECT=FILE saves a project with one of each modulator (for screenshots)
+        if let Ok(path) = std::env::var("KARVUS_MOD_PROJECT") {
+            let r = |amount| vec![Route { target: Target::TrackVolume(tid), amount, base: 0.5 }];
+            d.project.track_mut(tid).unwrap().volume = 1.0;
+            d.project.automation.lfos = vec![
+                Lfo { id: 10, name: "Note LFO".into(), trigger: Trigger::Note, delay: 0.5, fade: 1.0, routes: r(-0.5), ..gate.clone() },
+                Lfo { id: 11, name: "Pluck".into(), kind: Kind::Envelope, bipolar: false, routes: r(0.4), ..Default::default() },
+                Lfo { id: 12, name: "Steps".into(), kind: Kind::Steps, beats: 0.25, glide: 0.3, bipolar: false, routes: r(0.3), ..Default::default() },
+                Lfo { id: 13, name: "Velocity".into(), kind: Kind::Expression, bipolar: false, routes: r(0.3), ..Default::default() },
+            ];
+            d.project.automation.next_id = 20;
+            file::save(&d, std::path::Path::new(&path)).unwrap();
+        }
+    }
+
     /// Automation targets and pattern links survive a save / load (ids change on load).
     #[test]
     fn automation_and_patterns_round_trip() {
@@ -1397,7 +1718,7 @@ mod tests {
         d.add_midi_clip(t0, 8.0, 4.0).unwrap();
         d.project.automation.lanes.push(Lane { id: 1, target: Target::TrackVolume(t1), enabled: true, points: vec![Point { beat: 2.0, value: 0.25, curve: 0.3 }] });
         let route = |t| Route { target: t, amount: 0.5, base: 0.5 };
-        d.project.automation.lfos.push(Lfo { id: 2, routes: vec![route(Target::TrackPan(t0)), route(Target::SlotVolume(t0, slot))], ..Default::default() });
+        d.project.automation.lfos.push(Lfo { id: 2, routes: vec![route(Target::TrackPan(t0)), route(Target::SlotVolume(t0, slot))], kind: Kind::Steps, trigger: Trigger::Single, source: Some(t1), steps: vec![0.1, 0.9], ..Default::default() });
         let dir = std::env::temp_dir().join(format!("karvus_rt_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("rt.karvus");
@@ -1410,6 +1731,7 @@ mod tests {
         assert_eq!(a.lanes[0].target, Target::TrackVolume(n1));
         assert_eq!(a.lanes[0].points, vec![Point { beat: 2.0, value: 0.25, curve: 0.3 }]);
         assert_eq!(a.lfos[0].routes.iter().map(|r| r.target).collect::<Vec<_>>(), vec![Target::TrackPan(n0), Target::SlotVolume(n0, nslot)]);
+        assert_eq!((a.lfos[0].kind, a.lfos[0].trigger, a.lfos[0].source, a.lfos[0].steps.clone()), (Kind::Steps, Trigger::Single, Some(n1), vec![0.1, 0.9]), "modulator settings and source track");
         let pats = d.patterns();
         assert_eq!(pats.iter().map(|p| p.count).collect::<Vec<_>>(), vec![2, 1], "links kept");
     }
@@ -1442,6 +1764,137 @@ mod tests {
         let sh = fx.builtin.as_ref().expect("handle after load");
         assert_eq!((sh.get(0), sh.get(3)), (-12.0, 1.0));
         assert_eq!(d.project.master_fx[0].builtin.as_ref().unwrap().get(1), 0.5);
+    }
+
+    /// Copying an effect chain to another track makes new instances with the same settings.
+    #[test]
+    fn copy_fx_between_tracks() {
+        let mut d = DawState::new();
+        let (t0, t1) = (d.project.tracks[0].id, d.project.tracks[1].id);
+        let r = crate::plugins::builtin::plugin_ref(&&crate::plugins::builtin::utility::DESC);
+        d.add_fx(Some(t0), &r);
+        d.add_fx(Some(t0), &r);
+        d.project.tracks[0].fx[0].builtin.as_ref().unwrap().set(0, -9.0);
+        d.project.tracks[0].fx[1].mix = 0.25;
+        d.project.tracks[0].fx[1].enabled = false;
+        // one effect, then the whole chain in place of what is there
+        let one = d.copy_fx(Some(t0), Some(d.project.tracks[0].fx[0].id));
+        assert_eq!(d.paste_fx(Some(t1), &one, false), 1);
+        assert_eq!(d.project.tracks[1].fx[0].builtin.as_ref().unwrap().get(0), -9.0);
+        let chain = d.copy_fx(Some(t0), None);
+        assert_eq!(d.paste_fx(Some(t1), &chain, true), 2);
+        let fx = &d.project.tracks[1].fx;
+        assert_eq!(fx.len(), 2, "replaced");
+        assert_eq!((fx[1].mix, fx[1].enabled), (0.25, false));
+        assert!(!std::sync::Arc::ptr_eq(&fx[0].plugin, &d.project.tracks[0].fx[0].plugin), "a new instance");
+        // changing the copy leaves the original alone
+        fx[0].builtin.as_ref().unwrap().set(0, 3.0);
+        assert_eq!(d.project.tracks[0].fx[0].builtin.as_ref().unwrap().get(0), -9.0);
+        // and onto the master
+        assert_eq!(d.paste_fx(None, &chain, false), 2);
+        assert_eq!(d.project.master_fx.len(), 2);
+    }
+
+    /// Scenes and sub-scenes paste as new scenes, as layers, or over a scene / layer; in
+    /// another project their tracks are found by name.
+    #[test]
+    fn copy_paste_scenes() {
+        use crate::video::model::{Grid, Scene, Slot};
+        let mut d = DawState::new();
+        let (a, b) = (d.project.tracks[0].id, d.project.tracks[1].id);
+        let v = &mut d.project.video;
+        let (s1, s2, l1) = (v.new_id(), v.new_id(), v.new_id());
+        let mut sc = Scene { id: s1, name: "One".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(a, 0, 0, 1, 1)] }, bg: [1, 2, 3], layers: vec![] };
+        sc.add_layer(l1, 3, 3);
+        sc.layers[0].grid.place(b, 1, 1, 1, 1);
+        sc.layers[0].area = [0.5, 0.5, 1.0, 1.0];
+        v.scenes.push(sc);
+        v.scenes.push(Scene::auto(s2, "Two", &[]));
+        // the whole scene as a new one: new ids everywhere
+        d.copy_scene(s1, None);
+        d.video.scene = Some(s1);
+        d.paste_scene(ScenePaste::NewScene);
+        let v = &d.project.video;
+        assert_eq!(v.scenes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["One", "One copy", "Two"]);
+        assert_ne!(v.scenes[1].layers[0].id, l1);
+        assert_eq!(v.scenes[1].layers[0].grid, v.scenes[0].layers[0].grid);
+        // the sub-scene as a layer of scene Two, keeping its area
+        d.copy_scene(s1, Some(0));
+        d.video.scene = Some(s2);
+        d.paste_scene(ScenePaste::Layers);
+        let two = d.project.video.scene(s2).unwrap();
+        assert_eq!((two.layers.len(), two.layers[0].area), (1, [0.5, 0.5, 1.0, 1.0]));
+        assert_eq!(d.video.layer, Some(0));
+        // scene One over Two's base grid... (Replace with no layer selected): Two keeps
+        // its id and name, takes the layout
+        d.copy_scene(s1, None);
+        d.video.layer = None;
+        d.paste_scene(ScenePaste::Replace);
+        let two = d.project.video.scene(s2).unwrap();
+        assert_eq!((two.name.as_str(), two.bg, two.grid.slots.len(), two.layers.len()), ("Two", [1, 2, 3], 1, 1));
+        // the scene stacked as layers: its base grid, then its sub-scene
+        d.paste_scene(ScenePaste::Layers);
+        assert_eq!(d.project.video.scene(s2).unwrap().layers.len(), 3);
+        // another project, where the track names sit on other ids (swapped)
+        let (na, nb) = (d.project.track(a).unwrap().name.clone(), d.project.track(b).unwrap().name.clone());
+        d.copy_scene(s1, None);
+        d.new_project();
+        let ids: Vec<u64> = d.project.tracks.iter().map(|t| t.id).collect();
+        d.project.tracks[0].name = nb.clone();
+        d.project.tracks[1].name = na.clone();
+        d.video.scene = None;
+        d.paste_scene(ScenePaste::NewScene);
+        let sc = &d.project.video.scenes[0];
+        assert_eq!(sc.grid.slots[0].track, ids[1], "found by name, not id");
+        assert_eq!(sc.layers[0].grid.slots[0].track, ids[0]);
+    }
+
+    #[test]
+    fn move_tracks() {
+        let mut d = DawState::new();
+        d.add_track(TrackKind::Instrument);
+        let ids: Vec<u64> = d.project.tracks.iter().map(|t| t.id).collect();
+        let order = |d: &DawState| d.project.tracks.iter().map(|t| t.id).collect::<Vec<_>>();
+        d.move_track(ids[0], ids[2], true);
+        assert_eq!(order(&d), vec![ids[1], ids[2], ids[0]]);
+        d.move_track(ids[0], ids[1], false);
+        assert_eq!(order(&d), ids);
+        d.move_track(ids[1], ids[1], false);
+        assert_eq!(order(&d), ids);
+    }
+
+    /// The "save changes?" check: a project just opened or created has nothing to save; any
+    /// change (a device parameter, the video layout, the track order) has.
+    #[test]
+    fn unsaved_changes() {
+        let mut d = DawState::new();
+        assert!(!d.unsaved(), "a new empty project");
+        let t0 = d.project.tracks[0].id;
+        d.add_fx(Some(t0), &crate::plugins::builtin::plugin_ref(&&crate::plugins::builtin::utility::DESC));
+        assert!(d.unsaved(), "added an effect");
+        let dir = std::env::temp_dir().join(format!("karvus_us_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("us.karvus");
+        file::save(&d, &path).unwrap();
+        file::load(&mut d, &path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        // just opened: nothing to save, also after the UI's per-frame work; a change (also
+        // inside a device, or in the video layout) is something to save
+        assert!(!d.unsaved(), "fresh after load");
+        for _ in 0..3 {
+            d.update(false);
+        }
+        assert!(!d.unsaved(), "fresh after a few frames");
+        d.project.tracks[0].fx[0].builtin.as_ref().unwrap().set(0, -6.0);
+        assert!(d.unsaved(), "device parameter");
+        d.mark_saved();
+        d.project.video.scenes.push(crate::video::model::Scene::auto(77, "S", &[]));
+        assert!(d.unsaved(), "video scene");
+        d.mark_saved();
+        d.project.tracks.swap(0, 1);
+        assert!(d.unsaved(), "track order");
+        d.new_project();
+        assert!(!d.unsaved(), "new project");
     }
 
     /// GUI checks: with KARVUS_DEVICE_PROJECTS=DIR, write one project per built-in device

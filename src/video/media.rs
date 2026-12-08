@@ -210,6 +210,25 @@ pub struct Source {
 }
 
 impl Source {
+    /// A one-frame source showing a solid colour (compositor tests).
+    #[cfg(test)]
+    pub fn still(w: u32, h: u32, rgb: [u8; 3]) -> Arc<Self> {
+        let mut img = Image::new(w, h);
+        for px in img.px.chunks_exact_mut(4) {
+            px.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+        let mut lru = HashMap::new();
+        lru.insert(0, (Arc::new(img), 0));
+        Arc::new(Self {
+            path: PathBuf::new(),
+            max_h: h,
+            fps_cap: 1.0,
+            state: RwLock::new(State { fps: 1.0, duration: 1.0, frames: vec![Arc::from(&[0u8][..])], done: true, error: None }),
+            lru: Mutex::new((lru, 0)),
+            cancel: AtomicBool::new(false),
+        })
+    }
+
     pub fn fps(&self) -> f64 {
         self.state.read().fps
     }

@@ -151,3 +151,110 @@ pub fn knob(ui: &mut Ui, v: &mut f64, min: f64, max: f64, default: f64, log: boo
     p.text(pos2(c.x, rect.top() + 57.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.0), TEXT_DIM);
     resp.on_hover_text(format!("{label}: {}\nDrag up/down (Shift = fine), wheel, double-click = reset", fmt(*v)))
 }
+
+/// Drag to reorder a row or column of items. Give each item's response (it must sense
+/// drags) to `item`, in order, then call `finish`: it draws where the dragged item would
+/// land and, on release, returns (from, to) as indices into the list (to: the item's index
+/// after the move).
+pub struct Reorder {
+    rects: Vec<egui::Rect>,
+    dragging: Option<usize>,
+    dropped: Option<usize>,
+    vertical: bool,
+}
+
+impl Reorder {
+    pub fn new(vertical: bool) -> Self {
+        Self { rects: Vec::new(), dragging: None, dropped: None, vertical }
+    }
+
+    pub fn item(&mut self, resp: &egui::Response) {
+        let i = self.rects.len();
+        self.rects.push(resp.rect);
+        if resp.dragged() {
+            self.dragging = Some(i);
+            resp.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if resp.hovered() {
+            resp.ctx.set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        if resp.drag_stopped() {
+            self.dropped = Some(i);
+        }
+    }
+
+    pub fn finish(self, ui: &Ui) -> Option<(usize, usize)> {
+        let from = self.dropped.or(self.dragging)?;
+        let pos = ui.input(|i| i.pointer.latest_pos())?;
+        let along = |p: egui::Pos2| if self.vertical { p.y } else { p.x };
+        let others: Vec<egui::Rect> = self.rects.iter().enumerate().filter(|(j, _)| *j != from).map(|(_, r)| *r).collect();
+        let to = others.iter().filter(|r| along(r.center()) < along(pos)).count();
+        if self.dropped.is_none() && to != from {
+            // a line in the gap the item would go into
+            let at = match (to.checked_sub(1).and_then(|k| others.get(k)), others.get(to)) {
+                (Some(a), Some(b)) => (along(a.max) + along(b.min)) * 0.5,
+                (None, Some(b)) => along(b.min) - 1.0,
+                (Some(a), None) => along(a.max) + 1.0,
+                (None, None) => return None,
+            };
+            let r = self.rects[from];
+            let stroke = egui::Stroke::new(2.0, ACCENT);
+            let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL.with("reorder")));
+            if self.vertical {
+                p.line_segment([egui::pos2(r.left(), at), egui::pos2(r.right(), at)], stroke);
+            } else {
+                p.line_segment([egui::pos2(at, r.top()), egui::pos2(at, r.bottom())], stroke);
+            }
+        }
+        self.dropped.map(|_| (from, to)).filter(|(a, b)| a != b)
+    }
+}
+
+/// Move `v[from]` so it ends up at index `to`.
+pub fn move_item<T>(v: &mut Vec<T>, from: usize, to: usize) {
+    if from < v.len() {
+        let x = v.remove(from);
+        v.insert(to.min(v.len()), x);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{pos2, vec2, Event, PointerButton, RawInput, Rect};
+
+    /// Dragging the first of three items past the third moves it to the end.
+    #[test]
+    fn reorder_drag() {
+        let ctx = egui::Context::default();
+        let mut items = vec!["a", "b", "c"];
+        let mut t = 0.0;
+        let mut frame = |events: Vec<Event>, items: &mut Vec<&str>| {
+            t += 1.0 / 60.0;
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 300.0))), time: Some(t), events, ..Default::default() };
+            let mut moved = None;
+            let _ = ctx.run_ui(input, |ui| {
+                let mut r = Reorder::new(true);
+                for (i, it) in items.iter().enumerate() {
+                    let resp = ui.add(egui::Button::new(*it).min_size(vec2(100.0, 20.0)).sense(egui::Sense::click_and_drag()));
+                    let _ = i;
+                    r.item(&resp);
+                }
+                moved = r.finish(ui);
+            });
+            if let Some((a, b)) = moved {
+                move_item(items, a, b);
+            }
+        };
+        frame(vec![], &mut items);
+        // buttons are ~20 px tall with spacing: item centres near y 10, 34, 58
+        let (from, to) = (pos2(50.0, 10.0), pos2(50.0, 75.0));
+        frame(vec![Event::PointerMoved(from)], &mut items);
+        frame(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }], &mut items);
+        for k in 1..=6 {
+            frame(vec![Event::PointerMoved(from + (to - from) * (k as f32 / 6.0))], &mut items);
+        }
+        frame(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }], &mut items);
+        frame(vec![], &mut items);
+        assert_eq!(items, vec!["b", "c", "a"]);
+    }
+}

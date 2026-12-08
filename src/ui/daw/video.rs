@@ -340,10 +340,18 @@ fn scenes_panel(d: &mut DawState, ui: &mut Ui) {
 }
 
 fn scene_list(d: &mut DawState, ui: &mut Ui, ids: &[u64]) {
+    // drag a scene to move it: cues keep their scenes; the top one shows before the first cue
+    let mut reorder = crate::ui::widgets::Reorder::new(true);
     for s in &d.project.video.scenes {
-        if ui.add(egui::Button::new(&s.name).selected(d.video.scene == Some(s.id)).min_size(vec2(ui.available_width(), 20.0))).clicked() {
+        let b = egui::Button::new(&s.name).selected(d.video.scene == Some(s.id)).min_size(vec2(ui.available_width(), 20.0)).sense(Sense::click_and_drag());
+        let r = ui.add(b).on_hover_text("Click to edit, drag to move. The top scene shows until the first cue.");
+        if r.clicked() || r.drag_started() {
             d.video.scene = Some(s.id);
         }
+        reorder.item(&r);
+    }
+    if let Some((from, to)) = reorder.finish(ui) {
+        crate::ui::widgets::move_item(&mut d.project.video.scenes, from, to);
     }
     if d.project.video.scenes.is_empty() {
         ui.label(dim("No scenes: every track with video gets a cell of an automatic grid.").small());
@@ -358,16 +366,63 @@ fn scene_list(d: &mut DawState, ui: &mut Ui, ids: &[u64]) {
             d.video.scene = Some(id);
         }
         if let Some(cur) = d.video.scene.and_then(|s| d.project.video.scene(s)).cloned() {
-            if ui.small_button("Copy").on_hover_text("Duplicate this scene").clicked() {
-                let v = &mut d.project.video;
-                let id = v.new_id();
-                v.scenes.push(Scene { id, name: format!("{} copy", cur.name), ..cur });
-                d.video.scene = Some(id);
+            if ui.small_button("Duplicate").on_hover_text("A copy of this scene, right after it").clicked() {
+                d.copy_scene(cur.id, None);
+                d.paste_scene(crate::daw::ScenePaste::NewScene);
             }
+            if ui.small_button("Copy").on_hover_text("Copy this scene, to paste as a new scene, as layers of another scene, or over one (also in another project: tracks are found by name)").clicked() {
+                d.copy_scene(cur.id, None);
+            }
+        }
+        paste_button(d, ui);
+        if let Some(cur) = d.video.scene.and_then(|s| d.project.video.scene(s)).cloned() {
             if ui.small_button("Delete").on_hover_text("Also removes the cues showing it").clicked() {
                 d.project.video.remove_scene(cur.id);
                 d.video.scene = d.project.video.scenes.first().map(|s| s.id);
             }
+        }
+    });
+}
+
+#[derive(Clone, Copy)]
+enum MenuCmd {
+    Copy,
+    Paste,
+    Delete,
+}
+
+/// "Paste" and its choices for the copied scene / sub-scene.
+fn paste_button(d: &mut DawState, ui: &mut Ui) {
+    use crate::daw::{SceneItem, ScenePaste};
+    let what = match d.video.clipboard.as_ref().map(|c| &c.item) {
+        Some(SceneItem::Scene(s)) => format!("scene {}", s.name),
+        Some(SceneItem::Layer(l)) => l.name.clone(),
+        None => String::new(),
+    };
+    let is_scene = matches!(d.video.clipboard.as_ref().map(|c| &c.item), Some(SceneItem::Scene(_)));
+    let has_sel = d.video.scene.and_then(|s| d.project.video.scene(s)).is_some();
+    let target = match (d.video.layer, d.video.scene.and_then(|s| d.project.video.scene(s))) {
+        (Some(i), Some(sc)) => sc.layers.get(i).map(|l| l.name.clone()).unwrap_or_default(),
+        (None, Some(sc)) => sc.name.clone(),
+        _ => String::new(),
+    };
+    let r = ui.add_enabled(!what.is_empty(), egui::Button::new(RichText::new("Paste").small()));
+    let r = if what.is_empty() { r.on_disabled_hover_text("Copy a scene or a layer first") } else { r.on_hover_text(format!("Paste the copied {what}")) };
+    egui::Popup::menu(&r).show(|ui| {
+        let mut how = None;
+        if ui.button("As a new scene").clicked() {
+            how = Some(ScenePaste::NewScene);
+        }
+        let as_layers = if is_scene { "As layers of this scene" } else { "As a layer of this scene" };
+        if ui.add_enabled(has_sel, egui::Button::new(as_layers)).on_hover_text("On top of the selected scene's layers").clicked() {
+            how = Some(ScenePaste::Layers);
+        }
+        if ui.add_enabled(has_sel, egui::Button::new(format!("Over {target}"))).on_hover_text("Replace the selected scene's layout (it keeps its name and cues), or the selected layer's cells (it keeps its place)").clicked() {
+            how = Some(ScenePaste::Replace);
+        }
+        if let Some(h) = how {
+            d.paste_scene(h);
+            ui.close();
         }
     });
 }
@@ -379,19 +434,161 @@ fn scene_edit(d: &mut DawState, ui: &mut Ui, tracks: &[(u64, String, usize)]) {
         return;
     };
     let Some(sc) = d.project.video.scene_mut(sid) else { return };
+    if d.video.layer.is_some_and(|i| i >= sc.layers.len()) {
+        d.video.layer = None;
+    }
     ui.horizontal(|ui| {
         ui.add(egui::TextEdit::singleline(&mut sc.name).desired_width(120.0));
-        let (mut c, mut r) = (sc.cols, sc.rows);
-        let ch = ui.add(egui::DragValue::new(&mut c).range(1..=12)).on_hover_text("Columns").changed();
+        ui.color_edit_button_srgb(&mut sc.bg).on_hover_text("Background");
+    });
+    // layers: the base grid, then the sub-scenes drawn on top of it
+    let mut new_layer = false;
+    let has_clip = d.video.clipboard.is_some();
+    let mut menu_cmd: Option<(Option<usize>, MenuCmd)> = None;
+    let menu = &mut menu_cmd;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.label(dim("Layers").small());
+        let base = ui.add(egui::Button::new(RichText::new("Base").small()).selected(d.video.layer.is_none())).on_hover_text("The scene's own grid, over the whole frame (right-click: copy / paste)");
+        if base.clicked() {
+            d.video.layer = None;
+        }
+        base.context_menu(|ui| {
+            if ui.button("Copy scene").clicked() {
+                *menu = Some((None, MenuCmd::Copy));
+                ui.close();
+            }
+            if ui.add_enabled(has_clip, egui::Button::new("Paste over the base grid")).clicked() {
+                *menu = Some((None, MenuCmd::Paste));
+                ui.close();
+            }
+        });
+        // drag a layer sideways to change what draws on top (right = above)
+        let mut reorder = crate::ui::widgets::Reorder::new(false);
+        for (i, l) in sc.layers.iter().enumerate() {
+            let txt = RichText::new(format!("{} {}×{}", l.name, l.grid.cols, l.grid.rows)).small();
+            let txt = if l.visible { txt } else { txt.strikethrough() };
+            let r = ui.add(egui::Button::new(txt).selected(d.video.layer == Some(i)).sense(Sense::click_and_drag())).on_hover_text("A sub-scene drawn above the layers to its left. Drag to move it.");
+            if r.clicked() || r.drag_started() {
+                d.video.layer = Some(i);
+            }
+            r.context_menu(|ui| {
+                if ui.button("Copy").on_hover_text("Paste it into any scene, as a layer or over one").clicked() {
+                    *menu = Some((Some(i), MenuCmd::Copy));
+                    ui.close();
+                }
+                if ui.add_enabled(has_clip, egui::Button::new("Paste over this layer")).on_hover_text("Its cells become the copied ones; it keeps its place and name").clicked() {
+                    *menu = Some((Some(i), MenuCmd::Paste));
+                    ui.close();
+                }
+                if ui.button("Delete").clicked() {
+                    *menu = Some((Some(i), MenuCmd::Delete));
+                    ui.close();
+                }
+            });
+            reorder.item(&r);
+        }
+        if let Some((from, to)) = reorder.finish(ui) {
+            crate::ui::widgets::move_item(&mut sc.layers, from, to);
+            d.video.layer = Some(to);
+        }
+        new_layer = ui.small_button("+ Layer").on_hover_text("A sub-scene above the others: its own grid, over all or part of the frame; its empty cells show the layers below").clicked();
+    });
+    if let Some((layer, cmd)) = menu_cmd {
+        match cmd {
+            MenuCmd::Copy => d.copy_scene(sid, layer),
+            MenuCmd::Paste => {
+                d.video.layer = layer;
+                d.paste_scene(crate::daw::ScenePaste::Replace);
+            }
+            MenuCmd::Delete => {
+                if let (Some(i), Some(sc)) = (layer, d.project.video.scene_mut(sid)) {
+                    if i < sc.layers.len() {
+                        sc.layers.remove(i);
+                    }
+                }
+                d.video.layer = None;
+            }
+        }
+    }
+    if new_layer {
+        let id = d.project.video.new_id();
+        let Some(sc) = d.project.video.scene_mut(sid) else { return };
+        // each new layer gets a finer grid than the one below
+        let c = sc.layers.last().map(|l| l.grid.cols).unwrap_or(sc.grid.cols) + 1;
+        d.video.layer = Some(sc.add_layer(id, c.min(16), c.min(16)));
+    }
+    let Some(sc) = d.project.video.scene_mut(sid) else { return };
+    let layer = d.video.layer;
+    let mut remove = false;
+    let mut swap: Option<(usize, usize)> = None;
+    ui.horizontal_wrapped(|ui| {
+        if let Some(i) = layer {
+            let n = sc.layers.len();
+            let l = &mut sc.layers[i];
+            ui.add(egui::TextEdit::singleline(&mut l.name).desired_width(80.0));
+            ui.checkbox(&mut l.visible, "").on_hover_text("Show this layer");
+            ui.label(dim("opacity"));
+            ui.spacing_mut().slider_width = 60.0;
+            ui.add(egui::Slider::new(&mut l.opacity, 0.0..=1.0).show_value(false));
+            let mut has_bg = l.bg.is_some();
+            if ui.checkbox(&mut has_bg, "fill").on_hover_text("Fill the layer's area with a colour first (otherwise the layers below show through its empty cells)").changed() {
+                l.bg = if has_bg { Some([0, 0, 0]) } else { None };
+            }
+            if let Some(bg) = l.bg.as_mut() {
+                ui.color_edit_button_srgb(bg);
+            }
+            if ui.add_enabled(i > 0, egui::Button::new("Down").small()).on_hover_text("Draw below the layer before it").clicked() {
+                swap = Some((i, i - 1));
+            }
+            if ui.add_enabled(i + 1 < n, egui::Button::new("Up").small()).on_hover_text("Draw above the layer after it").clicked() {
+                swap = Some((i, i + 1));
+            }
+            remove = ui.small_button("Delete").clicked();
+        }
+    });
+    if let Some(i) = layer.filter(|_| !remove) {
+        let l = &mut sc.layers[i];
+        ui.horizontal(|ui| {
+            ui.label(dim("area"));
+            let a = &mut l.area;
+            for (k, tip) in ["left", "top", "right", "bottom"].iter().enumerate() {
+                let mut v = a[k] * 100.0;
+                if ui.add(egui::DragValue::new(&mut v).range(0.0..=100.0).speed(0.5).suffix("%")).on_hover_text(*tip).changed() {
+                    a[k] = v / 100.0;
+                }
+            }
+            if ui.small_button("Full").clicked() {
+                *a = [0.0, 0.0, 1.0, 1.0];
+            }
+            if ui.small_button("Centre").on_hover_text("The middle half of the frame").clicked() {
+                *a = [0.25, 0.25, 0.75, 0.75];
+            }
+        });
+    }
+    if remove {
+        if let Some(i) = layer {
+            sc.layers.remove(i);
+        }
+        d.video.layer = None;
+    }
+    if let Some((i, j)) = swap {
+        sc.layers.swap(i, j);
+        d.video.layer = Some(j);
+    }
+    let layer = d.video.layer;
+    let Some(g) = sc.grid_mut(layer) else { return };
+    ui.horizontal(|ui| {
+        let (mut c, mut r) = (g.cols, g.rows);
+        let ch = ui.add(egui::DragValue::new(&mut c).range(1..=16)).on_hover_text("Columns").changed();
         ui.label("×");
-        let rh = ui.add(egui::DragValue::new(&mut r).range(1..=12)).on_hover_text("Rows").changed();
+        let rh = ui.add(egui::DragValue::new(&mut r).range(1..=16)).on_hover_text("Rows").changed();
         if ch || rh {
-            sc.set_size(c, r);
+            g.set_size(c, r);
         }
         ui.label(dim("gap"));
         ui.spacing_mut().slider_width = 60.0;
-        ui.add(egui::Slider::new(&mut sc.gap, 0.0..=0.4).show_value(false));
-        ui.color_edit_button_srgb(&mut sc.bg).on_hover_text("Background");
+        ui.add(egui::Slider::new(&mut g.gap, 0.0..=0.4).show_value(false));
     });
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
@@ -414,43 +611,133 @@ fn scene_edit(d: &mut DawState, ui: &mut Ui, tracks: &[(u64, String, usize)]) {
     let h = (w * d.project.video.height as f32 / d.project.video.width.max(1) as f32).min(ui.available_height().max(140.0));
     let w = h * d.project.video.width.max(1) as f32 / d.project.video.height.max(1) as f32;
     layout_grid(d, ui, vec2(w, h));
-    ui.horizontal(|ui| {
-        let Some(sc) = d.project.video.scene_mut(sid) else { return };
-        if let Some(p) = d.video.paint.filter(|_| !d.video.eraser) {
-            if ui.small_button("Full frame").on_hover_text("Put the picked track over the whole grid").clicked() {
-                let (c, r) = (sc.cols - 1, sc.rows - 1);
-                sc.place(p, 0, 0, c, r);
+    let paint = d.video.paint.filter(|_| !d.video.eraser);
+    let voices = paint.map(|p| voice_count(&d.project, p)).unwrap_or(1);
+    let Some(g) = d.project.video.scene_mut(sid).and_then(|sc| sc.grid_mut(layer)) else { return };
+    ui.horizontal_wrapped(|ui| {
+        if let Some(p) = paint {
+            if ui.small_button("Full").on_hover_text("Put the picked track over the whole grid").clicked() {
+                let (c, r) = (g.cols - 1, g.rows - 1);
+                g.place(p, 0, 0, c, r);
+            }
+            if ui.small_button("Spread voices").on_hover_text("One cell per voice of the picked track (its chords and overlapping notes), in the first free cells").clicked() {
+                spread_voices(g, p, voices);
             }
         }
         if ui.small_button("Auto fill").on_hover_text("One cell per track with video").clicked() {
-            let auto = Scene::auto(sc.id, &sc.name, &ids);
-            sc.cols = auto.cols;
-            sc.rows = auto.rows;
-            sc.slots = auto.slots;
+            let auto = Grid::auto(&ids);
+            g.cols = auto.cols;
+            g.rows = auto.rows;
+            g.slots = auto.slots;
         }
         if ui.small_button("Clear").clicked() {
-            sc.slots.clear();
+            g.slots.clear();
         }
         ui.label(dim("right-click a cell to clear it").small());
     });
+    cell_list(ui, g, tracks);
 }
 
-/// The grid of the selected scene: drag to place the picked track, right-click to clear.
-/// Returns the grid's screen rectangle.
+/// Voices the track's notes need (the most notes sounding at once).
+fn voice_count(p: &crate::daw::project::Project, track: u64) -> u32 {
+    let mut snap = crate::video::snap::VideoSnap::build(p);
+    snap.layers.retain(|l| l.track == track);
+    snap.layers.first().map(|l| l.voices.len() as u32).unwrap_or(1).max(1)
+}
+
+fn spread_voices(g: &mut Grid, track: u64, n: u32) {
+    let mut v = 1;
+    'cells: for row in 0..g.rows {
+        for col in 0..g.cols {
+            if v > n {
+                break 'cells;
+            }
+            if g.slot_at(col, row).is_none() {
+                let mut s = Slot::new(track, col, row, 1, 1);
+                s.voice = v;
+                g.slots.push(s);
+                v += 1;
+            }
+        }
+    }
+}
+
+/// The cells of the edited layer, with what each shows: all notes or one voice, a trail
+/// delay, opacity.
+fn cell_list(ui: &mut Ui, g: &mut Grid, tracks: &[(u64, String, usize)]) {
+    if g.slots.is_empty() {
+        return;
+    }
+    egui::CollapsingHeader::new(RichText::new(format!("Cells ({})", g.slots.len())).small()).id_salt("cells").show(ui, |ui| {
+        let mut del = None;
+        for (i, s) in g.slots.iter_mut().enumerate() {
+            ui.push_id(i, |ui| {
+                ui.horizontal(|ui| {
+                    let (name, col) = tracks.iter().find(|t| t.0 == s.track).map(|t| (t.1.clone(), track_color(t.2))).unwrap_or(("?".into(), TEXT_DIM));
+                    ui.add_sized([90.0, 16.0], egui::Label::new(RichText::new(format!("{name} {},{}", s.col + 1, s.row + 1)).small().color(col)).truncate());
+                    let vt = if s.voice == 0 { "All notes".to_string() } else { format!("Voice {}", s.voice) };
+                    egui::ComboBox::from_id_salt("voice").width(80.0).selected_text(RichText::new(vt).small()).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut s.voice, 0, "All notes").on_hover_text("The track's latest note");
+                        for k in 1..=8 {
+                            ui.selectable_value(&mut s.voice, k, format!("Voice {k}")).on_hover_text("Only the k-th of overlapping notes (1 = the lowest of a chord)");
+                        }
+                    });
+                    ui.add(egui::DragValue::new(&mut s.delay).range(0.0..=16.0).speed(0.05).prefix("trail ").suffix(" b")).on_hover_text("Show the track this many beats late: an echo of it");
+                    ui.add(egui::DragValue::new(&mut s.opacity).range(0.0..=1.0).speed(0.01).max_decimals(2)).on_hover_text("Opacity");
+                    if ui.small_button("x").clicked() {
+                        del = Some(i);
+                    }
+                });
+            });
+        }
+        if let Some(i) = del {
+            g.slots.remove(i);
+        }
+    });
+}
+
+/// The grid of the selected scene's selected layer: drag to place the picked track,
+/// right-click to clear. Other layers show faintly. Returns the grid's screen rectangle.
 pub fn layout_grid(d: &mut DawState, ui: &mut Ui, size: egui::Vec2) -> Rect {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let Some(sid) = d.video.scene else { return rect };
     let names: Vec<(u64, String, usize)> = d.project.tracks.iter().map(|t| (t.id, t.name.clone(), t.color)).collect();
+    let layer = d.video.layer;
     let Some(sc) = d.project.video.scene_mut(sid) else { return rect };
-    let (cols, rows) = (sc.cols.max(1), sc.rows.max(1));
+    // the edited grid covers its layer's area
+    let area = match layer.and_then(|i| sc.layers.get(i)) {
+        Some(l) => {
+            let a = l.area;
+            Rect::from_min_max(rect.min + vec2(a[0].min(a[2]) * rect.width(), a[1].min(a[3]) * rect.height()), rect.min + vec2(a[0].max(a[2]) * rect.width(), a[1].max(a[3]) * rect.height()))
+        }
+        None => rect,
+    };
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, Color32::from_rgb(sc.bg[0], sc.bg[1], sc.bg[2]));
+    // every other layer, faint, for context
+    let me = layer.map(|i| i + 1).unwrap_or(0);
+    for c in sc.cells(rect.width(), rect.height()).iter().filter(|c| c.layer != me) {
+        let r = Rect::from_min_max(rect.min + vec2(c.rect[0], c.rect[1]), rect.min + vec2(c.rect[2], c.rect[3]));
+        match c.slot {
+            Some(s) => {
+                let col = names.iter().find(|n| n.0 == s.track).map(|n| track_color(n.2)).unwrap_or(TEXT_DIM);
+                painter.rect_filled(r.shrink(1.0), 2.0, col.gamma_multiply(0.12));
+            }
+            None => {
+                painter.rect_filled(r, 0.0, Color32::from_rgb(c.fill[0], c.fill[1], c.fill[2]).gamma_multiply(0.5));
+            }
+        }
+    }
+    let Some(g) = sc.grid_mut(layer) else { return rect };
+    let (cols, rows) = (g.cols.max(1), g.rows.max(1));
     let cell_at = |p: egui::Pos2| -> (u32, u32) {
-        let c = (((p.x - rect.left()) / rect.width()) * cols as f32).floor().clamp(0.0, cols as f32 - 1.0) as u32;
-        let r = (((p.y - rect.top()) / rect.height()) * rows as f32).floor().clamp(0.0, rows as f32 - 1.0) as u32;
+        let c = (((p.x - area.left()) / area.width()) * cols as f32).floor().clamp(0.0, cols as f32 - 1.0) as u32;
+        let r = (((p.y - area.top()) / area.height()) * rows as f32).floor().clamp(0.0, rows as f32 - 1.0) as u32;
         (c, r)
     };
-    // interaction: hit-test at the press position
+    // interaction: hit-test at the press position (inside the layer's area)
     if resp.drag_started_by(egui::PointerButton::Primary) || (resp.is_pointer_button_down_on() && d.video.grid_drag.is_none() && ui.input(|i| i.pointer.primary_pressed())) {
-        if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
+        if let Some(p) = ui.input(|i| i.pointer.press_origin()).filter(|p| area.contains(*p)) {
             d.video.grid_drag = Some(cell_at(p));
         }
     }
@@ -459,47 +746,59 @@ pub fn layout_grid(d: &mut DawState, ui: &mut Ui, size: egui::Vec2) -> Rect {
     if let (Some((c0, r0)), true) = (d.video.grid_drag, released) {
         let (c1, r1) = cur.unwrap_or((c0, r0));
         match d.video.paint.filter(|_| !d.video.eraser) {
-            Some(track) => sc.place(track, c0, r0, c1, r1),
+            Some(track) => g.place(track, c0, r0, c1, r1),
             None => {
                 let (ca, cb) = (c0.min(c1), c0.max(c1));
                 let (ra, rb) = (r0.min(r1), r0.max(r1));
-                sc.slots.retain(|s| s.col + s.w <= ca || s.col > cb || s.row + s.h <= ra || s.row > rb);
+                g.slots.retain(|s| s.col + s.w <= ca || s.col > cb || s.row + s.h <= ra || s.row > rb);
             }
         }
         d.video.grid_drag = None;
     }
     if resp.secondary_clicked() {
-        if let Some(p) = resp.interact_pointer_pos() {
+        if let Some(p) = resp.interact_pointer_pos().filter(|p| area.contains(*p)) {
             let (c, r) = cell_at(p);
-            if let Some(i) = sc.slot_at(c, r) {
-                sc.slots.remove(i);
+            if let Some(i) = g.slot_at(c, r) {
+                g.slots.remove(i);
             }
         }
     }
-    // drawing
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, Color32::from_rgb(sc.bg[0], sc.bg[1], sc.bg[2]));
+    // the edited grid
+    painter.rect_stroke(area, 2.0, Stroke::new(1.0, ACCENT.gamma_multiply(if layer.is_some() { 0.8 } else { 0.0 })), egui::StrokeKind::Inside);
     for c in 1..cols {
-        let x = rect.left() + rect.width() * c as f32 / cols as f32;
-        painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, Color32::from_rgb(60, 62, 78)));
+        let x = area.left() + area.width() * c as f32 / cols as f32;
+        painter.line_segment([pos2(x, area.top()), pos2(x, area.bottom())], Stroke::new(1.0, Color32::from_rgb(60, 62, 78)));
     }
     for r in 1..rows {
-        let y = rect.top() + rect.height() * r as f32 / rows as f32;
-        painter.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], Stroke::new(1.0, Color32::from_rgb(60, 62, 78)));
+        let y = area.top() + area.height() * r as f32 / rows as f32;
+        painter.line_segment([pos2(area.left(), y), pos2(area.right(), y)], Stroke::new(1.0, Color32::from_rgb(60, 62, 78)));
     }
-    for s in &sc.slots {
-        let [x0, y0, x1, y1] = sc.slot_rect(s, rect.width(), rect.height());
-        let r = Rect::from_min_max(rect.min + vec2(x0, y0), rect.min + vec2(x1, y1)).shrink(1.5);
+    let local = [0.0, 0.0, area.width(), area.height()];
+    for s in &g.slots {
+        let [x0, y0, x1, y1] = g.slot_rect_in(s, local);
+        let r = Rect::from_min_max(area.min + vec2(x0, y0), area.min + vec2(x1, y1)).shrink(1.5);
         let (name, col) = names.iter().find(|n| n.0 == s.track).map(|n| (n.1.clone(), track_color(n.2))).unwrap_or(("?".into(), TEXT_DIM));
         painter.rect_filled(r, 3.0, col.gamma_multiply(0.35));
         painter.rect_stroke(r, 3.0, Stroke::new(1.5, col), egui::StrokeKind::Inside);
-        painter.text(r.center(), Align2::CENTER_CENTER, name, FontId::proportional(12.0), Color32::WHITE);
+        let mut tag = String::new();
+        if s.voice > 0 {
+            tag += &format!("v{}", s.voice);
+        }
+        if s.delay > 0.0 {
+            tag += &format!("{}+{}", if tag.is_empty() { "" } else { " " }, (s.delay * 100.0).round() / 100.0);
+        }
+        // the full label if it fits, else just the voice / trail tag; clipped to the cell
+        let font = FontId::proportional(11.0);
+        let full = if tag.is_empty() { name.clone() } else { format!("{name} {tag}") };
+        let fits = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x) <= r.width() - 4.0;
+        let label = if fits(&full) { full } else if tag.is_empty() { name } else { tag };
+        ui.painter_at(r).text(r.center(), Align2::CENTER_CENTER, label, font, Color32::WHITE);
     }
     if let (Some((c0, r0)), Some((c1, r1))) = (d.video.grid_drag, cur) {
-        let (cw, ch) = (rect.width() / cols as f32, rect.height() / rows as f32);
+        let (cw, ch) = (area.width() / cols as f32, area.height() / rows as f32);
         let r = Rect::from_min_max(
-            rect.min + vec2(c0.min(c1) as f32 * cw, r0.min(r1) as f32 * ch),
-            rect.min + vec2((c0.max(c1) + 1) as f32 * cw, (r0.max(r1) + 1) as f32 * ch),
+            area.min + vec2(c0.min(c1) as f32 * cw, r0.min(r1) as f32 * ch),
+            area.min + vec2((c0.max(c1) + 1) as f32 * cw, (r0.max(r1) + 1) as f32 * ch),
         );
         painter.rect_stroke(r, 3.0, Stroke::new(2.0, if d.video.eraser { WARN } else { ACCENT }), egui::StrokeKind::Inside);
     }
@@ -593,7 +892,7 @@ mod tests {
         let a = d.project.tracks[0].id;
         let b = d.project.tracks[1].id;
         let id = d.project.video.new_id();
-        d.project.video.scenes.push(Scene { id, name: "S".into(), cols: 4, rows: 2, gap: 0.0, bg: [0; 3], slots: vec![] });
+        d.project.video.scenes.push(Scene { id, name: "S".into(), grid: Grid { cols: 4, rows: 2, gap: 0.0, slots: vec![] }, bg: [0; 3], layers: vec![] });
         d.video.scene = Some(id);
         d.video.paint = Some(a);
         let ctx = egui::Context::default();
@@ -617,17 +916,90 @@ mod tests {
         };
         // 3x2 block from cell (0,0) to (2,1)
         drag(&ctx, &mut d, &mut t, cell(0.0, 0.0), cell(2.0, 1.0), PointerButton::Primary);
-        assert_eq!(d.project.video.scenes[0].slots, vec![Slot { track: a, col: 0, row: 0, w: 3, h: 2 }]);
+        assert_eq!(d.project.video.scenes[0].grid.slots, vec![Slot::new(a, 0, 0, 3, 2)]);
         // a plain click places a single cell
         d.video.paint = Some(b);
         drag(&ctx, &mut d, &mut t, cell(3.0, 1.0), cell(3.0, 1.0), PointerButton::Primary);
-        assert_eq!(d.project.video.scenes[0].slots.last().copied(), Some(Slot { track: b, col: 3, row: 1, w: 1, h: 1 }));
+        assert_eq!(d.project.video.scenes[0].grid.slots.last().copied(), Some(Slot::new(b, 3, 1, 1, 1)));
         // right click clears the slot under the pointer
         drag(&ctx, &mut d, &mut t, cell(1.0, 1.0), cell(1.0, 1.0), PointerButton::Secondary);
-        assert_eq!(d.project.video.scenes[0].slots.len(), 1, "right click");
+        assert_eq!(d.project.video.scenes[0].grid.slots.len(), 1, "right click");
         // eraser drag over the remaining cell
         d.video.eraser = true;
         drag(&ctx, &mut d, &mut t, cell(2.0, 0.0), cell(3.0, 1.0), PointerButton::Primary);
-        assert!(d.project.video.scenes[0].slots.is_empty(), "eraser");
+        assert!(d.project.video.scenes[0].grid.slots.is_empty(), "eraser");
+    }
+
+    /// With a sub-scene selected, the grid edits that layer, inside its area; presses
+    /// outside the area do nothing and the base grid is untouched.
+    #[test]
+    fn grid_edits_the_selected_layer() {
+        let mut d = DawState::new();
+        let a = d.project.tracks[0].id;
+        let id = d.project.video.new_id();
+        let mut sc = Scene { id, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(a, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+        let li = sc.add_layer(id + 1, 2, 2);
+        sc.layers[li].area = [0.5, 0.0, 1.0, 1.0];
+        d.project.video.scenes.push(sc);
+        d.video.scene = Some(id);
+        d.video.layer = Some(li);
+        d.video.paint = Some(a);
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        let r = frame(&ctx, &mut d, t, vec![]);
+        let click = |ctx: &egui::Context, d: &mut DawState, t: &mut f64, at: egui::Pos2| {
+            for e in [
+                vec![Event::PointerMoved(at)],
+                vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }],
+                vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+                vec![],
+            ] {
+                *t += 1.0 / 60.0;
+                frame(ctx, d, *t, e);
+            }
+        };
+        // bottom-right quarter of the frame = the layer's cell (1, 1)
+        click(&ctx, &mut d, &mut t, pos2(r.left() + r.width() * 0.9, r.top() + r.height() * 0.9));
+        assert_eq!(d.project.video.scenes[0].layers[0].grid.slots, vec![Slot::new(a, 1, 1, 1, 1)]);
+        // the left half is outside the layer
+        click(&ctx, &mut d, &mut t, pos2(r.left() + r.width() * 0.2, r.top() + r.height() * 0.5));
+        assert_eq!(d.project.video.scenes[0].layers[0].grid.slots.len(), 1);
+        assert_eq!(d.project.video.scenes[0].grid.slots, vec![Slot::new(a, 0, 0, 1, 1)]);
+    }
+
+    /// Dragging a scene in the list moves it; cues keep pointing at the same scene.
+    #[test]
+    fn scenes_drag_to_reorder() {
+        let mut d = DawState::new();
+        for n in ["A", "B", "C"] {
+            let id = d.project.video.new_id();
+            d.project.video.scenes.push(Scene::auto(id, n, &[]));
+        }
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        let mut rects: Vec<f32> = Vec::new();
+        let mut run = |d: &mut DawState, events: Vec<Event>, rects: &mut Vec<f32>| {
+            t += 1.0 / 60.0;
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(300.0, 400.0))), time: Some(t), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                ui.set_width(150.0);
+                let top = ui.cursor().top();
+                scene_list(d, ui, &[]);
+                *rects = vec![top];
+            });
+        };
+        run(&mut d, vec![], &mut rects);
+        // rows are 20 px plus spacing from the top: drag "A" below "C"
+        let top = rects[0];
+        let (from, to) = (pos2(60.0, top + 10.0), pos2(60.0, top + 80.0));
+        run(&mut d, vec![Event::PointerMoved(from)], &mut rects);
+        run(&mut d, vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }], &mut rects);
+        for k in 1..=6 {
+            run(&mut d, vec![Event::PointerMoved(from + (to - from) * (k as f32 / 6.0))], &mut rects);
+        }
+        run(&mut d, vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }], &mut rects);
+        run(&mut d, vec![], &mut rects);
+        let names: Vec<&str> = d.project.video.scenes.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["B", "C", "A"]);
     }
 }

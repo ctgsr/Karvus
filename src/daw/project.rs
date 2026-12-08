@@ -318,7 +318,7 @@ impl Project {
     pub fn snapshot(&self) -> Snap {
         let any_solo = self.tracks.iter().any(|t| t.solo);
         Snap {
-            auto: super::automation::AutoSnap::build(&self.automation, |t| self.target_base(t)),
+            auto: super::automation::AutoSnap::build(&self.automation, self.automation.out.0.clone(), |t| self.target_base(t)),
             bpm: self.bpm,
             beats_per_bar: self.beats_per_bar,
             loop_range: if self.loop_on && self.loop_end > self.loop_start { Some((self.loop_start, self.loop_end)) } else { None },

@@ -18,9 +18,10 @@ fn source_heights(snap: &VideoSnap) -> HashMap<PathBuf, u32> {
     let mut m: HashMap<PathBuf, u32> = HashMap::new();
     let (w, h) = (snap.width as f32, snap.height as f32);
     for sc in &snap.scenes {
-        for s in &sc.slots {
+        for c in sc.cells(w, h) {
+            let Some(s) = c.slot else { continue };
             let Some(l) = snap.layer(s.track) else { continue };
-            let r = sc.slot_rect(s, w, h);
+            let r = c.rect;
             let zoom = l.fx.iter().filter(|f| f.enabled && f.kind == super::fx::VideoFxType::Transform).map(|f| f.p(0)).fold(1.0f32, |a, z| a * z.max(1.0));
             let need = ((r[3] - r[1]).max(r[2] - r[0]) * zoom * 1.25).ceil() as u32;
             for p in &l.sources {

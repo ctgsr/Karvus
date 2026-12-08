@@ -1,7 +1,7 @@
 //! Realtime engine: plays the project snapshot sample-accurately in blocks, drives
 //! instruments (sampler or plugin) with MIDI, runs FX plugin chains, mixes to master.
 
-use super::automation::{norm_to_pan, norm_to_vol, AutoSnap, Target};
+use super::automation::{note_event, notes_off, norm_to_pan, norm_to_vol, AutoSnap, NoteState, Target, MOD_OUT};
 use super::project::{slide_bend, ClipSnapData, InstSnap, Note, Snap};
 use super::sampler::SamplerVoices;
 use crate::audio::AudioBuf;
@@ -82,6 +82,12 @@ struct Rt {
     auto_vals: Vec<[f32; 2]>,
     /// Plugin parameters last set by automation: (plugin slot id, index, value).
     sent: Vec<(u64, u32, f32)>,
+    /// Seconds since the engine started (never wraps or stops): note-triggered modulators.
+    clock: f64,
+    /// Notes heard by each modulator of the snapshot: (modulator id, state).
+    mod_notes: Vec<(u64, NoteState)>,
+    /// Modulator outputs at the block's start and end.
+    mod_v: [Vec<f32>; 2],
 }
 
 /// Value of an automation target in this block, if it is automated or modulated.
@@ -140,6 +146,9 @@ impl Rt {
             free_secs: 0.0,
             auto_vals: Vec::with_capacity(1024),
             sent: Vec::with_capacity(1024),
+            clock: 0.0,
+            mod_notes: Vec::with_capacity(64),
+            mod_v: [Vec::with_capacity(64), Vec::with_capacity(64)],
         }
     }
 
@@ -203,10 +212,8 @@ impl Rt {
         let tp = crate::plugins::Transport { bpm: snap.bpm, beat: b0, playing, beats_per_bar: snap.beats_per_bar, sample_pos: p };
         let (s0, s1) = (self.free_secs, self.free_secs + n as f64 / sr);
         self.free_secs = s1 % 1.0e6;
-        for i in 0..snap.auto.targets.len() {
-            av.push([snap.auto.value(i, b0, s0), snap.auto.value(i, b1, s1)]);
-        }
         let ramp = |i: usize, g: [[f32; 2]; 2], k: usize| g[0][k] + (g[1][k] - g[0][k]) * (i as f32 / n as f32);
+        // every track's notes for this block first: note-triggered modulators need them
         for t in snap.tracks.iter() {
             let trt = self.tracks.entry(t.id).or_default();
             if trt.l.len() < BLOCK {
@@ -267,6 +274,49 @@ impl Rt {
             }
             // at one offset: note offs, then note ons, then the tunings of the new notes
             trt.events.sort_by_key(|e| (e.offset, if e.is_tuning() { 2u8 } else { e.is_note_on() as u8 }));
+        }
+        // modulators: outputs at the block's start, the notes, then outputs at its end
+        let (c0, c1) = (self.clock, self.clock + n as f64 / sr);
+        self.clock = c1;
+        let lfos = &snap.auto.lfos;
+        if self.mod_notes.len() != lfos.len() || self.mod_notes.iter().zip(lfos).any(|(a, l)| a.0 != l.id) {
+            let old = std::mem::take(&mut self.mod_notes);
+            self.mod_notes = lfos.iter().map(|l| (l.id, old.iter().find(|o| o.0 == l.id).map(|o| o.1).unwrap_or_default())).collect();
+        }
+        let [mut m0, mut m1] = std::mem::take(&mut self.mod_v);
+        m0.clear();
+        m1.clear();
+        for (li, l) in lfos.iter().enumerate() {
+            let ns = &mut self.mod_notes[li].1;
+            m0.push(l.output(ns, b0, s0, c0, snap.bpm).1);
+            if let Some(src) = &snap.auto.sources[li] {
+                for t in snap.tracks.iter().filter(|t| src.is_empty() || src.contains(&t.id)) {
+                    let Some(trt) = self.tracks.get(&t.id) else { continue };
+                    for e in &trt.events {
+                        let te = c0 + e.offset as f64 / sr;
+                        if e.is_note_on() {
+                            note_event(l, ns, te, true, e.d1, e.d2);
+                        } else if e.is_note_off() {
+                            note_event(l, ns, te, false, e.d1, 0);
+                        } else if e.status & 0xF0 == 0xB0 && e.d1 == 123 {
+                            notes_off(l, ns, te);
+                        }
+                    }
+                }
+            }
+            let (cy, v) = l.output(ns, b1, s1, c1, snap.bpm);
+            snap.auto.out.set(li, l.id, cy, v);
+            m1.push(v);
+        }
+        for li in lfos.len()..MOD_OUT {
+            snap.auto.out.set(li, 0, 0.0, 0.0);
+        }
+        for i in 0..snap.auto.targets.len() {
+            av.push([snap.auto.value_with(i, b0, &m0), snap.auto.value_with(i, b1, &m1)]);
+        }
+        self.mod_v = [m0, m1];
+        for t in snap.tracks.iter() {
+            let trt = self.tracks.get_mut(&t.id).expect("added above");
             trt.l[..n].fill(0.0);
             trt.r[..n].fill(0.0);
             // instrument rack: every slot gets the notes in its key range (transposed)

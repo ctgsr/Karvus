@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 pub enum VideoFxType {
     Transform,
     Pulse,
+    Hit,
     Spin,
     Shake,
     Mirror,
@@ -26,9 +27,10 @@ pub enum VideoFxType {
 }
 
 impl VideoFxType {
-    pub const ALL: [VideoFxType; 14] = [
+    pub const ALL: [VideoFxType; 15] = [
         Self::Transform,
         Self::Pulse,
+        Self::Hit,
         Self::Spin,
         Self::Shake,
         Self::Mirror,
@@ -48,6 +50,7 @@ impl VideoFxType {
         match self {
             Transform => "Zoom / pan / rotate",
             Pulse => "Note pulse",
+            Hit => "Hit zoom",
             Spin => "Spin per note",
             Shake => "Shake",
             Mirror => "Mirror",
@@ -68,6 +71,7 @@ impl VideoFxType {
         match self {
             Transform => "Zoom, move and rotate the video inside its cell",
             Pulse => "Zoom in on every note, then settle back",
+            Hit => "A zoom curve on every note: punch, punch and drift in, or swell to the middle of the note",
             Spin => "Turn the video a step further on every note",
             Shake => "Shake the video on every note, dying away",
             Mirror => "Reflect one half of the video onto the other",
@@ -92,6 +96,10 @@ impl VideoFxType {
             }
             Pulse => {
                 const P: &[ParamDesc] = &[lin("Amount", 0.0, 1.0, 0.15, ""), lin("Decay", 10.0, 2000.0, 180.0, "ms")];
+                P
+            }
+            Hit => {
+                const P: &[ParamDesc] = &[choice("Curve", &["Punch", "Punch + drift", "Swell"], 0.0), lin("Amount", 0.0, 1.0, 0.35, ""), lin("Time", 10.0, 1000.0, 90.0, "ms")];
                 P
             }
             Spin => {

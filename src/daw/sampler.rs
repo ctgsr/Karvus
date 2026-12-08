@@ -112,13 +112,21 @@ impl Default for SamplerSettings {
             volume_db: 0.0,
             pan: 0.0,
             vel_sens: 0.6,
-            interp: Interp::Cubic,
+            // Resample mode plays with the pitch settings' interpolation (`sync_interp`)
+            interp: PitchParams::default().interp,
             unrendered: Unrendered::Silent,
         }
     }
 }
 
 impl SamplerSettings {
+    /// In Resample mode, live playback uses the interpolation picked in the pitch settings.
+    pub fn sync_interp(&mut self) {
+        if self.pitch.algo == PitchAlgo::Resample {
+            self.interp = self.pitch.interp;
+        }
+    }
+
     /// Settings that change the prepared source (trim/reverse/flatten) or per-key renders.
     pub fn render_key(&self) -> String {
         format!(

@@ -26,6 +26,8 @@ pub struct Event {
     pub src_lo: f64,
     pub src_hi: f64,
     pub flip: (bool, bool),
+    /// Voice among overlapping notes (1 = the lowest of a chord), for voice cells.
+    pub voice: u32,
 }
 
 impl Event {
@@ -44,6 +46,10 @@ pub struct Layer {
     pub sources: Vec<PathBuf>,
     /// Sorted by start.
     pub events: Vec<Event>,
+    /// Per voice (from 1): indices into `events`, sorted by start.
+    pub voices: Vec<Vec<usize>>,
+    /// Smart note ends: rests up to this long (seconds) are held.
+    pub hold_gap: f64,
 }
 
 impl Layer {
@@ -52,15 +58,68 @@ impl Layer {
     pub fn active(&self, t: f64) -> Option<(&Event, f64)> {
         let n = self.events.partition_point(|e| e.start <= t);
         let e = self.events.get(n.checked_sub(1)?)?;
+        self.after(e, t, self.events.get(n).map(|x| x.start))
+    }
+
+    /// Like `active`, for the notes of one voice (0: all notes).
+    pub fn active_voice(&self, t: f64, voice: u32) -> Option<(&Event, f64)> {
+        if voice == 0 {
+            return self.active(t);
+        }
+        let list = self.voices.get(voice as usize - 1)?;
+        let n = list.partition_point(|&i| self.events[i].start <= t);
+        let e = &self.events[*list.get(n.checked_sub(1)?)?];
+        self.after(e, t, list.get(n).map(|&i| self.events[i].start))
+    }
+
+    /// What `e` shows at `t` (the next note starts at `next`).
+    fn after<'a>(&self, e: &'a Event, t: f64, next: Option<f64>) -> Option<(&'a Event, f64)> {
         if t < e.end {
             return Some((e, t));
         }
+        let short = || next.map(|n| n - e.end).unwrap_or(f64::INFINITY) <= self.hold_gap;
         match self.end {
             NoteEnd::Hold => Some((e, e.end)),
             NoteEnd::Play => Some((e, t)),
             NoteEnd::Hide => None,
+            NoteEnd::Smart => short().then_some((e, e.end)),
+            NoteEnd::SmartPlay => short().then_some((e, t)),
         }
     }
+}
+
+/// Give overlapping events their voices: each takes the lowest voice that is free when it
+/// starts (events sorted by start, then key). Returns the events of each voice.
+pub fn assign_voices(events: &mut [Event]) -> Vec<Vec<usize>> {
+    let mut busy: Vec<f64> = Vec::new();
+    let mut voices: Vec<Vec<usize>> = Vec::new();
+    for (i, e) in events.iter_mut().enumerate() {
+        let k = match busy.iter().position(|end| *end <= e.start + 1e-9) {
+            Some(k) => k,
+            None => {
+                busy.push(0.0);
+                voices.push(Vec::new());
+                busy.len() - 1
+            }
+        };
+        busy[k] = e.end;
+        e.voice = k as u32 + 1;
+        voices[k].push(i);
+    }
+    voices
+}
+
+/// Rests between the merged events, in beats.
+fn rests(events: &[Event], spb: f64) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut end = f64::NEG_INFINITY;
+    for e in events {
+        if end.is_finite() && e.start > end {
+            out.push((e.start - end) / spb);
+        }
+        end = end.max(e.end);
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -81,6 +140,8 @@ pub struct VideoSnap {
     pub cues: Vec<CueSnap>,
     pub layers: Vec<Layer>,
     pub end_secs: f64,
+    /// Seconds per beat (trail cells are delayed in beats).
+    pub spb: f64,
 }
 
 impl VideoSnap {
@@ -133,7 +194,7 @@ impl VideoSnap {
                             for n in notes.iter().filter(|n| !n.slide && n.start < c.len && n.key >= slot.key_lo && n.key <= slot.key_hi) {
                                 let start = (c.start + n.start) * spb;
                                 let end = (c.start + (n.start + n.len).min(c.len)) * spb;
-                                let mut e = Event { start, end, index: 0, key: n.key, vel: n.vel, source: si, src_start: v.offset, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false) };
+                                let mut e = Event { start, end, index: 0, key: n.key, vel: n.vel, source: si, src_start: v.offset, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1 };
                                 if follow {
                                     let semis = match sm {
                                         Some(sm) => n.key as f64 + slot.transpose as f64 + sm.settings.transpose as f64 + sm.settings.fine_cents / 100.0 - sm.settings.root,
@@ -173,7 +234,7 @@ impl VideoSnap {
                             }
                         };
                         let off = a.offset as f64 / a.buf.sample_rate.max(1) as f64 + v.offset;
-                        events.push(Event { start: c.start * spb, end: c.end() * spb, index: 0, key: 60, vel: 100, source: si, src_start: off, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false) });
+                        events.push(Event { start: c.start * spb, end: c.end() * spb, index: 0, key: 60, vel: 100, source: si, src_start: off, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1 });
                     }
                 }
             }
@@ -182,11 +243,14 @@ impl VideoSnap {
             }
             events.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.key.cmp(&b.key)));
             let root = t.instruments.iter().find_map(|s| s.sampler()).map(|s| s.settings.root).unwrap_or(60.0);
+            let bpb = p.beats_per_bar.max(1) as f64;
             for (i, e) in events.iter_mut().enumerate() {
                 e.index = i as u32;
-                e.flip = v.flip.flips(i as u32, e.key, root);
+                e.flip = v.flip.flips(i as u32, e.key, root, e.start / spb, bpb);
             }
-            layers.push(Layer { track: t.id, fit: v.fit, end: v.end, fx: v.fx.clone(), sources, events });
+            let voices = assign_voices(&mut events);
+            let hold_gap = phrase_gap(rests(&events, spb)) * spb;
+            layers.push(Layer { track: t.id, fit: v.fit, end: v.end, fx: v.fx.clone(), sources, events, voices, hold_gap });
         }
         let vs = &p.video;
         let scenes = if vs.scenes.is_empty() { vec![Scene::auto(0, "Auto", &layers.iter().map(|l| l.track).collect::<Vec<_>>())] } else { vs.scenes.clone() };
@@ -196,7 +260,7 @@ impl VideoSnap {
             .filter_map(|c| Some(CueSnap { start: c.beat * spb, len: c.len.max(0.0) * spb, scene: scenes.iter().position(|s| s.id == c.scene)?, transition: c.transition }))
             .collect();
         cues.sort_by(|a, b| a.start.total_cmp(&b.start));
-        VideoSnap { width: vs.width.max(16), height: vs.height.max(16), fps: vs.fps.clamp(1, 120), scenes, cues, layers, end_secs: p.song_end() * spb }
+        VideoSnap { width: vs.width.max(16), height: vs.height.max(16), fps: vs.fps.clamp(1, 120), scenes, cues, layers, end_secs: p.song_end() * spb, spb }
     }
 
     /// Scenes showing at `t`: (previous scene, current scene, transition, progress 0..1).
@@ -258,11 +322,11 @@ mod tests {
         // no scenes: an automatic one
         let s = VideoSnap::build(&p);
         assert_eq!(s.scenes.len(), 1);
-        assert_eq!(s.scenes[0].slots[0].track, t);
+        assert_eq!(s.scenes[0].grid.slots[0].track, t);
         let a = p.video.new_id();
         let b = p.video.new_id();
         p.video.scenes.push(Scene::auto(a, "A", &[t]));
-        p.video.scenes.push(Scene { id: b, name: "B".into(), cols: 2, rows: 2, gap: 0.1, bg: [0; 3], slots: vec![] });
+        p.video.scenes.push(Scene { id: b, name: "B".into(), grid: Grid { cols: 2, rows: 2, gap: 0.1, slots: vec![] }, bg: [0; 3], layers: vec![] });
         p.video.cues.push(Cue { id: 5, beat: 8.0, scene: b, transition: Transition::Crossfade, len: 2.0 });
         let s = VideoSnap::build(&p);
         assert_eq!(s.scene_at(1.0), (0, 0, Transition::Cut, 1.0));
@@ -275,7 +339,7 @@ mod tests {
 
     #[test]
     fn src_time_clamps_to_region() {
-        let e = Event { start: 1.0, end: 2.0, index: 0, key: 60, vel: 100, source: 0, src_start: 3.0, rate: -2.0, src_lo: 2.0, src_hi: 3.0, flip: (false, false) };
+        let e = Event { start: 1.0, end: 2.0, index: 0, key: 60, vel: 100, source: 0, src_start: 3.0, rate: -2.0, src_lo: 2.0, src_hi: 3.0, flip: (false, false), voice: 1 };
         assert_eq!(e.src_time(1.25), 2.5);
         assert_eq!(e.src_time(1.9), 2.0);
     }

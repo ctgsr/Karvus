@@ -6,7 +6,7 @@
 
 use super::fx::{VideoFx, VideoFxType};
 use super::media::{Image, Source};
-use super::model::{Fit, Scene, Transition};
+use super::model::{Cell, Fit, Scene, Transition};
 use super::snap::{Layer, VideoSnap};
 use std::path::Path;
 use std::sync::Arc;
@@ -16,9 +16,24 @@ pub type Frames<'a> = &'a (dyn Fn(&Path) -> Option<Arc<Source>> + Sync);
 
 #[derive(Clone, Copy)]
 struct Placement<'a> {
-    layer: &'a Layer,
+    /// The track's video, or None for a colour fill.
+    layer: Option<&'a Layer>,
+    fill: [u8; 3],
     rect: [f32; 4],
     alpha: f32,
+    /// Notes of this voice only (0: all).
+    voice: u32,
+    /// Trail: seconds late.
+    delay: f64,
+}
+
+impl<'a> Placement<'a> {
+    fn of(snap: &'a VideoSnap, c: &Cell, alpha: f32) -> Option<Self> {
+        match c.slot {
+            Some(s) => Some(Self { layer: Some(snap.layer(s.track)?), fill: [0; 3], rect: c.rect, alpha: c.alpha * alpha, voice: s.voice, delay: s.delay.max(0.0) * snap.spb }),
+            None => Some(Self { layer: None, fill: c.fill, rect: c.rect, alpha: c.alpha * alpha, voice: 0, delay: 0.0 }),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -110,6 +125,26 @@ fn color_matrix(bright: f32, contrast: f32, sat: f32, hue: f32) -> Op {
     Op::Matrix(m, [off; 3])
 }
 
+/// Zoom of a hit curve `dt` seconds into a note of `len` seconds: Punch (in hard, settle
+/// over `time`), Punch + drift (settle part way, then creep in until the note ends) and
+/// Swell (grow to the middle of the note, back by its end).
+pub fn hit_zoom(shape: usize, amount: f32, time: f32, dt: f32, len: f32) -> f32 {
+    let settle = |x: f32| {
+        let x = x.clamp(0.0, 1.0);
+        1.0 - (1.0 - x) * (1.0 - x)
+    };
+    match shape {
+        0 => 1.0 + amount * (1.0 - settle(dt / time.max(1e-3))),
+        1 => {
+            let rest = 0.25 * amount;
+            let punch = amount + (rest - amount) * settle(dt / time.max(1e-3));
+            let drift = 0.35 * amount * ((dt - time) / (len - time).max(1e-3)).clamp(0.0, 1.0);
+            1.0 + punch + drift
+        }
+        _ => 1.0 + amount * (std::f32::consts::PI * (dt / len).clamp(0.0, 1.0)).sin(),
+    }
+}
+
 /// Cheap hash noise in -1..1.
 fn noise(a: u32, b: u32) -> f32 {
     let mut x = a.wrapping_mul(0x9E37_79B9) ^ b.wrapping_mul(0x85EB_CA6B);
@@ -119,26 +154,46 @@ fn noise(a: u32, b: u32) -> f32 {
     (x & 0xFFFF) as f32 / 32767.5 - 1.0
 }
 
-/// Placements of a scene, offset by (dx, dy) pixels.
+/// Placements of a scene (base grid and sub-scenes), bottom to top.
 fn scene_placements<'a>(snap: &'a VideoSnap, sc: &Scene, w: f32, h: f32, alpha: f32, out: &mut Vec<Placement<'a>>) {
-    for s in &sc.slots {
-        if let Some(layer) = snap.layer(s.track) {
-            out.push(Placement { layer, rect: sc.slot_rect(s, w, h), alpha });
-        }
-    }
+    out.extend(sc.cells(w, h).iter().filter_map(|c| Placement::of(snap, c, alpha)));
 }
 
 fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
-    let (ev, at) = p.layer.active(t)?;
-    let path = p.layer.sources.get(ev.source)?;
-    let img = frames(path)?.frame_at(ev.src_time(at))?;
     let [x0, y0, x1, y1] = p.rect;
     let (w, h) = (x1 - x0, y1 - y0);
-    if w < 1.0 || h < 1.0 {
+    if w < 1.0 || h < 1.0 || p.alpha <= 0.001 {
         return None;
     }
+    let clip = [x0.round().max(0.0) as i32, y0.round().max(0.0) as i32, x1.round() as i32, y1.round() as i32];
+    let Some(layer) = p.layer else {
+        // a colour fill: one pixel stretched over the rectangle
+        let mut img = Image::new(1, 1);
+        img.px.copy_from_slice(&[p.fill[0], p.fill[1], p.fill[2], 255]);
+        return Some(Prepared {
+            img: Arc::new(img),
+            clip,
+            cx: (x0 + x1) * 0.5,
+            cy: (y0 + y1) * 0.5,
+            cos: 1.0,
+            sin: 0.0,
+            inv_sx: 1.0 / w,
+            inv_sy: 1.0 / h,
+            flip_h: false,
+            flip_v: false,
+            mirror: None,
+            pix: 0.0,
+            ops: Vec::new(),
+            alpha: p.alpha.min(1.0),
+        });
+    };
+    // a trail cell shows the track as it was `delay` seconds ago
+    let t = t - p.delay;
+    let (ev, at) = layer.active_voice(t, p.voice)?;
+    let path = layer.sources.get(ev.source)?;
+    let img = frames(path)?.frame_at(ev.src_time(at))?;
     let (sw, sh) = (img.w as f32, img.h as f32);
-    let (mut sx, mut sy) = match p.layer.fit {
+    let (mut sx, mut sy) = match layer.fit {
         Fit::Cover => {
             let s = (w / sw).max(h / sh);
             (s, s)
@@ -157,7 +212,7 @@ fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
     let mut pix = 0.0f32;
     let mut alpha = p.alpha;
     let mut ops = Vec::new();
-    for fx in p.layer.fx.iter().filter(|f| f.enabled) {
+    for fx in layer.fx.iter().filter(|f| f.enabled) {
         let v = |i: usize| VideoFx::p(fx, i);
         match fx.kind {
             VideoFxType::Transform => {
@@ -167,6 +222,7 @@ fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
                 rot += v(3);
             }
             VideoFxType::Pulse => zoom *= 1.0 + v(0) * (-dt * 1000.0 / v(1).max(1.0)).exp(),
+            VideoFxType::Hit => zoom *= hit_zoom(v(0).round() as usize, v(1), v(2) / 1000.0, dt, (ev.end - ev.start).max(1e-3) as f32),
             VideoFxType::Spin => rot += v(0) * ev.index as f32,
             VideoFxType::Shake => {
                 let amp = v(0) * w.min(h) * (-dt * 1000.0 / v(1).max(1.0)).exp();
@@ -207,7 +263,7 @@ fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
     let (sin, cos) = rot.to_radians().sin_cos();
     Some(Prepared {
         img,
-        clip: [x0.round().max(0.0) as i32, y0.round().max(0.0) as i32, x1.round() as i32, y1.round() as i32],
+        clip,
         cx,
         cy,
         cos,
@@ -352,6 +408,24 @@ fn raster(p: &Prepared, band: &mut [u8], y_start: i32, width: i32) {
     }
 }
 
+fn lerp_rect(a: [f32; 4], b: [f32; 4], e: f32) -> [f32; 4] {
+    [0, 1, 2, 3].map(|i| a[i] + (b[i] - a[i]) * e)
+}
+
+/// `r` moved just past the canvas edge nearest to it.
+fn off_screen(r: [f32; 4], w: f32, h: f32) -> [f32; 4] {
+    let (cx, cy) = ((r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5);
+    let d = [cx, w - cx, cy, h - cy];
+    let k = (0..4).min_by(|&i, &j| d[i].total_cmp(&d[j])).unwrap_or(0);
+    let (dx, dy) = match k {
+        0 => (-r[2], 0.0),
+        1 => (w - r[0], 0.0),
+        2 => (0.0, -r[3]),
+        _ => (0.0, h - r[1]),
+    };
+    [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy]
+}
+
 fn fill(out: &mut Image, bg: [u8; 3]) {
     for p in out.px.chunks_exact_mut(4) {
         p.copy_from_slice(&[bg[0], bg[1], bg[2], 255]);
@@ -414,30 +488,30 @@ pub fn render(snap: &VideoSnap, t: f64, out: &mut Image, frames: Frames) {
                 }
             }
         }
-        Transition::Morph => {
+        Transition::Morph | Transition::Land => {
             let e = ease(p);
             let (a, b) = (&snap.scenes[prev], &snap.scenes[cur]);
             let bg = [0, 1, 2].map(|i| (a.bg[i] as f32 + (b.bg[i] as f32 - a.bg[i] as f32) * e) as u8);
             fill(out, bg);
+            let (ca, cb) = (a.cells(w, h), b.cells(w, h));
+            // the same track and voice on the same layer is the same cell
+            let same = |x: &Cell, y: &Cell| x.layer == y.layer && x.slot.zip(y.slot).is_some_and(|(s, t)| s.track == t.track && s.voice == t.voice);
             let mut list = Vec::new();
-            // tracks only in the old scene fade out, below the rest
-            for s in &a.slots {
-                if !b.slots.iter().any(|x| x.track == s.track) {
-                    if let Some(layer) = snap.layer(s.track) {
-                        list.push(Placement { layer, rect: a.slot_rect(s, w, h), alpha: 1.0 - e });
-                    }
+            // cells only in the old scene leave (fade, or fly out), below the rest
+            for c in ca.iter().filter(|c| !cb.iter().any(|x| same(c, x))) {
+                if tr == Transition::Land && c.slot.is_some() {
+                    let rect = lerp_rect(c.rect, off_screen(c.rect, w, h), e);
+                    list.extend(Placement::of(snap, &Cell { rect, ..*c }, 1.0));
+                } else {
+                    list.extend(Placement::of(snap, c, 1.0 - e));
                 }
             }
-            for s in &b.slots {
-                let Some(layer) = snap.layer(s.track) else { continue };
-                let to = b.slot_rect(s, w, h);
-                match a.slots.iter().find(|x| x.track == s.track) {
-                    Some(o) => {
-                        let from = a.slot_rect(o, w, h);
-                        let rect = [0, 1, 2, 3].map(|i| from[i] + (to[i] - from[i]) * e);
-                        list.push(Placement { layer, rect, alpha: 1.0 });
-                    }
-                    None => list.push(Placement { layer, rect: to, alpha: e }),
+            for c in &cb {
+                match ca.iter().find(|x| same(x, c)) {
+                    Some(o) => list.extend(Placement::of(snap, &Cell { rect: lerp_rect(o.rect, c.rect, e), alpha: o.alpha + (c.alpha - o.alpha) * e, ..*c }, 1.0)),
+                    // new cells fade in, or land from the nearest edge
+                    None if tr == Transition::Land && c.slot.is_some() => list.extend(Placement::of(snap, &Cell { rect: lerp_rect(off_screen(c.rect, w, h), c.rect, e), ..*c }, 1.0)),
+                    None => list.extend(Placement::of(snap, c, e)),
                 }
             }
             draw(out, &list, t, k, frames);
@@ -498,5 +572,134 @@ mod tests {
         let Op::Matrix(m, _) = color_matrix(0.0, 1.0, 0.0, 0.0) else { panic!() };
         let r = [m[0] + m[1] * 0.0, m[3], m[6]];
         assert!((r[0] - r[1]).abs() < 1e-5 && (r[1] - r[2]).abs() < 1e-5);
+    }
+
+    use crate::video::model::{Grid, NoteEnd, Slot, SubScene};
+    use crate::video::snap::{assign_voices, Event};
+    use std::path::PathBuf;
+
+    fn ev(start: f64, end: f64, key: u8) -> Event {
+        Event { start, end, index: 0, key, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 1.0, flip: (false, false), voice: 1 }
+    }
+
+    /// A layer showing the file `name` (a solid colour in the tests) during `events`.
+    fn layer(track: u64, name: &str, mut events: Vec<Event>, end: NoteEnd) -> Layer {
+        let voices = assign_voices(&mut events);
+        Layer { track, fit: Fit::Stretch, end, fx: vec![], sources: vec![PathBuf::from(name)], events, voices, hold_gap: 0.0 }
+    }
+
+    fn snap(scene: Scene, layers: Vec<Layer>) -> VideoSnap {
+        VideoSnap { width: 120, height: 120, fps: 30, scenes: vec![scene], cues: vec![], layers, end_secs: 10.0, spb: 0.5 }
+    }
+
+    fn colours() -> impl Fn(&Path) -> Option<Arc<Source>> + Sync {
+        let red = Source::still(8, 8, [255, 0, 0]);
+        let green = Source::still(8, 8, [0, 255, 0]);
+        let blue = Source::still(8, 8, [0, 0, 255]);
+        move |p: &Path| match p.to_str()? {
+            "red" => Some(red.clone()),
+            "green" => Some(green.clone()),
+            "blue" => Some(blue.clone()),
+            _ => None,
+        }
+    }
+
+    fn px(img: &Image, x: u32, y: u32) -> [u8; 3] {
+        let i = ((y * img.w + x) * 4) as usize;
+        [img.px[i], img.px[i + 1], img.px[i + 2]]
+    }
+
+    fn near(a: [u8; 3], b: [u8; 3]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (*x as i32 - y as i32).abs() <= 3)
+    }
+
+    fn sub(id: u64, cols: u32, rows: u32, slots: Vec<Slot>, area: [f32; 4]) -> SubScene {
+        SubScene { id, name: "L".into(), grid: Grid { cols, rows, gap: 0.0, slots }, area, opacity: 1.0, visible: true, bg: None }
+    }
+
+    /// A full-frame video behind a 3×3 with a 4×4 on top: each layer covers the ones below
+    /// only where it has cells, and a half-transparent layer mixes with what is under it.
+    #[test]
+    fn sub_scene_layers_stack() {
+        let on = vec![ev(0.0, 10.0, 60)];
+        let layers = vec![layer(1, "red", on.clone(), NoteEnd::Hold), layer(2, "green", on.clone(), NoteEnd::Hold), layer(3, "blue", on, NoteEnd::Hold)];
+        let mut sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+        // 3x3: green in the centre cell (40..80)
+        sc.layers.push(sub(2, 3, 3, vec![Slot::new(2, 1, 1, 1, 1)], [0.0, 0.0, 1.0, 1.0]));
+        // 4x4: blue in the top-left cell (0..30)
+        sc.layers.push(sub(3, 4, 4, vec![Slot::new(3, 0, 0, 1, 1)], [0.0, 0.0, 1.0, 1.0]));
+        let s = snap(sc.clone(), layers.clone());
+        let mut out = Image::new(120, 120);
+        render(&s, 1.0, &mut out, &colours());
+        assert!(near(px(&out, 100, 100), [255, 0, 0]), "base shows through empty cells");
+        assert!(near(px(&out, 60, 60), [0, 255, 0]), "3x3 centre");
+        assert!(near(px(&out, 15, 15), [0, 0, 255]), "4x4 corner");
+        // the 4x4 cell (30..60) overlaps the green one: blue over green at (45, 45)? no
+        // slot there in the 4x4, so green stays
+        assert!(near(px(&out, 45, 45), [0, 255, 0]));
+        // half-transparent top layer, limited to the right half
+        sc.layers[1].opacity = 0.5;
+        sc.layers[1].area = [0.5, 0.0, 1.0, 1.0];
+        let mut out = Image::new(120, 120);
+        render(&snap(sc.clone(), layers.clone()), 1.0, &mut out, &colours());
+        // its top-left cell is now 60..75 × 0..30, half blue over red
+        let p = px(&out, 67, 10);
+        assert!((p[0] as i32 - 128).abs() < 8 && (p[2] as i32 - 128).abs() < 8, "{p:?}");
+        assert!(near(px(&out, 15, 15), [255, 0, 0]), "the left half is the base again");
+        // a hidden layer draws nothing; a filled one covers its area
+        sc.layers[1].visible = false;
+        sc.layers[0].bg = Some([255, 255, 255]);
+        sc.layers[0].area = [0.0, 0.5, 1.0, 1.0];
+        let mut out = Image::new(120, 120);
+        render(&snap(sc, layers), 1.0, &mut out, &colours());
+        assert!(near(px(&out, 67, 10), [255, 0, 0]));
+        assert!(near(px(&out, 5, 115), [255, 255, 255]), "fill");
+    }
+
+    /// Voice cells split a chord; a trail cell shows the track late.
+    #[test]
+    fn voices_and_trails() {
+        // a chord of two notes from 0 to 1 s, then one note from 2 to 3 s (Hide after notes)
+        let l = layer(1, "red", vec![ev(0.0, 1.0, 60), ev(0.0, 1.0, 64), ev(2.0, 3.0, 67)], NoteEnd::Hide);
+        assert_eq!(l.events.iter().map(|e| e.voice).collect::<Vec<_>>(), vec![1, 2, 1]);
+        let mut v2 = Slot::new(1, 1, 0, 1, 1);
+        v2.voice = 2;
+        let mut trail = Slot::new(1, 2, 0, 1, 1);
+        trail.delay = 2.0; // two beats = one second at spb 0.5
+        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 3, rows: 1, gap: 0.0, slots: vec![Slot { voice: 1, ..Slot::new(1, 0, 0, 1, 1) }, v2, trail] }, bg: [0; 3], layers: vec![] };
+        let s = snap(sc, vec![l]);
+        let at = |t: f64| {
+            let mut out = Image::new(120, 120);
+            render(&s, t, &mut out, &colours());
+            [px(&out, 20, 60), px(&out, 60, 60), px(&out, 100, 60)].map(|p| p[0] > 128)
+        };
+        assert_eq!(at(0.5), [true, true, false], "the chord fills voices 1 and 2; the trail is still waiting");
+        assert_eq!(at(1.5), [false, false, true], "the trail replays the chord a second late");
+        assert_eq!(at(2.5), [true, false, false], "voice 2 has no note now");
+    }
+
+    #[test]
+    fn smart_hold_bridges_short_rests_only() {
+        let mut l = layer(1, "red", vec![ev(0.0, 1.0, 60), ev(1.2, 2.0, 60), ev(6.0, 7.0, 60)], NoteEnd::Smart);
+        l.hold_gap = 0.5;
+        assert_eq!(l.active(1.1).map(|(e, at)| (e.start, at)), Some((0.0, 1.0)), "short rest: frozen");
+        assert!(l.active(3.0).is_none(), "long rest: blank");
+        assert!(l.active(8.0).is_none(), "after the last note: blank");
+        l.end = NoteEnd::SmartPlay;
+        assert_eq!(l.active(1.1).map(|(_, at)| at), Some(1.1));
+    }
+
+    #[test]
+    fn hit_curves() {
+        // punch: full at the hit, settled after `time`
+        assert!((hit_zoom(0, 0.4, 0.1, 0.0, 1.0) - 1.4).abs() < 1e-6);
+        assert!((hit_zoom(0, 0.4, 0.1, 0.2, 1.0) - 1.0).abs() < 1e-6);
+        // punch + drift: settles part way, then creeps in to the note's end
+        let mid = hit_zoom(1, 0.4, 0.1, 0.1, 1.0);
+        let end = hit_zoom(1, 0.4, 0.1, 1.0, 1.0);
+        assert!((mid - 1.1).abs() < 1e-5 && end > mid, "{mid} {end}");
+        // swell: peaks mid-note
+        assert!(hit_zoom(2, 0.2, 0.1, 0.5, 1.0) > hit_zoom(2, 0.2, 0.1, 0.1, 1.0));
+        assert!((hit_zoom(2, 0.2, 0.1, 1.0, 1.0) - 1.0).abs() < 1e-5);
     }
 }

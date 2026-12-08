@@ -590,3 +590,133 @@ pub fn mod_mix(mix: f32) -> (f32, f32) {
     let n = (d + w).max(1e-6);
     (d / n, w / n)
 }
+
+/// 4× oversampling with a 6th-order low pass on the way up and down (for distortion).
+#[derive(Default)]
+pub struct Oversampler {
+    up: [Biquad; 3],
+    down: [Biquad; 3],
+}
+
+impl Oversampler {
+    pub const FACTOR: usize = 4;
+    pub fn reset(&mut self, sr: f32) {
+        let os = sr * Self::FACTOR as f32;
+        // Butterworth 6th order as three biquads
+        for (k, q) in [0.5176f32, 0.7071, 1.9319].into_iter().enumerate() {
+            let c = crate::dsp::effects::biquad_coeffs(0, 0.45 * sr, q, 0.0, os);
+            self.up[k] = Biquad { c, ..Default::default() };
+            self.down[k] = Biquad { c, ..Default::default() };
+        }
+    }
+    /// Run `f` at 4× the rate on one input sample; returns the output sample.
+    #[inline]
+    pub fn run(&mut self, x: f32, mut f: impl FnMut(f32) -> f32) -> f32 {
+        let mut y = 0.0;
+        for k in 0..Self::FACTOR {
+            let mut u = if k == 0 { x * Self::FACTOR as f32 } else { 0.0 };
+            for b in self.up.iter_mut() {
+                u = b.next(u);
+            }
+            let mut v = f(u);
+            for b in self.down.iter_mut() {
+                v = b.next(v);
+            }
+            y = v;
+        }
+        y
+    }
+}
+
+/// Two allpass chains whose outputs are 90° apart over ~20 Hz – 20 kHz (an analytic signal),
+/// for frequency shifting. Olli Niemitalo's published 4 + 4 coefficient design.
+#[derive(Default, Clone)]
+pub struct Hilbert {
+    a: [[f32; 4]; 4],
+    b: [[f32; 4]; 4],
+    delayed: f32,
+}
+
+const HILBERT_A: [f32; 4] = [0.479_400_86, 0.876_218_6, 0.976_597_6, 0.997_499_5];
+const HILBERT_B: [f32; 4] = [0.161_758_5, 0.733_028_95, 0.945_349_7, 0.990_599_2];
+
+impl Hilbert {
+    #[inline]
+    fn chain(st: &mut [[f32; 4]; 4], coefs: &[f32; 4], x: f32) -> f32 {
+        // each stage: y[n] = c (x[n] + y[n-2]) - x[n-2]; state = [x1, x2, y1, y2]
+        let mut v = x;
+        for (s, c) in st.iter_mut().zip(coefs) {
+            let y = c * (v + s[3]) - s[1];
+            s[1] = s[0];
+            s[0] = v;
+            s[3] = s[2];
+            s[2] = y;
+            v = y;
+        }
+        v
+    }
+    /// (in-phase, quadrature) of `x`.
+    #[inline]
+    pub fn next(&mut self, x: f32) -> (f32, f32) {
+        // the A chain takes the input one sample late: then the outputs are 90° apart
+        let i = Self::chain(&mut self.a, &HILBERT_A, self.delayed);
+        let q = Self::chain(&mut self.b, &HILBERT_B, x);
+        self.delayed = x;
+        (i, q)
+    }
+}
+
+/// PolyBLEP correction for a discontinuity at phase 0 (`t` phase 0..1, `dt` phase step).
+#[inline]
+pub fn poly_blep(t: f32, dt: f32) -> f32 {
+    if t < dt {
+        let x = t / dt;
+        x + x - x * x - 1.0
+    } else if t > 1.0 - dt {
+        let x = (t - 1.0) / dt;
+        x * x + x + x + 1.0
+    } else {
+        0.0
+    }
+}
+
+/// Band-limited saw, −1..1.
+#[derive(Default, Clone, Copy)]
+pub struct Saw {
+    pub phase: f32,
+}
+
+impl Saw {
+    #[inline]
+    pub fn next(&mut self, hz: f32, sr: f32) -> f32 {
+        let dt = (hz / sr).clamp(0.0, 0.5);
+        let v = 2.0 * self.phase - 1.0 - poly_blep(self.phase, dt);
+        self.phase += dt;
+        if self.phase >= 1.0 {
+            self.phase -= 1.0;
+        }
+        v
+    }
+}
+
+/// Small fast random generator (xorshift), −1..1.
+#[derive(Clone, Copy)]
+pub struct Noise(pub u32);
+
+impl Default for Noise {
+    fn default() -> Self {
+        Self(0x1234_5678)
+    }
+}
+
+impl Noise {
+    #[inline]
+    pub fn next(&mut self) -> f32 {
+        let mut h = self.0;
+        h ^= h << 13;
+        h ^= h >> 17;
+        h ^= h << 5;
+        self.0 = h;
+        (h >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+    }
+}

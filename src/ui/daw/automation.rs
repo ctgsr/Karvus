@@ -2,7 +2,8 @@
 //!
 //! Lanes: click empty space to add a point (keep the button down to drag it), drag a point
 //! to move it (Alt: no snapping), Ctrl+drag a segment to bend it, right-click a point to
-//! delete it. LFOs route to any target with a bipolar amount.
+//! delete it. Modulators (LFO, ADSR, steps, note expressions) route to any target with a
+//! bipolar amount; LFOs and steps can restart on the notes of their source tracks.
 
 use super::track_color;
 use crate::app::App;
@@ -185,12 +186,25 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 add_lane(d, t);
             }
         });
-        if ui.button("+ LFO").on_hover_text("A modulator: route it to any number of targets").clicked() {
-            let a = &mut d.project.automation;
-            let id = a.new_id();
-            let n = a.lfos.len() + 1;
-            a.lfos.push(Lfo { id, name: format!("LFO {n}"), ..Default::default() });
-        }
+        ui.menu_button("+ Modulator", |ui| {
+            let presets: [(&str, &str, Lfo); 6] = [
+                ("LFO", "Runs along the song", Lfo::default()),
+                ("Note LFO", "Restarts on every note of the tracks it modulates", Lfo { trigger: Trigger::Note, ..Default::default() }),
+                ("ADSR", "An envelope opened by notes", Lfo { kind: Kind::Envelope, bipolar: false, ..Default::default() }),
+                ("Steps", "A step sequence (tempo-synced)", Lfo { kind: Kind::Steps, beats: 0.25, bipolar: false, ..Default::default() }),
+                ("Velocity", "The last note's velocity", Lfo { kind: Kind::Expression, expr: Expr::Velocity, bipolar: false, ..Default::default() }),
+                ("Key track", "The last note's key, around C5", Lfo { kind: Kind::Expression, expr: Expr::Key, ..Default::default() }),
+            ];
+            for (name, help, l) in presets {
+                if ui.button(name).on_hover_text(help).clicked() {
+                    let a = &mut d.project.automation;
+                    let id = a.new_id();
+                    let n = a.lfos.iter().filter(|x| x.name.starts_with(name)).count() + 1;
+                    a.lfos.push(Lfo { id, name: format!("{name} {n}"), ..l });
+                    ui.close();
+                }
+            }
+        });
         d.auto_ui.filter = filter;
         ui.separator();
         ui.label("Snap");
@@ -430,38 +444,117 @@ fn target_is_bipolar(t: Target) -> bool {
 
 // ---------------------------------------------------------------- LFOs
 
-/// Bitwig-style display: a cycle and a half of the shape with the current phase marked.
-fn lfo_display(ui: &mut Ui, l: &Lfo, now_cycles: f64) {
+/// Bitwig-style display: two cycles of the shape (or the envelope) with the current output
+/// marked. `now` is (cycles, output) from the engine, or computed here.
+fn lfo_display(ui: &mut Ui, l: &Lfo, now: (f64, f32)) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 70.0), Sense::hover());
     let p = ui.painter_at(r);
     p.rect_filled(r, 6.0, Color32::from_rgb(14, 15, 20));
     let inner = r.shrink(6.0);
+    let bip = l.bipolar && matches!(l.kind, Kind::Lfo | Kind::Steps) || l.kind == Kind::Expression && l.expr == Expr::Key;
     let y_of = |v: f32| inner.bottom() - v * inner.height();
-    if l.bipolar {
+    // output (−1..1 or 0..1) to 0..1
+    let norm = |v: f32| if bip { 0.5 + 0.5 * v } else { v };
+    if bip {
         p.line_segment([pos2(inner.left(), y_of(0.5)), pos2(inner.right(), y_of(0.5))], Stroke::new(1.0, Color32::from_rgb(40, 42, 54)));
     }
-    let cycles = 2.0;
-    let n = inner.width().max(2.0) as usize;
-    let start = now_cycles.floor();
-    let pts: Vec<egui::Pos2> = (0..=n)
-        .map(|i| {
-            let c = start + cycles * i as f64 / n as f64;
-            pos2(inner.left() + i as f32, y_of(l.shape_at(c)))
-        })
-        .collect();
     let col = if l.enabled { ACCENT } else { TEXT_DIM };
-    let base = if l.bipolar { y_of(0.5) } else { inner.bottom() };
-    for w in pts.windows(2) {
-        p.add(egui::Shape::convex_polygon(vec![w[0], w[1], pos2(w[1].x, base), pos2(w[0].x, base)].into_iter().collect(), col.gamma_multiply(0.15), Stroke::NONE));
+    let base = if bip { y_of(0.5) } else { inner.bottom() };
+    let n = inner.width().max(2.0) as usize;
+    let fill = |pts: &[egui::Pos2]| {
+        for w in pts.windows(2) {
+            p.add(egui::Shape::convex_polygon(vec![w[0], w[1], pos2(w[1].x, base), pos2(w[0].x, base)], col.gamma_multiply(0.15), Stroke::NONE));
+        }
+        p.add(egui::Shape::line(pts.to_vec(), Stroke::new(2.0, col)));
+    };
+    match l.kind {
+        Kind::Lfo | Kind::Steps => {
+            let len = if l.kind == Kind::Steps { l.steps.len().max(1) as f64 } else { 1.0 };
+            let cycles = 2.0 * len;
+            let start = (now.0 / len).floor() * len;
+            let pts: Vec<egui::Pos2> = (0..=n).map(|i| pos2(inner.left() + i as f32, y_of(l.cyclic_at(start + cycles * i as f64 / n as f64)))).collect();
+            fill(&pts);
+            let x = inner.left() + ((now.0 - start) / cycles) as f32 * inner.width();
+            p.line_segment([pos2(x, inner.top()), pos2(x, inner.bottom())], Stroke::new(1.0, col.gamma_multiply(0.4)));
+            p.circle_filled(pos2(x, y_of(norm(now.1))), 4.0, Color32::WHITE);
+        }
+        Kind::Envelope => {
+            // attack, decay, a sustain stretch, release, on a shared time scale
+            let (a, d, r) = (l.attack.max(0.001), l.decay.max(0.001), l.release.max(0.001));
+            let hold = (a + d + r) * 0.5;
+            let total = a + d + hold + r;
+            let mut pts = vec![pos2(inner.left(), y_of(0.0))];
+            for i in 0..=n {
+                let t = total * i as f32 / n as f32;
+                let v = if t < a {
+                    t / a
+                } else if t < a + d {
+                    let x = (t - a) / d;
+                    l.sustain + (1.0 - l.sustain) * (1.0 - x) * (1.0 - x)
+                } else if t < a + d + hold {
+                    l.sustain
+                } else {
+                    let x = ((t - a - d - hold) / r).min(1.0);
+                    l.sustain * (1.0 - x) * (1.0 - x)
+                };
+                pts.push(pos2(inner.left() + i as f32, y_of(v)));
+            }
+            fill(&pts);
+            p.line_segment([pos2(inner.left(), y_of(now.1)), pos2(inner.right(), y_of(now.1))], Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.6)));
+        }
+        Kind::Expression => {
+            let v = norm(now.1);
+            let bar = Rect::from_min_max(pos2(inner.left(), y_of(v.max(if bip { 0.5 } else { 0.0 }))), pos2(inner.right(), y_of(v.min(if bip { 0.5 } else { 1.0 }).min(v.max(0.0)))));
+            p.rect_filled(Rect::from_x_y_ranges(inner.x_range(), bar.y_range()), 3.0, col.gamma_multiply(0.5));
+            p.text(inner.center(), Align2::CENTER_CENTER, l.expr.label(), FontId::proportional(13.0), Color32::WHITE);
+        }
     }
-    p.add(egui::Shape::line(pts, Stroke::new(2.0, col)));
-    // phase marker
-    let fx = ((now_cycles - start) / cycles) as f32;
-    let x = inner.left() + fx * inner.width();
-    let v = l.shape_at(now_cycles);
-    p.line_segment([pos2(x, inner.top()), pos2(x, inner.bottom())], Stroke::new(1.0, col.gamma_multiply(0.4)));
-    p.circle_filled(pos2(x, y_of(v)), 4.0, Color32::WHITE);
-    p.text(r.right_top() + vec2(-6.0, 4.0), Align2::RIGHT_TOP, if l.bipolar { "±" } else { "+" }, FontId::proportional(11.0), TEXT_DIM);
+    let tag = match (l.kind, l.trigger) {
+        (Kind::Lfo | Kind::Steps, Trigger::Free) => if l.bipolar { "±" } else { "+" },
+        (Kind::Lfo | Kind::Steps, Trigger::Note) => "note",
+        (Kind::Lfo | Kind::Steps, Trigger::Single) => "1×",
+        _ => "",
+    };
+    p.text(r.right_top() + vec2(-6.0, 4.0), Align2::RIGHT_TOP, tag, FontId::proportional(11.0), TEXT_DIM);
+}
+
+/// Step editor: drag across the bars to draw values.
+fn steps_editor(ui: &mut Ui, steps: &mut [f32], bipolar: bool) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click_and_drag());
+    let mut changed = false;
+    let n = steps.len().max(1);
+    let w = r.width() / n as f32;
+    if resp.dragged() || resp.clicked() {
+        if let Some(pt) = resp.interact_pointer_pos() {
+            let k = (((pt.x - r.left()) / w) as usize).min(n - 1);
+            steps[k] = ((r.bottom() - pt.y) / r.height()).clamp(0.0, 1.0);
+            changed = true;
+        }
+    }
+    let p = ui.painter_at(r);
+    p.rect_filled(r, 4.0, BG_DEEP);
+    let mid = if bipolar { r.center().y } else { r.bottom() };
+    for (k, v) in steps.iter().enumerate() {
+        let x0 = r.left() + k as f32 * w + 1.0;
+        let y = r.bottom() - v * r.height();
+        p.rect_filled(Rect::from_x_y_ranges(x0..=x0 + w - 2.0, y.min(mid)..=y.max(mid).max(y + 2.0)), 2.0, if k % 4 == 0 { ACCENT } else { ACCENT.gamma_multiply(0.7) });
+    }
+    resp.on_hover_text("Drag to draw the steps");
+    changed
+}
+
+/// A knob for an f32.
+fn knob32(ui: &mut Ui, v: &mut f32, min: f64, max: f64, default: f64, log: bool, label: &str, fmt: impl Fn(f64) -> String) -> bool {
+    let mut x = *v as f64;
+    let c = widgets::knob(ui, &mut x, min, max, default, log, label, fmt).changed();
+    if c {
+        *v = x as f32;
+    }
+    c
+}
+
+fn secs_text(v: f64) -> String {
+    if v < 1.0 { format!("{:.0} ms", v * 1000.0) } else { format!("{v:.2} s") }
 }
 
 /// Bipolar amount slider: fills from the centre.
@@ -491,11 +584,13 @@ fn amount_bar(ui: &mut Ui, v: &mut f32) -> bool {
 }
 
 fn lfos(d: &mut DawState, ui: &mut Ui) {
-    widgets::section(ui, "LFOs");
+    widgets::section(ui, "Modulators");
     if d.project.automation.lfos.is_empty() {
-        ui.label(RichText::new("Add an LFO, then route it to a volume, a pan or a plugin parameter.").small().color(TEXT_DIM));
+        ui.label(RichText::new("Add a modulator (LFO, note LFO, ADSR, steps, velocity…), then route it to a volume, a pan or a plugin parameter.").small().color(TEXT_DIM));
         return;
     }
+    let tracks: Vec<(u64, String)> = d.project.tracks.iter().map(|t| (t.id, t.name.clone())).collect();
+    let out = d.project.automation.out.0.clone();
     let beat = d.position_beats();
     let secs = ui.input(|i| i.time);
     let mut filter = std::mem::take(&mut d.auto_ui.filter);
@@ -519,63 +614,22 @@ fn lfos(d: &mut DawState, ui: &mut Ui) {
                             }
                         });
                     });
-                    let now = l.cycles(beat, secs);
+                    ui.horizontal(|ui| {
+                        for k in Kind::ALL {
+                            if ui.add(egui::Button::new(RichText::new(k.label()).small()).selected(l.kind == k)).clicked() {
+                                l.kind = k;
+                                changed = true;
+                            }
+                        }
+                    });
+                    // the engine's output when it has run this modulator; the free shape otherwise
+                    let engine = out.get(lid);
+                    let now = engine.unwrap_or_else(|| {
+                        let c = l.cycles(beat, secs);
+                        (c, if l.kind.uses_notes(l.trigger) { 0.0 } else { l.value(beat, secs) })
+                    });
                     lfo_display(ui, l, now);
-                    ui.horizontal_wrapped(|ui| {
-                        for s in Shape::ALL {
-                            let short = match s {
-                                Shape::Sine => "Sine",
-                                Shape::Triangle => "Tri",
-                                Shape::SawUp => "Saw+",
-                                Shape::SawDown => "Saw-",
-                                Shape::Square => "Pulse",
-                                Shape::Random => "S&H",
-                                Shape::Smooth => "Drift",
-                            };
-                            if ui.add(egui::Button::new(RichText::new(short).small()).selected(l.shape == s)).on_hover_text(s.label()).clicked() {
-                                l.shape = s;
-                                changed = true;
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        changed |= ui.toggle_value(&mut l.sync, "Sync").on_hover_text("Lock the rate to the song's tempo").changed();
-                        changed |= ui.toggle_value(&mut l.bipolar, "Bipolar").on_hover_text("Swing both ways around the target's value (off: only adds)").changed();
-                    });
-                    ui.horizontal(|ui| {
-                        if l.sync {
-                            let cur = SYNC_RATES.iter().min_by(|a, b| (a.0 - l.beats).abs().total_cmp(&(b.0 - l.beats).abs())).map(|r| r.1).unwrap_or("?");
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new("Rate").small().color(TEXT_DIM));
-                                egui::ComboBox::from_id_salt("rate").width(70.0).selected_text(cur).show_ui(ui, |ui| {
-                                    for (b, n) in SYNC_RATES {
-                                        if ui.selectable_label((l.beats - b).abs() < 1e-9, n).clicked() {
-                                            l.beats = b;
-                                            changed = true;
-                                        }
-                                    }
-                                });
-                            });
-                        } else {
-                            let mut hz = l.hz as f64;
-                            if widgets::knob(ui, &mut hz, 0.01, 40.0, 1.0, true, "Rate", |v| format!("{v:.2} Hz")).changed() {
-                                l.hz = hz as f32;
-                                changed = true;
-                            }
-                        }
-                        let mut ph = l.phase as f64;
-                        if widgets::knob(ui, &mut ph, 0.0, 1.0, 0.0, false, "Phase", |v| format!("{:.0}°", v * 360.0)).changed() {
-                            l.phase = ph as f32;
-                            changed = true;
-                        }
-                        if matches!(l.shape, Shape::Square | Shape::Triangle) {
-                            let mut sk = l.skew as f64;
-                            if widgets::knob(ui, &mut sk, 0.01, 0.99, 0.5, false, if l.shape == Shape::Square { "Width" } else { "Skew" }, |v| format!("{:.0}%", v * 100.0)).changed() {
-                                l.skew = sk as f32;
-                                changed = true;
-                            }
-                        }
-                    });
+                    changed |= modulator_controls(ui, l, &tracks);
                 }
                 // routes
                 ui.label(RichText::new("Modulates").small().strong().color(ACCENT));
@@ -631,6 +685,134 @@ fn lfos(d: &mut DawState, ui: &mut Ui) {
     }
     // the displays move
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+}
+
+/// The controls of one modulator, by kind.
+fn modulator_controls(ui: &mut Ui, l: &mut Lfo, tracks: &[(u64, String)]) -> bool {
+    let mut changed = false;
+    let cyclic = matches!(l.kind, Kind::Lfo | Kind::Steps);
+    if l.kind == Kind::Lfo {
+        ui.horizontal_wrapped(|ui| {
+            for s in Shape::ALL {
+                let short = match s {
+                    Shape::Sine => "Sine",
+                    Shape::Triangle => "Tri",
+                    Shape::SawUp => "Saw+",
+                    Shape::SawDown => "Saw-",
+                    Shape::Square => "Pulse",
+                    Shape::Random => "S&H",
+                    Shape::Smooth => "Drift",
+                };
+                if ui.add(egui::Button::new(RichText::new(short).small()).selected(l.shape == s)).on_hover_text(s.label()).clicked() {
+                    l.shape = s;
+                    changed = true;
+                }
+            }
+        });
+    }
+    if l.kind == Kind::Steps {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{} steps", l.steps.len())).small().color(TEXT_DIM));
+            if ui.small_button("-").clicked() && l.steps.len() > 1 {
+                l.steps.pop();
+                changed = true;
+            }
+            if ui.small_button("+").clicked() && l.steps.len() < 32 {
+                l.steps.push(l.steps.last().copied().unwrap_or(0.5));
+                changed = true;
+            }
+        });
+        changed |= steps_editor(ui, &mut l.steps, l.bipolar);
+    }
+    if l.kind == Kind::Expression {
+        ui.horizontal(|ui| {
+            for e in Expr::ALL {
+                if ui.add(egui::Button::new(RichText::new(e.label()).small()).selected(l.expr == e)).clicked() {
+                    l.expr = e;
+                    changed = true;
+                }
+            }
+        });
+    }
+    if cyclic {
+        ui.horizontal(|ui| {
+            changed |= ui.toggle_value(&mut l.sync, "Sync").on_hover_text("Lock the rate to the song's tempo").changed();
+            changed |= ui.toggle_value(&mut l.bipolar, "Bipolar").on_hover_text("Swing both ways around the target's value (off: only adds)").changed();
+            ui.separator();
+            for t in Trigger::ALL {
+                let help = match t {
+                    Trigger::Free => "Runs along the song: the same at every play",
+                    Trigger::Note => "Restarts on every note of its source",
+                    Trigger::Single => "Plays one cycle per note, then holds",
+                };
+                if ui.add(egui::Button::new(RichText::new(t.label()).small()).selected(l.trigger == t)).on_hover_text(help).clicked() {
+                    l.trigger = t;
+                    changed = true;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let what = if l.kind == Kind::Steps { "Step" } else { "Rate" };
+            if l.sync {
+                let cur = SYNC_RATES.iter().min_by(|a, b| (a.0 - l.beats).abs().total_cmp(&(b.0 - l.beats).abs())).map(|r| r.1).unwrap_or("?");
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(what).small().color(TEXT_DIM));
+                    egui::ComboBox::from_id_salt("rate").width(70.0).selected_text(cur).show_ui(ui, |ui| {
+                        for (b, n) in SYNC_RATES {
+                            if ui.selectable_label((l.beats - b).abs() < 1e-9, n).clicked() {
+                                l.beats = b;
+                                changed = true;
+                            }
+                        }
+                    });
+                });
+            } else {
+                changed |= knob32(ui, &mut l.hz, 0.01, 40.0, 1.0, true, what, |v| format!("{v:.2} Hz"));
+            }
+            changed |= knob32(ui, &mut l.phase, 0.0, 1.0, 0.0, false, "Phase", |v| format!("{:.0}°", v * 360.0));
+            if l.kind == Kind::Lfo && matches!(l.shape, Shape::Square | Shape::Triangle) {
+                changed |= knob32(ui, &mut l.skew, 0.01, 0.99, 0.5, false, if l.shape == Shape::Square { "Width" } else { "Skew" }, |v| format!("{:.0}%", v * 100.0));
+            }
+            if l.kind == Kind::Steps {
+                changed |= knob32(ui, &mut l.glide, 0.0, 1.0, 0.0, false, "Glide", |v| format!("{:.0}%", v * 100.0));
+            }
+            if l.trigger != Trigger::Free {
+                let unit = if l.sync { "b" } else { "s" };
+                changed |= knob32(ui, &mut l.delay, 0.0, if l.sync { 8.0 } else { 4.0 }, 0.0, false, "Delay", move |v| format!("{v:.2} {unit}"));
+                changed |= knob32(ui, &mut l.fade, 0.0, if l.sync { 8.0 } else { 4.0 }, 0.0, false, "Fade in", move |v| format!("{v:.2} {unit}"));
+            }
+        });
+    }
+    if l.kind == Kind::Envelope {
+        ui.horizontal_wrapped(|ui| {
+            changed |= knob32(ui, &mut l.attack, 0.001, 10.0, 0.01, true, "Attack", secs_text);
+            changed |= knob32(ui, &mut l.decay, 0.001, 10.0, 0.3, true, "Decay", secs_text);
+            changed |= knob32(ui, &mut l.sustain, 0.0, 1.0, 0.6, false, "Sustain", |v| format!("{:.0}%", v * 100.0));
+            changed |= knob32(ui, &mut l.release, 0.001, 10.0, 0.3, true, "Release", secs_text);
+        });
+    }
+    if l.kind.uses_notes(l.trigger) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Notes from").small().color(TEXT_DIM));
+            let cur = match l.source {
+                None => "Its targets' tracks".to_string(),
+                Some(id) => tracks.iter().find(|t| t.0 == id).map(|t| t.1.clone()).unwrap_or_else(|| "?".into()),
+            };
+            egui::ComboBox::from_id_salt("src").width(130.0).selected_text(cur).show_ui(ui, |ui| {
+                if ui.selectable_label(l.source.is_none(), "Its targets' tracks").on_hover_text("The tracks it modulates (every track when it only modulates the master)").clicked() {
+                    l.source = None;
+                    changed = true;
+                }
+                for (id, name) in tracks {
+                    if ui.selectable_label(l.source == Some(*id), name).clicked() {
+                        l.source = Some(*id);
+                        changed = true;
+                    }
+                }
+            });
+        });
+    }
+    changed
 }
 
 #[cfg(test)]

@@ -130,7 +130,8 @@ fn files_dir(path: &Path) -> PathBuf {
 }
 
 struct Writer {
-    dir: PathBuf,
+    /// None: write nothing, just name things (for `fingerprint`).
+    dir: Option<PathBuf>,
     written: HashMap<usize, String>,
     n: usize,
 }
@@ -143,8 +144,15 @@ impl Writer {
         }
         self.n += 1;
         let clean: String = hint.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(40).collect();
-        let name = format!("{:03}_{clean}.wav", self.n);
-        save_wav(&self.dir.join(&name), buf, WavFormat::Float32, &SampleMeta::default())?;
+        let name = match &self.dir {
+            Some(dir) => {
+                let name = format!("{:03}_{clean}.wav", self.n);
+                save_wav(&dir.join(&name), buf, WavFormat::Float32, &SampleMeta::default())?;
+                name
+            }
+            // the same buffer (edits replace the Arc) has the same name
+            None => format!("{key:x}_{}", buf.len()),
+        };
         self.written.insert(key, name.clone());
         Ok(name)
     }
@@ -154,9 +162,14 @@ impl Writer {
         let state_file = match p.save_state() {
             Some(data) => {
                 self.n += 1;
-                let name = format!("{:03}_plugin.bin", self.n);
-                std::fs::write(self.dir.join(&name), data)?;
-                Some(name)
+                match &self.dir {
+                    Some(dir) => {
+                        let name = format!("{:03}_plugin.bin", self.n);
+                        std::fs::write(dir.join(&name), data)?;
+                        Some(name)
+                    }
+                    None => Some(format!("{:x}", hash(&data))),
+                }
             }
             None => None,
         };
@@ -175,6 +188,13 @@ impl Writer {
     }
 }
 
+fn hash(b: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b.hash(&mut h);
+    h.finish()
+}
+
 pub fn save(d: &DawState, path: &Path) -> Result<()> {
     let dir = files_dir(path);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -187,7 +207,21 @@ pub fn save(d: &DawState, path: &Path) -> Result<()> {
             }
         }
     }
-    let mut w = Writer { dir: dir.clone(), written: HashMap::new(), n: 0 };
+    let f = build(d, &mut Writer { dir: Some(dir), written: HashMap::new(), n: 0 })?;
+    std::fs::write(path, serde_json::to_string_pretty(&f)?)?;
+    Ok(())
+}
+
+/// A hash of everything `save` would write (samples by identity, plugin states by
+/// content). Equal fingerprints: nothing to save.
+pub fn fingerprint(d: &DawState) -> u64 {
+    match build(d, &mut Writer { dir: None, written: HashMap::new(), n: 0 }).ok().and_then(|f| serde_json::to_vec(&f).ok()) {
+        Some(j) => hash(&j),
+        None => 0,
+    }
+}
+
+fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
     let p = &d.project;
     let mut tracks = Vec::new();
     for t in &p.tracks {
@@ -244,8 +278,7 @@ pub fn save(d: &DawState, path: &Path) -> Result<()> {
         automation,
         render: p.render.clone(),
     };
-    std::fs::write(path, serde_json::to_string_pretty(&f)?)?;
-    Ok(())
+    Ok(f)
 }
 
 fn parse_format(s: &str) -> Format {
@@ -319,6 +352,7 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
                 }
                 InstrumentFile::Sampler { sample, name, settings, .. } => {
                     let mut s = Sampler { sample_name: name.clone(), settings: settings.clone(), ..Default::default() };
+                    s.settings.sync_interp();
                     if let Some(file) = sample {
                         let b = match native_cache.get(file) {
                             Some(b) => Some(b.clone()),
@@ -455,6 +489,7 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
     d.selected_track = d.project.tracks.first().map(|t| t.id);
     d.selected_clip = None;
     d.snap_dirty = true;
+    d.mark_saved();
     Ok(warnings)
 }
 

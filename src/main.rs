@@ -379,6 +379,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "--video-test" => video_test(args),
+        "--render" => render_cli(args),
         "--play-test" => {
             // play a project through the sound card for a few seconds (realtime path)
             let proj = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing PROJECT"))?);
@@ -514,6 +515,105 @@ fn write_png(img: &video::media::Image, path: &std::path::Path) -> anyhow::Resul
     Ok(())
 }
 
+/// `--render PROJECT OUTDIR [audio|video|stems [FROM TO]|frames SECS...]`: render a project headless.
+/// `audio` (default) writes `<name>.flac`, `video` an MP4 with the project's video settings,
+/// `stems` one FLAC per track (each soloed in turn), `frames` a PNG of the picture at each
+/// time in seconds. Sampler keys are rendered first.
+fn render_cli(args: &[String]) -> anyhow::Result<()> {
+    use anyhow::anyhow;
+    let proj = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing PROJECT"))?);
+    let dir = PathBuf::from(args.get(2).ok_or_else(|| anyhow!("missing OUTDIR"))?);
+    let mode = args.get(3).map(|s| s.as_str()).unwrap_or("audio");
+    std::fs::create_dir_all(&dir)?;
+    let mut d = daw::DawState::new();
+    let w = daw::file::load(&mut d, &proj)?;
+    for x in &w {
+        println!("warning: {x}");
+    }
+    if mode == "frames" {
+        let p = &d.project;
+        let snap = video::snap::VideoSnap::build(p);
+        let cache = video::media::VideoCache::default();
+        let get = |p: &std::path::Path| Some(cache.preview(p));
+        // previews decode in the background: wait for every video first
+        let videos: std::collections::BTreeSet<PathBuf> = p.tracks.iter().flat_map(|t| t.instruments.iter().filter_map(|s| s.video.clone())).collect();
+        for v in &videos {
+            if let Some(e) = cache.preview(v).wait() {
+                println!("warning: {}: {e}", v.display());
+            }
+        }
+        for s in &args[4..] {
+            let t: f64 = s.parse()?;
+            let mut img = video::media::Image::new(p.video.width, p.video.height);
+            video::compose::render(&snap, t, &mut img, &get);
+            let out = dir.join(format!("frame_{t:07.2}.png"));
+            write_png(&img, &out)?;
+            println!("{}", out.display());
+        }
+        return Ok(());
+    }
+    // let every sampler build its keys
+    let t0 = std::time::Instant::now();
+    loop {
+        d.update(false);
+        let busy = d.project.tracks.iter().flat_map(|t| t.instruments.iter()).filter_map(|s| s.sampler()).any(|s| s.sample.is_some() && (s.building.is_some() || s.rt.is_none()));
+        if !busy && t0.elapsed().as_secs_f64() > 0.5 {
+            break;
+        }
+        if t0.elapsed().as_secs() > 600 {
+            return Err(anyhow!("samplers did not finish building"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    println!("samplers ready in {:.1} s", t0.elapsed().as_secs_f64());
+    d.project.render.folder = Some(dir.clone());
+    d.project.render.range = daw::render::Range::Song;
+    let render = |d: &mut daw::DawState| -> anyhow::Result<PathBuf> {
+        d.start_render();
+        let job = d.render.take().ok_or_else(|| anyhow!("render did not start: {:?}", d.status))?;
+        job.rx.recv()?.map_err(|e| anyhow!(e))
+    };
+    match mode {
+        "audio" | "video" => {
+            if mode == "audio" {
+                d.project.render.what = daw::render::What::Audio;
+                d.project.render.audio = daw::render::AudioFormat::Flac;
+            } else {
+                d.project.render.what = daw::render::What::Video;
+            }
+            let t0 = std::time::Instant::now();
+            let out = render(&mut d)?;
+            println!("{} ({:.1} s)", out.display(), t0.elapsed().as_secs_f64());
+        }
+        "stems" => {
+            d.project.render.what = daw::render::What::Audio;
+            d.project.render.audio = daw::render::AudioFormat::Flac;
+            let n = d.project.tracks.len();
+            let muted: Vec<Vec<bool>> = d.project.tracks.iter().map(|t| t.clips.iter().map(|c| c.muted).collect()).collect();
+            // optional 1-based track range: `stems FROM TO`
+            let from = args.get(4).and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).max(1) - 1;
+            let to = args.get(5).and_then(|s| s.parse::<usize>().ok()).unwrap_or(n).min(n);
+            for i in from..to {
+                // solo the track, and mute the others' clips so their instruments sit idle (faster)
+                for (j, t) in d.project.tracks.iter_mut().enumerate() {
+                    t.solo = i == j;
+                    for (c, m) in t.clips.iter_mut().zip(&muted[j]) {
+                        c.muted = *m || i != j;
+                    }
+                }
+                d.snap_dirty = true;
+                d.update(false);
+                let name = d.project.tracks[i].name.clone();
+                d.project.render.name = format!("{:02} {}", i + 1, name);
+                let out = render(&mut d)?;
+                println!("{}", out.display());
+            }
+        }
+        m => return Err(anyhow!("unknown mode {m} (audio, video, stems or frames)")),
+    }
+    Ok(())
+}
+
 /// `--video-test OUTDIR [VIDEO]`: a sampler and an audio track playing a video, two scenes
 /// with a morph, flips and effects. Checks pixels of rendered frames, exports an MP4 and
 /// round-trips the project file.
@@ -572,9 +672,31 @@ fn video_test(args: &[String]) -> anyhow::Result<()> {
     let v = &mut d.project.video;
     let (a, b) = (v.new_id(), v.new_id());
     v.scenes.push(Scene::auto(a, "Both", &[tid, aud]));
-    v.scenes.push(Scene { id: b, name: "Solo".into(), cols: 1, rows: 1, gap: 0.0, bg: [0, 0, 0], slots: vec![Slot { track: tid, col: 0, row: 0, w: 1, h: 1 }] });
+    v.scenes.push(Scene { id: b, name: "Solo".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(tid, 0, 0, 1, 1)] }, bg: [0, 0, 0], layers: vec![] });
     let cid = v.new_id();
     v.cues.push(Cue { id: cid, beat: 4.0, scene: b, transition: Transition::Morph, len: 1.0 });
+    // not cued: a full-frame clip behind a 3×3 of the sampler, with a 4×4 of voice and
+    // trail cells in the top-right quarter (for screenshots of the layer editor)
+    let (c, l1, l2) = (v.new_id(), v.new_id(), v.new_id());
+    let mut sc = Scene { id: c, name: "Layers".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(aud, 0, 0, 1, 1)] }, bg: [0, 0, 0], layers: vec![] };
+    sc.add_layer(l1, 3, 3);
+    for (col, row) in [(0, 0), (2, 0), (1, 1), (0, 2), (2, 2)] {
+        sc.layers[0].grid.slots.push(Slot::new(tid, col, row, 1, 1));
+    }
+    sc.layers[0].grid.gap = 0.1;
+    sc.add_layer(l2, 4, 4);
+    sc.layers[1].area = [0.5, 0.0, 1.0, 0.5];
+    sc.layers[1].bg = Some([20, 20, 30]);
+    for k in 0..4u32 {
+        let mut s = Slot::new(tid, k, 0, 1, 1);
+        s.voice = k + 1;
+        sc.layers[1].grid.slots.push(s);
+        let mut s = Slot::new(tid, k, 3, 1, 1);
+        s.delay = 0.25 * (k + 1) as f64;
+        s.opacity = 1.0 - 0.2 * k as f32;
+        sc.layers[1].grid.slots.push(s);
+    }
+    v.scenes.push(sc);
 
     let snap = video::snap::VideoSnap::build(&d.project);
     let cache = video::media::VideoCache::default();

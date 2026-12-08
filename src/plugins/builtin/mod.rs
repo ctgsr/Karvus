@@ -6,15 +6,19 @@
 //! in a lock-free `Shared` (atomics), so the UI reads and writes them without taking the
 //! plugin's mutex, which the audio thread holds while processing.
 
+pub mod analysis;
 pub mod comp;
 pub mod delay;
 pub mod eq;
 pub mod filter;
 pub mod gate;
+pub mod glitch;
 pub mod limiter;
 pub mod modfx;
+pub mod repeat;
 pub mod reverb;
 pub mod utility;
+pub mod voice;
 
 use super::{Format, MidiEvent, ParamInfo, Plugin, PluginRef, Transport};
 use crate::dsp::effects::{ParamDesc, PK};
@@ -45,6 +49,9 @@ pub static ALL: &[&Desc] = &[
     &eq::DESC, &comp::DESC, &limiter::DESC, &gate::DESC, &filter::DESC, &utility::DESC,
     &reverb::DESC, &delay::DESC,
     &modfx::CHORUS, &modfx::FLANGER, &modfx::PHASER, &modfx::TREMOLO, &modfx::AUTOPAN,
+    &repeat::REPEAT, &repeat::TAPESTOP, &glitch::CRUSH, &glitch::DISTORTION, &glitch::RINGMOD, &glitch::FREQSHIFT,
+    &voice::PITCH, &voice::ROBOT, &voice::VOCODER,
+    &analysis::SPECTRUM, &analysis::OSCILLOSCOPE, &analysis::TUNER,
 ];
 
 pub fn find(id: &str) -> Option<&'static Desc> {
@@ -224,6 +231,8 @@ pub fn value_text(d: &ParamDesc, v: f32) -> String {
                 format!("{num} {unit}")
             }
         }
+        // MIDI note numbers read as names (FL Studio naming, C5 = 60, as in the rest of Karvus)
+        PK::Int if d.name == "Note" => crate::dsp::notes::OctaveConvention::FlStudio.midi_to_name(v.round() as i32),
         PK::Int => format!("{}", v.round() as i32),
         PK::Choice(opts) => opts.get(v.round().max(0.0) as usize).copied().unwrap_or("?").to_string(),
         PK::Toggle => if v > 0.5 { "On" } else { "Off" }.to_string(),
@@ -378,6 +387,30 @@ pub(crate) mod tests {
         p.process(input, 0.0).unwrap()
     }
 
+    /// Like `render`, with the song playing at `bpm` from beat 0 (the transport advances
+    /// every block, as in the engine).
+    pub fn render_playing(id: &str, set: &[(&str, f32)], input: &AudioBuf, bpm: f64) -> AudioBuf {
+        let mut p = create(id, input.sample_rate as f64).unwrap();
+        let sh = p.builtin_shared().unwrap();
+        for (name, v) in set {
+            let i = sh.desc.params.iter().position(|d| d.name == *name).unwrap_or_else(|| panic!("no param {name}"));
+            sh.set(i, *v);
+        }
+        p.activate(input.sample_rate as f64, crate::plugins::BLOCK).unwrap();
+        let st = input.with_channels(2);
+        let mut out = AudioBuf::new(2, st.len(), input.sample_rate);
+        let spb = input.sample_rate as f64 * 60.0 / bpm;
+        let mut pos = 0;
+        while pos < st.len() {
+            let n = crate::plugins::BLOCK.min(st.len() - pos);
+            p.set_transport(&Transport { bpm, beat: pos as f64 / spb, playing: true, beats_per_bar: 4, sample_pos: pos as u64 });
+            let (ol, or) = out.channels.split_at_mut(1);
+            p.process_block([&st.channels[0][pos..pos + n], &st.channels[1][pos..pos + n]], [&mut ol[0][pos..pos + n], &mut or[0][pos..pos + n]], &[]);
+            pos += n;
+        }
+        out
+    }
+
     pub fn sine(hz: f32, secs: f32, amp: f32, sr: u32) -> AudioBuf {
         let n = (secs * sr as f32) as usize;
         let mut b = AudioBuf::new(2, n, sr);
@@ -387,6 +420,21 @@ pub(crate) mod tests {
             b.channels[1][i] = v;
         }
         b
+    }
+
+    /// Amplitude of the `hz` component (Hann-windowed Goertzel over all but the first 0.1 s).
+    pub fn tone_level(x: &[f32], hz: f32, sr: u32) -> f32 {
+        let x = &x[(sr as usize / 10).min(x.len() / 2)..];
+        let n = x.len();
+        let w = 2.0 * std::f64::consts::PI * hz as f64 / sr as f64;
+        let (mut re, mut im, mut wsum) = (0.0f64, 0.0f64, 0.0f64);
+        for (i, v) in x.iter().enumerate() {
+            let win = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos();
+            wsum += win;
+            re += *v as f64 * win * (w * i as f64).cos();
+            im -= *v as f64 * win * (w * i as f64).sin();
+        }
+        (2.0 * (re * re + im * im).sqrt() / wsum) as f32
     }
 
     pub fn rms(x: &[f32]) -> f32 {

@@ -5,7 +5,7 @@
 use crate::dsp::effects::PK;
 use crate::dsp::rt::gain_to_db;
 use crate::dsp::rt::biquad_db;
-use crate::plugins::builtin::{comp, eq, filter, from_norm, gate, limiter, modfx, to_norm, utility, Shared};
+use crate::plugins::builtin::{analysis, comp, eq, filter, from_norm, gate, limiter, modfx, to_norm, utility, Shared};
 use crate::ui::theme::*;
 use crate::ui::widgets::knob;
 use egui::{pos2, vec2, Color32, Pos2, Rect, RichText, Sense, Stroke, Ui};
@@ -47,6 +47,20 @@ pub fn panel(ui: &mut Ui, sh: &Shared, id: &str) {
             "karvus.phaser" => {
                 phaser_graph(ui, sh);
                 params(ui, sh);
+            }
+            "karvus.spectrum" => {
+                spectrum_panel(ui, sh);
+                params(ui, sh);
+            }
+            "karvus.scope" => {
+                scope_panel(ui, sh);
+                params(ui, sh);
+            }
+            "karvus.tuner" => {
+                ui.horizontal_top(|ui| {
+                    tuner_panel(ui, sh);
+                    ui.vertical(|ui| params(ui, sh));
+                });
             }
             "karvus.tremolo" | "karvus.autopan" => {
                 ui.horizontal_top(|ui| {
@@ -529,6 +543,171 @@ fn lfo_dot(ui: &mut Ui, sh: &Shared) {
     p.text(pos2(r.right() - 4.0, r.bottom() - 4.0), egui::Align2::RIGHT_BOTTOM, "R", egui::FontId::proportional(9.0), TEXT_DIM);
 }
 
+// ---------------------------------------------------------------- analysis
+
+/// Full spectrum analyser: smoothed level, peak hold, C notes along the bottom, and the
+/// frequency / note under the mouse.
+fn spectrum_panel(ui: &mut Ui, sh: &Shared) {
+    let Some(sc) = &sh.scope else { return };
+    let w = ui.available_width().max(300.0);
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 220.0), Sense::hover());
+    let p = ui.painter_at(r);
+    p.rect_filled(r, 4.0, BG_DEEP);
+    const TOP: f32 = 6.0;
+    const RANGE: f32 = 96.0;
+    let y_of = |db: f32| r.top() + r.height() * ((TOP - db) / RANGE).clamp(0.0, 1.0);
+    // grid: decades, dB every 12, and every C (FL naming: C5 = middle C)
+    for dec in [100.0f32, 1000.0, 10000.0] {
+        let x = x_of_f(r, dec);
+        p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, Color32::from_gray(44)));
+    }
+    for k in 0..9 {
+        let db = -(k as f32) * 12.0;
+        let y = y_of(db);
+        p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(1.0, Color32::from_gray(if k == 0 { 56 } else { 28 })));
+        p.text(pos2(r.left() + 3.0, y + 1.0), egui::Align2::LEFT_TOP, format!("{db}"), egui::FontId::proportional(9.0), TEXT_DIM);
+    }
+    for oct in 1..=9 {
+        let f = 261.626 * 2f32.powi(oct - 5);
+        let x = x_of_f(r, f);
+        p.line_segment([pos2(x, r.bottom() - 10.0), pos2(x, r.bottom())], Stroke::new(1.0, Color32::from_gray(70)));
+        p.text(pos2(x + 2.0, r.bottom() - 1.0), egui::Align2::LEFT_BOTTOM, format!("C{oct}"), egui::FontId::proportional(9.0), TEXT_DIM);
+    }
+    let vals = sh.values();
+    let n = [2048usize, 8192, 16384][(vals[analysis::SP_RES].round() as usize).min(2)].min(sc.len());
+    let mut x = vec![0.0f32; n];
+    sc.read(&mut x);
+    let win = crate::dsp::fft::hann(n);
+    for (v, w) in x.iter_mut().zip(&win) {
+        *v *= w;
+    }
+    let mut fft = crate::dsp::fft::Fft::new(n);
+    let mut spec = vec![crate::dsp::fft::C32::new(0.0, 0.0); fft.bins()];
+    fft.forward(&x, &mut spec);
+    let sr = sh.sample_rate();
+    let cols = r.width() as usize + 1;
+    let level = |f: f32| {
+        let b = (f / sr * n as f32).round() as usize;
+        spec.get(b).map(|z| 20.0 * (z.norm() * 4.0 / n as f32).max(1e-7).log10()).unwrap_or(-120.0)
+    };
+    let cur: Vec<f32> = (0..cols)
+        .map(|i| {
+            let (f0, f1) = (f_of_x(r, r.left() + i as f32 - 0.5), f_of_x(r, r.left() + i as f32 + 0.5));
+            let (b0, b1) = ((f0 / sr * n as f32) as usize, ((f1 / sr * n as f32).ceil() as usize).max((f0 / sr * n as f32) as usize + 1));
+            let m = spec[b0.min(spec.len() - 1)..b1.min(spec.len())].iter().map(|z| z.norm()).fold(0.0f32, f32::max);
+            20.0 * (m * 4.0 / n as f32).max(1e-7).log10()
+        })
+        .collect();
+    let key = ui.scope_id().with("spectrum");
+    let (mut avg, mut hold): (Vec<f32>, Vec<f32>) = ui.data(|d| d.get_temp(key)).unwrap_or_default();
+    if avg.len() != cols {
+        avg = cur.clone();
+        hold = cur.clone();
+    }
+    let k = 0.05 + 0.9 * (1.0 - vals[analysis::SP_SMOOTH] / 100.0);
+    for i in 0..cols {
+        avg[i] = if cur[i] > avg[i] { avg[i] + (cur[i] - avg[i]) * k.max(0.5) } else { avg[i] + (cur[i] - avg[i]) * k };
+        hold[i] = if cur[i] > hold[i] { cur[i] } else { hold[i] - 0.3 };
+    }
+    ui.data_mut(|d| d.insert_temp(key, (avg.clone(), hold.clone())));
+    let base = r.bottom();
+    let pts: Vec<Pos2> = avg.iter().enumerate().map(|(i, db)| pos2(r.left() + i as f32, y_of(*db))).collect();
+    for w in pts.windows(2) {
+        p.add(egui::Shape::convex_polygon(vec![w[0], w[1], pos2(w[1].x, base), pos2(w[0].x, base)], WAVE.gamma_multiply(0.12), Stroke::NONE));
+    }
+    p.add(egui::Shape::line(pts, Stroke::new(1.5, WAVE)));
+    if vals[analysis::SP_HOLD] > 0.5 {
+        let pts: Vec<Pos2> = hold.iter().enumerate().map(|(i, db)| pos2(r.left() + i as f32, y_of(*db))).collect();
+        p.add(egui::Shape::line(pts, Stroke::new(1.0, ACCENT.gamma_multiply(0.6))));
+    }
+    if let Some(m) = resp.hover_pos() {
+        let f = f_of_x(r, m.x);
+        let midi = 69.0 + 12.0 * (f / 440.0).log2();
+        let note = crate::dsp::notes::OctaveConvention::FlStudio.midi_to_name(midi.round() as i32);
+        let cents = (midi - midi.round()) * 100.0;
+        p.line_segment([pos2(m.x, r.top()), pos2(m.x, r.bottom())], Stroke::new(1.0, Color32::from_gray(110)));
+        p.text(pos2(r.right() - 6.0, r.top() + 4.0), egui::Align2::RIGHT_TOP, format!("{f:.0} Hz  {note} {cents:+.0} ct  {:.1} dB", level(f)), egui::FontId::proportional(11.0), Color32::WHITE);
+    }
+}
+
+/// Oscilloscope: the latest `Time` ms, started on a zero crossing.
+fn scope_panel(ui: &mut Ui, sh: &Shared) {
+    let Some(sc) = &sh.scope else { return };
+    let w = ui.available_width().max(300.0);
+    let (r, _) = ui.allocate_exact_size(vec2(w, 180.0), Sense::hover());
+    let p = ui.painter_at(r);
+    p.rect_filled(r, 4.0, BG_DEEP);
+    for k in 1..4 {
+        let y = r.top() + r.height() * k as f32 / 4.0;
+        p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(1.0, Color32::from_gray(if k == 2 { 56 } else { 28 })));
+    }
+    for k in 1..10 {
+        let x = r.left() + r.width() * k as f32 / 10.0;
+        p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, Color32::from_gray(26)));
+    }
+    let vals = sh.values();
+    let sr = sh.sample_rate();
+    let len = ((vals[analysis::OS_TIME] * 0.001 * sr) as usize).clamp(16, sc.len() / 2);
+    let mut x = vec![0.0f32; sc.len()];
+    sc.read(&mut x);
+    // look back for the newest crossing that still leaves a whole sweep after it
+    let trig = vals[analysis::OS_TRIGGER].round() as usize;
+    let last = x.len() - len;
+    let start = if trig == 2 {
+        last
+    } else {
+        (1..=last).rev().take(sr as usize / 20).find(|&i| if trig == 0 { x[i - 1] <= 0.0 && x[i] > 0.0 } else { x[i - 1] >= 0.0 && x[i] < 0.0 }).unwrap_or(last)
+    };
+    let zoom = vals[analysis::OS_ZOOM];
+    let pts: Vec<Pos2> = (0..r.width() as usize)
+        .map(|i| {
+            let v = x[start + i * len / r.width().max(1.0) as usize];
+            pos2(r.left() + i as f32, r.center().y - (v * zoom).clamp(-1.0, 1.0) * r.height() * 0.48)
+        })
+        .collect();
+    p.add(egui::Shape::line(pts, Stroke::new(1.5, WAVE)));
+    p.text(pos2(r.right() - 6.0, r.top() + 4.0), egui::Align2::RIGHT_TOP, format!("{:.1} ms / div", vals[analysis::OS_TIME] / 10.0), egui::FontId::proportional(10.0), TEXT_DIM);
+}
+
+/// Tuner: the note, its cents offset on a needle, and the frequency.
+fn tuner_panel(ui: &mut Ui, sh: &Shared) {
+    let Some(sc) = &sh.scope else { return };
+    let (r, _) = ui.allocate_exact_size(vec2(260.0, 120.0), Sense::hover());
+    let p = ui.painter_at(r);
+    p.rect_filled(r, 6.0, BG_DEEP);
+    let mut x = vec![0.0f32; 4096.min(sc.len())];
+    sc.read(&mut x);
+    let sr = sh.sample_rate();
+    let reference = sh.get(analysis::TU_REF);
+    let st = crate::dsp::pitch_detect::DetectSettings { frame_size: 4096, hop: 1024, ..Default::default() };
+    let hz = crate::dsp::pitch_detect::detect_hz(&x, sr as u32, &st, crate::dsp::pitch_detect::Summary::Median);
+    // a steadier needle: smooth over frames
+    let key = ui.scope_id().with("tuner");
+    let prev: Option<f32> = ui.data(|d| d.get_temp(key)).flatten();
+    let hz = match (hz, prev) {
+        (Some(h), Some(q)) if (h / q).log2().abs() < 0.03 => Some(q + (h - q) * 0.3),
+        (h, _) => h,
+    };
+    ui.data_mut(|d| d.insert_temp(key, hz));
+    let bar = Rect::from_min_max(pos2(r.left() + 14.0, r.bottom() - 30.0), pos2(r.right() - 14.0, r.bottom() - 22.0));
+    p.rect_filled(bar, 3.0, Color32::from_gray(36));
+    p.line_segment([pos2(bar.center().x, bar.top() - 6.0), pos2(bar.center().x, bar.bottom() + 6.0)], Stroke::new(1.0, TEXT_DIM));
+    let Some(hz) = hz else {
+        p.text(r.center() - vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, "–", egui::FontId::proportional(36.0), TEXT_DIM);
+        return;
+    };
+    let midi = 69.0 + 12.0 * (hz / reference).log2();
+    let near = midi.round();
+    let cents = (midi - near) * 100.0;
+    let col = if cents.abs() < 5.0 { Color32::from_rgb(120, 230, 140) } else if cents.abs() < 20.0 { Color32::from_rgb(250, 220, 80) } else { TARGET };
+    let name = crate::dsp::notes::OctaveConvention::FlStudio.midi_to_name(near as i32);
+    p.text(r.center() - vec2(0.0, 18.0), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(36.0), col);
+    let nx = bar.center().x + bar.width() * 0.5 * (cents / 50.0).clamp(-1.0, 1.0);
+    p.rect_filled(Rect::from_center_size(pos2(nx, bar.center().y), vec2(4.0, 16.0)), 2.0, col);
+    p.text(pos2(bar.left(), r.bottom() - 6.0), egui::Align2::LEFT_BOTTOM, format!("{cents:+.0} ct"), egui::FontId::proportional(11.0), col);
+    p.text(pos2(bar.right(), r.bottom() - 6.0), egui::Align2::RIGHT_BOTTOM, format!("{hz:.2} Hz"), egui::FontId::proportional(11.0), TEXT_DIM);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,8 +722,17 @@ mod tests {
 
     impl H {
         fn new() -> Self {
-            let p = create("karvus.eq", 48000.0).unwrap();
+            Self::with("karvus.eq")
+        }
+        fn with(id: &str) -> Self {
+            let p = create(id, 48000.0).unwrap();
             Self { ctx: egui::Context::default(), sh: p.builtin_shared().unwrap(), t: 0.0 }
+        }
+        /// Fill the display ring with a sine.
+        fn feed(&self, hz: f32) {
+            let n = self.sh.scope.as_ref().unwrap().len();
+            let x: Vec<f32> = (0..n).map(|i| 0.5 * (std::f32::consts::TAU * hz * i as f32 / 48000.0).sin()).collect();
+            self.sh.scope.as_ref().unwrap().write(&x);
         }
         /// One frame; returns every painted text label and its centre.
         fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
@@ -607,5 +795,37 @@ mod tests {
         h.press(p, PointerButton::Secondary, false);
         h.frame(vec![]);
         assert_eq!(h.get(2, eq::ON), 0.0, "band 3 off");
+    }
+
+    #[test]
+    fn analysis_panels_read_the_signal() {
+        // tuner: 440 Hz is A5 (C5 = middle C), in tune
+        let mut h = H::with("karvus.tuner");
+        h.feed(440.0);
+        let l = h.frame(vec![]);
+        assert!(l.iter().any(|(t, _)| t == "A5"), "labels {:?}", l.iter().map(|x| &x.0).collect::<Vec<_>>());
+        let cents: f32 = l.iter().find_map(|(t, _)| t.strip_suffix(" ct").and_then(|c| c.parse().ok())).unwrap();
+        assert!(cents.abs() <= 2.0, "cents {cents}");
+        // a quarter tone sharp reads about +50 / -50 around A5 / A#5
+        h.feed(440.0 * 2f32.powf(0.3 / 12.0));
+        // (the needle is smoothed over frames)
+        for _ in 0..20 {
+            h.frame(vec![]);
+        }
+        let l = h.frame(vec![]);
+        let cents: f32 = l.iter().find_map(|(t, _)| t.strip_suffix(" ct").and_then(|c| c.parse().ok())).unwrap();
+        assert!((cents - 30.0).abs() <= 3.0 && l.iter().any(|(t, _)| t == "A5"), "cents {cents}");
+        // spectrum: hovering on the C5 line reads out about middle C
+        let mut h = H::with("karvus.spectrum");
+        h.feed(1000.0);
+        let c5 = h.find("C5");
+        let l = h.frame(vec![Event::PointerMoved(c5 + vec2(-8.0, -60.0))]);
+        let read = l.iter().find(|(t, _)| t.contains(" Hz ")).map(|x| x.0.clone()).unwrap_or_default();
+        assert!(read.contains("C5") || read.contains("B4"), "readout {read:?}");
+        // oscilloscope: draws without a signal and with one
+        let mut h = H::with("karvus.scope");
+        h.frame(vec![]);
+        h.feed(100.0);
+        assert!(h.frame(vec![]).iter().any(|(t, _)| t.contains("ms / div")));
     }
 }

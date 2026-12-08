@@ -458,7 +458,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     }
     for (path, p) in dropped {
         if super::is_project(&path) {
-            super::open_project_path(app, &path);
+            super::replace_project(app, crate::app::Pending::Open(path));
             continue;
         }
         if !super::is_audio(&path) {
@@ -571,6 +571,10 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
     ui.painter().rect_filled(corner, 0.0, BG);
     ui.painter().text(corner.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "TRACKS", FontId::proportional(11.0), ACCENT);
     let mut remove: Option<u64> = None;
+    // drag a header (or Move up / down) to reorder the tracks
+    let mut reorder = crate::ui::widgets::Reorder::new(true);
+    let mut shown: Vec<u64> = Vec::new();
+    let mut nudge: Option<(u64, bool)> = None;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(headers));
     child.set_clip_rect(headers);
     for (id, row) in rows {
@@ -583,10 +587,12 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
         let col = track_color(t.color);
         p.rect_filled(r.shrink(1.0), 3.0, if selected { BG_RAISED } else { Color32::from_rgb(28, 29, 37) });
         p.rect_filled(Rect::from_min_size(r.min + vec2(1.0, 1.0), vec2(4.0, r.height() - 2.0)), 2.0, col);
-        let resp = child.interact(r, child.scope_id().with(("track_hdr", *id)), Sense::click());
-        if resp.clicked() {
+        let resp = child.interact(r, child.scope_id().with(("track_hdr", *id)), Sense::click_and_drag());
+        if resp.clicked() || resp.drag_started() {
             d.selected_track = Some(*id);
         }
+        reorder.item(&resp);
+        shown.push(*id);
         let mut inner = child.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(10.0, 4.0))).layout(egui::Layout::top_down(egui::Align::Min)));
         inner.horizontal(|ui| {
             let kind = match (&t.kind, t.instruments.len(), t.instruments.first().map(|s| s.sampler().is_some())) {
@@ -655,6 +661,15 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
                 ui.add(egui::Slider::new(&mut t.height, 40.0..=200.0));
             });
             ui.separator();
+            if ui.button("Move up").clicked() {
+                nudge = Some((*id, false));
+                ui.close();
+            }
+            if ui.button("Move down").on_hover_text("Or drag the track's header").clicked() {
+                nudge = Some((*id, true));
+                ui.close();
+            }
+            ui.separator();
             if ui.button("Delete track").clicked() {
                 remove = Some(*id);
                 ui.close();
@@ -671,6 +686,27 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
         }
         if c.button("+ Audio").clicked() {
             d.add_track(TrackKind::Audio);
+        }
+    }
+    if let Some((from, to)) = reorder.finish(ui) {
+        let id = shown[from];
+        let others: Vec<u64> = shown.iter().copied().filter(|x| *x != id).collect();
+        match others.get(to) {
+            Some(&anchor) => d.move_track(id, anchor, false),
+            None => {
+                if let Some(&anchor) = others.last() {
+                    d.move_track(id, anchor, true)
+                }
+            }
+        }
+    }
+    if let Some((id, down)) = nudge {
+        let ids: Vec<u64> = d.project.tracks.iter().map(|t| t.id).collect();
+        if let Some(i) = ids.iter().position(|x| *x == id) {
+            let j = if down { i + 1 } else { i.wrapping_sub(1) };
+            if let Some(&anchor) = ids.get(j) {
+                d.move_track(id, anchor, down);
+            }
         }
     }
     if let Some(id) = remove {

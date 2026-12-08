@@ -593,9 +593,8 @@ fn pitch_module(ui: &mut Ui, s: &mut Sampler, sid: u64) {
             _ => "Keeps the length. Each key renders in the background and is cached. Export always waits for every key.",
         }).small().color(TEXT_DIM));
         crate::ui::tune::pitch_params_ui(ui, &mut st.pitch, &format!("spitch{sid}"));
-        if st.pitch.algo == PitchAlgo::Resample {
-            st.interp = st.pitch.interp;
-        } else {
+        st.sync_interp();
+        if st.pitch.algo != PitchAlgo::Resample {
             use crate::daw::sampler::Unrendered;
             let mut u = (st.unrendered == Unrendered::Resample) as usize;
             ui.horizontal(|ui| {
