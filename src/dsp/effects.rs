@@ -27,19 +27,19 @@ pub struct ParamDesc {
     pub kind: PK,
 }
 
-const fn lin(name: &'static str, min: f32, max: f32, default: f32, unit: &'static str) -> ParamDesc {
+pub(crate) const fn lin(name: &'static str, min: f32, max: f32, default: f32, unit: &'static str) -> ParamDesc {
     ParamDesc { name, min, max, default, kind: PK::Lin(unit) }
 }
-const fn log(name: &'static str, min: f32, max: f32, default: f32, unit: &'static str) -> ParamDesc {
+pub(crate) const fn log(name: &'static str, min: f32, max: f32, default: f32, unit: &'static str) -> ParamDesc {
     ParamDesc { name, min, max, default, kind: PK::Log(unit) }
 }
-const fn int(name: &'static str, min: f32, max: f32, default: f32) -> ParamDesc {
+pub(crate) const fn int(name: &'static str, min: f32, max: f32, default: f32) -> ParamDesc {
     ParamDesc { name, min, max, default, kind: PK::Int }
 }
-const fn choice(name: &'static str, opts: &'static [&'static str], default: f32) -> ParamDesc {
+pub(crate) const fn choice(name: &'static str, opts: &'static [&'static str], default: f32) -> ParamDesc {
     ParamDesc { name, min: 0.0, max: (opts.len() - 1) as f32, default, kind: PK::Choice(opts) }
 }
-const fn toggle(name: &'static str, default: bool) -> ParamDesc {
+pub(crate) const fn toggle(name: &'static str, default: bool) -> ParamDesc {
     ParamDesc { name, min: 0.0, max: 1.0, default: if default { 1.0 } else { 0.0 }, kind: PK::Toggle }
 }
 

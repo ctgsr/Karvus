@@ -157,6 +157,39 @@ fn rack_cards(d: &mut crate::daw::DawState, conv: OctaveConvention, ui: &mut Ui,
                         actions.push(RackAction::Changed);
                     }
                 });
+                if matches!(&slot.kind, InstKind::Plugin(p) if p.r.format == crate::plugins::Format::Vst2) {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Bend").small().color(TEXT_DIM));
+                        if ui
+                            .add(egui::DragValue::new(&mut slot.bend_range).range(1..=48).suffix(" st"))
+                            .on_hover_text("Pitch bend range of this plugin. Slide notes reach VST2 plugins as pitch bend: set this to the plugin's own bend range")
+                            .changed()
+                        {
+                            actions.push(RackAction::Changed);
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Video").small().color(TEXT_DIM));
+                    match &slot.video {
+                        Some(v) => {
+                            let file = v.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                            ui.add(egui::Label::new(RichText::new(&file).small().color(TARGET)).truncate()).on_hover_text(format!("{}\nThe notes this instrument plays show this video. Flip, effects and layout are in the Video window.", v.display()));
+                            if ui.small_button("×").on_hover_text("Stop sending the video (the sound stays)").clicked() {
+                                slot.video = None;
+                                actions.push(RackAction::Changed);
+                            }
+                        }
+                        None => {
+                            if ui.small_button("Set…").on_hover_text("Pick a video for the notes this instrument plays (handy for plugin samplers)").clicked() {
+                                if let Some(p) = rfd::FileDialog::new().add_filter("Video", &crate::video::VIDEO_EXT).pick_file() {
+                                    slot.video = Some(p);
+                                    actions.push(RackAction::Changed);
+                                }
+                            }
+                        }
+                    }
+                });
                 ui.horizontal(|ui| {
                     if i > 0 && ui.small_button("^").on_hover_text("Move up").clicked() {
                         actions.push(RackAction::Move(slot.id, -1));
@@ -207,6 +240,7 @@ fn plugin_panel(app: &mut App, ui: &mut Ui, tid: u64, sid: u64) {
     let Some(slot) = app.daw.project.track(tid).and_then(|t| t.instruments.iter().find(|s| s.id == sid)) else { return };
     let InstKind::Plugin(p) = &slot.kind else { return };
     let plugin = p.plugin.clone();
+    let shared = p.builtin.clone();
     let name = p.name.clone();
     let fmt = p.r.format.label();
     let path = p.r.path.display().to_string();
@@ -214,12 +248,16 @@ fn plugin_panel(app: &mut App, ui: &mut Ui, tid: u64, sid: u64) {
         ui.label(RichText::new(&name).strong().size(16.0).color(WAVE));
         ui.label(RichText::new(fmt).small().monospace().color(TEXT_DIM)).on_hover_text(path);
     });
-    plugin_controls(ui, &plugin, &format!("inst{sid}"), &mut app.daw.plugin_filter);
+    plugin_controls(ui, &plugin, shared.as_deref(), &format!("inst{sid}"), &mut app.daw.plugin_filter);
 }
 
 /// Editor button + generic parameter sliders for any shared plugin. The plugin is only
 /// locked briefly (the audio thread needs it too).
-pub fn plugin_controls(ui: &mut Ui, plugin: &SharedPlugin, id: &str, filter: &mut String) {
+pub fn plugin_controls(ui: &mut Ui, plugin: &SharedPlugin, builtin: Option<&crate::plugins::builtin::Shared>, id: &str, filter: &mut String) {
+    if let Some(sh) = builtin {
+        egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| super::builtin::panel(ui, sh, id));
+        return;
+    }
     let (has_editor, open, count) = {
         let mut p = plugin.lock();
         (p.has_editor(), p.editor_open(), p.param_count())
@@ -358,7 +396,7 @@ fn header(ui: &mut Ui, s: &mut Sampler, col: Color32, df: &mut Deferred) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("KARVUS SAMPLER").strong().color(col));
         if ui.button("Load…").clicked() {
-            if let Some(p) = rfd::FileDialog::new().add_filter("Audio", &super::AUDIO_EXT).pick_file() {
+            if let Some(p) = rfd::FileDialog::new().add_filter("Audio or video", &super::MEDIA_EXT).pick_file() {
                 df.load_path = Some(p);
             }
         }
@@ -552,14 +590,24 @@ fn pitch_module(ui: &mut Ui, s: &mut Sampler, sid: u64) {
         ui.add_space(4.0);
         ui.label(RichText::new(match st.pitch.algo {
             PitchAlgo::Resample => "Pitch and length change together. Plays instantly.",
-            _ => "Keeps the length. Each key renders in the background and is cached; until it's ready the key plays with resampling.",
+            _ => "Keeps the length. Each key renders in the background and is cached. Export always waits for every key.",
         }).small().color(TEXT_DIM));
         crate::ui::tune::pitch_params_ui(ui, &mut st.pitch, &format!("spitch{sid}"));
         if st.pitch.algo == PitchAlgo::Resample {
             st.interp = st.pitch.interp;
         } else {
-            ui.label(RichText::new("Fallback interpolation").small().color(TEXT_DIM));
-            crate::ui::tune::interp_ui(ui, &mut st.interp, &format!("sinterp{sid}"));
+            use crate::daw::sampler::Unrendered;
+            let mut u = (st.unrendered == Unrendered::Resample) as usize;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Keys not rendered yet").small().color(TEXT_DIM));
+                if crate::ui::widgets::combo(ui, &format!("sunr{sid}"), &mut u, &["Stay silent", "Preview with resampling"]) {
+                    st.unrendered = if u == 1 { Unrendered::Resample } else { Unrendered::Silent };
+                }
+            });
+            if st.unrendered == Unrendered::Resample {
+                ui.label(RichText::new("Preview interpolation").small().color(TEXT_DIM));
+                crate::ui::tune::interp_ui(ui, &mut st.interp, &format!("sinterp{sid}"));
+            }
         }
         ui.separator();
         ui.checkbox(&mut st.flatten, RichText::new("Flatten (autotune) onto the root").strong()).on_hover_text("Removes drift/vibrato first so every key is dead on pitch");
@@ -762,9 +810,11 @@ fn apply_deferred(app: &mut App, ui: &mut Ui, tid: u64, sid: u64, df: Deferred) 
         app.daw.load_sample_into(tid, Some(sid), app.buf.clone(), &name, app.path.clone(), root);
     }
     if df.to_editor {
-        let found = app.daw.project.track(tid).and_then(|t| t.instruments.iter().find(|s| s.id == sid)).and_then(|s| s.sampler()).and_then(|s| s.sample.clone().map(|b| (b, s.sample_name.clone(), s.settings.root)));
+        let slot = app.daw.project.track(tid).and_then(|t| t.instruments.iter().find(|s| s.id == sid));
+        let video = slot.and_then(|s| s.video.clone());
+        let found = slot.and_then(|s| s.sampler()).and_then(|s| s.sample.clone().map(|b| (b, s.sample_name.clone(), s.settings.root)));
         if let Some((b, name, root)) = found {
-            app.editor_open_buffer((*b).clone(), &name, crate::app::EditorLink::Sampler(tid, sid));
+            app.editor_open_buffer((*b).clone(), &name, crate::app::EditorLink::Sampler(tid, sid), video);
             app.meta.root_note = Some(root.round().clamp(0.0, 127.0) as u8);
             app.meta.fine_cents = ((root - root.round()) * 100.0) as f32;
         }

@@ -8,8 +8,10 @@ let
     libxext libxinerama libxrender libxfixes freetype fontconfig curl
   ];
 in pkgs.mkShell {
-  nativeBuildInputs = [ pkgs.pkg-config ];
+  # ffmpeg / ffprobe decode and encode video (baked into the binary by build.rs)
+  nativeBuildInputs = [ pkgs.pkg-config pkgs.ffmpeg ];
   buildInputs = runtimeLibs;
   LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibs;
   KARVUS_RPATH = pkgs.lib.makeLibraryPath runtimeLibs;
+  KARVUS_FFMPEG_DIR = "${pkgs.ffmpeg}/bin";
 }

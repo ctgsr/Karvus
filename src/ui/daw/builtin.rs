@@ -1,0 +1,611 @@
+//! Panels for Karvus's built-in devices: knobs, toggles and choices generated from each
+//! device's parameter table, plus device-specific displays (meters, curves). Everything
+//! goes through the lock-free `Shared`, never the plugin mutex.
+
+use crate::dsp::effects::PK;
+use crate::dsp::rt::gain_to_db;
+use crate::dsp::rt::biquad_db;
+use crate::plugins::builtin::{comp, eq, filter, from_norm, gate, limiter, modfx, to_norm, utility, Shared};
+use crate::ui::theme::*;
+use crate::ui::widgets::knob;
+use egui::{pos2, vec2, Color32, Pos2, Rect, RichText, Sense, Stroke, Ui};
+
+/// The whole panel of one device instance. `id` must be unique per instance.
+pub fn panel(ui: &mut Ui, sh: &Shared, id: &str) {
+    let d = sh.desc;
+    ui.label(RichText::new(d.help).small().color(TEXT_DIM));
+    ui.add_space(4.0);
+    ui.push_id(id, |ui| {
+        match d.id {
+            "karvus.eq" => eq_panel(ui, sh),
+            "karvus.compressor" => {
+                ui.horizontal_top(|ui| {
+                    comp_graph(ui, sh);
+                    gr_meter(ui, sh, comp::METER_GR, 24.0);
+                    level_meters(ui, sh, &[(comp::METER_IN, "In"), (comp::METER_OUT, "Out")]);
+                    ui.vertical(|ui| params(ui, sh));
+                });
+            }
+            "karvus.limiter" => {
+                ui.horizontal_top(|ui| {
+                    gr_meter(ui, sh, limiter::METER_GR, 24.0);
+                    level_meters(ui, sh, &[(limiter::METER_OUT, "Out")]);
+                    ui.vertical(|ui| params(ui, sh));
+                });
+            }
+            "karvus.gate" => {
+                ui.horizontal_top(|ui| {
+                    level_meters(ui, sh, &[(gate::METER_IN, "In")]);
+                    gate_light(ui, sh);
+                    ui.vertical(|ui| params(ui, sh));
+                });
+            }
+            "karvus.filter" => {
+                filter_graph(ui, sh);
+                params(ui, sh);
+            }
+            "karvus.phaser" => {
+                phaser_graph(ui, sh);
+                params(ui, sh);
+            }
+            "karvus.tremolo" | "karvus.autopan" => {
+                ui.horizontal_top(|ui| {
+                    lfo_dot(ui, sh);
+                    ui.vertical(|ui| params(ui, sh));
+                });
+            }
+            _ => {
+                ui.horizontal_top(|ui| {
+                    if d.id == "karvus.utility" {
+                        level_meters(ui, sh, &[(utility::METER_L, "L"), (utility::METER_R, "R")]);
+                    }
+                    ui.vertical(|ui| params(ui, sh));
+                });
+            }
+        }
+    });
+    // meters and displays move on their own
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+}
+
+/// Generic controls for every parameter: knobs for numbers, buttons for toggles, combos
+/// for choices.
+pub fn params(ui: &mut Ui, sh: &Shared) {
+    let d = sh.desc;
+    // a free time / rate does nothing while the device is synced to the tempo
+    let synced = |sync: &str| d.params.iter().position(|p| p.name == sync).map(|i| sh.get(i) > 0.5).unwrap_or(false);
+    let hidden = |name: &str| match name {
+        "Time" | "Rate" => synced("Sync"),
+        "LFO rate" => synced("LFO sync"),
+        _ => false,
+    };
+    ui.horizontal_wrapped(|ui| {
+        for (i, p) in d.params.iter().enumerate() {
+            if matches!(p.kind, PK::Lin(_) | PK::Log(_) | PK::Int) && !hidden(p.name) {
+                param_knob(ui, sh, i);
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        for (i, p) in d.params.iter().enumerate() {
+            match p.kind {
+                PK::Toggle => {
+                    let on = sh.get(i) > 0.5;
+                    if ui.add(egui::Button::new(RichText::new(p.name).small()).selected(on)).clicked() {
+                        sh.set(i, if on { 0.0 } else { 1.0 });
+                    }
+                }
+                PK::Choice(opts) => {
+                    ui.label(RichText::new(p.name).small().color(TEXT_DIM));
+                    let mut c = sh.get(i).round() as usize;
+                    let before = c;
+                    egui::ComboBox::from_id_salt(("bi_choice", i)).selected_text(opts.get(c).copied().unwrap_or("?")).show_ui(ui, |ui| {
+                        for (k, o) in opts.iter().enumerate() {
+                            ui.selectable_value(&mut c, k, *o);
+                        }
+                    });
+                    if c != before {
+                        sh.set(i, c as f32);
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
+/// One knob bound to parameter `i`.
+pub fn param_knob(ui: &mut Ui, sh: &Shared, i: usize) -> egui::Response {
+    let p = &sh.desc.params[i];
+    let text = |v: f32| crate::plugins::builtin::value_text(p, v);
+    match p.kind {
+        // log over a range starting at 0 has no plain log knob: work in normalised units
+        PK::Log(_) if p.min <= 0.0 => {
+            let mut t = sh.norm(i);
+            let r = knob(ui, &mut t, 0.0, 1.0, to_norm(p, p.default), false, p.name, |t| text(from_norm(p, t)));
+            if r.changed() {
+                sh.set_norm(i, t);
+            }
+            r
+        }
+        _ => {
+            let mut v = sh.get(i) as f64;
+            let r = knob(ui, &mut v, p.min as f64, p.max as f64, p.default as f64, matches!(p.kind, PK::Log(_)), p.name, |v| text(v as f32));
+            if r.changed() {
+                sh.set(i, v as f32);
+            }
+            r
+        }
+    }
+}
+
+/// Vertical peak meters (-60..+6 dB) for the given meter slots.
+pub fn level_meters(ui: &mut Ui, sh: &Shared, slots: &[(usize, &str)]) {
+    let h = 110.0;
+    let w = 12.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(slots.len() as f32 * (w + 4.0) + 4.0, h + 14.0), Sense::hover());
+    let p = ui.painter();
+    let y_of = |db: f32| rect.top() + h * (1.0 - ((db + 60.0) / 66.0).clamp(0.0, 1.0));
+    for (k, (slot, label)) in slots.iter().enumerate() {
+        let x = rect.left() + 2.0 + k as f32 * (w + 4.0);
+        let bar = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + w, rect.top() + h));
+        p.rect_filled(bar, 2.0, BG_DEEP);
+        let db = gain_to_db(sh.take_meter(*slot, 0.85));
+        let top = y_of(db);
+        let col = if db > 0.0 { Color32::from_rgb(240, 80, 80) } else if db > -6.0 { WARN } else { GOOD };
+        p.rect_filled(egui::Rect::from_min_max(egui::pos2(x, top), bar.right_bottom()), 2.0, col);
+        p.line_segment([egui::pos2(x, y_of(0.0)), egui::pos2(x + w, y_of(0.0))], Stroke::new(1.0, TEXT_DIM));
+        p.text(egui::pos2(x + w * 0.5, rect.top() + h + 7.0), egui::Align2::CENTER_CENTER, *label, egui::FontId::proportional(10.0), TEXT_DIM);
+    }
+}
+
+// ---------------------------------------------------------------- graphs
+
+const F_MIN: f32 = 20.0;
+const F_MAX: f32 = 20000.0;
+
+fn x_of_f(r: Rect, f: f32) -> f32 {
+    r.left() + r.width() * ((f.max(F_MIN) / F_MIN).ln() / (F_MAX / F_MIN).ln())
+}
+fn f_of_x(r: Rect, x: f32) -> f32 {
+    F_MIN * (F_MAX / F_MIN).powf(((x - r.left()) / r.width()).clamp(0.0, 1.0))
+}
+
+/// Frequency grid (100 Hz, 1 kHz, 10 kHz and the steps between) and dB lines.
+fn freq_grid(ui: &Ui, r: Rect, db_range: f32) {
+    let p = ui.painter_at(r);
+    p.rect_filled(r, 4.0, BG_DEEP);
+    for dec in [10.0f32, 100.0, 1000.0, 10000.0] {
+        for k in 1..10 {
+            let f = dec * k as f32;
+            if !(F_MIN..=F_MAX).contains(&f) {
+                continue;
+            }
+            let x = x_of_f(r, f);
+            let strong = k == 1;
+            p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, Color32::from_gray(if strong { 48 } else { 30 })));
+            if strong {
+                let t = if f >= 1000.0 { format!("{}k", f / 1000.0) } else { format!("{f}") };
+                p.text(pos2(x + 3.0, r.bottom() - 2.0), egui::Align2::LEFT_BOTTOM, t, egui::FontId::proportional(9.0), TEXT_DIM);
+            }
+        }
+    }
+    let step = if db_range > 18.0 { 12.0 } else { 6.0 };
+    let steps = (db_range / step).floor() as i32;
+    for k in -steps..=steps {
+        let db = k as f32 * step;
+        let y = r.center().y - r.height() * 0.5 * db / db_range;
+        p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(1.0, Color32::from_gray(if db == 0.0 { 60 } else { 30 })));
+        if db != 0.0 {
+            p.text(pos2(r.left() + 3.0, y), egui::Align2::LEFT_CENTER, format!("{db:+}"), egui::FontId::proportional(9.0), TEXT_DIM);
+        }
+    }
+}
+
+/// A curve over frequency, `db_of(f)`, drawn across `r`.
+fn freq_curve(ui: &Ui, r: Rect, db_range: f32, col: Color32, w: f32, db_of: impl Fn(f32) -> f32) {
+    let pts: Vec<Pos2> = (0..=r.width() as usize)
+        .map(|i| {
+            let x = r.left() + i as f32;
+            let db = db_of(f_of_x(r, x)).clamp(-db_range * 1.5, db_range * 1.5);
+            pos2(x, r.center().y - r.height() * 0.5 * db / db_range)
+        })
+        .collect();
+    ui.painter_at(r).add(egui::Shape::line(pts, Stroke::new(w, col)));
+}
+
+/// The live spectrum of the device's scope ring, smoothed over frames.
+fn spectrum(ui: &Ui, r: Rect, sh: &Shared, key: egui::Id) {
+    let Some(sc) = &sh.scope else { return };
+    let n = 4096.min(sc.len());
+    let mut x = vec![0.0f32; n];
+    sc.read(&mut x);
+    let win = crate::dsp::fft::hann(n);
+    for (v, w) in x.iter_mut().zip(&win) {
+        *v *= w;
+    }
+    let mut fft = crate::dsp::fft::Fft::new(n);
+    let mut spec = vec![crate::dsp::fft::C32::new(0.0, 0.0); fft.bins()];
+    fft.forward(&x, &mut spec);
+    let sr = sh.sample_rate();
+    let cols = r.width() as usize + 1;
+    let mut cur = vec![-120.0f32; cols];
+    for (i, c) in cur.iter_mut().enumerate() {
+        let f0 = f_of_x(r, r.left() + i as f32 - 0.5);
+        let f1 = f_of_x(r, r.left() + i as f32 + 0.5);
+        let (b0, b1) = ((f0 / sr * n as f32) as usize, ((f1 / sr * n as f32).ceil() as usize).max((f0 / sr * n as f32) as usize + 1));
+        let m = spec[b0.min(spec.len() - 1)..b1.min(spec.len())].iter().map(|z| z.norm()).fold(0.0f32, f32::max);
+        // hann window halves the amplitude; scale so a full-scale sine reads about 0 dB
+        *c = 20.0 * (m * 4.0 / n as f32).max(1e-7).log10();
+    }
+    let mut prev: Vec<f32> = ui.data(|d| d.get_temp(key)).unwrap_or_default();
+    if prev.len() != cols {
+        prev = cur.clone();
+    }
+    for (p, c) in prev.iter_mut().zip(&cur) {
+        *p = if *c > *p { *c } else { *p * 0.85 + *c * 0.15 };
+    }
+    ui.data_mut(|d| d.insert_temp(key, prev.clone()));
+    // -90..0 dBFS over the whole height
+    let pts: Vec<Pos2> = prev.iter().enumerate().map(|(i, db)| pos2(r.left() + i as f32, r.bottom() - r.height() * ((db + 90.0) / 90.0).clamp(0.0, 1.0))).collect();
+    ui.painter_at(r).add(egui::Shape::line(pts, Stroke::new(1.0, Color32::from_rgba_unmultiplied(86, 214, 255, 90))));
+}
+
+const BAND_COLS: [Color32; 8] = [
+    Color32::from_rgb(255, 99, 132),
+    Color32::from_rgb(255, 160, 60),
+    Color32::from_rgb(250, 220, 80),
+    Color32::from_rgb(120, 230, 140),
+    Color32::from_rgb(86, 214, 255),
+    Color32::from_rgb(120, 140, 255),
+    Color32::from_rgb(190, 120, 255),
+    Color32::from_rgb(255, 120, 220),
+];
+
+fn is_cut(ty: usize) -> bool {
+    ty >= 3
+}
+
+fn eq_panel(ui: &mut Ui, sh: &Shared) {
+    let sel_key = ui.scope_id().with("eq_sel");
+    let drag_key = ui.scope_id().with("eq_drag");
+    let mut sel: usize = ui.data(|d| d.get_temp(sel_key)).unwrap_or(2);
+    let w = ui.available_width().max(300.0);
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 200.0), Sense::click_and_drag());
+    const RANGE: f32 = 24.0;
+    let sr = sh.sample_rate();
+    let p = sh.values();
+    let y_of = |db: f32| r.center().y - r.height() * 0.5 * db / RANGE;
+    let db_of_y = |y: f32| ((r.center().y - y) / (r.height() * 0.5) * RANGE).clamp(-RANGE, RANGE);
+    let dot = |b: usize| -> Pos2 {
+        let o = b * eq::PER_BAND;
+        let ty = p[o + eq::TYPE].round() as usize;
+        let g = if is_cut(ty) { 0.0 } else { p[o + eq::GAIN] };
+        pos2(x_of_f(r, p[o + eq::FREQ]), y_of(g))
+    };
+    freq_grid(ui, r, RANGE);
+    spectrum(ui, r, sh, ui.scope_id().with("eq_spec"));
+    for b in 0..eq::BANDS {
+        if let Some((c, n)) = eq::band_filter(&p, b, sr) {
+            let col = BAND_COLS[b].gamma_multiply(0.35);
+            freq_curve(ui, r, RANGE, col, 1.0, |f| biquad_db(c, f, sr) * n as f32);
+        }
+    }
+    freq_curve(ui, r, RANGE, ACCENT, 2.0, |f| eq::response_db(&p, f, sr) + p[eq::OUTPUT]);
+    let on = |b: usize| p[b * eq::PER_BAND + eq::ON] > 0.5;
+    let near = |pos: Pos2| (0..eq::BANDS).filter(|&b| on(b)).map(|b| (b, dot(b).distance(pos))).filter(|(_, d)| *d < 12.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(b, _)| b);
+    let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
+    // press: grab a dot (hit-tested at the press position)
+    if resp.drag_started() {
+        let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or_default();
+        let grabbed = near(origin);
+        if let Some(b) = grabbed {
+            sel = b;
+        }
+        ui.data_mut(|d| d.insert_temp(drag_key, grabbed));
+    }
+    if resp.dragged() {
+        if let (Some(Some(b)), Some(pos)) = (ui.data(|d| d.get_temp::<Option<usize>>(drag_key)), pointer) {
+            let o = b * eq::PER_BAND;
+            sh.set(o + eq::FREQ, f_of_x(r, pos.x));
+            if !is_cut(p[o + eq::TYPE].round() as usize) {
+                sh.set(o + eq::GAIN, db_of_y(pos.y));
+            }
+        }
+    }
+    if resp.drag_stopped() {
+        ui.data_mut(|d| d.remove::<Option<usize>>(drag_key));
+    }
+    if resp.clicked() {
+        if let Some(pos) = pointer {
+            match near(pos) {
+                Some(b) => sel = b,
+                None => {
+                    // click on empty space: a new bell there
+                    if let Some(b) = (0..eq::BANDS).find(|&b| !on(b)) {
+                        let o = b * eq::PER_BAND;
+                        sh.set(o + eq::ON, 1.0);
+                        sh.set(o + eq::TYPE, 0.0);
+                        sh.set(o + eq::FREQ, f_of_x(r, pos.x));
+                        sh.set(o + eq::GAIN, db_of_y(pos.y));
+                        sel = b;
+                    }
+                }
+            }
+        }
+    }
+    if resp.secondary_clicked() {
+        if let Some(b) = pointer.and_then(near) {
+            sh.set(b * eq::PER_BAND + eq::ON, 0.0);
+        }
+    }
+    if let Some(b) = pointer.filter(|_| resp.hovered()).and_then(near) {
+        let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+        if wheel != 0.0 {
+            let o = b * eq::PER_BAND + eq::Q;
+            sh.set(o, sh.get(o) * (wheel * 0.004).exp());
+        }
+    }
+    let painter = ui.painter_at(r);
+    for b in 0..eq::BANDS {
+        if !on(b) {
+            continue;
+        }
+        let c = dot(b);
+        if b == sel {
+            painter.circle_stroke(c, 10.0, Stroke::new(1.5, Color32::WHITE));
+        }
+        painter.circle_filled(c, 7.0, BAND_COLS[b]);
+        painter.text(c, egui::Align2::CENTER_CENTER, format!("{}", b + 1), egui::FontId::proportional(9.0), Color32::BLACK);
+    }
+    ui.add_space(4.0);
+    // band buttons, then the selected band's controls
+    ui.horizontal(|ui| {
+        for b in 0..eq::BANDS {
+            let t = RichText::new(format!(" {} ", b + 1)).color(if on(b) { BAND_COLS[b] } else { TEXT_DIM });
+            if ui.add(egui::Button::new(t).selected(b == sel)).on_hover_text(format!("Band {}: {}", b + 1, eq::TYPES[p[b * eq::PER_BAND + eq::TYPE].round() as usize])).clicked() {
+                sel = b;
+            }
+        }
+    });
+    let o = sel * eq::PER_BAND;
+    ui.horizontal(|ui| {
+        let is_on = sh.get(o + eq::ON) > 0.5;
+        if ui.add(egui::Button::new(RichText::new(if is_on { "On" } else { "Off" })).selected(is_on)).clicked() {
+            sh.set(o + eq::ON, if is_on { 0.0 } else { 1.0 });
+        }
+        let mut ty = sh.get(o + eq::TYPE).round() as usize;
+        let before = ty;
+        egui::ComboBox::from_id_salt("eq_type").selected_text(eq::TYPES[ty]).show_ui(ui, |ui| {
+            for (k, t) in eq::TYPES.iter().enumerate() {
+                ui.selectable_value(&mut ty, k, *t);
+            }
+        });
+        if ty != before {
+            sh.set(o + eq::TYPE, ty as f32);
+            sh.set(o + eq::ON, 1.0);
+        }
+        if is_cut(ty) && ty <= 4 {
+            let mut sl = sh.get(o + eq::SLOPE).round() as usize;
+            let b2 = sl;
+            egui::ComboBox::from_id_salt("eq_slope").selected_text(eq::SLOPES[sl]).show_ui(ui, |ui| {
+                for (k, t) in eq::SLOPES.iter().enumerate() {
+                    ui.selectable_value(&mut sl, k, *t);
+                }
+            });
+            if sl != b2 {
+                sh.set(o + eq::SLOPE, sl as f32);
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        param_knob(ui, sh, o + eq::FREQ);
+        if !is_cut(sh.get(o + eq::TYPE).round() as usize) {
+            param_knob(ui, sh, o + eq::GAIN);
+        }
+        param_knob(ui, sh, o + eq::Q);
+        ui.add_space(20.0);
+        param_knob(ui, sh, eq::OUTPUT);
+    });
+    ui.data_mut(|d| d.insert_temp(sel_key, sel));
+}
+
+/// Compressor transfer curve (input dB -> output dB) with the current level as a dot.
+fn comp_graph(ui: &mut Ui, sh: &Shared) {
+    let (r, _) = ui.allocate_exact_size(vec2(124.0, 124.0), Sense::hover());
+    let p = ui.painter_at(r);
+    p.rect_filled(r, 4.0, BG_DEEP);
+    let at = |x_db: f32, y_db: f32| pos2(r.left() + r.width() * (x_db + 60.0) / 60.0, r.bottom() - r.height() * (y_db + 60.0) / 60.0);
+    p.line_segment([at(-60.0, -60.0), at(0.0, 0.0)], Stroke::new(1.0, Color32::from_gray(50)));
+    let (thr, ratio, knee) = (sh.get(comp::THRESHOLD), sh.get(comp::RATIO), sh.get(comp::KNEE));
+    let pts: Vec<Pos2> = (0..=60).map(|i| {
+        let x = -60.0 + i as f32;
+        at(x, x + comp::curve_db(x, thr, ratio, knee))
+    }).collect();
+    p.add(egui::Shape::line(pts, Stroke::new(2.0, ACCENT)));
+    let tx = at(thr, -60.0).x;
+    p.line_segment([pos2(tx, r.top()), pos2(tx, r.bottom())], Stroke::new(1.0, TARGET.gamma_multiply(0.5)));
+    let lvl = crate::dsp::rt::gain_to_db(sh.meter(comp::METER_IN)).max(-60.0);
+    if lvl > -59.0 {
+        p.circle_filled(at(lvl, lvl + comp::curve_db(lvl, thr, ratio, knee)), 4.0, Color32::WHITE);
+    }
+}
+
+/// Gain reduction meter: an orange bar growing down from the top, `range` dB full scale.
+fn gr_meter(ui: &mut Ui, sh: &Shared, slot: usize, range: f32) {
+    let h = 110.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(22.0, h + 14.0), Sense::hover());
+    let bar = Rect::from_min_size(pos2(rect.left() + 4.0, rect.top()), vec2(14.0, h));
+    let p = ui.painter();
+    p.rect_filled(bar, 2.0, BG_DEEP);
+    let gr = sh.take_meter(slot, 0.9).clamp(0.0, range);
+    p.rect_filled(Rect::from_min_max(bar.left_top(), pos2(bar.right(), bar.top() + h * gr / range)), 2.0, TARGET);
+    p.text(pos2(bar.center().x, rect.top() + h + 7.0), egui::Align2::CENTER_CENTER, "GR", egui::FontId::proportional(10.0), TEXT_DIM);
+    if gr > 0.05 {
+        p.text(pos2(bar.center().x, bar.top() + 8.0), egui::Align2::CENTER_CENTER, format!("{gr:.0}"), egui::FontId::monospace(9.0), Color32::BLACK);
+    }
+}
+
+/// Gate state: a light that is lit while the gate is open.
+fn gate_light(ui: &mut Ui, sh: &Shared) {
+    let (rect, _) = ui.allocate_exact_size(vec2(40.0, 124.0), Sense::hover());
+    let g = sh.meter(gate::METER_GAIN).clamp(0.0, 1.0);
+    let c = pos2(rect.center().x, rect.top() + 20.0);
+    ui.painter().circle_filled(c, 10.0, Color32::from_rgb((40.0 + 80.0 * g) as u8, (50.0 + 180.0 * g) as u8, (50.0 + 90.0 * g) as u8));
+    ui.painter().text(pos2(c.x, c.y + 20.0), egui::Align2::CENTER_CENTER, if g > 0.5 { "open" } else { "closed" }, egui::FontId::proportional(10.0), TEXT_DIM);
+}
+
+/// Response of the filter at its current (modulated) cutoff.
+fn filter_graph(ui: &mut Ui, sh: &Shared) {
+    let w = ui.available_width().max(300.0);
+    let (r, _) = ui.allocate_exact_size(vec2(w, 140.0), Sense::hover());
+    const RANGE: f32 = 30.0;
+    freq_grid(ui, r, RANGE);
+    let sr = sh.sample_rate();
+    let ty = sh.get(filter::TYPE).round() as usize;
+    let res = sh.get(filter::RES);
+    let mut fc = sh.meter(filter::METER_CUTOFF);
+    if fc <= 0.0 {
+        fc = sh.get(filter::CUTOFF);
+    }
+    let g = (std::f32::consts::PI * fc.min(sr * 0.45) / sr).tan();
+    let stages = if ty == 1 || ty == 3 { 2 } else { 1 };
+    let k_of = |r: f32| 2.0 - 1.98 * r;
+    freq_curve(ui, r, RANGE, ACCENT, 2.0, |f| {
+        // the bilinear transform maps the analog prototype exactly at the prewarped frequency
+        let w = (std::f32::consts::PI * f.min(sr * 0.499) / sr).tan() / g;
+        let resp = |k: f32| {
+            let (dr, di) = (1.0 - w * w, k * w);
+            let d2 = dr * dr + di * di;
+            let (nr, ni) = match ty {
+                0 | 1 => (1.0, 0.0),
+                2 | 3 => (-w * w, 0.0),
+                4 => (0.0, w),
+                5 => (1.0 - w * w, 0.0),
+                _ => {
+                    // 1 + (pg - 1) * jw / D
+                    let pg = 1.0 + 3.0 * res;
+                    let (br, bi) = ((pg - 1.0) * w * di / d2, (pg - 1.0) * w * dr / d2);
+                    return 10.0 * ((1.0 + br).powi(2) + bi * bi).max(1e-12).log10();
+                }
+            };
+            10.0 * ((nr * nr + ni * ni) / d2.max(1e-12)).max(1e-12).log10()
+        };
+        if stages == 2 {
+            resp(k_of(0.0)) + resp(k_of(res))
+        } else {
+            resp(k_of(res))
+        }
+    });
+    let x = x_of_f(r, fc);
+    ui.painter_at(r).line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, TARGET.gamma_multiply(0.6)));
+}
+
+/// Phaser response at the chain's current sweep position (left side).
+fn phaser_graph(ui: &mut Ui, sh: &Shared) {
+    let w = ui.available_width().max(300.0);
+    let (r, _) = ui.allocate_exact_size(vec2(w, 120.0), Sense::hover());
+    const RANGE: f32 = 30.0;
+    freq_grid(ui, r, RANGE);
+    let sr = sh.sample_rate();
+    let p = sh.values();
+    let mut fc = sh.meter(modfx::PH_METER_L);
+    if fc <= 0.0 {
+        fc = p[modfx::PH_CENTER];
+    }
+    freq_curve(ui, r, RANGE, ACCENT, 2.0, |f| modfx::phaser_db(&p, f, fc, sr));
+}
+
+/// Where the tremolo / auto-pan LFO is: a dot moving between the two sides.
+fn lfo_dot(ui: &mut Ui, sh: &Shared) {
+    let (r, _) = ui.allocate_exact_size(vec2(90.0, 60.0), Sense::hover());
+    let p = ui.painter_at(r);
+    p.rect_filled(r, 4.0, BG_DEEP);
+    let v = sh.meter(modfx::ORBIT_METER).clamp(-1.0, 1.0);
+    let x = r.left() + 10.0 + (r.width() - 20.0) * (0.5 + 0.5 * v);
+    p.line_segment([pos2(r.left() + 10.0, r.center().y), pos2(r.right() - 10.0, r.center().y)], Stroke::new(1.0, TEXT_DIM));
+    p.circle_filled(pos2(x, r.center().y), 6.0, ACCENT);
+    p.text(pos2(r.left() + 4.0, r.bottom() - 4.0), egui::Align2::LEFT_BOTTOM, "L", egui::FontId::proportional(9.0), TEXT_DIM);
+    p.text(pos2(r.right() - 4.0, r.bottom() - 4.0), egui::Align2::RIGHT_BOTTOM, "R", egui::FontId::proportional(9.0), TEXT_DIM);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::builtin::{create, eq};
+    use egui::{Event, PointerButton, RawInput};
+
+    struct H {
+        ctx: egui::Context,
+        sh: std::sync::Arc<Shared>,
+        t: f64,
+    }
+
+    impl H {
+        fn new() -> Self {
+            let p = create("karvus.eq", 48000.0).unwrap();
+            Self { ctx: egui::Context::default(), sh: p.builtin_shared().unwrap(), t: 0.0 }
+        }
+        /// One frame; returns every painted text label and its centre.
+        fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
+            self.t += 1.0 / 60.0;
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 600.0))), time: Some(self.t), events, ..Default::default() };
+            let sh = self.sh.clone();
+            let out = self.ctx.run_ui(input, |ui| panel(ui, &sh, "eq_test"));
+            out.shapes
+                .iter()
+                .filter_map(|cs| if let egui::Shape::Text(ts) = &cs.shape { Some((ts.galley.text().to_string(), ts.visual_bounding_rect().center())) } else { None })
+                .collect()
+        }
+        fn find(&mut self, s: &str) -> Pos2 {
+            let l = self.frame(vec![]);
+            l.iter().find(|(x, _)| x == s).map(|(_, p)| *p).unwrap_or_else(|| panic!("no label {s:?}"))
+        }
+        fn press(&mut self, p: Pos2, button: PointerButton, pressed: bool) {
+            self.frame(vec![Event::PointerMoved(p), Event::PointerButton { pos: p, button, pressed, modifiers: Default::default() }]);
+        }
+        fn drag(&mut self, a: Pos2, b: Pos2) {
+            self.frame(vec![Event::PointerMoved(a)]);
+            self.press(a, PointerButton::Primary, true);
+            for k in 1..=6 {
+                self.frame(vec![Event::PointerMoved(a + (b - a) * k as f32 / 6.0)]);
+            }
+            self.press(b, PointerButton::Primary, false);
+            self.frame(vec![]);
+        }
+        fn get(&self, band: usize, what: usize) -> f32 {
+            self.sh.get(band * eq::PER_BAND + what)
+        }
+    }
+
+    #[test]
+    fn eq_graph_editing() {
+        let mut h = H::new();
+        // band 3: on, 1 kHz, flat
+        h.sh.set(2 * eq::PER_BAND + eq::ON, 1.0);
+        h.sh.set(2 * eq::PER_BAND + eq::FREQ, 1000.0);
+        h.frame(vec![]);
+        // drag its dot up and to the right: gain goes up, frequency too
+        let p = h.find("3");
+        h.drag(p, p + vec2(40.0, -30.0));
+        assert!(h.get(2, eq::GAIN) > 3.0, "gain {}", h.get(2, eq::GAIN));
+        assert!(h.get(2, eq::FREQ) > 1100.0, "freq {}", h.get(2, eq::FREQ));
+        // click an empty spot: band 1 (the first one off) becomes a bell there
+        let p = h.find("3");
+        let empty = p + vec2(-150.0, 40.0);
+        h.frame(vec![Event::PointerMoved(empty)]);
+        h.press(empty, PointerButton::Primary, true);
+        h.press(empty, PointerButton::Primary, false);
+        h.frame(vec![]);
+        assert_eq!(h.get(0, eq::ON), 1.0, "new band on");
+        assert_eq!(h.get(0, eq::TYPE), 0.0, "as a bell");
+        assert!(h.get(0, eq::GAIN) < -2.0 && h.get(0, eq::FREQ) < h.get(2, eq::FREQ));
+        // right-click a dot turns it off
+        let p = h.find("3");
+        h.frame(vec![Event::PointerMoved(p)]);
+        h.press(p, PointerButton::Secondary, true);
+        h.press(p, PointerButton::Secondary, false);
+        h.frame(vec![]);
+        assert_eq!(h.get(2, eq::ON), 0.0, "band 3 off");
+    }
+}

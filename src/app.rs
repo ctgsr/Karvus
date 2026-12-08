@@ -13,11 +13,21 @@ use crate::ui;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
+use crate::video::timemap::TimeMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Daw,
     Editor,
+}
+
+/// How an edit that replaces a range changes the picture of that range.
+#[derive(Clone)]
+enum MapHint {
+    /// The new audio is the old one played backwards.
+    Reverse,
+    /// The new audio comes from somewhere else (paste).
+    Map(TimeMap),
 }
 
 /// Where the sample editor's buffer came from in the DAW (to send it back).
@@ -57,6 +67,8 @@ pub struct JobResult {
 pub struct Job {
     pub label: String,
     pub rx: Receiver<Result<JobResult, String>>,
+    /// The result is the input played backwards (for the video map).
+    reverse: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -140,9 +152,20 @@ pub struct App {
     pub meta: SampleMeta,
     pub path: Option<PathBuf>,
     pub dirty: bool,
-    pub undo: Vec<(Arc<AudioBuf>, SampleMeta, String)>,
-    pub redo: Vec<(Arc<AudioBuf>, SampleMeta, String)>,
+    pub undo: Vec<(Arc<AudioBuf>, SampleMeta, String, TimeMap)>,
+    pub redo: Vec<(Arc<AudioBuf>, SampleMeta, String, TimeMap)>,
     pub clipboard: Option<AudioBuf>,
+    /// The video the editor's sample came from, and where each part of the edited sample
+    /// is in it (cuts, reverses and stretches follow the audio).
+    pub video_src: Option<PathBuf>,
+    pub video_map: TimeMap,
+    pub clipboard_map: Option<TimeMap>,
+    /// Send to / back to the DAW with the (cut) video, or the audio only.
+    pub send_video: bool,
+    /// How the next `replace_range` changes the picture.
+    edit_hint: Option<MapHint>,
+    /// The running effect job reverses the audio (an odd number of Reverse effects).
+    job_reverse: bool,
 
     // view
     pub view_start: f64,
@@ -197,6 +220,12 @@ impl App {
             undo: Vec::new(),
             redo: Vec::new(),
             clipboard: None,
+            video_src: None,
+            video_map: TimeMap::default(),
+            clipboard_map: None,
+            send_video: true,
+            edit_hint: None,
+            job_reverse: false,
             view_start: 0.0,
             spp: 100.0,
             selection: None,
@@ -267,9 +296,18 @@ impl App {
             job: None,
         };
         if let Some(f) = file {
-            if f.extension().map(|e| e == "karvus").unwrap_or(false) {
+            if ui::daw::is_project(&f) {
                 app.mode = Mode::Daw;
                 ui::daw::open_project_path(&mut app, &f);
+                // GUI checks: with the piano roll open, show the first pattern in it
+                if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("pianoroll")).unwrap_or(false) {
+                    app.daw.selected_clip = app.daw.patterns().first().map(|p| p.first_clip);
+                }
+                // ... and with the mixer open, the first effect's panel
+                if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("mixer")).unwrap_or(false) {
+                    let d = &app.daw;
+                    app.daw.fx_sel = d.project.tracks.iter().find_map(|t| t.fx.first().map(|f| (Some(t.id), f.id))).or(d.project.master_fx.first().map(|f| (None, f.id)));
+                }
             } else {
                 app.open(f);
             }
@@ -280,8 +318,10 @@ impl App {
     // ------------------------------------------------------------------ DAW <-> editor
 
     /// Open a buffer from the DAW in the sample editor.
-    pub fn editor_open_buffer(&mut self, buf: AudioBuf, name: &str, link: EditorLink) {
+    pub fn editor_open_buffer(&mut self, buf: AudioBuf, name: &str, link: EditorLink, video: Option<PathBuf>) {
         self.stop();
+        self.video_map = TimeMap::identity(buf.len(), buf.sample_rate);
+        self.video_src = video;
         self.buf = Arc::new(buf);
         self.meta = SampleMeta::default();
         self.generation += 1;
@@ -341,10 +381,19 @@ impl App {
                 self.daw.load_sample_into(tid, Some(sid), buf, &name, None, root);
             }
         }
+        // the picture follows the edits; "audio only" leaves the video as it was
+        let with_video = self.send_video && self.video_src.is_some();
+        if let (true, Some(src)) = (with_video, self.video_src.clone()) {
+            let target = match link {
+                EditorLink::Clip(c) => crate::daw::VideoTarget::Clip(c),
+                EditorLink::Sampler(t, s) => crate::daw::VideoTarget::Slot(t, s),
+            };
+            self.daw.set_edited_video(target, src, self.video_map.clone(), self.buf.sample_rate);
+        }
         self.daw.snap_dirty = true;
         self.dirty = false;
         self.mode = Mode::Daw;
-        self.status = "Sent back to the DAW".into();
+        self.status = if with_video { "Sent back to the DAW with the video".into() } else { "Sent back to the DAW".into() };
     }
 
     /// Put the editor's sample into the DAW: as a new sampler track or as an audio clip.
@@ -361,9 +410,10 @@ impl App {
                 })
             });
             let tid = self.daw.add_track(crate::daw::project::TrackKind::Instrument);
-            self.daw.load_sample_into(tid, None, self.buf.clone(), &name, self.path.clone(), root);
-            self.daw.bottom = crate::daw::BottomTab::Instrument;
-            self.daw.bottom_open = true;
+            if let Some(sid) = self.daw.load_sample_into(tid, None, self.buf.clone(), &name, self.path.clone(), root) {
+                self.send_video_to(crate::daw::VideoTarget::Slot(tid, sid));
+            }
+            self.daw.show(crate::daw::Win::Instrument);
         } else {
             let sr = self.daw.engine.sample_rate();
             let b = if self.buf.sample_rate != sr {
@@ -374,9 +424,18 @@ impl App {
             };
             let beat = self.daw.position_beats();
             let track = self.daw.selected_track;
-            self.daw.add_audio_clip(track, beat, b, &name, self.path.clone());
+            let cid = self.daw.add_audio_clip(track, beat, b, &name, self.path.clone());
+            self.send_video_to(crate::daw::VideoTarget::Clip(cid));
         }
         self.mode = Mode::Daw;
+    }
+
+    /// The editor's (edited) video for a new sampler or clip, or none for "audio only".
+    fn send_video_to(&mut self, target: crate::daw::VideoTarget) {
+        match (self.send_video, self.video_src.clone()) {
+            (true, Some(src)) => self.daw.set_edited_video(target, src, self.video_map.clone(), self.buf.sample_rate),
+            _ => self.daw.set_target_video(target, None),
+        }
     }
 
     // ------------------------------------------------------------------ files
@@ -385,6 +444,8 @@ impl App {
         match load_file(&path) {
             Ok((buf, meta)) => {
                 self.stop();
+                self.video_map = TimeMap::identity(buf.len(), buf.sample_rate);
+                self.video_src = crate::video::is_video(&path).then(|| path.clone());
                 self.buf = Arc::new(buf);
                 self.meta = meta;
                 self.generation += 1;
@@ -476,7 +537,7 @@ impl App {
     // ------------------------------------------------------------------ editing
 
     pub fn push_undo(&mut self, label: &str) {
-        self.undo.push((self.buf.clone(), self.meta.clone(), label.to_string()));
+        self.undo.push((self.buf.clone(), self.meta.clone(), label.to_string(), self.video_map.clone()));
         if self.undo.len() > 100 {
             self.undo.remove(0);
         }
@@ -484,6 +545,10 @@ impl App {
     }
 
     pub fn set_buffer(&mut self, buf: AudioBuf) {
+        // an edit that didn't say what it did to the picture: spread it over the new length
+        if self.video_map.len() != buf.len() {
+            self.video_map = self.video_map.scaled(buf.len());
+        }
         self.buf = Arc::new(buf);
         self.generation += 1;
         self.dirty = true;
@@ -501,8 +566,8 @@ impl App {
     }
 
     pub fn undo(&mut self) {
-        if let Some((b, m, label)) = self.undo.pop() {
-            self.redo.push((self.buf.clone(), self.meta.clone(), label.clone()));
+        if let Some((b, m, label, vm)) = self.undo.pop() {
+            self.redo.push((self.buf.clone(), self.meta.clone(), label.clone(), std::mem::replace(&mut self.video_map, vm)));
             self.buf = b;
             self.meta = m;
             self.generation += 1;
@@ -513,8 +578,8 @@ impl App {
     }
 
     pub fn redo(&mut self) {
-        if let Some((b, m, label)) = self.redo.pop() {
-            self.undo.push((self.buf.clone(), self.meta.clone(), label.clone()));
+        if let Some((b, m, label, vm)) = self.redo.pop() {
+            self.undo.push((self.buf.clone(), self.meta.clone(), label.clone(), std::mem::replace(&mut self.video_map, vm)));
             self.buf = b;
             self.meta = m;
             self.generation += 1;
@@ -549,6 +614,13 @@ impl App {
             b = b.with_channels(new.num_channels());
         }
         let new_len = new.len();
+        let old = self.video_map.slice(s, e);
+        let part = match self.edit_hint.take() {
+            Some(MapHint::Map(m)) => m.scaled(new_len),
+            Some(MapHint::Reverse) => old.reversed().scaled(new_len),
+            None => old.scaled(new_len),
+        };
+        self.video_map.splice(s, e, part);
         if s == 0 && e >= b.len() {
             b = new.with_channels(b.num_channels().max(new.num_channels()));
         } else {
@@ -564,6 +636,7 @@ impl App {
     pub fn delete_selection(&mut self) {
         if let Some((s, e)) = self.selection {
             self.push_undo("Delete");
+            self.video_map.splice(s, e, TimeMap::default());
             let mut b = (*self.buf).clone();
             b.splice(s, e, &AudioBuf::new(b.num_channels(), 0, b.sample_rate));
             self.set_buffer(b);
@@ -575,6 +648,7 @@ impl App {
     pub fn crop_to_selection(&mut self) {
         if let Some((s, e)) = self.selection {
             self.push_undo("Crop");
+            self.video_map = self.video_map.slice(s, e);
             let b = self.buf.slice(s, e);
             self.set_buffer(b);
             self.selection = None;
@@ -586,6 +660,7 @@ impl App {
     pub fn copy(&mut self) {
         if let Some((s, e)) = self.selection {
             self.clipboard = Some(self.buf.slice(s, e));
+            self.clipboard_map = Some(self.video_map.slice(s, e));
             self.status = format!("Copied {:.3} s", (e - s) as f64 / self.buf.sample_rate as f64);
         }
     }
@@ -604,13 +679,16 @@ impl App {
             clip = clip.map_channels(|_, c| crate::dsp::resample::resample_speed(c, speed, crate::dsp::resample::Interp::Sinc));
             clip.sample_rate = self.buf.sample_rate;
         }
+        let clip_map = self.clipboard_map.clone().unwrap_or_else(|| TimeMap::gap(clip.len()));
         if self.buf.is_empty() {
             self.push_undo("Paste");
+            self.video_map = clip_map.scaled(clip.len());
             self.set_buffer(clip);
             self.zoom_to_fit_next = true;
             return;
         }
         let n = clip.len();
+        self.edit_hint = Some(MapHint::Map(clip_map));
         self.replace_range(Some((s, e)), clip, "Paste");
         self.selection = Some((s, s + n));
     }
@@ -627,6 +705,9 @@ impl App {
         let range = self.selection;
         let input = self.work_buf();
         let out = ty.process(&v, &input);
+        if ty == EffectType::Reverse {
+            self.edit_hint = Some(MapHint::Reverse);
+        }
         self.replace_range(range, out, ty.name());
     }
 
@@ -689,6 +770,7 @@ impl App {
         target: JobTarget,
         f: impl FnOnce(&AudioBuf) -> Result<(AudioBuf, Option<(u8, f32)>), String> + Send + 'static,
     ) {
+        let reverse = std::mem::take(&mut self.job_reverse);
         if self.job.is_some() {
             self.status = "Busy — wait for the current job to finish.".into();
             return;
@@ -705,13 +787,14 @@ impl App {
             let r = f(&input).map(|(buf, root)| JobResult { target, label: label_s, range, buf, root });
             let _ = tx.send(r);
         });
-        self.job = Some(Job { label: label.to_string(), rx });
+        self.job = Some(Job { label: label.to_string(), rx, reverse });
     }
 
     fn poll_job(&mut self) {
         let Some(job) = &self.job else { return };
         match job.rx.try_recv() {
             Ok(Ok(res)) => {
+                self.job_reverse = job.reverse;
                 self.job = None;
                 self.finish_job(res);
             }
@@ -730,6 +813,7 @@ impl App {
     pub fn finish_job(&mut self, res: JobResult) {
         match res.target {
             JobTarget::Preview => {
+                self.job_reverse = false;
                 self.preview = Some(Arc::new(res.buf));
                 self.preview_label = res.label.clone();
                 self.play_preview();
@@ -737,6 +821,9 @@ impl App {
             }
             JobTarget::Apply => {
                 let whole = res.range.is_none();
+                if std::mem::take(&mut self.job_reverse) {
+                    self.edit_hint = Some(MapHint::Reverse);
+                }
                 self.replace_range(res.range, res.buf, &res.label);
                 if let Some((note, cents)) = res.root {
                     self.meta.root_note = Some(note);
@@ -758,6 +845,7 @@ impl App {
             return;
         }
         let label = format!("Effects chain ({} fx)", self.chain.iter().filter(|s| s.enabled).count());
+        self.job_reverse = self.chain.iter().filter(|s| s.enabled && matches!(s.kind, SlotKind::Builtin { ty: EffectType::Reverse, .. })).count() % 2 == 1;
         if let Some(snap) = chain::builtin_snapshot(&self.chain) {
             self.spawn_job(&label, target, move |b| Ok((chain::render_builtin(&snap, b), None)));
         } else {
@@ -765,7 +853,10 @@ impl App {
             let input = self.work_buf();
             match chain::render(&mut self.chain, &input) {
                 Ok(buf) => self.finish_job(JobResult { target, label, range, buf, root: None }),
-                Err(e) => self.status = format!("Chain failed: {e:#}"),
+                Err(e) => {
+                    self.job_reverse = false;
+                    self.status = format!("Chain failed: {e:#}");
+                }
             }
         }
     }
@@ -894,15 +985,12 @@ impl eframe::App for App {
         }
         if let Some(job) = &self.daw.export {
             if let Ok(buf) = job.rx.try_recv() {
-                let dest = job.dest.clone();
                 self.daw.export = None;
-                match dest {
-                    crate::daw::ExportDest::File(p) => match save_wav(&p, &buf, self.export_format, &SampleMeta::default()) {
-                        Ok(()) => self.daw.status = Some(format!("Exported {} ({:.1} s)", p.display(), buf.duration_secs())),
-                        Err(e) => self.daw.status = Some(format!("Export failed: {e:#}")),
-                    },
-                    crate::daw::ExportDest::Editor => {
+                {
+                    {
                         self.stop();
+                        self.video_src = None;
+                        self.video_map = TimeMap::identity(buf.len(), buf.sample_rate);
                         self.buf = Arc::new(buf);
                         self.meta = SampleMeta::default();
                         self.generation += 1;

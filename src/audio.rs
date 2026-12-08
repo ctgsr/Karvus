@@ -111,6 +111,9 @@ pub struct SampleMeta {
 }
 
 pub fn load_file(path: &Path) -> Result<(AudioBuf, SampleMeta)> {
+    if crate::video::is_video(path) {
+        return Ok((crate::video::media::extract_audio(path)?, SampleMeta::default()));
+    }
     use symphonia::core::codecs::audio::AudioDecoderOptions;
     use symphonia::core::codecs::CodecParameters;
     use symphonia::core::formats::probe::Hint;

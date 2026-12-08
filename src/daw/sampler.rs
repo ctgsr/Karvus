@@ -2,8 +2,9 @@
 //! (resample/varispeed, stretch+resample with any stretch algorithm incl. WSOLA and
 //! Rubber Band, PSOLA, spectral with formant control, frequency shift, Rubber Band).
 //!
-//! Non-realtime algorithms are rendered per key in a background thread and cached; until a
-//! key is ready the voice falls back to realtime resampling so nothing is ever silent.
+//! Non-realtime algorithms are rendered per key in a background thread and cached. Until a
+//! key is ready it stays silent (or, if asked, previews with realtime resampling, which
+//! ignores the pitch algorithm). Offline renders (export) wait for every key.
 
 use crate::audio::AudioBuf;
 use crate::dsp::notes::midi_to_hz;
@@ -16,6 +17,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
+
+/// What a key that isn't rendered yet plays (non-resample algorithms only).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Unrendered {
+    /// Nothing, so you never hear the wrong pitch engine.
+    #[default]
+    Silent,
+    /// Plain resampling until the render is ready.
+    Resample,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LoopMode {
@@ -65,6 +76,9 @@ pub struct SamplerSettings {
     pub vel_sens: f64,
     /// Realtime interpolation (resample mode and fallback).
     pub interp: Interp,
+    /// What unrendered keys play while their render is being made.
+    #[serde(default)]
+    pub unrendered: Unrendered,
 }
 
 impl Default for SamplerSettings {
@@ -99,6 +113,7 @@ impl Default for SamplerSettings {
             pan: 0.0,
             vel_sens: 0.6,
             interp: Interp::Cubic,
+            unrendered: Unrendered::Silent,
         }
     }
 }
@@ -278,6 +293,19 @@ impl SamplerRt {
         self.inner.cache.lock().len()
     }
 
+    /// Block until a key is rendered (offline renders only), up to 2 minutes.
+    pub fn wait_rendered(&self, key: u8) -> Option<Arc<AudioBuf>> {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_secs() < 120 {
+            if let Some(b) = self.rendered(key) {
+                return Some(b);
+            }
+            self.request(key);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        None
+    }
+
     /// Rendered buffer for a key if available (never blocks).
     fn rendered(&self, key: u8) -> Option<Arc<AudioBuf>> {
         let k = if self.inner.settings.keytrack { key } else { 60 };
@@ -301,6 +329,8 @@ struct Voice {
     /// Buffer samples per output sample.
     step: f64,
     target_step: f64,
+    /// Pitch bend from slide notes, as a speed factor.
+    bend: f64,
     dir: f64,
     gain: f32,
     stage: Stage,
@@ -317,6 +347,8 @@ struct Voice {
 #[derive(Default)]
 pub struct SamplerVoices {
     voices: Vec<Voice>,
+    /// Offline render (export): wait for unrendered keys instead of skipping them.
+    pub offline: bool,
 }
 
 impl SamplerVoices {
@@ -331,7 +363,16 @@ impl SamplerVoices {
     fn note_on(&mut self, rt: &SamplerRt, key: u8, vel: u8, out_sr: f64) {
         let s = rt.settings();
         let ratio = s.ratio(key);
-        let (buf, step) = match (s.needs_render(), rt.rendered(key)) {
+        let mut rendered = rt.rendered(key);
+        if s.needs_render() && rendered.is_none() {
+            rt.request(key);
+            if self.offline {
+                rendered = rt.wait_rendered(key);
+            } else if s.unrendered == Unrendered::Silent {
+                return;
+            }
+        }
+        let (buf, step) = match (s.needs_render(), rendered) {
             (true, Some(b)) => {
                 let st = b.sample_rate as f64 / out_sr;
                 (b, st)
@@ -370,6 +411,7 @@ impl SamplerVoices {
             pos: 0.0,
             step: start_step,
             target_step: step,
+            bend: 1.0,
             dir: 1.0,
             gain,
             stage: if s.attack_ms > 0.0 { Stage::Attack } else if s.decay_ms > 0.0 { Stage::Decay } else { Stage::Sustain },
@@ -410,6 +452,11 @@ impl SamplerVoices {
                     self.note_on(rt, e.d1, e.d2, out_sr);
                 } else if e.is_note_off() {
                     self.note_off(rt, e.d1);
+                } else if e.is_tuning() {
+                    let b = 2f64.powf(e.semitones() / 12.0);
+                    for v in self.voices.iter_mut().filter(|v| v.key == e.d1 && v.cut.is_none()) {
+                        v.bend = b;
+                    }
                 } else if e.status & 0xF0 == 0xB0 && (e.d1 == 123 || e.d1 == 120) {
                     self.all_off();
                 }
@@ -477,12 +524,13 @@ impl SamplerVoices {
                     g *= *c;
                 }
                 let g = g as f32 * v.gain;
-                let a = read(&v.buf.channels[0], v.pos, s.interp, v.step);
-                let b = if nch > 1 { read(&v.buf.channels[1], v.pos, s.interp, v.step) } else { a };
+                let step = v.step * v.bend;
+                let a = read(&v.buf.channels[0], v.pos, s.interp, step);
+                let b = if nch > 1 { read(&v.buf.channels[1], v.pos, s.interp, step) } else { a };
                 l[i] += a * g * pl;
                 r[i] += b * g * pr;
                 v.step += (v.target_step - v.step) * glide;
-                v.pos += v.step * v.dir;
+                v.pos += step * v.dir;
                 match s.loop_mode {
                     LoopMode::Off => {
                         if v.pos >= len - 1.0 {
@@ -552,7 +600,7 @@ mod tests {
     fn envelope_applies_rendered_and_unrendered() {
         let src = tone(44100, 3.0);
         for algo in [crate::dsp::pitch::PitchAlgo::Resample, crate::dsp::pitch::PitchAlgo::Psola] {
-            let mut s = SamplerSettings { root: 60.0, attack_ms: 300.0, decay_ms: 0.0, sustain: 1.0, release_ms: 200.0, ..Default::default() };
+            let mut s = SamplerSettings { root: 60.0, attack_ms: 300.0, decay_ms: 0.0, sustain: 1.0, release_ms: 200.0, unrendered: Unrendered::Resample, ..Default::default() };
             s.pitch.algo = algo;
             let rt = SamplerRt::new(s.clone(), prepare_source(&src, &s));
             // unrendered key (fallback) first, then the same key once it's rendered
@@ -574,4 +622,24 @@ mod tests {
             }
         }
     }
+
+    /// Unrendered keys are silent by default (no wrong-engine preview); offline renders
+    /// wait for the key instead.
+    #[test]
+    fn unrendered_keys_silent_offline_waits() {
+        let src = tone(44100, 2.0);
+        let mut s = SamplerSettings { root: 60.0, ..Default::default() };
+        s.pitch.algo = crate::dsp::pitch::PitchAlgo::Psola;
+        let rt = SamplerRt::new(s.clone(), prepare_source(&src, &s));
+        let live = peak(&play(&rt, 67), 44100.0, 100.0, 500.0);
+        assert!(live < 1e-6, "unrendered key played ({live})");
+        let rt = SamplerRt::new(s.clone(), prepare_source(&src, &s));
+        let mut v = SamplerVoices { offline: true, ..Default::default() };
+        let mut l = vec![0.0f32; 44100];
+        let mut r = vec![0.0f32; 44100];
+        v.render(&rt, &[MidiEvent::note_on(0, 67, 127)], [&mut l, &mut r], 44100.0);
+        let off = l[4410..22050].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(off > 0.05, "offline render skipped the key ({off})");
+    }
+
 }

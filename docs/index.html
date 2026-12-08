@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Karvus · sample editor and DAW for YTPMV</title>
+<meta name="description" content="Karvus is a Rust sample editor and DAW for YTPMV: tune samples, pitch every key with any algorithm, and host VST2, VST3 and CLAP plugins.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@300;500;800&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --void: #101116;      /* BG_DEEP from the app */
+    --panel: #181920;     /* BG */
+    --raised: #22242e;    /* BG_RAISED */
+    --line: #2e3140;
+    --text: #e8e9f2;
+    --dim: #8c91a5;       /* TEXT_DIM */
+    --pink: #ff4f9a;      /* ACCENT */
+    --cyan: #56d6ff;      /* WAVE */
+    --orange: #ffa03c;    /* TARGET */
+    --lime: #aaff78;      /* CONTOUR */
+    --display: "Unbounded", system-ui, sans-serif;
+    --body: "IBM Plex Sans", system-ui, sans-serif;
+    --mono: "JetBrains Mono", ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+  body {
+    margin: 0; background: var(--void); color: var(--text);
+    font: 400 17px/1.6 var(--body);
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--cyan); text-underline-offset: 3px; }
+  a:focus-visible, button:focus-visible, canvas:focus-visible {
+    outline: 2px solid var(--orange); outline-offset: 3px; border-radius: 4px;
+  }
+  .wrap { width: min(1180px, 100% - 48px); margin-inline: auto; }
+
+  /* ---------- top bar ---------- */
+  .bar { display: flex; align-items: center; justify-content: space-between; padding: 22px 0; }
+  .logo { display: flex; align-items: center; gap: 12px; font: 800 18px var(--display); letter-spacing: .02em; color: var(--text); text-decoration: none; }
+  .logo svg { width: 28px; height: 28px; }
+  .bar nav { display: flex; gap: 28px; font-size: 15px; }
+  .bar nav a { color: var(--dim); text-decoration: none; }
+  .bar nav a:hover { color: var(--text); }
+
+  /* ---------- hero ---------- */
+  .hero { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 56px; align-items: center; padding: 48px 0 88px; }
+  .hero h1 {
+    font: 800 clamp(52px, 7.4vw, 100px)/.9 var(--display); letter-spacing: -.03em; margin: 0 0 28px; display: inline-block;
+    background: linear-gradient(100deg, var(--text) 30%, var(--cyan) 62%, var(--pink) 95%);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .hero .lede { font-size: 21px; line-height: 1.5; max-width: 30ch; margin: 0 0 18px; }
+  .hero .sub { color: var(--dim); max-width: 44ch; margin: 0 0 36px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 14px; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 10px; padding: 14px 22px; border-radius: 999px;
+    font: 500 15px var(--body); text-decoration: none; border: 1px solid var(--line); color: var(--text);
+  }
+  .btn.primary { background: var(--pink); border-color: var(--pink); color: #1a0710; font-weight: 600; }
+  .btn.primary:hover { background: #ff6aab; }
+  .btn:not(.primary):hover { border-color: var(--dim); }
+
+  /* the instrument: one sample, every key */
+  .rack { position: relative; border-radius: 18px; background: var(--panel); border: 1px solid var(--line); overflow: hidden; }
+  .rack::before { /* faint scanline grid */
+    content: ""; position: absolute; inset: 0; pointer-events: none;
+    background-image: linear-gradient(90deg, rgba(86,214,255,.05) 1px, transparent 1px);
+    background-size: 48px 100%;
+  }
+  .rack canvas { display: block; width: 100%; height: 460px; cursor: pointer; touch-action: none; }
+  .readout {
+    display: flex; justify-content: space-between; align-items: baseline; gap: 16px;
+    padding: 14px 20px; border-top: 1px solid var(--line); background: var(--void);
+    font-size: 14px; color: var(--dim);
+  }
+  .readout b { font: 500 22px var(--display); color: var(--text); margin-right: 10px; }
+  .readout .hz { color: var(--orange); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  @media (max-width: 560px) { #hint { display: none; } }
+
+  /* ---------- sections ---------- */
+  section { padding: 96px 0; border-top: 1px solid var(--line); }
+  h2 { font: 500 clamp(30px, 4vw, 46px)/1.1 var(--display); letter-spacing: -.02em; margin: 0 0 20px; max-width: 20ch; }
+  h3 { font: 500 19px/1.3 var(--display); margin: 0 0 10px; }
+  .intro { color: var(--dim); max-width: 60ch; margin: 0 0 56px; font-size: 18px; }
+
+  /* two modes: split, not cards */
+  .modes { display: grid; grid-template-columns: 1fr 1fr; border: 1px solid var(--line); border-radius: 18px; overflow: hidden; }
+  .mode { padding: 40px; }
+  .mode + .mode { border-left: 1px solid var(--line); }
+  .mode .tag { display: inline-block; width: 36px; height: 4px; border-radius: 2px; margin-bottom: 22px; }
+  .mode ul { margin: 18px 0 0; padding: 0; list-style: none; }
+  .mode li { padding: 10px 0; border-top: 1px solid var(--line); color: var(--dim); }
+  .mode li strong { color: var(--text); font-weight: 500; }
+
+  /* algorithms as a spectrum */
+  .algos { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 18px; overflow: hidden; }
+  .algo { background: var(--void); padding: 28px; }
+  .algo h3 { display: flex; align-items: center; gap: 10px; }
+  .algo h3 i { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+  .algo p { color: var(--dim); margin: 0; font-size: 15.5px; }
+
+  /* plugin hosting */
+  .hosting { display: grid; grid-template-columns: 5fr 7fr; gap: 64px; align-items: start; }
+  .formats { display: flex; gap: 12px; margin: 28px 0 0; flex-wrap: wrap; }
+  .fmt { font: 500 15px var(--display); padding: 10px 18px; border-radius: 10px; border: 1px solid; }
+  .facts { margin: 0; padding: 0; list-style: none; }
+  .facts li { display: grid; grid-template-columns: 180px 1fr; gap: 24px; padding: 20px 0; border-top: 1px solid var(--line); }
+  .facts li:last-child { border-bottom: 1px solid var(--line); }
+  .facts dt, .facts .k { font-weight: 600; }
+  .facts .v { color: var(--dim); }
+
+  /* video: a scene grid, one cell mirrored */
+  .scene { display: grid; grid-template-columns: repeat(3, 1fr); grid-template-rows: repeat(2, 1fr); gap: 6px; aspect-ratio: 16 / 9; margin-top: 32px; padding: 6px; border-radius: 14px; background: var(--panel); border: 1px solid var(--line); max-width: 420px; }
+  .scene span { border-radius: 8px; background: linear-gradient(115deg, var(--c) 0 38%, color-mix(in srgb, var(--c) 35%, var(--void)) 38% 100%); }
+  .scene span.flip { transform: scaleX(-1); }
+  .scene span.wide { grid-column: span 2; }
+  /* run */
+  .run { display: grid; grid-template-columns: 5fr 7fr; gap: 64px; }
+  pre {
+    margin: 0; padding: 26px 28px; border-radius: 14px; background: var(--panel); border: 1px solid var(--line);
+    font: 400 14.5px/1.75 var(--mono); color: var(--text); overflow-x: auto;
+  }
+  pre .c { color: var(--dim); }
+  pre .p { color: var(--pink); user-select: none; }
+  .limits { margin-top: 40px; color: var(--dim); font-size: 15.5px; }
+  .limits h3 { color: var(--text); }
+  .limits ul { padding-left: 20px; margin: 0; }
+
+  footer { padding: 40px 0 56px; border-top: 1px solid var(--line); color: var(--dim); font-size: 14px; display: flex; justify-content: space-between; gap: 20px; flex-wrap: wrap; }
+
+  @media (max-width: 900px) {
+    .hero, .hosting, .run { grid-template-columns: 1fr; gap: 40px; }
+    .hero { padding-top: 24px; }
+    .modes { grid-template-columns: 1fr; }
+    .mode + .mode { border-left: 0; border-top: 1px solid var(--line); }
+    .algos { grid-template-columns: 1fr 1fr; }
+    .rack canvas { height: 380px; }
+    .bar nav { display: none; }
+  }
+  @media (max-width: 560px) {
+    .algos { grid-template-columns: 1fr; }
+    .mode { padding: 28px 24px; }
+    .facts li { grid-template-columns: 1fr; gap: 4px; }
+    section { padding: 72px 0; }
+  }
+</style>
+</head>
+<body>
+
+<header class="wrap bar">
+  <a class="logo" href="#top" aria-label="Karvus home">
+    <svg viewBox="0 0 28 28" aria-hidden="true">
+      <path d="M2 14 Q5 3 8 14 T14 14 T20 14 T26 14" fill="none" stroke="#56d6ff" stroke-width="2.4" stroke-linecap="round"/>
+      <path d="M2 20 Q4 13 6 20 T10 20 T14 20 T18 20 T22 20 T26 20" fill="none" stroke="#ff4f9a" stroke-width="2.4" stroke-linecap="round"/>
+    </svg>
+    Karvus
+  </a>
+  <nav aria-label="Sections">
+    <a href="#modes">What it does</a>
+    <a href="#pitch">Pitch</a>
+    <a href="#video">Video</a>
+    <a href="#plugins">Plugins</a>
+    <a href="#run">Run it</a>
+  </nav>
+</header>
+
+<main id="top">
+  <div class="wrap hero">
+    <div>
+      <h1>Karvus</h1>
+      <p class="lede">A sample editor and DAW for YTPMV, written in Rust.</p>
+      <p class="sub">Tune a clip to C5, then play it on every key with whichever pitch algorithm fits it, from tape-style resampling to Rubber Band. Every note shows the clip's video, and the song renders straight to MP4, inside a DAW that hosts your VST2, VST3 and CLAP plugins.</p>
+      <div class="actions">
+        <a class="btn primary" href="#run">Build Karvus</a>
+        <a class="btn" href="#modes">See what it does</a>
+      </div>
+    </div>
+
+    <figure class="rack" style="margin:0">
+      <canvas id="keys" tabindex="0" role="img"
+        aria-label="One sample drawn on thirteen keys from C4 to C6. Click or press a key to hear it at that pitch."></canvas>
+      <figcaption class="readout" aria-live="polite">
+        <span><b id="note">C5</b><span class="hz" id="hz">261.63 Hz</span></span>
+        <span id="hint">Click a lane to play the sample on that key</span>
+      </figcaption>
+    </figure>
+  </div>
+
+  <section id="modes">
+    <div class="wrap">
+      <h2>Two tools, one sample</h2>
+      <p class="intro">Fix a sample in the editor, send it to the DAW as a sampler, and send any clip back to the editor when it needs more work.</p>
+      <div class="modes">
+        <div class="mode">
+          <span class="tag" style="background:var(--pink)"></span>
+          <h3>DAW</h3>
+          <p style="color:var(--dim);margin:0">Arrange sampler, plugin and audio tracks, write notes, mix, automate, render.</p>
+          <ul>
+            <li><strong>Instrument racks.</strong> Layer samplers and plugins on one track, each with its own key range, transpose, volume and pan.</li>
+            <li><strong>Piano roll.</strong> Draw, stretch, duplicate and box-select notes, quantize, legato, slide notes, a velocity lane, and zoom with Ctrl+wheel or a pinch.</li>
+            <li><strong>Patterns.</strong> Clips are linked patterns, as in FL Studio: edit one copy and every copy follows. Browse them all, drag them onto tracks, copy, paste and clone.</li>
+            <li><strong>Mixer.</strong> Volume, pan, mute, solo and a plugin FX chain on every track, plus a master chain.</li>
+            <li><strong>Automation and LFOs.</strong> Curved automation lanes on volume, pan or any plugin parameter, and Bitwig-style LFOs with seven shapes, tempo sync and per-target amounts.</li>
+            <li><strong>Floating windows.</strong> Instrument, piano roll, patterns, mixer, automation, video and preview each open in their own window (F6 to F12).</li>
+            <li><strong>Render.</strong> One window for every render: MP4, WebM or ProRes video, or WAV, FLAC, MP3, Ogg and Opus audio, for the whole song or the loop.</li>
+            <li><strong>Projects.</strong> Plugin state is saved with the project, so every plugin reopens as you left it.</li>
+            <li><strong>FL Studio import.</strong> Open an .flp and get its channels as sampler and plugin tracks, its playlist as linked patterns, and its samples found next to the project.</li>
+          </ul>
+        </div>
+        <div class="mode">
+          <span class="tag" style="background:var(--cyan)"></span>
+          <h3>Sample editor</h3>
+          <p style="color:var(--dim);margin:0">Tune, stretch, pitch and process a single sample.</p>
+          <ul>
+            <li><strong>Tuning.</strong> Six pitch detectors, any target note, scale or frequency, and static, autotune or root-only correction.</li>
+            <li><strong>Time stretch.</strong> Nine algorithms, including PaulStretch and every Rubber Band option.</li>
+            <li><strong>Effects.</strong> 40 built-in effects and hosted plugins mixed into one chain, with dry/wet and bypass.</li>
+            <li><strong>Drums.</strong> One-click fixes, hit detection, and export of every hit to its own WAV.</li>
+            <li><strong>Video follows the edit.</strong> Open a video and edit its sound: cuts, crops, pastes, reverses and stretches are applied to the picture when you send it back, or send the audio only.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="pitch">
+    <div class="wrap">
+      <h2>Pick how each sample bends</h2>
+      <p class="intro">The Karvus Sampler can pitch every key with any of these. Slow algorithms render each key in the background as soon as you write the notes. Until a key is ready it stays silent, so you never hear the wrong engine, and a render always waits for every key.</p>
+      <div class="algos">
+        <div class="algo"><h3><i style="background:var(--cyan)"></i>Resample</h3><p>Tape-style varispeed with nearest, linear, cubic or sinc interpolation. Pitch and length move together.</p></div>
+        <div class="algo"><h3><i style="background:var(--cyan)"></i>Stretch + resample</h3><p>Keeps the length using WSOLA, a phase vocoder, PaulStretch, granular or Rubber Band, then resamples.</p></div>
+        <div class="algo"><h3><i style="background:var(--lime)"></i>PSOLA</h3><p>Pitch-synchronous overlap-add. Clean on voices and other clearly pitched material.</p></div>
+        <div class="algo"><h3><i style="background:var(--lime)"></i>Spectral</h3><p>Shifts the pitch while keeping the formants, or shifts the formants on their own.</p></div>
+        <div class="algo"><h3><i style="background:var(--orange)"></i>Frequency shift</h3><p>Moves every partial by the same number of hertz. Inharmonic on purpose.</p></div>
+        <div class="algo"><h3><i style="background:var(--pink)"></i>Rubber Band</h3><p>The R3 and R2 engines, with control over transients, phase, window and formants.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="video">
+    <div class="wrap hosting">
+      <div>
+        <h2>The picture plays the notes</h2>
+        <p class="intro" style="margin-bottom:0">Load a video into a sampler and every note it plays shows that video, at the pitch's speed if you like, flipped, zoomed or recoloured, in a cell of a grid that changes with the song.</p>
+        <div class="scene" aria-hidden="true">
+          <span style="--c:var(--pink)"></span>
+          <span style="--c:var(--cyan)" class="flip"></span>
+          <span style="--c:#b48cff"></span>
+          <span style="--c:var(--orange)" class="wide"></span>
+          <span style="--c:var(--lime)"></span>
+        </div>
+      </div>
+      <ul class="facts">
+        <li><span class="k">Any instrument</span><span class="v">The sampler sends the video its sample came from. A plugin sampler can get a video by hand, and layered instruments each send their own for their key range.</span></li>
+        <li><span class="k">Per note</span><span class="v">Flip left and right, up and down or by pitch, follow the sample region and reverse, freeze or keep playing after the note, and 14 effects from note pulse to chroma key.</span></li>
+        <li><span class="k">Scenes and cues</span><span class="v">Paint tracks onto a grid, then switch scenes on the beat with a cut, crossfade, morph, push, wipe or flash.</span></li>
+        <li><span class="k">Edit, then send</span><span class="v">Cut, crop, reverse or stretch a video's sound in the sample editor, and a matching video is cut for you when you send it back.</span></li>
+        <li><span class="k">Render</span><span class="v">Preview live, then render the song with its picture at up to 1440p and 60 fps, square or vertical.</span></li>
+      </ul>
+    </div>
+  </section>
+
+  <section id="plugins">
+    <div class="wrap hosting">
+      <div>
+        <h2>Your plugins, in a separate process first</h2>
+        <p class="intro" style="margin-bottom:0">Karvus describes each plugin in a child process before loading it, so a plugin that crashes during the scan can't take your session with it.</p>
+        <div class="formats">
+          <span class="fmt" style="color:var(--pink)">CLAP</span>
+          <span class="fmt" style="color:var(--cyan)">VST3</span>
+          <span class="fmt" style="color:var(--orange)">VST2</span>
+        </div>
+      </div>
+      <ul class="facts">
+        <li><span class="k">Fuzzy search</span><span class="v">Search by name, vendor or type, such as “pad synth” or “valhalla”. Favorites and recent plugins stay on top.</span></li>
+        <li><span class="k">One entry per plugin</span><span class="v">A plugin installed in several formats appears once, and the best format is used unless you pick another.</span></li>
+        <li><span class="k">Native editors</span><span class="v">Every plugin opens its own window. Plugins without one, like Airwindows, get sliders for every parameter.</span></li>
+        <li><span class="k">Anywhere in the chain</span><span class="v">Instruments in racks, effects on tracks, on the master, or inside the sample editor’s effect chain.</span></li>
+      </ul>
+    </div>
+  </section>
+
+  <section id="run">
+    <div class="wrap run">
+      <div>
+        <h2>Build it</h2>
+        <p class="intro">Karvus runs on Linux. The Nix shell provides ALSA, X11 and Wayland, GL, Rubber Band and ffmpeg, and bakes their paths into the binary.</p>
+      </div>
+      <div>
+<pre><code><span class="c"># build inside the shell</span>
+<span class="p">$ </span>nix-shell --run 'cargo build --release'
+
+<span class="c"># open a sample, a project, or nothing</span>
+<span class="p">$ </span>./target/release/karvus [sample.wav | song.karvus]
+
+<span class="c"># tune a sample to middle C from the terminal</span>
+<span class="p">$ </span>karvus --tune in.wav out.wav C5 rubberband</code></pre>
+        <div class="limits">
+          <h3>Not there yet</h3>
+          <ul>
+            <li>No plugin delay compensation, tempo automation or audio recording.</li>
+            <li>DAW undo covers clips and notes, not track, plugin, mixer, automation or video changes.</li>
+            <li>Video is drawn on the CPU, so big grids at 1440p render slowly.</li>
+            <li>FL Studio import leaves out FL's own synths and effects and automation clips.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="wrap">
+  <span>Karvus 0.1.0</span>
+  <span>Note names follow FL Studio: C5 is middle C.</span>
+</footer>
+
+<script>
+(() => {
+  const canvas = document.getElementById('keys');
+  const ctx = canvas.getContext('2d');
+  const noteEl = document.getElementById('note');
+  const hzEl = document.getElementById('hz');
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+  const KEYS = [];                       // C6 at the top down to C4, FL naming
+  for (let s = 12; s >= -12; s -= 2) KEYS.push(s);
+  const nameOf = s => { const m = 60 + s; return NAMES[m % 12] + (Math.floor(m / 12)); }; // midi 60 = C5
+  const hzOf = s => 261.6256 * Math.pow(2, s / 12);
+  const isBlack = s => [1,3,6,8,10].includes(((s % 12) + 12) % 12);
+
+  let active = 0, hover = null, flash = 0, W = 0, H = 0, dpr = 1;
+
+  // a short vocal-ish "sample": a few harmonics with formant weights and a decay
+  const sample = (t) => {
+    const env = Math.exp(-t * 2.2) * Math.min(1, t * 30);
+    let v = 0;
+    const w = [1, .7, .9, .35, .5, .2, .25];
+    for (let h = 0; h < w.length; h++) v += w[h] * Math.sin(2 * Math.PI * (h + 1) * t * 6 + h * 0.7) / (h + 1);
+    return v * env;
+  };
+
+  function resize() {
+    dpr = Math.min(devicePixelRatio || 1, 2);
+    const r = canvas.getBoundingClientRect();
+    W = r.width; H = r.height;
+    canvas.width = W * dpr; canvas.height = H * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  const KW = 54; // piano strip width
+  function laneAt(y) { return Math.max(0, Math.min(KEYS.length - 1, Math.floor(y / (H / KEYS.length)))); }
+
+  function draw(time) {
+    ctx.clearRect(0, 0, W, H);
+    const lh = H / KEYS.length;
+    const phase = reduce ? 0 : time / 4000;
+    for (let i = 0; i < KEYS.length; i++) {
+      const s = KEYS[i], y = i * lh, mid = y + lh / 2;
+      const isActive = s === active, isHover = s === hover;
+
+      // piano strip
+      ctx.fillStyle = isBlack(s) ? '#22242e' : '#d9dbe6';
+      if (isActive) ctx.fillStyle = '#ff4f9a';
+      ctx.fillRect(0, y + 1, KW - 6, lh - 2);
+      ctx.fillStyle = isActive ? '#1a0710' : (isBlack(s) ? '#8c91a5' : '#101116');
+      ctx.font = '500 10px Unbounded, sans-serif';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(nameOf(s), 7, mid);
+
+      // lane
+      if (isActive || isHover) {
+        ctx.fillStyle = isActive ? 'rgba(255,79,154,.10)' : 'rgba(86,214,255,.06)';
+        ctx.fillRect(KW, y, W - KW, lh);
+      }
+      // the sample, compressed or stretched by the pitch ratio (resample: length follows pitch)
+      const ratio = Math.pow(2, s / 12);
+      const len = (W - KW - 24) / ratio;
+      const amp = lh * 0.42;
+      ctx.beginPath();
+      const x0 = KW + 12;
+      for (let x = 0; x <= Math.min(len, W - x0 - 12); x += 1) {
+        const t = x / len;
+        const v = sample(t + 0.002);
+        const shimmer = reduce ? 1 : 1 + 0.08 * Math.sin(phase * 6 + x / 30 + i);
+        ctx.lineTo(x0 + x, mid - v * amp * shimmer);
+      }
+      const glow = isActive ? 1 + flash * 1.5 : 1;
+      ctx.strokeStyle = isActive ? '#ff4f9a' : isHover ? '#9fe8ff' : 'rgba(86,214,255,' + (0.35 + 0.25 * (1 - Math.abs(s) / 12)) + ')';
+      ctx.lineWidth = isActive ? 1.8 : 1.1;
+      ctx.shadowColor = isActive ? '#ff4f9a' : '#56d6ff';
+      ctx.shadowBlur = isActive ? 14 * glow : 4;
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+
+      // root note marker (orange target line at C5)
+      if (s === 0) {
+        ctx.strokeStyle = 'rgba(255,160,60,.55)';
+        ctx.setLineDash([4, 6]);
+        ctx.beginPath(); ctx.moveTo(KW, y + lh - .5); ctx.lineTo(W, y + lh - .5); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(KW, y + .5); ctx.lineTo(W, y + .5); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#ffa03c';
+        ctx.font = '400 11px "IBM Plex Sans", sans-serif';
+        ctx.textAlign = 'right';
+        ctx.fillText('root', W - 12, mid);
+        ctx.textAlign = 'left';
+      }
+    }
+    // sweeping playhead on the active lane
+    if (!reduce) {
+      const i = KEYS.indexOf(active), ratio = Math.pow(2, active / 12);
+      const len = (W - KW - 24) / ratio;
+      const px = KW + 12 + ((time / 1000 * ratio * 0.35) % 1) * len;
+      ctx.fillStyle = '#ffe65a';
+      ctx.fillRect(px, i * lh + 3, 1.5, lh - 6);
+    }
+    flash *= 0.92;
+  }
+
+  function loop(t) { draw(t); requestAnimationFrame(loop); }
+
+  // audio: the same "sample" played through WebAudio at the chosen key
+  let ac;
+  function play(s) {
+    try {
+      ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+      const now = ac.currentTime, f = hzOf(s);
+      const out = ac.createGain();
+      out.gain.setValueAtTime(0, now);
+      out.gain.linearRampToValueAtTime(0.22, now + 0.01);
+      out.gain.exponentialRampToValueAtTime(0.0008, now + 0.9);
+      const osc = ac.createOscillator(); osc.type = 'sawtooth'; osc.frequency.value = f;
+      [[700, 6, 1], [1150, 8, .6], [2600, 10, .25]].forEach(([fc, q, g]) => {
+        const bp = ac.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = fc; bp.Q.value = q;
+        const gg = ac.createGain(); gg.gain.value = g * 2.2;
+        osc.connect(bp).connect(gg).connect(out);
+      });
+      out.connect(ac.destination);
+      osc.start(now); osc.stop(now + 1);
+    } catch (e) { /* audio unavailable: the visuals still work */ }
+  }
+
+  function select(s, sound) {
+    active = s; flash = 1;
+    noteEl.textContent = nameOf(s);
+    hzEl.textContent = hzOf(s).toFixed(2) + ' Hz';
+    if (sound) play(s);
+    if (reduce) draw(0);
+  }
+
+  canvas.addEventListener('pointermove', e => {
+    const r = canvas.getBoundingClientRect();
+    hover = KEYS[laneAt(e.clientY - r.top)];
+    if (reduce) draw(0);
+  });
+  canvas.addEventListener('pointerleave', () => { hover = null; if (reduce) draw(0); });
+  canvas.addEventListener('pointerdown', e => {
+    const r = canvas.getBoundingClientRect();
+    select(KEYS[laneAt(e.clientY - r.top)], true);
+  });
+  canvas.addEventListener('keydown', e => {
+    const i = KEYS.indexOf(active);
+    if (e.key === 'ArrowUp' && i > 0) { select(KEYS[i - 1], true); e.preventDefault(); }
+    else if (e.key === 'ArrowDown' && i < KEYS.length - 1) { select(KEYS[i + 1], true); e.preventDefault(); }
+    else if (e.key === 'Enter' || e.key === ' ') { play(active); flash = 1; e.preventDefault(); }
+  });
+
+  addEventListener('resize', () => { resize(); if (reduce) draw(0); });
+  resize();
+  document.fonts && document.fonts.ready.then(() => reduce && draw(0));
+  if (reduce) draw(0); else requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

@@ -121,6 +121,9 @@ fn menus(app: &mut App, ui: &mut Ui) {
             app.export_selection();
         }
         ui.separator();
+        if app.video_src.is_some() {
+            ui.checkbox(&mut app.send_video, "Send with the video").on_hover_text("Cut / reverse / stretch the video like the audio. Off: send the audio only");
+        }
         if let Some(l) = app.link_label() {
             if ui.button(format!("Send back to DAW ({l})")).clicked() {
                 app.send_back_to_daw();
@@ -261,13 +264,21 @@ fn transport(app: &mut App, ui: &mut Ui) {
                 ui.painter().rect_filled(egui::Rect::from_min_size(row.min, egui::vec2(60.0 * wfrac, 7.0)), 2.0, col);
             }
         }
-        if let Some(l) = app.link_label() {
+        if app.link_label().is_some() || !app.buf.is_empty() {
             ui.separator();
-            if ui.add(egui::Button::new(RichText::new("Send back to DAW").color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(150, 40, 95))).on_hover_text(format!("Replace the {l} with this edited sample")).clicked() {
+        }
+        if let Some(v) = &app.video_src {
+            let name = v.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let edited = !app.video_map.is_identity(app.buf.sample_rate);
+            let tip = format!("This sample comes from {name}. With Video on, sending it to the DAW also sends the video, cut / reversed / stretched like the audio{}. Off: the audio only.", if edited { " (edited: a new video is cut when you send)" } else { "" });
+            let col = if app.send_video { TARGET } else { TEXT_DIM };
+            ui.checkbox(&mut app.send_video, RichText::new(if edited { "Video (edited)" } else { "Video" }).color(col)).on_hover_text(tip);
+        }
+        if let Some(l) = app.link_label() {
+            if ui.add(egui::Button::new(RichText::new("Send back to DAW").color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(150, 40, 95))).on_hover_text(format!("Replace the {l} with this edited sample{}", if app.send_video && app.video_src.is_some() { " and its video" } else { "" })).clicked() {
                 app.send_back_to_daw();
             }
         } else if !app.buf.is_empty() {
-            ui.separator();
             if ui.button("To DAW sampler").on_hover_text("Create a sampler track with this sample (root note included)").clicked() {
                 app.send_to_daw(true);
             }

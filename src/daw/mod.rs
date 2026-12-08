@@ -1,8 +1,11 @@
 //! The DAW: project model, realtime engine, sampler instrument, project files.
 
+pub mod automation;
 pub mod engine;
 pub mod file;
+pub mod flp;
 pub mod project;
+pub mod render;
 pub mod sampler;
 
 use crate::audio::AudioBuf;
@@ -16,11 +19,55 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum BottomTab {
-    PianoRoll,
+/// The DAW's floating windows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Win {
     Instrument,
+    PianoRoll,
+    Patterns,
     Mixer,
+    Automation,
+    Video,
+    Preview,
+    Render,
+}
+
+impl Win {
+    pub const ALL: [Win; 8] = [Win::Instrument, Win::PianoRoll, Win::Patterns, Win::Mixer, Win::Automation, Win::Video, Win::Preview, Win::Render];
+    pub fn title(self) -> &'static str {
+        match self {
+            Win::Instrument => "Instrument",
+            Win::PianoRoll => "Piano roll",
+            Win::Patterns => "Patterns",
+            Win::Mixer => "Mixer",
+            Win::Automation => "Automation",
+            Win::Video => "Video",
+            Win::Preview => "Preview",
+            Win::Render => "Render",
+        }
+    }
+    /// Function key that shows / hides the window.
+    pub fn key(self) -> egui::Key {
+        use egui::Key::*;
+        match self {
+            Win::Instrument => F6,
+            Win::PianoRoll => F7,
+            Win::Patterns => F8,
+            Win::Mixer => F9,
+            Win::Automation => F10,
+            Win::Video => F11,
+            Win::Preview => F12,
+            Win::Render => F5,
+        }
+    }
+}
+
+/// Which windows are open, which was used last (it gets the keyboard), and which should
+/// come to the front on the next frame.
+pub struct Windows {
+    pub open: [bool; 8],
+    pub focus: Win,
+    pub raise: Option<Win>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -56,6 +103,8 @@ pub struct PianoRoll {
     pub snap: f64,
     pub last_len: f64,
     pub last_vel: u8,
+    /// New notes are slide notes.
+    pub slide: bool,
     pub drag: Option<NoteDrag>,
     pub box_sel: Option<(egui::Pos2, egui::Pos2)>,
     pub sounding: Option<u8>,
@@ -87,16 +136,24 @@ pub struct SamplerJob {
     pub result: Arc<SamplerRt>,
 }
 
+/// Whose video an edited video goes to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VideoTarget {
+    /// (track, rack slot)
+    Slot(u64, u64),
+    Clip(u64),
+}
+
+/// A video being cut to match a sample edited in the sample editor.
+pub struct BakeJob {
+    pub target: VideoTarget,
+    pub rx: Receiver<Result<PathBuf, String>>,
+}
+
+/// The mixdown being rendered for the sample editor.
 pub struct ExportJob {
     pub rx: Receiver<AudioBuf>,
     pub progress: Arc<AtomicU32>,
-    pub dest: ExportDest,
-}
-
-#[derive(Clone)]
-pub enum ExportDest {
-    File(PathBuf),
-    Editor,
 }
 
 pub struct DawState {
@@ -105,8 +162,7 @@ pub struct DawState {
     pub snap_dirty: bool,
     pub selected_track: Option<u64>,
     pub selected_clip: Option<u64>,
-    pub bottom: BottomTab,
-    pub bottom_open: bool,
+    pub windows: Windows,
     // arrangement view
     pub view_beat: f64,
     pub px_per_beat: f32,
@@ -138,6 +194,56 @@ pub struct DawState {
     /// Removed plugins wait here until the audio thread has let go of them, so they are
     /// always destroyed on the UI thread.
     pub graveyard: Vec<plugins::SharedPlugin>,
+    /// Decoded video, shared by the preview and exports.
+    pub video_cache: Arc<crate::video::media::VideoCache>,
+    /// The render (Render window) running in the background, and the last one's result.
+    pub render: Option<render::Job>,
+    pub last_render: Option<Result<PathBuf, String>>,
+    /// Videos being cut for samples sent back from the sample editor.
+    pub bakes: Vec<BakeJob>,
+    pub video: VideoUi,
+    pub auto_ui: crate::ui::daw::automation::AutoUi,
+    /// Pattern copied in the Patterns window.
+    pub pattern_clipboard: Option<u64>,
+    /// Clip copied in the arrangement (Ctrl+C).
+    pub clip_clipboard: Option<Clip>,
+    pub pattern_filter: String,
+    pub pattern_rename: Option<(u64, String)>,
+}
+
+/// Drag payload: a pattern dragged from the Patterns window onto the arrangement.
+#[derive(Clone, Copy)]
+pub struct PatternDrag(pub u64);
+
+/// One pattern: the MIDI clips sharing a pattern id.
+#[derive(Clone)]
+pub struct PatternInfo {
+    pub id: u64,
+    pub name: String,
+    /// Track of its first copy.
+    pub track: u64,
+    pub color: usize,
+    pub notes: Vec<Note>,
+    pub len: f64,
+    /// Copies in the arrangement.
+    pub count: usize,
+    pub first_clip: u64,
+}
+
+/// UI state of the video preview and editors.
+pub struct VideoUi {
+    pub tex: Option<egui::TextureHandle>,
+    pub frame: Option<crate::video::media::Image>,
+    /// Scene shown in the layout editor.
+    pub scene: Option<u64>,
+    /// Track placed by dragging over the layout grid.
+    pub paint: Option<u64>,
+    /// Dragging over the layout grid erases instead.
+    pub eraser: bool,
+    /// Page of the video editor when it is too narrow for its three columns.
+    pub page: usize,
+    /// Layout grid drag: first cell.
+    pub grid_drag: Option<(u32, u32)>,
 }
 
 impl DawState {
@@ -150,8 +256,7 @@ impl DawState {
             snap_dirty: true,
             selected_track: None,
             selected_clip: None,
-            bottom: BottomTab::Instrument,
-            bottom_open: true,
+            windows: Windows { open: [true, false, false, false, false, false, true, false], focus: Win::Instrument, raise: None },
             view_beat: 0.0,
             px_per_beat: 28.0,
             scroll_y: 0.0,
@@ -167,6 +272,7 @@ impl DawState {
                 snap: 0.25,
                 last_len: 1.0,
                 last_vel: 100,
+                slide: false,
                 drag: None,
                 box_sel: None,
                 sounding: None,
@@ -192,9 +298,47 @@ impl DawState {
             ctx_clip: None,
             status: None,
             graveyard: Vec::new(),
+            video_cache: Default::default(),
+            render: None,
+            last_render: None,
+            bakes: Vec::new(),
+            auto_ui: Default::default(),
+            pattern_clipboard: None,
+            clip_clipboard: None,
+            pattern_filter: String::new(),
+            pattern_rename: None,
+            video: VideoUi { tex: None, frame: None, scene: None, paint: None, eraser: false, page: 0, grid_drag: None },
         };
         d.new_project();
+        // GUI checks: KARVUS_WINDOWS=Video,Preview opens those windows instead
+        if let Ok(list) = std::env::var("KARVUS_WINDOWS") {
+            d.windows.open = [false; 8];
+            for name in list.split(',') {
+                if let Some(w) = Win::ALL.iter().find(|w| w.title().eq_ignore_ascii_case(name.trim()) || format!("{w:?}").eq_ignore_ascii_case(name.trim())) {
+                    d.show(*w);
+                }
+            }
+        }
         d
+    }
+
+    pub fn is_open(&self, w: Win) -> bool {
+        self.windows.open[w as usize]
+    }
+
+    /// Open a window, bring it to the front and give it the keyboard.
+    pub fn show(&mut self, w: Win) {
+        self.windows.open[w as usize] = true;
+        self.windows.focus = w;
+        self.windows.raise = Some(w);
+    }
+
+    pub fn toggle(&mut self, w: Win) {
+        if self.is_open(w) {
+            self.windows.open[w as usize] = false;
+        } else {
+            self.show(w);
+        }
     }
 
     pub fn sr(&self) -> f64 {
@@ -219,6 +363,12 @@ impl DawState {
         self.undo.clear();
         self.redo.clear();
         self.snap_dirty = true;
+        self.forget_unused_video();
+    }
+
+    /// Stop decoding (and free) video files the project no longer uses.
+    pub fn forget_unused_video(&self) {
+        self.video_cache.retain_paths(&crate::video::snap::VideoSnap::build(&self.project).paths());
     }
 
     // ------------------------------------------------------------------ transport
@@ -311,6 +461,8 @@ impl DawState {
     pub fn remove_track(&mut self, id: u64) {
         if let Some(i) = self.project.tracks.iter().position(|t| t.id == id) {
             let t = self.project.tracks.remove(i);
+            self.project.video.forget_track(id);
+            self.project.automation.forget(|t| t.track() == Some(id));
             self.engine.shared.set_snap(self.project.snapshot());
             self.bury_track(t);
             if self.selected_track == Some(id) {
@@ -355,8 +507,9 @@ impl DawState {
                 name: name.to_string(),
                 start: beat.max(0.0),
                 len,
-                data: ClipData::Audio(AudioClip { buf, offset: 0, gain: 1.0, path }),
+                data: ClipData::Audio(AudioClip { buf, offset: 0, gain: 1.0, video: path.clone().filter(|p| crate::video::is_video(p)), path }),
                 muted: false,
+                pattern: 0,
             });
         }
         self.selected_clip = Some(id);
@@ -371,10 +524,11 @@ impl DawState {
         }
         self.push_undo();
         let id = self.project.new_id();
-        let n = self.project.track(track)?.clips.len() + 1;
+        let pattern = self.project.new_id();
+        let n = self.patterns().len() + 1;
         let t = self.project.track_mut(track)?;
-        let name = format!("{} #{n}", t.name);
-        t.clips.push(Clip { id, name, start: beat.max(0.0), len, data: ClipData::Midi(Vec::new()), muted: false });
+        let name = format!("Pattern {n}");
+        t.clips.push(Clip { id, name, start: beat.max(0.0), len, data: ClipData::Midi(Vec::new()), muted: false, pattern });
         self.selected_clip = Some(id);
         self.selected_track = Some(track);
         self.snap_dirty = true;
@@ -405,6 +559,168 @@ impl DawState {
         self.snap_dirty = true;
     }
 
+    // ------------------------------------------------------------------ patterns
+
+    /// Every pattern, in track order then by first use.
+    pub fn patterns(&self) -> Vec<PatternInfo> {
+        let mut out: Vec<PatternInfo> = Vec::new();
+        for t in &self.project.tracks {
+            let mut clips: Vec<&Clip> = t.clips.iter().filter(|c| c.pattern != 0 && c.is_midi()).collect();
+            clips.sort_by(|a, b| a.start.total_cmp(&b.start));
+            for c in clips {
+                if let Some(p) = out.iter_mut().find(|p| p.id == c.pattern) {
+                    p.count += 1;
+                    continue;
+                }
+                let ClipData::Midi(n) = &c.data else { continue };
+                out.push(PatternInfo { id: c.pattern, name: c.name.clone(), track: t.id, color: t.color, notes: n.clone(), len: c.len, count: 1, first_clip: c.id });
+            }
+        }
+        out
+    }
+
+    /// Put a copy of `pattern` at `beat` on `track` (an instrument track; otherwise the
+    /// pattern's own track). The copy stays linked. Returns the new clip.
+    pub fn insert_pattern(&mut self, pattern: u64, track: Option<u64>, beat: f64) -> Option<u64> {
+        let src = self.project.tracks.iter().flat_map(|t| t.clips.iter().map(move |c| (t.id, c))).find(|(_, c)| c.pattern == pattern).map(|(t, c)| (t, c.clone()))?;
+        let track = track.filter(|t| self.project.track(*t).map(|t| t.kind == TrackKind::Instrument).unwrap_or(false)).unwrap_or(src.0);
+        self.push_undo();
+        let id = self.project.new_id();
+        let mut c = src.1;
+        c.id = id;
+        c.start = beat.max(0.0);
+        c.muted = false;
+        if let ClipData::Midi(n) = &mut c.data {
+            for n in n.iter_mut() {
+                n.selected = false;
+            }
+        }
+        self.project.track_mut(track)?.clips.push(c);
+        self.selected_clip = Some(id);
+        self.selected_track = Some(track);
+        self.snap_dirty = true;
+        Some(id)
+    }
+
+    /// Unlink a clip from its pattern: it becomes a new pattern of its own.
+    pub fn make_unique(&mut self, clip: u64) {
+        let names: Vec<String> = self.patterns().into_iter().map(|p| p.name).collect();
+        let np = self.project.new_id();
+        if let Some((t, i)) = self.project.find_clip_mut(clip) {
+            let c = &mut t.clips[i];
+            if !c.is_midi() {
+                return;
+            }
+            c.pattern = np;
+            let base = c.name.trim_end_matches(|ch: char| ch.is_ascii_digit() || ch == ' ' || ch == '#').to_string();
+            let base = if base.is_empty() { "Pattern".to_string() } else { base };
+            let mut k = 2;
+            while names.contains(&format!("{base} {k}")) {
+                k += 1;
+            }
+            c.name = format!("{base} {k}");
+        }
+    }
+
+    /// A new pattern copied from `pattern`, placed at `beat`.
+    pub fn clone_pattern(&mut self, pattern: u64, track: Option<u64>, beat: f64) -> Option<u64> {
+        let id = self.insert_pattern(pattern, track, beat)?;
+        self.make_unique(id);
+        Some(id)
+    }
+
+    /// Delete every copy of a pattern.
+    pub fn delete_pattern(&mut self, pattern: u64) {
+        self.push_undo();
+        for t in self.project.tracks.iter_mut() {
+            t.clips.retain(|c| c.pattern != pattern || !c.is_midi());
+        }
+        if self.selected_clip.is_some_and(|c| self.project.clip(c).is_none()) {
+            self.selected_clip = None;
+        }
+        if self.pattern_clipboard == Some(pattern) {
+            self.pattern_clipboard = None;
+        }
+        self.snap_dirty = true;
+    }
+
+    pub fn rename_pattern(&mut self, pattern: u64, name: &str) {
+        self.push_undo();
+        for t in self.project.tracks.iter_mut() {
+            for c in t.clips.iter_mut().filter(|c| c.pattern == pattern) {
+                c.name = name.to_string();
+            }
+        }
+    }
+
+    /// Copy the selected clip's notes and name to the other copies of its pattern (the
+    /// clip being edited is the master).
+    pub fn sync_patterns(&mut self) {
+        let Some(cid) = self.selected_clip else { return };
+        let Some((_, c)) = self.project.clip(cid) else { return };
+        let ClipData::Midi(notes) = &c.data else { return };
+        if c.pattern == 0 {
+            return;
+        }
+        let (pat, name) = (c.pattern, c.name.clone());
+        let same = |a: &[Note], b: &[Note]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.start == y.start && x.len == y.len && x.key == y.key && x.vel == y.vel);
+        let mut fresh: Option<Vec<Note>> = None;
+        let mut changed = false;
+        for t in self.project.tracks.iter() {
+            for o in t.clips.iter().filter(|o| o.pattern == pat && o.id != cid) {
+                if let ClipData::Midi(on) = &o.data {
+                    if !same(on, notes) || o.name != name {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+        let src: Vec<Note> = notes.iter().map(|n| Note { selected: false, ..*n }).collect();
+        for t in self.project.tracks.iter_mut() {
+            for o in t.clips.iter_mut().filter(|o| o.pattern == pat && o.id != cid) {
+                o.data = ClipData::Midi(fresh.get_or_insert_with(|| src.clone()).clone());
+                o.name = name.clone();
+            }
+        }
+        self.snap_dirty = true;
+    }
+
+    /// Ctrl+C in the arrangement.
+    pub fn copy_clip(&mut self) {
+        if let Some((_, c)) = self.selected_clip.and_then(|c| self.project.clip(c)) {
+            self.clip_clipboard = Some(c.clone());
+            if c.pattern != 0 {
+                self.pattern_clipboard = Some(c.pattern);
+            }
+        }
+    }
+
+    /// Ctrl+V in the arrangement: the copied clip at the playhead, on the selected track
+    /// when it fits (pattern copies stay linked).
+    pub fn paste_clip(&mut self) {
+        let Some(mut c) = self.clip_clipboard.clone() else { return };
+        let beat = crate::ui::daw::snap_floor(self.position_beats(), if self.snap > 0.0 { self.snap } else { 1.0 });
+        let want = if c.is_midi() { TrackKind::Instrument } else { TrackKind::Audio };
+        let track = self
+            .selected_track
+            .filter(|t| self.project.track(*t).map(|t| t.kind == want).unwrap_or(false))
+            .or_else(|| self.project.tracks.iter().find(|t| t.clips.iter().any(|x| x.id == c.id)).map(|t| t.id))
+            .or_else(|| self.project.tracks.iter().find(|t| t.kind == want).map(|t| t.id));
+        let Some(track) = track else { return };
+        self.push_undo();
+        c.id = self.project.new_id();
+        c.start = beat;
+        if let Some(t) = self.project.track_mut(track) {
+            t.clips.push(c.clone());
+        }
+        self.selected_clip = Some(c.id);
+        self.selected_track = Some(track);
+        self.snap_dirty = true;
+    }
+
     /// Notes of the selected MIDI clip.
     pub fn selected_notes_mut(&mut self) -> Option<&mut Vec<Note>> {
         let id = self.selected_clip?;
@@ -423,7 +739,8 @@ impl DawState {
         p.activate(sr, BLOCK).map_err(|e| format!("{e:#}"))?;
         let name = p.name();
         let id = self.project.new_id();
-        Ok(PluginSlot { id, plugin: plugins::share(p), r: r.clone(), name, enabled: true, mix: 1.0 })
+        let builtin = p.builtin_shared();
+        Ok(PluginSlot { id, plugin: plugins::share(p), r: r.clone(), name, enabled: true, mix: 1.0, builtin })
     }
 
     fn is_default_name(n: &str) -> bool {
@@ -479,6 +796,7 @@ impl DawState {
             }
         }
         if let Some(s) = removed {
+            self.project.automation.forget(|t| matches!(t, automation::Target::SlotVolume(_, x) | automation::Target::SlotPan(_, x) | automation::Target::Param { plugin: x, .. } if x == slot));
             self.bury_slot(s);
             self.engine.shared.panic();
         }
@@ -538,6 +856,7 @@ impl DawState {
         };
         if let Some(i) = list.iter().position(|f| f.id == fx_id) {
             let slot = list.remove(i);
+            self.project.automation.forget(|t| matches!(t, automation::Target::Param { plugin, .. } if plugin == fx_id));
             self.bury(slot.plugin);
             self.snap_dirty = true;
         }
@@ -594,7 +913,7 @@ impl DawState {
         if let Some(s) = t.instruments.iter_mut().find(|s| s.id == sid).and_then(|s| s.sampler_mut()) {
             s.sample = Some(buf);
             s.sample_name = name.to_string();
-            s.sample_path = path;
+            s.sample_path = path.clone();
             s.detected_hz = None;
             if let Some((n, c)) = root {
                 s.settings.root = n as f64 + c as f64 / 100.0;
@@ -602,11 +921,27 @@ impl DawState {
             s.settings.start = 0.0;
             s.settings.end = 1.0;
         }
+        // the sampler sends the video its sample came from. No path (an edit coming back
+        // from the sample editor): same source, keep the video.
+        if let Some(sl) = t.instruments.iter_mut().find(|s| s.id == sid) {
+            match &path {
+                Some(p) if crate::video::is_video(p) => sl.video = Some(p.clone()),
+                Some(_) => sl.video = None,
+                None => {}
+            }
+        }
         if Self::is_default_name(&t.name) {
             t.name = name.chars().take(24).collect();
         }
         self.snap_dirty = true;
         Some(sid)
+    }
+
+    /// Set (or clear) the video an instrument slot sends.
+    pub fn set_slot_video(&mut self, track: u64, slot: u64, video: Option<PathBuf>) {
+        if let Some(s) = self.project.track_mut(track).and_then(|t| t.instruments.iter_mut().find(|s| s.id == slot)) {
+            s.video = video;
+        }
     }
 
     /// Keep each sampler's realtime state in sync with its settings (rebuilds in the
@@ -683,7 +1018,8 @@ impl DawState {
 
     // ------------------------------------------------------------------ export
 
-    pub fn start_export(&mut self, dest: ExportDest) {
+    /// Render the mixdown and open it in the sample editor.
+    pub fn start_export(&mut self) {
         if self.export.is_some() {
             return;
         }
@@ -692,16 +1028,47 @@ impl DawState {
             self.status = Some("Nothing to export: the arrangement is empty".into());
             return;
         }
-        let len = ((end_beats * self.spb()) + 2.0 * self.sr()) as u64;
-        let snap = self.project.snapshot();
-        let shared = self.engine.shared.clone();
-        shared.stop();
+        let mix = self.mixdown();
         let progress = Arc::new(AtomicU32::new(0));
         let pr = progress.clone();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let mut out = shared.render_offline(&snap, len, &|f| pr.store((f * 1000.0) as u32, Ordering::Relaxed));
-            // trim trailing silence (keep tails)
+            let _ = tx.send(mix(&|f| pr.store((f * 1000.0) as u32, Ordering::Relaxed)));
+        });
+        self.export = Some(ExportJob { rx, progress });
+    }
+
+    /// A job that renders the song offline (the song plus 2 s of tails, with trailing
+    /// silence trimmed). Stops playback.
+    pub fn mixdown(&self) -> impl FnOnce(&dyn Fn(f32)) -> AudioBuf + Send + 'static {
+        self.mixdown_range(0.0, self.project.song_end(), true)
+    }
+
+    /// The beats a render covers (start, end).
+    pub fn render_range(&self) -> (f64, f64) {
+        match self.project.render.range {
+            render::Range::Song => (0.0, self.project.song_end()),
+            render::Range::Loop => {
+                let (a, b) = (self.project.loop_start.min(self.project.loop_end), self.project.loop_start.max(self.project.loop_end));
+                (a.max(0.0), b)
+            }
+        }
+    }
+
+    /// Offline render of beats `a..b`. With `tail`, 2 s more for reverbs and releases,
+    /// with the trailing silence trimmed; without, exactly `a..b` (loops).
+    pub fn mixdown_range(&self, a: f64, b: f64, tail: bool) -> impl FnOnce(&dyn Fn(f32)) -> AudioBuf + Send + 'static {
+        // spb() is samples per beat
+        let start = (a * self.spb()) as u64;
+        let len = ((b - a).max(0.0) * self.spb() + if tail { 2.0 * self.sr() } else { 0.0 }) as u64;
+        let snap = self.project.snapshot();
+        let shared = self.engine.shared.clone();
+        shared.stop();
+        move |progress: &dyn Fn(f32)| {
+            let mut out = shared.render_offline_from(&snap, start, len, progress);
+            if !tail {
+                return out;
+            }
             let mut end = out.len();
             while end > 0 && out.channels.iter().all(|c| c[end - 1].abs() < 1e-5) {
                 end -= 1;
@@ -710,9 +1077,116 @@ impl DawState {
             for c in out.channels.iter_mut() {
                 c.truncate(keep);
             }
-            let _ = tx.send(out);
+            out
+        }
+    }
+
+    /// Render the song as the Render window says, in the background.
+    pub fn start_render(&mut self) {
+        if self.render.is_some() || self.export.is_some() {
+            return;
+        }
+        let (a, b) = self.render_range();
+        if b - a <= 0.0 {
+            self.status = Some(match self.project.render.range {
+                render::Range::Song => "Nothing to render: the arrangement is empty".into(),
+                render::Range::Loop => "Nothing to render: the loop region is empty".into(),
+            });
+            return;
+        }
+        let s = self.project.render.clone();
+        let out = s.out_path(&self.project.name, self.project.path.as_deref());
+        if let Some(dir) = out.parent() {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                self.last_render = Some(Err(format!("can't make {}: {e}", dir.display())));
+                return;
+            }
+        }
+        let whole = s.range == render::Range::Song;
+        let video = (s.what == render::What::Video).then(|| (crate::video::snap::VideoSnap::build(&self.project), self.video_cache.clone(), self.project.beats_to_secs(a)));
+        let min_secs = match (&video, whole) {
+            (Some((v, _, _)), true) => v.end_secs,
+            _ => 0.0,
+        };
+        let audio = self.mixdown_range(a, b, whole);
+        self.last_render = None;
+        self.render = Some(render::start(&s, render::Input { audio, video, min_secs }, out));
+    }
+
+    /// Give `target` the video `src` as edited by `map` (sample positions at `sr`). An
+    /// unedited map uses `src` itself; otherwise a cut video is made in the background (the
+    /// target shows no video until it's ready). The same edit reuses its earlier cut.
+    pub fn set_edited_video(&mut self, target: VideoTarget, src: PathBuf, map: crate::video::timemap::TimeMap, sr: u32) {
+        use crate::video::timemap;
+        self.bakes.retain(|b| b.target != target);
+        if map.is_identity(sr) {
+            self.set_target_video(target, Some(src));
+            return;
+        }
+        let out = timemap::bake_path(&src, &map, sr);
+        if out.exists() {
+            self.set_target_video(target, Some(out));
+            return;
+        }
+        self.set_target_video(target, None);
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let r = timemap::bake(&src, &map, sr, &out).map(|_| out).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(r);
         });
-        self.export = Some(ExportJob { rx, progress, dest });
+        self.bakes.push(BakeJob { target, rx });
+        self.status = Some("Cutting the video to match the edited sample…".into());
+    }
+
+    pub fn set_target_video(&mut self, target: VideoTarget, video: Option<PathBuf>) {
+        match target {
+            VideoTarget::Slot(t, s) => self.set_slot_video(t, s, video),
+            VideoTarget::Clip(c) => {
+                if let Some((t, i)) = self.project.find_clip_mut(c) {
+                    if let ClipData::Audio(a) = &mut t.clips[i].data {
+                        a.video = video;
+                    }
+                }
+            }
+        }
+        self.forget_unused_video();
+    }
+
+    fn poll_bakes(&mut self) {
+        let mut done = Vec::new();
+        self.bakes.retain(|b| match b.rx.try_recv() {
+            Ok(r) => {
+                done.push((b.target, r));
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(_) => {
+                done.push((b.target, Err("the video cut stopped".into())));
+                false
+            }
+        });
+        for (target, r) in done {
+            match r {
+                Ok(p) => {
+                    self.set_target_video(target, Some(p));
+                    self.status = Some("Video cut to match the edited sample".into());
+                }
+                Err(e) => self.status = Some(format!("Could not cut the video: {e}")),
+            }
+        }
+    }
+
+    /// Collect a finished render (call every frame).
+    pub fn poll_render(&mut self) {
+        let Some(job) = &self.render else { return };
+        if let Ok(r) = job.rx.try_recv() {
+            self.status = Some(match &r {
+                Ok(p) => format!("Rendered {}", p.display()),
+                Err(e) => format!("Render failed: {e}"),
+            });
+            self.last_render = Some(r);
+            self.render = None;
+        }
     }
 
     // ------------------------------------------------------------------ per frame
@@ -727,6 +1201,7 @@ impl DawState {
                 busy = true;
             }
         });
+        self.sync_patterns();
         self.sync_samplers(pointer_down);
         if self.project.tracks.iter().flat_map(|t| t.instruments.iter()).filter_map(|s| s.sampler()).any(|s| s.building.is_some() || s.rt.as_ref().map(|r| r.pending() > 0).unwrap_or(false)) {
             busy = true;
@@ -750,7 +1225,12 @@ impl DawState {
             *e = [v[0].max(e[0] * 0.85), v[1].max(e[1] * 0.85)];
         }
         self.master_meter = [mm[0].max(self.master_meter[0] * 0.85), mm[1].max(self.master_meter[1] * 0.85)];
-        busy || self.engine.shared.is_playing() || self.export.is_some() || self.master_meter[0] > 0.001
+        self.poll_render();
+        self.poll_bakes();
+        if !self.bakes.is_empty() {
+            busy = true;
+        }
+        busy || self.engine.shared.is_playing() || self.export.is_some() || self.render.is_some() || self.master_meter[0] > 0.001
     }
 
     /// Live note from the UI (keyboard / piano roll) on the selected track.
@@ -776,7 +1256,7 @@ fn request_keys(rt: &SamplerRt, clips: &[Clip], slot: (u8, u8, i32)) {
     let mut keys = [false; 128];
     for c in clips {
         if let ClipData::Midi(n) = &c.data {
-            for n in n {
+            for n in n.iter().filter(|n| !n.slide) {
                 keys[n.key as usize & 127] = true;
             }
         }
@@ -817,6 +1297,173 @@ mod tests {
         x[(a * sr / 1000.0) as usize..(b * sr / 1000.0) as usize].iter().fold(0.0f32, |m, v| m.max(v.abs()))
     }
 
+    /// Automation lanes and LFOs change the rendered audio.
+    #[test]
+    fn slide_notes_render() {
+        let sr = 44100u32;
+        let ch: Vec<f32> = (0..sr as usize * 6).map(|i| (i as f64 * 2.0 * std::f64::consts::PI * 261.63 / sr as f64).sin() as f32 * 0.5).collect();
+        let buf = Arc::new(AudioBuf { channels: vec![ch], sample_rate: sr });
+        let mut d = DawState::new();
+        d.project.bpm = 120.0;
+        let tid = d.project.tracks.iter().find(|t| t.kind == TrackKind::Instrument).unwrap().id;
+        d.load_sample_into(tid, None, buf, "tone", None, Some((60, 0.0)));
+        d.add_midi_clip(tid, 0.0, 8.0).unwrap();
+        d.update(false);
+        let render = |d: &DawState| {
+            let shared = engine::Shared::offline(sr);
+            shared.render_offline(&d.project.snapshot(), sr as u64 * 3, &|_| {}).channels[0].clone()
+        };
+        let hz = |x: &[f32], a: f64, b: f64| {
+            let w = &x[(a * sr as f64) as usize..(b * sr as f64) as usize];
+            let zc = w.windows(2).filter(|p| (p[0] < 0.0) != (p[1] < 0.0)).count();
+            zc as f64 / 2.0 / (b - a)
+        };
+        // a slide note alone is silent
+        d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 1.0, key: 72, vel: 127, selected: false, slide: true });
+        let o = render(&d);
+        assert!(o.iter().all(|v| v.abs() < 1e-6), "a slide note makes no sound");
+        // C5 held; a slide to C6 at beat 2 (1 s) over one beat (0.5 s)
+        d.selected_notes_mut().unwrap().clear();
+        d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 8.0, key: 60, vel: 127, selected: false, slide: false });
+        d.selected_notes_mut().unwrap().push(Note { start: 2.0, len: 1.0, key: 72, vel: 127, selected: false, slide: true });
+        let o = render(&d);
+        let (before, mid, after) = (hz(&o, 0.2, 0.9), hz(&o, 1.2, 1.3), hz(&o, 1.7, 2.4));
+        println!("slide: {before:.1} Hz, {mid:.1} Hz, {after:.1} Hz");
+        assert!((before - 261.63).abs() < 3.0, "before the slide: {before}");
+        assert!(mid > 300.0 && mid < 480.0, "gliding: {mid}");
+        assert!((after - 523.25).abs() < 5.0, "after the slide: {after}");
+        // the slide survives a save / load
+        let dir = std::env::temp_dir().join(format!("karvus_slide_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.karvus");
+        file::save(&d, &path).unwrap();
+        file::load(&mut d, &path).unwrap();
+        let n: Vec<Note> = d.project.tracks.iter().flat_map(|t| t.clips.iter()).filter_map(|c| if let ClipData::Midi(n) = &c.data { Some(n.clone()) } else { None }).flatten().collect();
+        assert_eq!(n.iter().filter(|n| n.slide).count(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn automation_and_lfo_render() {
+        use crate::daw::automation::*;
+        let sr = 44100u32;
+        let ch: Vec<f32> = (0..sr as usize * 6).map(|i| (i as f64 * 2.0 * std::f64::consts::PI * 261.63 / sr as f64).sin() as f32 * 0.5).collect();
+        let buf = Arc::new(AudioBuf { channels: vec![ch], sample_rate: sr });
+        let mut d = DawState::new();
+        d.project.bpm = 120.0;
+        let tid = d.project.tracks.iter().find(|t| t.kind == TrackKind::Instrument).unwrap().id;
+        d.load_sample_into(tid, None, buf, "tone", None, Some((60, 0.0)));
+        d.add_midi_clip(tid, 0.0, 8.0).unwrap();
+        d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 8.0, key: 60, vel: 127, selected: false, slide: false });
+        d.update(false);
+        let render = |d: &DawState| {
+            let shared = engine::Shared::offline(sr);
+            shared.render_offline(&d.project.snapshot(), sr as u64 * 4, &|_| {}).channels[0].clone()
+        };
+        let pk = |x: &[f32], a: f64, b: f64| x[(a * sr as f64) as usize..(b * sr as f64) as usize].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        // a fade in over 4 beats (2 s)
+        d.project.automation.lanes.push(Lane {
+            id: 1,
+            target: Target::TrackVolume(tid),
+            enabled: true,
+            points: vec![Point { beat: 0.0, value: 0.0, curve: 0.0 }, Point { beat: 4.0, value: vol_to_norm(1.0), curve: 0.0 }],
+        });
+        let o = render(&d);
+        let (a, b, c) = (pk(&o, 0.1, 0.3), pk(&o, 0.9, 1.1), pk(&o, 2.5, 3.0));
+        println!("fade in: {a:.3} {b:.3} {c:.3}");
+        assert!(a < b * 0.4 && b < c * 0.7, "lane fade");
+        // a 1/4-note square LFO on the master volume chops the sound
+        d.project.automation.lanes.clear();
+        d.project.automation.lfos.push(Lfo { id: 2, shape: Shape::Square, beats: 1.0, skew: 0.5, routes: vec![Route { target: Target::MasterVolume, amount: -1.0, base: 0.5 }], ..Default::default() });
+        let o = render(&d);
+        // square high in the first half of every beat (0.5 s): amount -1 mutes it there
+        let (on, off) = (pk(&o, 0.3, 0.45), pk(&o, 0.05, 0.2));
+        println!("lfo gate: off {off:.3} on {on:.3}");
+        assert!(off < 0.02 && on > 0.1, "lfo gate");
+    }
+
+    /// Automation targets and pattern links survive a save / load (ids change on load).
+    #[test]
+    fn automation_and_patterns_round_trip() {
+        use crate::daw::automation::*;
+        let mut d = DawState::new();
+        let t0 = d.project.tracks[0].id;
+        let t1 = d.project.tracks[1].id;
+        let slot = d.project.tracks[0].instruments[0].id;
+        let c = d.add_midi_clip(t0, 0.0, 4.0).unwrap();
+        d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 1.0, key: 60, vel: 100, selected: false, slide: false });
+        let pat = d.project.clip(c).unwrap().1.pattern;
+        d.insert_pattern(pat, None, 4.0);
+        d.add_midi_clip(t0, 8.0, 4.0).unwrap();
+        d.project.automation.lanes.push(Lane { id: 1, target: Target::TrackVolume(t1), enabled: true, points: vec![Point { beat: 2.0, value: 0.25, curve: 0.3 }] });
+        let route = |t| Route { target: t, amount: 0.5, base: 0.5 };
+        d.project.automation.lfos.push(Lfo { id: 2, routes: vec![route(Target::TrackPan(t0)), route(Target::SlotVolume(t0, slot))], ..Default::default() });
+        let dir = std::env::temp_dir().join(format!("karvus_rt_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rt.karvus");
+        file::save(&d, &path).unwrap();
+        file::load(&mut d, &path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let (n0, n1) = (d.project.tracks[0].id, d.project.tracks[1].id);
+        let nslot = d.project.tracks[0].instruments[0].id;
+        let a = &d.project.automation;
+        assert_eq!(a.lanes[0].target, Target::TrackVolume(n1));
+        assert_eq!(a.lanes[0].points, vec![Point { beat: 2.0, value: 0.25, curve: 0.3 }]);
+        assert_eq!(a.lfos[0].routes.iter().map(|r| r.target).collect::<Vec<_>>(), vec![Target::TrackPan(n0), Target::SlotVolume(n0, nslot)]);
+        let pats = d.patterns();
+        assert_eq!(pats.iter().map(|p| p.count).collect::<Vec<_>>(), vec![2, 1], "links kept");
+    }
+
+    /// A built-in device in a track's FX chain and on the master keeps its settings across
+    /// save / load, and processes audio in the engine's render.
+    #[test]
+    fn builtin_fx_round_trip() {
+        let mut d = DawState::new();
+        let t0 = d.project.tracks[0].id;
+        let r = crate::plugins::builtin::plugin_ref(&&crate::plugins::builtin::utility::DESC);
+        d.add_fx(Some(t0), &r);
+        d.add_fx(None, &r);
+        let sh = d.project.tracks[0].fx[0].builtin.clone().expect("builtin handle");
+        sh.set(0, -12.0);
+        sh.set(3, 1.0);
+        d.project.master_fx[0].builtin.as_ref().unwrap().set(1, 0.5);
+        let dir = std::env::temp_dir().join(format!("karvus_bi_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bi.karvus");
+        file::save(&d, &path).unwrap();
+        if let Ok(keep) = std::env::var("KARVUS_KEEP_TEST_PROJECT") {
+            file::save(&d, std::path::Path::new(&keep)).unwrap();
+        }
+        let w = file::load(&mut d, &path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(w.is_empty(), "warnings: {w:?}");
+        let fx = &d.project.tracks[0].fx[0];
+        assert_eq!(fx.r.format, crate::plugins::Format::Builtin);
+        let sh = fx.builtin.as_ref().expect("handle after load");
+        assert_eq!((sh.get(0), sh.get(3)), (-12.0, 1.0));
+        assert_eq!(d.project.master_fx[0].builtin.as_ref().unwrap().get(1), 0.5);
+    }
+
+    /// GUI checks: with KARVUS_DEVICE_PROJECTS=DIR, write one project per built-in device
+    /// (the device first in the first track's FX chain) for screenshots.
+    #[test]
+    fn builtin_device_projects() {
+        let Ok(dir) = std::env::var("KARVUS_DEVICE_PROJECTS") else { return };
+        for desc in crate::plugins::builtin::ALL {
+            let mut d = DawState::new();
+            let t0 = d.project.tracks[0].id;
+            d.add_fx(Some(t0), &crate::plugins::builtin::plugin_ref(desc));
+            let sh = d.project.tracks[0].fx[0].builtin.clone().unwrap();
+            if desc.id == "karvus.eq" {
+                for (n, v) in [("1 On", 1.0), ("3 On", 1.0), ("3 Gain", 5.0), ("5 On", 1.0), ("5 Gain", -7.0), ("5 Q", 3.0), ("7 On", 1.0), ("7 Gain", 3.0)] {
+                    sh.set(sh.desc.params.iter().position(|p| p.name == n).unwrap(), v);
+                }
+            }
+            let path = std::path::Path::new(&dir).join(format!("{}.karvus", desc.id.trim_start_matches("karvus.")));
+            file::save(&d, &path).unwrap();
+        }
+    }
+
     /// The envelope set in the UI must apply right away, also while keys or the sample are
     /// still being (re)rendered.
     #[test]
@@ -829,7 +1476,7 @@ mod tests {
         d.load_sample_into(tid, None, buf, "tone", None, Some((60, 0.0)));
         let cid = d.add_midi_clip(tid, 0.0, 4.0).unwrap();
         d.selected_clip = Some(cid);
-        d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 1.0, key: 64, vel: 127, selected: false });
+        d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 1.0, key: 64, vel: 127, selected: false, slide: false });
         let settle = |d: &mut DawState| {
             let t0 = std::time::Instant::now();
             while t0.elapsed().as_secs() < 20 {

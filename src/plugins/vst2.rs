@@ -1,7 +1,7 @@
 //! VST 2.4 host via the raw C ABI.
 
 use super::x11win::EditorWindow;
-use super::{Format, MidiEvent, ParamInfo, Plugin, BLOCK};
+use super::{Format, MidiEvent, ParamInfo, Plugin, Transport, BLOCK};
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
@@ -319,6 +319,21 @@ impl Plugin for Vst2Plugin {
             self.dispatch(EFF_STOP_PROCESS, 0, 0, std::ptr::null_mut(), 0.0);
             self.dispatch(EFF_MAINS_CHANGED, 0, 0, std::ptr::null_mut(), 0.0);
             self.active = false;
+        }
+    }
+
+    fn set_transport(&mut self, t: &Transport) {
+        // one TimeInfo for every VST2 plugin: they are all processed from the audio thread
+        unsafe {
+            let ti = &raw mut TIME_INFO;
+            (*ti).sample_pos = t.sample_pos as f64;
+            (*ti).ppq_pos = t.beat;
+            (*ti).tempo = t.bpm;
+            (*ti).bar_start_pos = t.bar_start();
+            (*ti).time_sig_numerator = t.beats_per_bar.max(1) as i32;
+            (*ti).time_sig_denominator = 4;
+            // ppq, tempo, bars and time signature valid; transport playing
+            (*ti).flags = (1 << 9) | (1 << 10) | (1 << 11) | (1 << 13) | if t.playing { 1 << 1 } else { 0 };
         }
     }
 

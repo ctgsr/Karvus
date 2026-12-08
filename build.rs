@@ -7,6 +7,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=KARVUS_RPATH");
     println!("cargo:rerun-if-env-changed=LD_LIBRARY_PATH");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    println!("cargo:rerun-if-env-changed=KARVUS_FFMPEG_DIR");
+    // ffmpeg / ffprobe from the nix shell (src/video/mod.rs falls back to PATH)
+    println!("cargo:rustc-env=KARVUS_FFMPEG_DIR={}", std::env::var("KARVUS_FFMPEG_DIR").unwrap_or_default());
     if let Ok(out) = std::process::Command::new("pkg-config").args(["--libs-only-L", "rubberband"]).output() {
         for tok in String::from_utf8_lossy(&out.stdout).split_whitespace() {
             if let Some(dir) = tok.strip_prefix("-L") {

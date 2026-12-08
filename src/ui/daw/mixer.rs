@@ -248,9 +248,10 @@ fn fx_panel(app: &mut App, ui: &mut Ui, action: &mut Option<Action>) {
         dirty |= ui.add(egui::Slider::new(&mut slot.mix, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).changed();
     });
     let plugin = slot.plugin.clone();
+    let shared = slot.builtin.clone();
     if dirty {
         d.snap_dirty = true;
     }
     ui.separator();
-    super::instrument::plugin_controls(ui, &plugin, &format!("fxp{id}"), &mut d.plugin_filter);
+    super::instrument::plugin_controls(ui, &plugin, shared.as_deref(), &format!("fxp{id}"), &mut d.plugin_filter);
 }

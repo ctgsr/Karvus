@@ -1,0 +1,301 @@
+//! Everything the compositor needs, as plain data built from the project. Cheap enough to
+//! rebuild every preview frame; Send, so the export thread can own one.
+
+use super::fx::VideoFx;
+use super::model::*;
+use crate::daw::project::{ClipData, Project, TrackKind};
+use crate::dsp::pitch::PitchAlgo;
+use std::path::PathBuf;
+
+/// One note (or audio clip) showing video, times in seconds of the song.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Event {
+    pub start: f64,
+    pub end: f64,
+    /// Position among the track's events (drives flips and spins).
+    pub index: u32,
+    pub key: u8,
+    pub vel: u8,
+    /// Index into `Layer::sources`.
+    pub source: usize,
+    /// Seconds into the file at `start`.
+    pub src_start: f64,
+    /// Seconds of file per second of song (negative plays backwards).
+    pub rate: f64,
+    /// The file position stays within these bounds (the sampler's region).
+    pub src_lo: f64,
+    pub src_hi: f64,
+    pub flip: (bool, bool),
+}
+
+impl Event {
+    /// File position at song time `t`.
+    pub fn src_time(&self, t: f64) -> f64 {
+        (self.src_start + (t - self.start) * self.rate).clamp(self.src_lo, self.src_hi)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Layer {
+    pub track: u64,
+    pub fit: Fit,
+    pub end: NoteEnd,
+    pub fx: Vec<VideoFx>,
+    pub sources: Vec<PathBuf>,
+    /// Sorted by start.
+    pub events: Vec<Event>,
+}
+
+impl Layer {
+    /// The event showing at `t` and the song time to take its frame from, or None when
+    /// the cell is empty.
+    pub fn active(&self, t: f64) -> Option<(&Event, f64)> {
+        let n = self.events.partition_point(|e| e.start <= t);
+        let e = self.events.get(n.checked_sub(1)?)?;
+        if t < e.end {
+            return Some((e, t));
+        }
+        match self.end {
+            NoteEnd::Hold => Some((e, e.end)),
+            NoteEnd::Play => Some((e, t)),
+            NoteEnd::Hide => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CueSnap {
+    pub start: f64,
+    pub len: f64,
+    pub scene: usize,
+    pub transition: Transition,
+}
+
+#[derive(Clone, Debug)]
+pub struct VideoSnap {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    /// Never empty: an automatic grid stands in when the project has no scenes.
+    pub scenes: Vec<Scene>,
+    pub cues: Vec<CueSnap>,
+    pub layers: Vec<Layer>,
+    pub end_secs: f64,
+}
+
+impl VideoSnap {
+    pub fn layer(&self, track: u64) -> Option<&Layer> {
+        self.layers.iter().find(|l| l.track == track)
+    }
+
+    /// Every video file used.
+    pub fn paths(&self) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = self.layers.iter().flat_map(|l| l.sources.iter().cloned()).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    pub fn build(p: &Project) -> Self {
+        let spb = 60.0 / p.bpm.max(1.0);
+        let any_solo = p.tracks.iter().any(|t| t.solo);
+        let mut layers = Vec::new();
+        for t in &p.tracks {
+            let v = &t.video;
+            if !v.enabled || t.mute || (any_solo && !t.solo) {
+                continue;
+            }
+            let mut sources: Vec<PathBuf> = Vec::new();
+            let mut events = Vec::new();
+            match t.kind {
+                TrackKind::Instrument => {
+                    // every instrument layer sends its own video, for the notes in its key range
+                    for slot in t.instruments.iter().filter(|s| s.enabled) {
+                        let Some(src) = &slot.video else { continue };
+                        let si = match sources.iter().position(|x| x == src) {
+                            Some(i) => i,
+                            None => {
+                                sources.push(src.clone());
+                                sources.len() - 1
+                            }
+                        };
+                        // a sampler gives the pitch mapping and the sample region; any other
+                        // instrument plays the video from its start, at C5 = normal speed
+                        let sm = slot.sampler();
+                        let dur = sm.and_then(|sm| sm.sample.as_ref()).map(|b| b.len() as f64 / b.sample_rate.max(1) as f64);
+                        let follow = match v.speed {
+                            Speed::Auto => sm.is_some_and(|sm| sm.settings.keytrack && sm.settings.pitch.algo == PitchAlgo::Resample),
+                            Speed::Normal => false,
+                            Speed::FollowPitch => true,
+                        };
+                        for c in t.clips.iter().filter(|c| !c.muted) {
+                            let ClipData::Midi(notes) = &c.data else { continue };
+                            for n in notes.iter().filter(|n| !n.slide && n.start < c.len && n.key >= slot.key_lo && n.key <= slot.key_hi) {
+                                let start = (c.start + n.start) * spb;
+                                let end = (c.start + (n.start + n.len).min(c.len)) * spb;
+                                let mut e = Event { start, end, index: 0, key: n.key, vel: n.vel, source: si, src_start: v.offset, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false) };
+                                if follow {
+                                    let semis = match sm {
+                                        Some(sm) => n.key as f64 + slot.transpose as f64 + sm.settings.transpose as f64 + sm.settings.fine_cents / 100.0 - sm.settings.root,
+                                        None => n.key as f64 + slot.transpose as f64 - 60.0,
+                                    };
+                                    e.rate = 2f64.powf(semis / 12.0);
+                                }
+                                if let (true, Some(dur), Some(sm)) = (v.sync_sampler, dur, sm) {
+                                    let st = &sm.settings;
+                                    let (a, b) = (dur * st.start.min(st.end), dur * st.start.max(st.end));
+                                    e.src_lo = a + v.offset;
+                                    e.src_hi = b + v.offset;
+                                    if st.reverse {
+                                        e.src_start = e.src_hi;
+                                        e.rate = -e.rate;
+                                    } else {
+                                        e.src_start = e.src_lo;
+                                    }
+                                    if st.one_shot && e.rate != 0.0 {
+                                        e.end = end.max(start + (b - a) / e.rate.abs());
+                                    }
+                                }
+                                events.push(e);
+                            }
+                        }
+                    }
+                }
+                TrackKind::Audio => {
+                    for c in t.clips.iter().filter(|c| !c.muted) {
+                        let ClipData::Audio(a) = &c.data else { continue };
+                        let Some(path) = &a.video else { continue };
+                        let si = match sources.iter().position(|s| s == path) {
+                            Some(i) => i,
+                            None => {
+                                sources.push(path.clone());
+                                sources.len() - 1
+                            }
+                        };
+                        let off = a.offset as f64 / a.buf.sample_rate.max(1) as f64 + v.offset;
+                        events.push(Event { start: c.start * spb, end: c.end() * spb, index: 0, key: 60, vel: 100, source: si, src_start: off, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false) });
+                    }
+                }
+            }
+            if events.is_empty() {
+                continue;
+            }
+            events.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.key.cmp(&b.key)));
+            let root = t.instruments.iter().find_map(|s| s.sampler()).map(|s| s.settings.root).unwrap_or(60.0);
+            for (i, e) in events.iter_mut().enumerate() {
+                e.index = i as u32;
+                e.flip = v.flip.flips(i as u32, e.key, root);
+            }
+            layers.push(Layer { track: t.id, fit: v.fit, end: v.end, fx: v.fx.clone(), sources, events });
+        }
+        let vs = &p.video;
+        let scenes = if vs.scenes.is_empty() { vec![Scene::auto(0, "Auto", &layers.iter().map(|l| l.track).collect::<Vec<_>>())] } else { vs.scenes.clone() };
+        let mut cues: Vec<CueSnap> = vs
+            .cues
+            .iter()
+            .filter_map(|c| Some(CueSnap { start: c.beat * spb, len: c.len.max(0.0) * spb, scene: scenes.iter().position(|s| s.id == c.scene)?, transition: c.transition }))
+            .collect();
+        cues.sort_by(|a, b| a.start.total_cmp(&b.start));
+        VideoSnap { width: vs.width.max(16), height: vs.height.max(16), fps: vs.fps.clamp(1, 120), scenes, cues, layers, end_secs: p.song_end() * spb }
+    }
+
+    /// Scenes showing at `t`: (previous scene, current scene, transition, progress 0..1).
+    /// Progress is 1 when no transition is running.
+    pub fn scene_at(&self, t: f64) -> (usize, usize, Transition, f64) {
+        let n = self.cues.partition_point(|c| c.start <= t);
+        let Some(i) = n.checked_sub(1) else { return (0, 0, Transition::Cut, 1.0) };
+        let c = self.cues[i];
+        let prev = if i == 0 { 0 } else { self.cues[i - 1].scene };
+        let p = if c.len <= 0.0 { 1.0 } else { ((t - c.start) / c.len).clamp(0.0, 1.0) };
+        (prev, c.scene, c.transition, p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daw::project::{Clip, Note};
+
+    fn project() -> (Project, u64) {
+        let mut p = Project { bpm: 120.0, ..Default::default() };
+        let t = p.add_track(TrackKind::Instrument, "A");
+        let tr = p.track_mut(t).unwrap();
+        tr.instruments[0].video = Some("a.mp4".into());
+        let sm = tr.instruments[0].sampler_mut().unwrap();
+        sm.sample = Some(std::sync::Arc::new(crate::audio::AudioBuf { channels: vec![vec![0.0; 48_000]], sample_rate: 48_000 }));
+        tr.video.flip = FlipMode::AlternateH;
+        let notes = vec![
+            Note { start: 0.0, len: 1.0, key: 60, vel: 100, selected: false, slide: false },
+            Note { start: 2.0, len: 0.5, key: 72, vel: 100, selected: false, slide: false },
+        ];
+        tr.clips.push(Clip { id: 99, name: "c".into(), start: 4.0, len: 4.0, data: ClipData::Midi(notes), muted: false, pattern: 0 });
+        (p, t)
+    }
+
+    #[test]
+    fn events_and_note_end() {
+        let (mut p, t) = project();
+        let s = VideoSnap::build(&p);
+        let l = s.layer(t).unwrap();
+        // beats 4 and 6 at 120 BPM
+        assert_eq!(l.events.iter().map(|e| (e.start, e.end, e.flip.0)).collect::<Vec<_>>(), vec![(2.0, 2.5, false), (3.0, 3.25, true)]);
+        assert!(l.active(1.9).is_none());
+        assert_eq!(l.active(2.2).map(|(e, at)| (e.index, at)), Some((0, 2.2)));
+        // after the note: frozen at its end
+        assert_eq!(l.active(2.8).map(|(e, at)| (e.index, at)), Some((0, 2.5)));
+        p.track_mut(t).unwrap().video.end = NoteEnd::Hide;
+        assert!(VideoSnap::build(&p).layer(t).unwrap().active(2.8).is_none());
+        p.track_mut(t).unwrap().video.end = NoteEnd::Play;
+        assert_eq!(VideoSnap::build(&p).layer(t).unwrap().active(2.8).map(|(_, at)| at), Some(2.8));
+        // muted tracks show nothing
+        p.track_mut(t).unwrap().mute = true;
+        assert!(VideoSnap::build(&p).layer(t).is_none());
+    }
+
+    #[test]
+    fn scenes_and_cues() {
+        let (mut p, t) = project();
+        // no scenes: an automatic one
+        let s = VideoSnap::build(&p);
+        assert_eq!(s.scenes.len(), 1);
+        assert_eq!(s.scenes[0].slots[0].track, t);
+        let a = p.video.new_id();
+        let b = p.video.new_id();
+        p.video.scenes.push(Scene::auto(a, "A", &[t]));
+        p.video.scenes.push(Scene { id: b, name: "B".into(), cols: 2, rows: 2, gap: 0.1, bg: [0; 3], slots: vec![] });
+        p.video.cues.push(Cue { id: 5, beat: 8.0, scene: b, transition: Transition::Crossfade, len: 2.0 });
+        let s = VideoSnap::build(&p);
+        assert_eq!(s.scene_at(1.0), (0, 0, Transition::Cut, 1.0));
+        // beat 8 = 4 s, two beats = 1 s
+        let (from, to, tr, prog) = s.scene_at(4.5);
+        assert_eq!((from, to, tr), (0, 1, Transition::Crossfade));
+        assert!((prog - 0.5).abs() < 1e-9);
+        assert_eq!(s.scene_at(9.0).3, 1.0);
+    }
+
+    #[test]
+    fn src_time_clamps_to_region() {
+        let e = Event { start: 1.0, end: 2.0, index: 0, key: 60, vel: 100, source: 0, src_start: 3.0, rate: -2.0, src_lo: 2.0, src_hi: 3.0, flip: (false, false) };
+        assert_eq!(e.src_time(1.25), 2.5);
+        assert_eq!(e.src_time(1.9), 2.0);
+    }
+
+    /// An instrument without a sample (e.g. a plugin sampler) sends a video set by hand: it
+    /// plays from the start, and following the pitch takes C5 as normal speed.
+    #[test]
+    fn video_on_an_instrument_without_sample() {
+        let mut p = Project { bpm: 120.0, ..Default::default() };
+        let t = p.add_track(TrackKind::Instrument, "Synth");
+        let tr = p.track_mut(t).unwrap();
+        tr.instruments[0].video = Some("v.mp4".into());
+        tr.video.speed = Speed::FollowPitch;
+        let notes = vec![Note { start: 0.0, len: 1.0, key: 72, vel: 100, selected: false, slide: false }];
+        tr.clips.push(Clip { id: 7, name: "c".into(), start: 0.0, len: 4.0, data: ClipData::Midi(notes), muted: false, pattern: 0 });
+        let s = VideoSnap::build(&p);
+        let l = s.layer(t).expect("layer");
+        assert_eq!(l.sources, vec![std::path::PathBuf::from("v.mp4")]);
+        assert_eq!(l.events.len(), 1);
+        assert!((l.events[0].rate - 2.0).abs() < 1e-9 && l.events[0].src_start == 0.0);
+    }
+
+}

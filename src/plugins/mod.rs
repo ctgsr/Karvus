@@ -1,6 +1,8 @@
-//! Plugin hosting: VST2, VST3 and CLAP, all processed offline on the UI thread.
-//! Native plugin editors are embedded in X11 windows (works under XWayland too).
+//! Plugin hosting: VST2, VST3 and CLAP, plus Karvus's own built-in devices (`builtin`),
+//! which implement the same `Plugin` trait. Native plugin editors are embedded in X11
+//! windows (works under XWayland too).
 
+pub mod builtin;
 pub mod clap;
 pub mod db;
 pub mod vst2;
@@ -16,6 +18,8 @@ pub enum Format {
     Vst2,
     Vst3,
     Clap,
+    /// Karvus's own devices (`builtin`): `sub_id` is the device id.
+    Builtin,
 }
 
 impl Format {
@@ -24,7 +28,42 @@ impl Format {
             Format::Vst2 => "VST2",
             Format::Vst3 => "VST3",
             Format::Clap => "CLAP",
+            Format::Builtin => "Karvus",
         }
+    }
+    pub fn parse(s: &str) -> Format {
+        match s {
+            "CLAP" => Format::Clap,
+            "VST3" => Format::Vst3,
+            "Karvus" => Format::Builtin,
+            _ => Format::Vst2,
+        }
+    }
+}
+
+/// Song position and tempo, given to every plugin before each block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transport {
+    pub bpm: f64,
+    /// Song position at the start of the block, in beats (quarter notes).
+    pub beat: f64,
+    pub playing: bool,
+    pub beats_per_bar: u32,
+    /// Song position at the start of the block, in samples.
+    pub sample_pos: u64,
+}
+
+impl Default for Transport {
+    fn default() -> Self {
+        Self { bpm: 120.0, beat: 0.0, playing: false, beats_per_bar: 4, sample_pos: 0 }
+    }
+}
+
+impl Transport {
+    /// Start of the bar containing `beat`, in beats.
+    pub fn bar_start(&self) -> f64 {
+        let bpb = self.beats_per_bar.max(1) as f64;
+        (self.beat / bpb).floor() * bpb
     }
 }
 
@@ -55,17 +94,37 @@ pub struct MidiEvent {
     pub status: u8,
     pub d1: u8,
     pub d2: u8,
+    /// `TUNING` events: the pitch offset of key `d1`, in 1/100 cents.
+    pub tuning: i32,
 }
 
+/// Not a MIDI status: a per-key pitch offset (slide notes). Samplers bend their voices,
+/// CLAP / VST3 plugins get a tuning note expression, VST2 plugins a pitch bend.
+pub const TUNING: u8 = 0xF5;
+
 impl MidiEvent {
+    pub fn tuning(offset: u32, key: u8, semitones: f64) -> Self {
+        Self { offset, status: TUNING, d1: key.min(127), d2: 0, tuning: (semitones * 10_000.0).round() as i32 }
+    }
+    pub fn is_tuning(&self) -> bool {
+        self.status == TUNING
+    }
+    pub fn semitones(&self) -> f64 {
+        self.tuning as f64 / 10_000.0
+    }
+    /// 14-bit pitch bend, -1..1 of the bend range.
+    pub fn pitch_bend(offset: u32, amount: f64) -> Self {
+        let v = (8192.0 + amount.clamp(-1.0, 1.0) * 8191.0).round() as u16;
+        Self { offset, status: 0xE0, d1: (v & 0x7f) as u8, d2: (v >> 7) as u8, tuning: 0 }
+    }
     pub fn note_on(offset: u32, key: u8, vel: u8) -> Self {
-        Self { offset, status: 0x90, d1: key.min(127), d2: vel.clamp(1, 127) }
+        Self { offset, status: 0x90, d1: key.min(127), d2: vel.clamp(1, 127), tuning: 0 }
     }
     pub fn note_off(offset: u32, key: u8) -> Self {
-        Self { offset, status: 0x80, d1: key.min(127), d2: 64 }
+        Self { offset, status: 0x80, d1: key.min(127), d2: 64, tuning: 0 }
     }
     pub fn all_notes_off(offset: u32) -> Self {
-        Self { offset, status: 0xB0, d1: 123, d2: 0 }
+        Self { offset, status: 0xB0, d1: 123, d2: 0, tuning: 0 }
     }
     pub fn is_note_on(&self) -> bool {
         self.status & 0xF0 == 0x90 && self.d2 > 0
@@ -110,6 +169,13 @@ pub trait Plugin: Send {
     }
     fn load_state(&mut self, _data: &[u8]) -> bool {
         false
+    }
+    /// Audio thread, before `process_block`: tempo and song position.
+    fn set_transport(&mut self, _t: &Transport) {}
+    /// Built-in devices: their lock-free parameter / meter state, read by the UI without
+    /// taking the plugin's mutex.
+    fn builtin_shared(&self) -> Option<std::sync::Arc<builtin::Shared>> {
+        None
     }
 
     /// Offline render of `input` (fresh state), appending `tail` seconds of silence.
@@ -207,6 +273,7 @@ pub fn search_paths(fmt: Format) -> Vec<PathBuf> {
         Format::Vst2 => ("vst", "VST_PATH"),
         Format::Vst3 => ("vst3", "VST3_PATH"),
         Format::Clap => ("clap", "CLAP_PATH"),
+        Format::Builtin => return Vec::new(),
     };
     let mut v: Vec<PathBuf> = Vec::new();
     if let Some(p) = std::env::var_os(env) {
@@ -256,6 +323,7 @@ fn walk(dir: &Path, fmt: Format, depth: usize, out: &mut Vec<PluginRef>, seen: &
             Format::Clap => ext == "clap" && !is_dir,
             Format::Vst3 => ext == "vst3",
             Format::Vst2 => ext == "so" && !is_dir,
+            Format::Builtin => false,
         };
         if found {
             if seen.insert(canon.clone()) {
@@ -275,6 +343,7 @@ pub fn enumerate(r: &PluginRef) -> Result<Vec<PluginRef>> {
         Format::Vst2 => Ok(vec![r.clone()]),
         Format::Clap => clap::enumerate(&r.path),
         Format::Vst3 => vst3::enumerate(&r.path),
+        Format::Builtin => Ok(builtin::ALL.iter().map(builtin::plugin_ref).collect()),
     }
 }
 
@@ -283,6 +352,7 @@ pub fn load(r: &PluginRef, sample_rate: f64) -> Result<Box<dyn Plugin>> {
         Format::Vst2 => Ok(Box::new(vst2::Vst2Plugin::load(&r.path, sample_rate)?)),
         Format::Clap => Ok(Box::new(clap::ClapPlugin::load(&r.path, r.sub_id.as_deref(), sample_rate)?)),
         Format::Vst3 => Ok(Box::new(vst3::Vst3Plugin::load(&r.path, r.sub_id.as_deref(), sample_rate)?)),
+        Format::Builtin => builtin::create(r.sub_id.as_deref().unwrap_or(""), sample_rate),
     }
 }
 

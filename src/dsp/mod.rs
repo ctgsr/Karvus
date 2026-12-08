@@ -5,6 +5,7 @@ pub mod notes;
 pub mod pitch;
 pub mod pitch_detect;
 pub mod resample;
+pub mod rt;
 pub mod rubberband;
 pub mod stretch;
 pub mod tune;

@@ -149,7 +149,7 @@ impl PluginDb {
     /// Current list of plugins (rebuilt when the scan produced something new).
     pub fn entries(&mut self) -> &[Entry] {
         let s = self.shared.lock();
-        if s.generation != self.seen_generation {
+        if s.generation != self.seen_generation || self.entries.is_empty() {
             self.seen_generation = s.generation;
             let mut v = Vec::new();
             for r in &s.found {
@@ -160,7 +160,13 @@ impl PluginDb {
                 }
             }
             v.sort_by(|a, b| a.r.name.to_lowercase().cmp(&b.r.name.to_lowercase()));
-            self.entries = v;
+            // Karvus's own devices: always there, never scanned
+            let mut all: Vec<Entry> = super::builtin::ALL
+                .iter()
+                .map(|d| Entry { r: super::builtin::plugin_ref(d), vendor: "Karvus".into(), category: format!("built-in {}", d.category), instrument: Some(d.instrument) })
+                .collect();
+            all.extend(v);
+            self.entries = all;
         }
         &self.entries
     }
@@ -296,8 +302,9 @@ fn subsequence(hay: &str, needle: &str) -> bool {
 
 pub fn format_rank(f: Format) -> u8 {
     match f {
-        Format::Clap => 0,
-        Format::Vst3 => 1,
-        Format::Vst2 => 2,
+        Format::Builtin => 0,
+        Format::Clap => 1,
+        Format::Vst3 => 2,
+        Format::Vst2 => 3,
     }
 }

@@ -16,6 +16,38 @@ pub struct Note {
     pub vel: u8,
     #[serde(skip)]
     pub selected: bool,
+    /// A slide note (as in FL Studio): it makes no sound itself. Over its length it glides
+    /// the notes it overlaps on the same track to its key, and they stay there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slide: bool,
+}
+
+/// How far (in semitones) the slide notes in `notes` have bent `note` at `t` (beats from
+/// the clip start). Slides starting while the note plays glide it, one after another, from
+/// where it is to the slide's key over the slide's length; it stays there afterwards.
+pub fn slide_bend(notes: &[Note], note: &Note, t: f64) -> f64 {
+    let mut slides: Vec<&Note> = notes.iter().filter(|s| s.slide && s.start >= note.start && s.start < note.start + note.len).collect();
+    slides.sort_by(|a, b| a.start.total_cmp(&b.start));
+    // the ramp in progress: (start, end, from, to)
+    let mut ramp: Option<(f64, f64, f64, f64)> = None;
+    let at = |r: Option<(f64, f64, f64, f64)>, x: f64| match r {
+        None => 0.0,
+        Some((a, b, from, to)) => {
+            if x >= b {
+                to
+            } else {
+                from + (to - from) * ((x - a) / (b - a)).clamp(0.0, 1.0)
+            }
+        }
+    };
+    for s in slides {
+        if t < s.start {
+            break;
+        }
+        let from = at(ramp, s.start);
+        ramp = Some((s.start, s.start + s.len.max(1e-6), from, s.key as f64 - note.key as f64));
+    }
+    at(ramp, t)
 }
 
 #[derive(Clone)]
@@ -27,6 +59,8 @@ pub struct AudioClip {
     /// Where the audio came from (informational).
     #[allow(dead_code)]
     pub path: Option<PathBuf>,
+    /// The video this audio came from: shown in the track's video cell.
+    pub video: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -44,6 +78,9 @@ pub struct Clip {
     pub len: f64,
     pub data: ClipData,
     pub muted: bool,
+    /// MIDI clips with the same pattern id are copies of one pattern: editing one edits
+    /// them all (0 = not a pattern, audio clips).
+    pub pattern: u64,
 }
 
 impl Clip {
@@ -80,6 +117,8 @@ pub struct PluginSlot {
     pub name: String,
     pub enabled: bool,
     pub mix: f32,
+    /// Built-in devices: their parameters and meters, for the UI (no plugin lock needed).
+    pub builtin: Option<std::sync::Arc<crate::plugins::builtin::Shared>>,
 }
 
 pub enum InstKind {
@@ -98,11 +137,17 @@ pub struct InstSlot {
     pub transpose: i32,
     pub key_lo: u8,
     pub key_hi: u8,
+    /// Pitch bend range of a VST2 plugin, in semitones: slide notes reach VST2 plugins as
+    /// pitch bend, so this must match the plugin's own setting.
+    pub bend_range: u8,
+    /// Video this instrument sends: the notes it plays show it. A sampler sets it from
+    /// the video its sample came from; any instrument (a plugin too) can get one by hand.
+    pub video: Option<PathBuf>,
 }
 
 impl InstSlot {
     pub fn new(id: u64, kind: InstKind) -> Self {
-        Self { id, kind, enabled: true, volume: 1.0, pan: 0.0, transpose: 0, key_lo: 0, key_hi: 127 }
+        Self { id, kind, enabled: true, volume: 1.0, pan: 0.0, transpose: 0, key_lo: 0, key_hi: 127, bend_range: 2, video: None }
     }
     pub fn name(&self) -> String {
         match &self.kind {
@@ -148,6 +193,7 @@ pub struct Track {
     pub solo: bool,
     pub color: usize,
     pub height: f32,
+    pub video: crate::video::model::TrackVideo,
 }
 
 pub struct Project {
@@ -163,6 +209,10 @@ pub struct Project {
     pub loop_end: f64,
     pub metronome: bool,
     pub next_id: u64,
+    pub video: crate::video::model::VideoSettings,
+    pub automation: super::automation::Automation,
+    /// How "Render" writes the song (format, range, output file).
+    pub render: super::render::RenderSettings,
 }
 
 impl Default for Project {
@@ -180,6 +230,9 @@ impl Default for Project {
             loop_end: 16.0,
             metronome: false,
             next_id: 1,
+            video: Default::default(),
+            automation: Default::default(),
+            render: Default::default(),
         }
     }
 }
@@ -214,6 +267,7 @@ impl Project {
             solo: false,
             color,
             height: 64.0,
+            video: Default::default(),
         });
         id
     }
@@ -247,9 +301,24 @@ impl Project {
         b * 60.0 / self.bpm
     }
 
+    /// Static (unautomated) normalised value of an automation target.
+    pub fn target_base(&self, t: super::automation::Target) -> Option<f32> {
+        use super::automation::*;
+        let slot = |tr: u64, s: u64| self.track(tr).and_then(|t| t.instruments.iter().find(|x| x.id == s));
+        match t {
+            Target::MasterVolume => Some(vol_to_norm(self.master_volume)),
+            Target::TrackVolume(tr) => self.track(tr).map(|t| vol_to_norm(t.volume)),
+            Target::TrackPan(tr) => self.track(tr).map(|t| pan_to_norm(t.pan)),
+            Target::SlotVolume(tr, s) => slot(tr, s).map(|x| vol_to_norm(x.volume)),
+            Target::SlotPan(tr, s) => slot(tr, s).map(|x| pan_to_norm(x.pan)),
+            Target::Param { .. } => None,
+        }
+    }
+
     pub fn snapshot(&self) -> Snap {
         let any_solo = self.tracks.iter().any(|t| t.solo);
         Snap {
+            auto: super::automation::AutoSnap::build(&self.automation, |t| self.target_base(t)),
             bpm: self.bpm,
             beats_per_bar: self.beats_per_bar,
             loop_range: if self.loop_on && self.loop_end > self.loop_start { Some((self.loop_start, self.loop_end)) } else { None },
@@ -286,7 +355,11 @@ impl Project {
                                 InstKind::Sampler(x) => InstSnap::Sampler(x.rt.clone()?),
                                 InstKind::Plugin(p) => InstSnap::Plugin(p.plugin.clone()),
                             };
-                            Some(InstSlotSnap { id: s.id, inst, volume: s.volume, pan: s.pan, transpose: s.transpose, key_lo: s.key_lo, key_hi: s.key_hi })
+                            let bend_range = match &s.kind {
+                                InstKind::Plugin(p) if p.r.format == crate::plugins::Format::Vst2 => s.bend_range.max(1),
+                                _ => 0,
+                            };
+                            Some(InstSlotSnap { id: s.id, inst, volume: s.volume, pan: s.pan, transpose: s.transpose, key_lo: s.key_lo, key_hi: s.key_hi, bend_range })
                         })
                         .collect(),
                     fx: t.fx.iter().map(FxSnap::from).collect(),
@@ -299,6 +372,7 @@ impl Project {
 // ---------------------------------------------------------------- engine snapshot
 
 pub struct FxSnap {
+    pub id: u64,
     pub plugin: SharedPlugin,
     pub enabled: bool,
     pub mix: f32,
@@ -306,7 +380,7 @@ pub struct FxSnap {
 
 impl From<&PluginSlot> for FxSnap {
     fn from(p: &PluginSlot) -> Self {
-        Self { plugin: p.plugin.clone(), enabled: p.enabled, mix: p.mix }
+        Self { id: p.id, plugin: p.plugin.clone(), enabled: p.enabled, mix: p.mix }
     }
 }
 
@@ -334,6 +408,8 @@ pub struct InstSlotSnap {
     pub transpose: i32,
     pub key_lo: u8,
     pub key_hi: u8,
+    /// VST2 plugin: slides are sent as pitch bend over this many semitones (0: not VST2).
+    pub bend_range: u8,
 }
 
 pub struct TrackSnap {
@@ -347,6 +423,7 @@ pub struct TrackSnap {
 }
 
 pub struct Snap {
+    pub auto: super::automation::AutoSnap,
     pub bpm: f64,
     pub beats_per_bar: u32,
     pub loop_range: Option<(f64, f64)>,
@@ -358,6 +435,31 @@ pub struct Snap {
 
 impl Default for Snap {
     fn default() -> Self {
-        Self { bpm: 120.0, beats_per_bar: 4, loop_range: None, metronome: false, master_volume: 0.8, master_fx: Vec::new(), tracks: Vec::new() }
+        Self { auto: Default::default(), bpm: 120.0, beats_per_bar: 4, loop_range: None, metronome: false, master_volume: 0.8, master_fx: Vec::new(), tracks: Vec::new() }
+    }
+}
+
+#[cfg(test)]
+mod slide_tests {
+    use super::*;
+
+    fn n(start: f64, len: f64, key: u8, slide: bool) -> Note {
+        Note { start, len, key, vel: 100, selected: false, slide }
+    }
+
+    #[test]
+    fn slide_curve() {
+        let note = n(0.0, 8.0, 60, false);
+        let notes = vec![note, n(2.0, 1.0, 72, true), n(4.0, 2.0, 55, true), n(9.0, 1.0, 40, true)];
+        let b = |t| slide_bend(&notes, &note, t);
+        assert_eq!(b(1.0), 0.0);
+        assert!((b(2.5) - 6.0).abs() < 1e-9, "half way up");
+        assert_eq!(b(3.5), 12.0);
+        assert!((b(5.0) - 3.5).abs() < 1e-9, "from +12 half way to -5");
+        assert_eq!(b(7.0), -5.0);
+        assert_eq!(b(20.0), -5.0, "a slide after the note ends doesn't touch it");
+        // a slide before the note started doesn't bend it
+        let late = n(5.0, 2.0, 64, false);
+        assert_eq!(slide_bend(&notes, &late, 5.5), 0.0);
     }
 }

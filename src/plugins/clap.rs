@@ -3,7 +3,7 @@
 use super::x11win::EditorWindow;
 use clap_sys::ext::state::{clap_plugin_state, CLAP_EXT_STATE};
 use clap_sys::stream::{clap_istream, clap_ostream};
-use super::{poll_fds, Format, MidiEvent, ParamInfo, Plugin, PluginRef};
+use super::{poll_fds, Format, MidiEvent, ParamInfo, Plugin, PluginRef, Transport};
 use anyhow::{anyhow, Result};
 use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::*;
@@ -235,6 +235,25 @@ fn note_event(e: &MidiEvent) -> Option<clap_event_note> {
     })
 }
 
+/// A slide: the key's tuning in semitones.
+fn tuning_event(e: &MidiEvent) -> clap_event_note_expression {
+    clap_event_note_expression {
+        header: clap_event_header {
+            size: std::mem::size_of::<clap_event_note_expression>() as u32,
+            time: e.offset,
+            space_id: CLAP_CORE_EVENT_SPACE_ID,
+            type_: CLAP_EVENT_NOTE_EXPRESSION,
+            flags: 0,
+        },
+        expression_id: CLAP_NOTE_EXPRESSION_TUNING,
+        note_id: -1,
+        port_index: 0,
+        channel: 0,
+        key: e.d1 as i16,
+        value: e.semitones(),
+    }
+}
+
 fn param_event(id: clap_id, value: f64) -> clap_event_param_value {
     clap_event_param_value {
         header: clap_event_header {
@@ -367,6 +386,11 @@ pub struct ClapPlugin {
     in_bufs: Vec<Vec<f32>>,
     out_bufs: Vec<Vec<f32>>,
     note_store: Vec<clap_event_note>,
+    /// Tuning note expressions (slide notes).
+    expr_store: Vec<clap_event_note_expression>,
+    /// Tempo and song position, set before each block once the engine provides it.
+    transport: clap_event_transport,
+    has_transport: bool,
 }
 
 // Only used while holding the plugin's mutex.
@@ -435,6 +459,9 @@ impl ClapPlugin {
                 in_bufs: Vec::new(),
                 out_bufs: Vec::new(),
                 note_store: Vec::with_capacity(512),
+                expr_store: Vec::with_capacity(512),
+                transport: std::mem::zeroed(),
+                has_transport: false,
             };
             // features list: "instrument"
             let mut fp = (*(*plugin).desc).features;
@@ -629,6 +656,20 @@ impl Plugin for ClapPlugin {
         self.active = false;
     }
 
+    fn set_transport(&mut self, t: &Transport) {
+        let beats = |b: f64| (b * clap_sys::fixedpoint::CLAP_BEATTIME_FACTOR as f64).round() as i64;
+        let tr = &mut self.transport;
+        tr.header = clap_event_header { size: std::mem::size_of::<clap_event_transport>() as u32, time: 0, space_id: CLAP_CORE_EVENT_SPACE_ID, type_: CLAP_EVENT_TRANSPORT, flags: 0 };
+        tr.flags = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_HAS_TIME_SIGNATURE | if t.playing { CLAP_TRANSPORT_IS_PLAYING } else { 0 };
+        tr.song_pos_beats = beats(t.beat);
+        tr.tempo = t.bpm;
+        tr.bar_start = beats(t.bar_start());
+        tr.bar_number = (t.beat / t.beats_per_bar.max(1) as f64).floor() as i32;
+        tr.tsig_num = t.beats_per_bar.max(1) as u16;
+        tr.tsig_denom = 4;
+        self.has_transport = true;
+    }
+
     fn latency(&mut self) -> usize {
         unsafe {
             let p = self.plugin;
@@ -660,14 +701,19 @@ impl Plugin for ClapPlugin {
             b[..frames].fill(0.0);
         }
         self.note_store.clear();
+        self.expr_store.clear();
         for e in events {
             if let Some(n) = note_event(e) {
                 self.note_store.push(n);
+            } else if e.is_tuning() {
+                self.expr_store.push(tuning_event(e));
             }
         }
-        let mut headers: Vec<*const clap_event_header> = Vec::with_capacity(self.pending.len() + self.note_store.len());
+        let mut headers: Vec<*const clap_event_header> = Vec::with_capacity(self.pending.len() + self.note_store.len() + self.expr_store.len());
         headers.extend(self.pending.iter().map(|e| &e.header as *const _));
         headers.extend(self.note_store.iter().map(|e| &e.header as *const _));
+        // after the notes: a stable sort keeps a note on before its tuning at the same time
+        headers.extend(self.expr_store.iter().map(|e| &e.header as *const _));
         headers.sort_by_key(|h| unsafe { (**h).time });
         let ev = InEvents { headers };
         let mut ip: [*mut f32; 16] = [std::ptr::null_mut(); 16];
@@ -687,7 +733,7 @@ impl Plugin for ClapPlugin {
         let proc = clap_process {
             steady_time: -1,
             frames_count: frames as u32,
-            transport: std::ptr::null(),
+            transport: if self.has_transport { &self.transport } else { std::ptr::null() },
             audio_inputs: if nin > 0 { &inbuf } else { std::ptr::null() },
             audio_outputs: &mut outbuf,
             audio_inputs_count: if nin > 0 { 1 } else { 0 },

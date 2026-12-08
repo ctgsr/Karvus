@@ -1,13 +1,18 @@
 //! DAW mode: transport, file browser, arrangement, piano roll, instrument & mixer panels.
 
 pub mod arrange;
+pub mod automation;
+pub mod builtin;
 pub mod instrument;
 pub mod mixer;
+pub mod patterns;
 pub mod pianoroll;
+pub mod render;
+pub mod video;
 
 use super::theme::*;
 use crate::app::App;
-use crate::daw::{BottomTab, ExportDest};
+use crate::daw::Win;
 use egui::{Color32, Key, KeyboardShortcut, Modifiers, RichText, Ui};
 use std::path::PathBuf;
 
@@ -26,10 +31,16 @@ pub fn track_color(i: usize) -> Color32 {
     TRACK_COLORS[i % TRACK_COLORS.len()]
 }
 
-pub const AUDIO_EXT: [&str; 8] = ["wav", "mp3", "flac", "ogg", "aiff", "aif", "m4a", "opus"];
+/// Audio files and videos (whose sound is used, and whose picture shows in the video).
+pub const MEDIA_EXT: [&str; 18] = ["wav", "mp3", "flac", "ogg", "aiff", "aif", "m4a", "opus", "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "mpg", "mpeg"];
+
+/// A Karvus project, or an FL Studio project to import.
+pub fn is_project(p: &std::path::Path) -> bool {
+    p.extension().map(|e| e == "karvus").unwrap_or(false) || crate::daw::flp::is_flp(p)
+}
 
 pub fn is_audio(p: &std::path::Path) -> bool {
-    p.extension().and_then(|e| e.to_str()).map(|e| AUDIO_EXT.contains(&e.to_ascii_lowercase().as_str())).unwrap_or(false)
+    p.extension().and_then(|e| e.to_str()).map(|e| MEDIA_EXT.contains(&e.to_ascii_lowercase().as_str())).unwrap_or(false)
 }
 
 pub fn draw(app: &mut App, ui: &mut Ui) {
@@ -37,14 +48,6 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     computer_keyboard(app, ui);
     egui::Panel::top("daw_transport").frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(10, 6))).show(ui, |ui| transport(app, ui));
     egui::Panel::bottom("daw_status").frame(egui::Frame::new().fill(BG_DEEP).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| status(app, ui));
-    if app.daw.bottom_open {
-        egui::Panel::bottom("daw_bottom")
-            .resizable(true)
-            .default_size(420.0)
-            .size_range(160.0..=900.0)
-            .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::same(6)))
-            .show(ui, |ui| bottom(app, ui));
-    }
     egui::Panel::left("daw_browser")
         .resizable(true)
         .default_size(220.0)
@@ -52,6 +55,88 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         .frame(egui::Frame::new().fill(BG_DEEP).inner_margin(egui::Margin::same(6)))
         .show(ui, |ui| browser(app, ui));
     egui::CentralPanel::default().frame(egui::Frame::new().fill(BG_DEEP)).show(ui, |ui| arrange::view(app, ui));
+    windows(app, ui);
+}
+
+/// Where a window first appears, inside `area` (the screen).
+fn default_rect(w: Win, area: egui::Rect) -> egui::Rect {
+    let (l, t, r, b) = (area.left() + 230.0, area.top() + 90.0, area.right() - 10.0, area.bottom() - 40.0);
+    let bottom = |h: f32| egui::Rect::from_min_max(egui::pos2(l, (b - h).max(t)), egui::pos2(r.min(l + 1180.0), b));
+    match w {
+        Win::Instrument | Win::PianoRoll | Win::Automation => bottom(430.0),
+        Win::Mixer => bottom(340.0),
+        Win::Patterns => egui::Rect::from_min_size(egui::pos2(l, t), egui::vec2(300.0, 420.0)),
+        Win::Video => egui::Rect::from_min_size(egui::pos2(l, (b - 400.0).max(t)), egui::vec2(640.0, 400.0)),
+        Win::Render => egui::Rect::from_min_size(egui::pos2(((l + r) / 2.0 - 220.0).max(l), t + 20.0), egui::vec2(440.0, 520.0)),
+        Win::Preview => egui::Rect::from_min_size(egui::pos2(r - 480.0, t), egui::vec2(480.0, 300.0)),
+    }
+}
+
+/// The floating windows. A window comes to the front when it is opened; the one used last
+/// gets the keyboard (piano roll shortcuts).
+fn windows(app: &mut App, ui: &mut Ui) {
+    let area = ui.ctx().content_rect();
+    let pressed = ui.input(|i| i.pointer.any_pressed());
+    for w in Win::ALL {
+        if !app.daw.is_open(w) {
+            continue;
+        }
+        let mut open = true;
+        let frame = egui::Frame::window(ui.style()).fill(BG).inner_margin(egui::Margin::same(6));
+        let r = egui::Window::new(w.title())
+            .id(egui::Id::NULL.with(("karvus_window", w as usize)))
+            .open(&mut open)
+            .default_rect(default_rect(w, area))
+            .resizable(true)
+            .collapsible(true)
+            .constrain_to(area)
+            .frame(frame)
+            .show(ui.ctx(), |ui| {
+                ui.set_min_size(egui::vec2(260.0, 120.0));
+                match w {
+                    Win::Instrument => instrument::view(app, ui),
+                    Win::PianoRoll => pianoroll::view(app, ui),
+                    Win::Patterns => patterns::view(app, ui),
+                    Win::Mixer => mixer::view(app, ui),
+                    Win::Automation => automation::view(app, ui),
+                    Win::Video => video::editor(app, ui),
+                    Win::Preview => video::preview(app, ui),
+                    Win::Render => render::view(app, ui),
+                }
+            });
+        if let Some(r) = r {
+            if pressed && r.response.contains_pointer() {
+                app.daw.windows.focus = w;
+            }
+            if app.daw.windows.raise == Some(w) {
+                ui.ctx().move_to_top(r.response.layer_id);
+                app.daw.windows.raise = None;
+            }
+        }
+        if !open {
+            app.daw.windows.open[w as usize] = false;
+        }
+    }
+}
+
+/// Buttons that show / hide the windows.
+fn window_buttons(app: &mut App, ui: &mut Ui) {
+    for w in Win::ALL.into_iter().filter(|w| *w != Win::Render) {
+        let open = app.daw.is_open(w);
+        if ui.add(egui::Button::new(w.title()).selected(open)).on_hover_text(format!("Show / hide the {} window ({:?})", w.title().to_lowercase(), w.key())).clicked() {
+            app.daw.toggle(w);
+        }
+    }
+    ui.separator();
+    let busy = app.daw.render.as_ref().map(|j| j.progress.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0);
+    let label = match busy {
+        Some(p) => format!("Rendering {p:.0}%"),
+        None => "Render…".into(),
+    };
+    let b = egui::Button::new(RichText::new(label).strong().color(if app.daw.is_open(Win::Render) { Color32::BLACK } else { ACCENT })).fill(if app.daw.is_open(Win::Render) { ACCENT } else { BG_RAISED });
+    if ui.add(b).on_hover_text("Render the song to an audio or video file (F5)").clicked() {
+        app.daw.toggle(Win::Render);
+    }
 }
 
 pub fn menus(app: &mut App, ui: &mut Ui) {
@@ -69,8 +154,11 @@ pub fn menus(app: &mut App, ui: &mut Ui) {
             save_project(app, true);
         }
         ui.separator();
-        if ui.button("Import audio as clip…").clicked() {
-            if let Some(files) = rfd::FileDialog::new().add_filter("Audio", &AUDIO_EXT).pick_files() {
+        if ui.button("Import FL Studio project (.flp)…").on_hover_text("Open an FL Studio project as a new Karvus project: channels, patterns, playlist and samples").clicked() {
+            import_flp_dialog(app);
+        }
+        if ui.button("Import audio / video as clip…").clicked() {
+            if let Some(files) = rfd::FileDialog::new().add_filter("Audio or video", &MEDIA_EXT).pick_files() {
                 let beat = app.daw.position_beats();
                 for f in files {
                     import_audio(app, &f, None, beat);
@@ -78,13 +166,13 @@ pub fn menus(app: &mut App, ui: &mut Ui) {
             }
         }
         ui.separator();
-        if ui.button("Export mixdown to WAV…").clicked() {
-            if let Some(p) = rfd::FileDialog::new().add_filter("WAV", &["wav"]).set_file_name(format!("{}.wav", app.daw.project.name)).save_file() {
-                app.daw.start_export(ExportDest::File(p));
-            }
+        if ui.button("Render audio / video…  F5").on_hover_text("Choose formats and render the song to a file").clicked() {
+            app.daw.show(Win::Render);
+            ui.close();
         }
         if ui.button("Mixdown -> sample editor").on_hover_text("Render the song and open it in the sample editor").clicked() {
-            app.daw.start_export(ExportDest::Editor);
+            app.daw.start_export();
+            ui.close();
         }
     });
     ui.menu_button("Track", |ui| {
@@ -139,6 +227,11 @@ fn shortcuts(app: &mut App, ui: &mut Ui) {
     if typing {
         return;
     }
+    for w in Win::ALL {
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, w.key())) {
+            app.daw.toggle(w);
+        }
+    }
     if ui.input_mut(|i| i.consume_shortcut(&cmd_shift(Key::Z)) || i.consume_shortcut(&cmd(Key::Y))) {
         app.daw.redo();
     }
@@ -148,8 +241,16 @@ fn shortcuts(app: &mut App, ui: &mut Ui) {
     if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
         app.daw.toggle_play();
     }
-    let pr_focus = app.daw.bottom_open && app.daw.bottom == BottomTab::PianoRoll;
+    let pr_focus = app.daw.is_open(Win::PianoRoll) && app.daw.windows.focus == Win::PianoRoll;
     let note_dup = pr_focus && pianoroll::keys(app, ui);
+    if !pr_focus {
+        if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::C))) {
+            app.daw.copy_clip();
+        }
+        if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::V))) {
+            app.daw.paste_clip();
+        }
+    }
     if !note_dup && ui.input_mut(|i| i.consume_shortcut(&cmd(Key::D))) {
         if let Some(c) = app.daw.selected_clip {
             app.daw.duplicate_clip(c);
@@ -274,6 +375,10 @@ fn transport(app: &mut App, ui: &mut Ui) {
             ui.label(format!("Rendering {:.0}%", job.progress.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0));
         }
     });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Windows").small().color(TEXT_DIM));
+        window_buttons(app, ui);
+    });
 }
 
 pub fn snap_combo(ui: &mut Ui, id: &str, snap: &mut f64) {
@@ -315,35 +420,8 @@ fn status(app: &mut App, ui: &mut Ui) {
             } else {
                 ui.label(RichText::new(format!("{} @ {} Hz", e.device_name, e.sample_rate())).color(TEXT_DIM).small());
             }
-            if !app.daw.bottom_open && ui.small_button("Show panel").clicked() {
-                app.daw.bottom_open = true;
-            }
         });
     });
-}
-
-fn bottom(app: &mut App, ui: &mut Ui) {
-    ui.horizontal(|ui| {
-        for (t, l) in [(BottomTab::Instrument, "Instrument"), (BottomTab::PianoRoll, "Piano roll"), (BottomTab::Mixer, "Mixer")] {
-            if ui.selectable_label(app.daw.bottom == t, RichText::new(l).size(14.0)).clicked() {
-                app.daw.bottom = t;
-            }
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("Hide").clicked() {
-                app.daw.bottom_open = false;
-            }
-            if let Some(t) = app.daw.selected_track.and_then(|id| app.daw.project.track(id)) {
-                ui.label(RichText::new(&t.name).strong().color(track_color(t.color)));
-            }
-        });
-    });
-    ui.separator();
-    match app.daw.bottom {
-        BottomTab::PianoRoll => pianoroll::view(app, ui),
-        BottomTab::Instrument => instrument::view(app, ui),
-        BottomTab::Mixer => mixer::view(app, ui),
-    }
 }
 
 // ---------------------------------------------------------------- browser
@@ -381,7 +459,7 @@ fn browser(app: &mut App, ui: &mut Ui) {
                             return None;
                         }
                         let dir = p.is_dir();
-                        if dir || is_audio(&p) || p.extension().map(|e| e == "karvus").unwrap_or(false) {
+                        if dir || is_audio(&p) || is_project(&p) {
                             Some((name, p, dir))
                         } else {
                             None
@@ -406,7 +484,7 @@ fn browser(app: &mut App, ui: &mut Ui) {
                 if ui.add(egui::Label::new(RichText::new(format!("[{name}]")).color(WARN)).sense(egui::Sense::click()).truncate()).clicked() {
                     go = Some(path.clone());
                 }
-            } else if path.extension().map(|e| e == "karvus").unwrap_or(false) {
+            } else if is_project(path) {
                 if ui.add(egui::Label::new(RichText::new(name).color(GOOD)).sense(egui::Sense::click()).truncate()).on_hover_text("Click to open project").clicked() {
                     open_project = Some(path.clone());
                 }
@@ -414,7 +492,7 @@ fn browser(app: &mut App, ui: &mut Ui) {
                 let id = ui.scope_id().with(("browser_file", path));
                 let r = ui
                     .dnd_drag_source(id, path.clone(), |ui| {
-                        ui.add(egui::Label::new(RichText::new(name).color(WAVE)).selectable(false).truncate());
+                        ui.add(egui::Label::new(RichText::new(name).color(if crate::video::is_video(path) { TARGET } else { WAVE })).selectable(false).truncate());
                     })
                     .response;
                 if r.clicked() {
@@ -471,12 +549,32 @@ fn save_project(app: &mut App, save_as: bool) {
 }
 
 fn open_project_dialog(app: &mut App) {
-    if let Some(p) = rfd::FileDialog::new().add_filter("Karvus project", &["karvus"]).pick_file() {
+    if let Some(p) = rfd::FileDialog::new().add_filter("Karvus or FL Studio project", &["karvus", "flp"]).add_filter("Karvus project", &["karvus"]).pick_file() {
         open_project_path(app, &p);
     }
 }
 
+fn import_flp_dialog(app: &mut App) {
+    if let Some(p) = rfd::FileDialog::new().add_filter("FL Studio project", &["flp"]).pick_file() {
+        open_project_path(app, &p);
+    }
+}
+
+/// Open a .karvus project, or import an FL Studio .flp as a new project.
 pub fn open_project_path(app: &mut App, p: &std::path::Path) {
+    if crate::daw::flp::is_flp(p) {
+        // FL's plugins are matched against the plugin list: let a running scan finish
+        let t0 = std::time::Instant::now();
+        while app.browser.db.progress().2 && t0.elapsed().as_secs() < 15 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        match crate::daw::flp::import(&mut app.daw, p, Some(&mut app.browser.db)) {
+            Ok(w) if w.is_empty() => app.daw.status = Some(format!("Imported {}", p.display())),
+            Ok(w) => app.daw.status = Some(format!("Imported {}. {}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), w.join(". "))),
+            Err(e) => app.daw.status = Some(format!("Import failed: {e:#}")),
+        }
+        return;
+    }
     match crate::daw::file::load(&mut app.daw, p) {
         Ok(w) if w.is_empty() => app.daw.status = Some(format!("Opened {}", p.display())),
         Ok(w) => app.daw.status = Some(format!("Opened with problems: {}", w.join("; "))),

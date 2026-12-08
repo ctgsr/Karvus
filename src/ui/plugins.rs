@@ -44,6 +44,7 @@ fn badge(f: Format) -> (Color32, &'static str) {
         Format::Clap => (GOOD, "CLAP"),
         Format::Vst3 => (WAVE, "VST3"),
         Format::Vst2 => (WARN, "VST2"),
+        Format::Builtin => (ACCENT, "KARVUS"),
     }
 }
 
@@ -109,6 +110,7 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
             Format::Clap => show_clap,
             Format::Vst3 => show_vst3,
             Format::Vst2 => show_vst2,
+            Format::Builtin => true,
         };
         if !shown {
             continue;

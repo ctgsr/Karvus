@@ -1,7 +1,7 @@
 //! VST3 host built on the `vst3` crate's raw COM bindings.
 
 use super::x11win::EditorWindow;
-use super::{poll_fds, Format, MidiEvent, ParamInfo, Plugin, PluginRef};
+use super::{poll_fds, Format, MidiEvent, ParamInfo, Plugin, PluginRef, Transport};
 use anyhow::{anyhow, Result};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -308,10 +308,15 @@ fn midi_to_event(e: &MidiEvent) -> Option<Event> {
         let ch = (e.status & 0x0F) as i16;
         if e.is_note_on() {
             ev.r#type = Event_::EventTypes_::kNoteOnEvent as u16;
-            ev.__field0.noteOn = NoteOnEvent { channel: ch, pitch: e.d1 as i16, tuning: 0.0, velocity: e.d2 as f32 / 127.0, length: 0, noteId: -1 };
+            // note id = key, so slide tunings can name the note
+            ev.__field0.noteOn = NoteOnEvent { channel: ch, pitch: e.d1 as i16, tuning: 0.0, velocity: e.d2 as f32 / 127.0, length: 0, noteId: e.d1 as i32 };
         } else if e.is_note_off() {
             ev.r#type = Event_::EventTypes_::kNoteOffEvent as u16;
-            ev.__field0.noteOff = NoteOffEvent { channel: ch, pitch: e.d1 as i16, velocity: e.d2 as f32 / 127.0, noteId: -1, tuning: 0.0 };
+            ev.__field0.noteOff = NoteOffEvent { channel: ch, pitch: e.d1 as i16, velocity: e.d2 as f32 / 127.0, noteId: e.d1 as i32, tuning: 0.0 };
+        } else if e.is_tuning() {
+            // tuning: -120..120 semitones as 0..1
+            ev.r#type = Event_::EventTypes_::kNoteExpressionValueEvent as u16;
+            ev.__field0.noteExpressionValue = NoteExpressionValueEvent { typeId: NoteExpressionTypeIDs_::kTuningTypeID, noteId: e.d1 as i32, value: ((e.semitones() + 120.0) / 240.0).clamp(0.0, 1.0) };
         } else {
             return None;
         }
@@ -839,6 +844,18 @@ impl Plugin for Vst3Plugin {
                     self.component.setActive(0);
                 }
             }
+        }
+    }
+
+    fn set_transport(&mut self, t: &Transport) {
+        if let Some(rt) = self.rt.as_mut() {
+            use ProcessContext_::StatesAndFlags_ as F;
+            rt.ctx.tempo = t.bpm;
+            rt.ctx.projectTimeMusic = t.beat;
+            rt.ctx.barPositionMusic = t.bar_start();
+            rt.ctx.timeSigNumerator = t.beats_per_bar.max(1) as i32;
+            rt.ctx.timeSigDenominator = 4;
+            rt.ctx.state = (F::kTempoValid | F::kTimeSigValid | F::kProjectTimeMusicValid | F::kBarPositionValid | if t.playing { F::kPlaying } else { 0 }) as u32;
         }
     }
 

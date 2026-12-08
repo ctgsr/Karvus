@@ -333,6 +333,14 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
         let k = 0.45 + 0.55 * v;
         let fill = Color32::from_rgb((track_col.r() as f32 * k) as u8, (track_col.g() as f32 * k) as u8, (track_col.b() as f32 * k) as u8);
         let rr = r.shrink2(vec2(0.0, 0.5));
+        if n.slide {
+            // a slide note: a wedge pointing to where it glides, on a dim body
+            painter.rect_filled(rr, 2.0, Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), 70));
+            painter.add(egui::Shape::convex_polygon(vec![rr.left_top(), rr.right_center(), rr.left_bottom()], fill, Stroke::NONE));
+            let outline = if n.selected { Stroke::new(1.5, Color32::WHITE) } else { Stroke::new(1.0, fill) };
+            painter.rect_stroke(rr, 2.0, outline, egui::StrokeKind::Inside);
+            continue;
+        }
         painter.rect_filled(rr, 2.0, fill);
         // length handle strip
         if r.width() > 10.0 {
@@ -423,7 +431,7 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
                     // clicking a note makes it the template for new notes
                     d.pr.last_len = n0.len;
                     d.pr.last_vel = n0.vel;
-                    if zone == 0 {
+                    if zone == 0 && !n0.slide {
                         d.live_note(track_id, n0.key, true);
                         d.pr.sounding = Some(n0.key);
                     }
@@ -434,7 +442,7 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
                     let start = snap_floor(beat_of(p.x), snap).max(0.0);
                     if (0..128).contains(&k) && start < clip_len {
                         d.push_undo();
-                        let n = Note { start, len: d.pr.last_len, key: k as u8, vel: d.pr.last_vel, selected: true };
+                        let n = Note { start, len: d.pr.last_len, key: k as u8, vel: d.pr.last_vel, selected: true, slide: d.pr.slide };
                         let mut idx = 0;
                         if let Some(ns) = d.selected_notes_mut() {
                             if !shift {
@@ -642,6 +650,17 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
     velocity_ui(d, ui, vel, full, &notes, x_of, track_col);
 }
 
+/// Make the selected notes slide notes, or normal notes.
+fn set_slide(d: &mut DawState, to: bool) {
+    d.push_undo();
+    if let Some(ns) = d.selected_notes_mut() {
+        for n in ns.iter_mut().filter(|n| n.selected) {
+            n.slide = to;
+        }
+    }
+    d.snap_dirty = true;
+}
+
 fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len: f64) {
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(d.project.clip(cid).map(|(_, c)| c.name.clone()).unwrap_or_default()).strong().color(track_col));
@@ -650,6 +669,7 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
         snap_combo(ui, "pr_snap", &mut d.pr.snap);
         ui.label("New note");
         ui.add(egui::DragValue::new(&mut d.pr.last_len).range(0.015625..=64.0).speed(0.02).custom_formatter(|v, _| len_label(v))).on_hover_text("Length of new notes (clicking a note copies its length)");
+        ui.toggle_value(&mut d.pr.slide, "Slide").on_hover_text("Draw slide notes: a slide note makes no sound, it glides the notes it overlaps to its key over its length");
         ui.separator();
         // selected notes: length & velocity
         let sel: Vec<Note> = match d.project.clip(cid).map(|(_, c)| &c.data) {
@@ -662,6 +682,10 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
             let lr = ui.add(egui::DragValue::new(&mut len).range(0.015625..=256.0).speed(0.02).custom_formatter(|v, _| len_label(v))).on_hover_text("Length of the selected notes");
             let mut vel = first.vel as i32;
             let vr = ui.add(egui::DragValue::new(&mut vel).range(1..=127).prefix("vel ")).on_hover_text("Velocity of the selected notes");
+            let mut slide = sel.iter().all(|n| n.slide);
+            if ui.checkbox(&mut slide, "slide").on_hover_text("Make the selected notes slide notes (they glide the notes they overlap)").changed() {
+                set_slide(d, slide);
+            }
             if lr.drag_started() || vr.drag_started() || ((lr.changed() || vr.changed()) && !lr.dragged() && !vr.dragged()) {
                 d.push_undo();
             }
@@ -984,6 +1008,24 @@ mod tests {
         fn notes(&mut self) -> Vec<Note> {
             self.d.selected_notes_mut().unwrap().clone()
         }
+    }
+
+    #[test]
+    fn slide_notes() {
+        let mut h = Harness::new();
+        h.d.pr.slide = true;
+        let p = h.pos(1.1, 67);
+        h.drag(p, p, Default::default());
+        let n = h.notes();
+        assert_eq!(n.len(), 1);
+        assert!(n[0].slide, "slide mode draws slide notes");
+        // the selection's slide box turns it back into a normal note
+        set_slide(&mut h.d, false);
+        assert!(!h.notes()[0].slide);
+        h.d.pr.slide = false;
+        let p = h.pos(3.1, 60);
+        h.drag(p, p, Default::default());
+        assert!(h.notes().iter().any(|n| n.key == 60 && !n.slide));
     }
 
     #[test]

@@ -2,12 +2,12 @@
 
 Guide for coding agents working on **Karvus**, a Rust sample editor + DAW for YTPMV work
 (tuning samples, every kind of pitch shifting / stretching, a sampler, VST2 / VST3 / CLAP
-hosting). See `README.md` for the user-facing feature list.
+hosting, automation and LFOs, and note-driven video with MP4 / WebM / MOV and audio renders). See `README.md` for the user-facing feature list.
 
 ## Build, run, test
 
 The dev machine is **NixOS**. Always build inside the nix shell, which provides ALSA,
-Rubber Band, X11/Wayland/GL and the libraries that plugins dlopen:
+Rubber Band, X11/Wayland/GL, ffmpeg (baked in as `KARVUS_FFMPEG_DIR`) and the libraries that plugins dlopen:
 
 ```sh
 nix-shell --run 'cargo build --release'
@@ -24,8 +24,13 @@ nix-shell --run 'cargo test --release'
 
 `cargo test --release` covers:
 - stretch lengths, pitch and tuning DSP;
-- sampler envelope (rendered and fallback keys, and during a pending rebuild);
-- headless piano-roll interaction tests.
+- sampler envelope (rendered and preview-fallback keys, and during a pending rebuild); unrendered keys silent live, awaited offline;
+- headless piano-roll interaction tests;
+- video: snapshot events / flips / cues, compositor colour maths, JPEG splitting, scene grid editing (headless);
+- automation: envelopes, LFO shapes, rendered fades / LFO gating, lane editing (headless), save / load of automation and pattern links;
+- linked patterns (copies, make unique, clone, paste);
+- slide notes: the bend curve, a rendered glide (zero-crossing pitch before / during / after), VST2 pitch bend conversion, drawing slides in the piano roll;
+- FL Studio import (a hand-written .flp: tempo, sample search by name, step notes, linked / muted / offset clips).
 
 The piano-roll tests (`ui::daw::pianoroll::tests`) drive the real UI code with synthetic egui events: press, drag, Ctrl+drag, right-click, Ctrl+wheel and edge-scroll. When you change editing behaviour, extend them. Notes on the harness:
 - Pass held modifiers as `Event::ModifiersChanged`; egui ignores the modifiers on button events.
@@ -42,6 +47,8 @@ The piano-roll tests (`ui::daw::pianoroll::tests`) drive the real UI code with s
 | `--synth-test PLUGIN [ID] [OUT]`, `--plugin-test PATH`, `--plugin-gui PATH [secs]` | plugin hosting checks (`--plugin-gui` opens a window) |
 | `--scan-plugins [--force]`, `--list-plugins` | plugin database |
 | `--info FILE`, `--tune IN OUT [NOTE] [ALGO]` | pitch detection / tuning |
+| `--flp-info FILE.flp`, `--flp-import FILE.flp OUT.karvus` | FL Studio import: dump the parsed project, or import it and print tracks, clips and warnings |
+| `--video-test OUTDIR [VIDEO]` | makes a test video (red/blue halves), checks flips and effects on rendered frames, a morph, renders through the Render path (MP4, H.265, WebM, ProRes MOV, and a loop-region FLAC) and round-trips the project (it also saves `OUTDIR/video_test.karvus` with automation, an LFO and linked patterns: handy for GUI screenshots) |
 
 Put scratch output (WAVs, screenshots, test projects) in a temp or scratch directory, never in the repo.
 
@@ -50,6 +57,7 @@ Put scratch output (WAVs, screenshots, test projects) in a temp or scratch direc
 - The compositor is **niri**. Screenshot a window with `niri msg action screenshot-window --id <ID> --path <ABS_PATH>`, getting the id from `niri msg -j windows` (`app_id == "karvus"`).
 - **Always pass `--id`** to niri window actions, so they never touch the user's focused window.
 - Kill test instances by PID (`pgrep -x karvus`), never with `pkill -f`.
+- `KARVUS_WINDOWS=Video,Preview` (any window titles or names, comma separated) opens exactly those windows at start; with `PianoRoll` in the list, the first pattern of the opened project is selected. With `Mixer`, the first effect's panel is open.
 - No input-injection tool is installed, and you must not move the user's mouse. For interaction, write a headless egui test like the piano-roll harness.
 
 ## Layout
@@ -63,14 +71,23 @@ src/chain.rs           sample-editor effect chain (built-in effects + plugins)
 src/dsp/               pitch detect, pitch shift (PitchAlgo), stretch (StretchAlgo), tune,
                        resample, effects (EffectType param tables), rubberband FFI, notes
 src/plugins/           Plugin trait + VST2 / VST3 / CLAP hosts, x11win (editor windows),
-                       db.rs (plugin database: scan, describe, cache, fuzzy search)
+                       db.rs (plugin database: scan, describe, cache, fuzzy search),
+                       builtin/ (Karvus's own devices, Format::Builtin: registry, BuiltinPlugin, one file per device)
 src/daw/project.rs     Project model (UI-owned) and the immutable Snap the engine plays
 src/daw/engine.rs      cpal realtime engine: BLOCK=512, sample-accurate MIDI, rack mixing,
                        track/master FX, metronome, offline render (export)
 src/daw/sampler.rs     SamplerSettings, SamplerRt (per-key render cache), SamplerVoices (ADSR...)
 src/daw/mod.rs         DawState: transport, undo, tracks/clips, racks, FX, sampler sync, export
 src/daw/file.rs        .karvus JSON save/load (+ NAME_files/ with WAVs and plugin state)
-src/ui/                egui UI. ui/daw/{arrange,pianoroll,instrument,mixer}.rs for the DAW,
+src/daw/render.rs      render settings (saved in the project), formats -> ffmpeg args, the background render job
+src/daw/flp/           FL Studio .flp import: parse.rs (event reader, ported from DawVert, GPL-3.0-or-later),
+                       mod.rs (FLP -> Project: channel tracks, linked pattern clips, audio clips, sample search)
+src/daw/automation.rs  automation lanes, LFOs, targets; AutoSnap (evaluated by the engine per block)
+src/video/             media (ffmpeg I/O, JPEG frame cache), model (track video, scenes, cues),
+                       fx (video effect table), snap (notes -> timed events), compose (CPU
+                       compositor), export (frames + mixdown -> ffmpeg)
+src/ui/                egui UI. ui/daw/{arrange,pianoroll,instrument,mixer,patterns,automation,video,render}.rs
+                       for the DAW (all but arrange are floating windows, see `Win`),
                        ui/plugins.rs is the shared plugin picker, widgets.rs has knob/combo
 ```
 
@@ -87,7 +104,7 @@ src/ui/                egui UI. ui/daw/{arrange,pianoroll,instrument,mixer}.rs f
   - Old projects with a single `instrument` field load as one slot. Keep that compatibility in `file.rs`.
 - **Sampler:**
   - `render_key()` lists the settings that change rendered audio. A different key means `SamplerRt` is rebuilt: in the background when flatten is on, synchronously otherwise.
-  - Non-resample algorithms render each key on a worker thread and cache it. Uncached keys fall back to realtime resampling.
+  - Non-resample algorithms render each key on a worker thread and cache it. Uncached keys are silent live by default (`SamplerSettings::unrendered`, or resampled when set to `Resample`); offline renders (`SamplerVoices::offline`, set by `render_offline`) wait for each key.
   - Playback settings (ADSR, loop, volume, pan, voices...) must reach the playing rt **immediately**, also while a rebuild is pending. `with_play_settings` merges them and keeps the render fields of the existing renders.
 - **Plugin database** (`plugins/db.rs`):
   - Each plugin file is described in a child process (`karvus --describe-plugin FORMAT PATH`, 20 s timeout), so a crashing plugin can't take Karvus down.
@@ -96,7 +113,14 @@ src/ui/                egui UI. ui/daw/{arrange,pianoroll,instrument,mixer}.rs f
 - **Runtime library path:** NixOS-built plugins have their own RUNPATH and ignore our RPATH when they dlopen `libXrandr`, `libXinerama` and the like. JUCE then sees no screens and segfaults in `createEditor`.
   - `main()` re-execs once with `LD_LIBRARY_PATH` set from `KARVUS_LIB_DIRS` (guarded by `KARVUS_LIBPATH_SET`).
   - The process ends with `libc::_exit` because some plugins (Cardinal) crash in their static destructors.
-- **Effects:** add built-in effects to the `EffectType` param tables in `dsp/effects.rs`. The UI and presets are generated from them.
+- **Built-in devices** (`plugins/builtin/`): a device is a `Desc` (id, param table of `effects::ParamDesc`, meters) plus a `Dsp`; add it to `builtin::ALL`. They implement `Plugin`, so chains, racks, automation and saving need nothing extra. Params live in the lock-free `Shared` (`PluginSlot::builtin`): the UI (`ui/daw/builtin.rs`) reads and writes it and never locks the plugin. State is saved by parameter *name*, so keep names stable. The `Dsp` must not allocate in `process`. Every plugin gets `set_transport` (tempo, beat, playing) before each block.
+- **Effects:** add built-in effects to the `EffectType` param tables in `dsp/effects.rs`. The UI and presets are generated from them. Video effects work the same way (`VideoFxType` in `video/fx.rs`, applied in `video/compose.rs`).
+- **Windows:** the DAW panels are `egui::Window`s keyed by `Win`. Open one with `DawState::show(Win::X)` (it comes to the front and gets the keyboard); `windows.focus` decides where piano-roll shortcuts go.
+- **Patterns:** MIDI clips sharing a non-zero `Clip::pattern` are linked copies. `DawState::sync_patterns` (every frame) copies the selected clip's notes and name to the other copies, so edit the selected clip and the rest follow. New MIDI clips get a fresh pattern id; `make_unique` gives one a new id.
+- **Automation:** every target is a normalised 0..1 value (`automation::Target`). The `Snap` carries an `AutoSnap`; the engine evaluates it at the start and end of each block, ramps gains, and sets plugin parameters only when they change. Project files store tracks by index and plugins by position (instrument slot i, FX 1000 + i), so keep `file.rs` mapping both ways when adding targets.
+- **Slide notes** (`Note::slide`): they make no sound. The engine turns them into `MidiEvent::tuning` events (status `TUNING`, per key, every 32 samples while a slide moves a note; the curve is `project::slide_bend`). Samplers bend voices, CLAP / VST3 get tuning note expressions (VST3 note id = key), VST2 slots get pitch bend over `InstSlot::bend_range`. Skip slide notes wherever notes mean sound (key renders, video events).
+- **Video edits:** the sample editor keeps a `video::timemap::TimeMap` (sample ranges -> source-video seconds) next to `App::buf`, in the undo stack and the clipboard. Every edit must update it: splice / slice / reverse (`MapHint::Reverse`, or `Job::reverse` for effect jobs) / scale; `set_buffer` spreads it over the new length as a fallback. `DawState::set_edited_video` bakes it with ffmpeg in a background `BakeJob` (or uses the source if unedited) and `poll_bakes` sets the slot / clip video.
+- **Video:** each rack slot sends its own video (`InstSlot::video`, any instrument kind). `load_sample_into` sets it from a video path (a `None` path keeps it); users can set it by hand for plugins. `TrackVideo` only holds how it's shown (flip, effects, fit…); its old `source` field is read as `legacy_source` and moved to the first sampler (or slot) on load, and a `video` inside a saved sampler is moved to its slot. UI-thread only (no audio-thread work). `VideoSnap::build(&project)` is cheap and rebuilt every preview frame; `compose::render` draws any size. Decoded frames come from `VideoCache` (one decode per file and size, background thread, JPEG in memory); the export decodes at the size each file is drawn at, then drops those sizes.
 
 ## UI conventions (egui 0.38)
 

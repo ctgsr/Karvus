@@ -6,6 +6,7 @@ mod dsp;
 mod playback;
 mod plugins;
 mod ui;
+mod video;
 
 use std::path::PathBuf;
 
@@ -196,8 +197,8 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
                 let render_ms = t0.elapsed().as_millis();
                 let t = p.track_mut(tid).unwrap();
                 t.instruments = vec![InstSlot::new(77, InstKind::Sampler(Box::new(Sampler { rt: Some(rt), ..Default::default() })))];
-                let notes: Vec<Note> = keys.iter().enumerate().map(|(i, k)| Note { start: i as f64, len: 0.9, key: *k, vel: 127, selected: false }).collect();
-                t.clips.push(Clip { id: 99, name: "riff".into(), start: 0.0, len: 4.0, data: ClipData::Midi(notes), muted: false });
+                let notes: Vec<Note> = keys.iter().enumerate().map(|(i, k)| Note { start: i as f64, len: 0.9, key: *k, vel: 127, selected: false, slide: false }).collect();
+                t.clips.push(Clip { id: 99, name: "riff".into(), start: 0.0, len: 4.0, data: ClipData::Midi(notes), muted: false, pattern: 0 });
                 let shared = daw::engine::Shared::offline(sr);
                 let out = shared.render_offline(&p.snapshot(), sr as u64 * 2, &|_| {});
                 let mut line = format!("{:<34} keys ready in {:>5} ms:", algo.label(), render_ms);
@@ -233,8 +234,8 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
                 let mut p = Project { bpm: 120.0, ..Default::default() };
                 let tid = p.add_track(TrackKind::Instrument, "synth");
                 let t = p.track_mut(tid).unwrap();
-                t.instruments = vec![InstSlot::new(78, InstKind::Plugin(PluginSlot { id: 5, plugin: shared_pl.clone(), r: r.clone(), name: "synth".into(), enabled: true, mix: 1.0 }))];
-                t.clips.push(Clip { id: 9, name: "c".into(), start: 0.0, len: 4.0, data: ClipData::Midi(vec![Note { start: 0.0, len: 1.5, key: 60, vel: 110, selected: false }]), muted: false });
+                t.instruments = vec![InstSlot::new(78, InstKind::Plugin(PluginSlot { id: 5, plugin: shared_pl.clone(), r: r.clone(), name: "synth".into(), enabled: true, mix: 1.0, builtin: None }))];
+                t.clips.push(Clip { id: 9, name: "c".into(), start: 0.0, len: 4.0, data: ClipData::Midi(vec![Note { start: 0.0, len: 1.5, key: 60, vel: 110, selected: false, slide: false }]), muted: false, pattern: 0 });
                 let shared = daw::engine::Shared::offline(sr);
                 let out = shared.render_offline(&p.snapshot(), sr as u64 * 2, &|_| {});
                 let seg = out.slice(4000, 30000);
@@ -273,8 +274,8 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             hi.transpose = 12;
             hi.volume = 0.5;
             t.instruments = vec![lo, hi];
-            let notes = vec![Note { start: 0.0, len: 0.9, key: 55, vel: 127, selected: false }, Note { start: 1.0, len: 0.9, key: 64, vel: 127, selected: false }];
-            t.clips.push(Clip { id: 99, name: "c".into(), start: 0.0, len: 4.0, data: ClipData::Midi(notes), muted: false });
+            let notes = vec![Note { start: 0.0, len: 0.9, key: 55, vel: 127, selected: false, slide: false }, Note { start: 1.0, len: 0.9, key: 64, vel: 127, selected: false, slide: false }];
+            t.clips.push(Clip { id: 99, name: "c".into(), start: 0.0, len: 4.0, data: ClipData::Midi(notes), muted: false, pattern: 0 });
             let shared = daw::engine::Shared::offline(sr);
             let out = shared.render_offline(&p.snapshot(), sr as u64 * 2, &|_| {});
             for (i, want) in [(0usize, 55i32), (1, 76)] {
@@ -313,7 +314,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             let cid = d.add_midi_clip(tid, 0.0, 8.0).unwrap();
             if let Some(n) = d.selected_notes_mut() {
                 for (i, k) in [60u8, 63, 67, 70, 72, 70, 67, 63, 60, 60, 67, 65].iter().enumerate() {
-                    n.push(Note { start: i as f64 * 0.5, len: 0.45, key: *k, vel: 90 + (i as u8 % 3) * 15, selected: false });
+                    n.push(Note { start: i as f64 * 0.5, len: 0.45, key: *k, vel: 90 + (i as u8 % 3) * 15, selected: false, slide: false });
                 }
             }
             d.duplicate_clip(cid);
@@ -335,7 +336,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
                 let _ = c;
                 if let Some(n) = d.selected_notes_mut() {
                     for (i, k) in [48u8, 48, 55, 51].iter().enumerate() {
-                        n.push(Note { start: i as f64 * 2.0, len: 1.8, key: *k, vel: 100, selected: false });
+                        n.push(Note { start: i as f64 * 2.0, len: 1.8, key: *k, vel: 100, selected: false, slide: false });
                     }
                 }
             }
@@ -349,6 +350,35 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             println!("reloaded: {} tracks, {} clips, warnings {:?}", d.project.tracks.len(), d.project.tracks.iter().map(|t| t.clips.len()).sum::<usize>(), w);
             Ok(())
         }
+        "--flp-info" => {
+            let path = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing FILE.flp"))?);
+            print!("{}", daw::flp::describe(&daw::flp::read(&path)?));
+            Ok(())
+        }
+        "--flp-import" => {
+            // import an FL Studio project and save it as a Karvus project
+            let path = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing FILE.flp"))?);
+            let out = PathBuf::from(args.get(2).ok_or_else(|| anyhow!("missing OUT.karvus"))?);
+            let mut db = plugins::db::PluginDb::new();
+            db.rescan(Vec::new(), false);
+            while db.progress().2 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let mut d = daw::DawState::new();
+            let w = daw::flp::import(&mut d, &path, Some(&mut db))?;
+            for t in &d.project.tracks {
+                let slots: Vec<String> = t.instruments.iter().map(|s| s.name()).collect();
+                println!("{:<24} {:?} {} clips  {:?}", t.name, t.kind, t.clips.len(), slots);
+            }
+            println!("{} bpm, {}/4, loop to beat {:.1}", d.project.bpm, d.project.beats_per_bar, d.project.loop_end);
+            for x in &w {
+                println!("warning: {x}");
+            }
+            daw::file::save(&d, &out)?;
+            println!("saved {}", out.display());
+            Ok(())
+        }
+        "--video-test" => video_test(args),
         "--play-test" => {
             // play a project through the sound card for a few seconds (realtime path)
             let proj = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing PROJECT"))?);
@@ -469,4 +499,262 @@ pub fn parse_note(s: &str, conv: dsp::notes::OctaveConvention) -> Option<i32> {
     else if let Some(r) = rest.strip_prefix('b') { pc -= 1; rest = r; }
     let oct: i32 = rest.parse().ok()?;
     Some(conv.note_to_midi(0, oct) + pc)
+}
+
+/// Write an RGBA image as PNG (through ffmpeg).
+fn write_png(img: &video::media::Image, path: &std::path::Path) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut c = std::process::Command::new(video::tool("ffmpeg"))
+        .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{}x{}", img.w, img.h), "-i", "-"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    c.stdin.take().unwrap().write_all(&img.px)?;
+    c.wait()?;
+    Ok(())
+}
+
+/// `--video-test OUTDIR [VIDEO]`: a sampler and an audio track playing a video, two scenes
+/// with a morph, flips and effects. Checks pixels of rendered frames, exports an MP4 and
+/// round-trips the project file.
+fn video_test(args: &[String]) -> anyhow::Result<()> {
+    use anyhow::{anyhow, ensure};
+    use daw::project::*;
+    use video::model::*;
+    let dir = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing OUTDIR"))?);
+    std::fs::create_dir_all(&dir)?;
+    let src = match args.get(2) {
+        Some(v) => PathBuf::from(v),
+        None => {
+            // left half red, right half blue, with a tone
+            let p = dir.join("halves.mp4");
+            let st = std::process::Command::new(video::tool("ffmpeg"))
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=320x180:d=2:r=30", "-f", "lavfi", "-i", "color=c=blue:s=320x180:d=2:r=30"])
+                .args(["-f", "lavfi", "-i", "sine=frequency=261.63:duration=2", "-filter_complex", "[0][1]hstack[v]", "-map", "[v]", "-map", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+                .arg(&p)
+                .status()?;
+            ensure!(st.success(), "ffmpeg could not make the test video");
+            p
+        }
+    };
+    let mut d = daw::DawState::new();
+    let (buf, _) = audio::load_file(&src)?;
+    println!("audio from video: {:.2} s, {} ch", buf.duration_secs(), buf.num_channels());
+    let tid = d.project.tracks[0].id;
+    d.load_sample_into(tid, None, std::sync::Arc::new(buf), "clip", Some(src.clone()), Some((60, 0.0)));
+    let sampler_video = |d: &daw::DawState| d.project.track(tid).and_then(|t| t.instruments.iter().find_map(|s| s.video.clone()));
+    ensure!(sampler_video(&d).as_deref() == Some(src.as_path()), "sampler did not pick up the video");
+    // an edit coming back from the sample editor (no path) keeps the video
+    let back = d.project.track(tid).and_then(|t| t.instruments[0].sampler()).and_then(|s| s.sample.clone()).unwrap();
+    d.load_sample_into(tid, None, back, "clip", None, None);
+    ensure!(sampler_video(&d).as_deref() == Some(src.as_path()), "editor round trip lost the video");
+    d.add_midi_clip(tid, 0.0, 8.0).unwrap();
+    if let Some(n) = d.selected_notes_mut() {
+        for (i, k) in [60u8, 60, 67, 65, 60, 72, 67, 60].iter().enumerate() {
+            n.push(Note { start: i as f64, len: 0.9, key: *k, vel: 100, selected: false, slide: false });
+        }
+    }
+    {
+        let t = d.project.track_mut(tid).unwrap();
+        t.video.flip = FlipMode::AlternateH;
+        t.video.fx.push(video::fx::VideoFx::new(video::fx::VideoFxType::NoteFade));
+    }
+    let (b2, _) = daw::DawState::load_audio(&src, d.engine.sample_rate()).map_err(|e| anyhow!(e))?;
+    let aud = d.project.tracks[1].id;
+    d.add_audio_clip(Some(aud), 0.0, b2, "clip", Some(src.clone()));
+    {
+        let t = d.project.track_mut(aud).unwrap();
+        let mut c = video::fx::VideoFx::new(video::fx::VideoFxType::Color);
+        c.params[2] = 0.0; // greyscale
+        t.video.fx.push(c);
+    }
+    d.project.bpm = 120.0;
+    let v = &mut d.project.video;
+    let (a, b) = (v.new_id(), v.new_id());
+    v.scenes.push(Scene::auto(a, "Both", &[tid, aud]));
+    v.scenes.push(Scene { id: b, name: "Solo".into(), cols: 1, rows: 1, gap: 0.0, bg: [0, 0, 0], slots: vec![Slot { track: tid, col: 0, row: 0, w: 1, h: 1 }] });
+    let cid = v.new_id();
+    v.cues.push(Cue { id: cid, beat: 4.0, scene: b, transition: Transition::Morph, len: 1.0 });
+
+    let snap = video::snap::VideoSnap::build(&d.project);
+    let cache = video::media::VideoCache::default();
+    let s = cache.preview(&src);
+    if let Some(e) = s.wait() {
+        return Err(anyhow!("decode: {e}"));
+    }
+    println!("decoded {} frames at {:.1} fps ({:.2} s)", s.frame_count(), s.fps(), s.duration());
+    let get = |p: &std::path::Path| Some(cache.preview(p));
+    let mut img = video::media::Image::new(640, 360);
+    let px = |img: &video::media::Image, x: u32, y: u32| {
+        let i = ((y * img.w + x) * 4) as usize;
+        [img.px[i], img.px[i + 1], img.px[i + 2]]
+    };
+    let mut fails = Vec::new();
+    // beat 0.25 / 1.25 (0.125 s / 0.625 s): the sampler cell is the left half; its left
+    // quarter shows red unflipped, blue flipped. The audio cell is greyscale.
+    for (t, want_red) in [(0.125, true), (0.625, false), (1.125, true)] {
+        video::compose::render(&snap, t, &mut img, &get);
+        write_png(&img, &dir.join(format!("frame_{t:.3}.png")))?;
+        let c = px(&img, 60, 180);
+        let red = c[0] > 150 && c[2] < 100;
+        let blue = c[2] > 150 && c[0] < 100;
+        let g = px(&img, 380, 180);
+        let grey = (g[0] as i32 - g[2] as i32).abs() < 12;
+        println!("t={t:.3}: sampler cell {c:?} ({}), audio cell {g:?} ({})", if red { "red" } else if blue { "blue" } else { "?" }, if grey { "grey" } else { "colour" });
+        if red != want_red || (!red && !blue) {
+            fails.push(format!("flip wrong at {t}"));
+        }
+        if !grey {
+            fails.push(format!("colour effect missing at {t}"));
+        }
+    }
+    // after the morph: the sampler fills the frame
+    video::compose::render(&snap, 3.1, &mut img, &get);
+    write_png(&img, &dir.join("frame_solo.png"))?;
+    let c = px(&img, 600, 180);
+    println!("t=3.1: right edge {c:?}");
+    if c[0] < 100 && c[2] < 100 {
+        fails.push("solo scene does not fill the frame".into());
+    }
+    // halfway through the morph
+    video::compose::render(&snap, 2.25, &mut img, &get);
+    write_png(&img, &dir.join("frame_morph.png"))?;
+
+    // export
+    let mp4 = dir.join("export.mp4");
+    let t0 = std::time::Instant::now();
+    // through the Render window's path: settings saved in the project, background job
+    let render = |d: &mut daw::DawState| -> anyhow::Result<std::path::PathBuf> {
+        d.start_render();
+        let job = d.render.take().ok_or_else(|| anyhow::anyhow!("render did not start: {:?}", d.status))?;
+        job.rx.recv()?.map_err(|e| anyhow::anyhow!(e))
+    };
+    d.project.render.folder = Some(dir.clone());
+    d.project.render.name = "export".into();
+    let got = render(&mut d)?;
+    ensure!(got == mp4, "rendered to {} instead of {}", got.display(), mp4.display());
+    let info = video::media::probe(&mp4)?;
+    println!("export: {}x{} {:.1} fps, {:.2} s, audio {} ({:.1} s to render)", info.width, info.height, info.fps, info.duration, info.has_audio, t0.elapsed().as_secs_f64());
+    if info.width != 1280 || info.height != 720 || !info.has_audio || info.duration < 4.0 {
+        fails.push("export has the wrong format".into());
+    }
+    // the other video formats (short: the loop region)
+    d.project.render.range = daw::render::Range::Loop;
+    d.project.loop_start = 0.0;
+    d.project.loop_end = 2.0;
+    for f in [daw::render::VideoFormat::Mp4H265, daw::render::VideoFormat::WebmVp9, daw::render::VideoFormat::MovProRes] {
+        d.project.render.video = f;
+        let out = render(&mut d)?;
+        let i = video::media::probe(&out)?;
+        println!("{:?}: {} {:.2} s, video {} audio {}", f, out.file_name().unwrap().to_string_lossy(), i.duration, i.has_video, i.has_audio);
+        if !i.has_video || !i.has_audio || (i.duration - 1.0).abs() > 0.1 {
+            fails.push(format!("{f:?} render is wrong"));
+        }
+    }
+    // audio only, the loop region (2 bars at 120 BPM = 4 s, no tail), as FLAC
+    d.project.render.what = daw::render::What::Audio;
+    d.project.render.audio = daw::render::AudioFormat::Flac;
+    d.project.render.range = daw::render::Range::Loop;
+    d.project.loop_start = 0.0;
+    d.project.loop_end = 8.0;
+    let flac = render(&mut d)?;
+    let ai = video::media::probe(&flac)?;
+    println!("audio render: {} {:.2} s", flac.display(), ai.duration);
+    if flac.extension().and_then(|e| e.to_str()) != Some("flac") || ai.has_video || (ai.duration - 4.0).abs() > 0.05 {
+        fails.push(format!("loop render to FLAC is wrong ({:.2} s)", ai.duration));
+    }
+
+    // automation, an LFO and a linked pattern copy, so the saved project shows them all
+    {
+        use daw::automation::*;
+        let a = &mut d.project.automation;
+        a.lanes.push(Lane { id: 1, target: Target::TrackVolume(tid), enabled: true, points: vec![Point { beat: 0.0, value: 0.3, curve: 0.0 }, Point { beat: 4.0, value: 0.66, curve: 0.4 }, Point { beat: 6.0, value: 0.5, curve: 0.0 }] });
+        a.lfos.push(Lfo { id: 2, name: "Wobble".into(), shape: Shape::Triangle, beats: 0.5, routes: vec![Route { target: Target::TrackPan(tid), amount: 0.6, base: 0.5 }], ..Default::default() });
+        a.next_id = 3;
+        if let Some(c) = d.project.track(tid).and_then(|t| t.clips.first()).map(|c| c.pattern) {
+            d.insert_pattern(c, Some(tid), 8.0);
+        }
+    }
+    // sample editor -> DAW with video: cut the middle out and reverse the rest, as the
+    // editor's time map would, then let the DAW cut a matching video
+    {
+        use video::timemap::TimeMap;
+        let (tsid, sbuf) = {
+            let t = d.project.track(tid).unwrap();
+            let sl = t.instruments.iter().find(|s| s.video.is_some()).unwrap();
+            (sl.id, sl.sampler().unwrap().sample.clone().unwrap())
+        };
+        let sr = sbuf.sample_rate;
+        let n = sbuf.len();
+        let mut map = TimeMap::identity(n, sr);
+        map.splice(n / 4, n / 2, TimeMap::default());
+        let m = map.len();
+        let rev = map.reversed();
+        map.splice(0, m, rev);
+        let mut edited = (*sbuf).clone();
+        edited.splice(n / 4, n / 2, &audio::AudioBuf::new(edited.num_channels(), 0, sr));
+        let edited_secs = edited.duration_secs();
+        d.load_sample_into(tid, Some(tsid), std::sync::Arc::new(edited), "clip", None, None);
+        d.set_edited_video(daw::VideoTarget::Slot(tid, tsid), src.clone(), map, sr);
+        let t0 = std::time::Instant::now();
+        while !d.bakes.is_empty() && t0.elapsed().as_secs() < 60 {
+            d.update(false);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let v = d.project.track(tid).unwrap().instruments.iter().find(|s| s.id == tsid).unwrap().video.clone();
+        match v {
+            Some(p) if p != src => {
+                let i = video::media::probe(&p)?;
+                println!("edited video: {} {:.2} s (sample {:.2} s)", p.file_name().unwrap().to_string_lossy(), i.duration, edited_secs);
+                if (i.duration - edited_secs).abs() > 0.1 || i.has_audio {
+                    fails.push("the cut video doesn't match the edited sample".into());
+                }
+                // sending the same edit again reuses the cut
+                let mut again = TimeMap::identity(n, sr);
+                again.splice(n / 4, n / 2, TimeMap::default());
+                let m = again.len();
+                let rev = again.reversed();
+                again.splice(0, m, rev);
+                d.set_edited_video(daw::VideoTarget::Slot(tid, tsid), src.clone(), again, sr);
+                if !d.bakes.is_empty() {
+                    fails.push("the same edit was cut twice".into());
+                }
+                // put the original back for the rest of the test
+                let orig = video::timemap::TimeMap::identity(n, sr);
+                d.load_sample_into(tid, Some(tsid), sbuf.clone(), "clip", None, None);
+                d.set_edited_video(daw::VideoTarget::Slot(tid, tsid), src.clone(), orig, sr);
+                // the cut lives in the user's data folder: don't leave test files there
+                let _ = std::fs::remove_file(&p);
+            }
+            other => fails.push(format!("no cut video: {other:?} {:?}", d.status)),
+        }
+    }
+    // project round trip
+    let proj = dir.join("video_test.karvus");
+    let before = (d.project.video.clone(), d.project.tracks.iter().map(|t| t.video.clone()).collect::<Vec<_>>());
+    daw::file::save(&d, &proj)?;
+    let w = daw::file::load(&mut d, &proj)?;
+    let ids: Vec<u64> = d.project.tracks.iter().map(|t| t.id).collect();
+    let mut after_v = d.project.video.clone();
+    // ids change on load; compare by track position
+    after_v.map_tracks(|id| ids.iter().position(|x| *x == id).map(|i| i as u64));
+    let mut before_v = before.0.clone();
+    let old_ids = [tid, aud];
+    before_v.map_tracks(|id| old_ids.iter().position(|x| *x == id).map(|i| i as u64));
+    let after_t: Vec<_> = d.project.tracks.iter().map(|t| t.video.clone()).collect();
+    let reloaded_video = d.project.tracks[0].instruments.iter().find_map(|s| s.video.clone());
+    if reloaded_video.as_deref() != Some(src.as_path()) {
+        fails.push("the sampler's video was not saved".into());
+    }
+    let clip_video = d.project.tracks[1].clips.first().and_then(|c| if let ClipData::Audio(a) = &c.data { a.video.clone() } else { None });
+    println!("reloaded with warnings {w:?}");
+    if before_v != after_v || before.1 != after_t || clip_video.as_deref() != Some(src.as_path()) {
+        fails.push("project round trip lost video settings".into());
+    }
+    if fails.is_empty() {
+        println!("video test OK ({})", dir.display());
+        Ok(())
+    } else {
+        Err(anyhow!("video test failed: {}", fails.join("; ")))
+    }
 }

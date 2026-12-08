@@ -3,7 +3,7 @@
 use super::{snap_beat, snap_floor, track_color};
 use crate::app::App;
 use crate::daw::project::{ClipData, TrackKind};
-use crate::daw::{BottomTab, ClipDrag, ClipDragKind};
+use crate::daw::{ClipDrag, ClipDragKind};
 use crate::ui::theme::*;
 use egui::{pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Ui};
 use std::path::PathBuf;
@@ -224,8 +224,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     if resp.double_clicked() {
                         let is_midi = d.project.clip(cid).map(|(_, c)| c.is_midi()).unwrap_or(false);
                         if is_midi {
-                            d.bottom = BottomTab::PianoRoll;
-                            d.bottom_open = true;
+                            d.show(crate::daw::Win::PianoRoll);
                             focus_piano_roll(d, cid);
                         } else {
                             open_clip_in_editor(app, cid);
@@ -249,8 +248,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                             if is_inst {
                                 let start = snap_floor(beat_of(p.x), bpb);
                                 if let Some(cid) = d.add_midi_clip(tid, start, bpb) {
-                                    d.bottom = BottomTab::PianoRoll;
-                                    d.bottom_open = true;
+                                    d.show(crate::daw::Win::PianoRoll);
                                     focus_piano_roll(d, cid);
                                 }
                             }
@@ -351,8 +349,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         if let Some(cid) = d.ctx_clip {
             let is_midi = d.project.clip(cid).map(|(_, c)| c.is_midi()).unwrap_or(false);
             if is_midi && ui.button("Edit in piano roll").clicked() {
-                d.bottom = BottomTab::PianoRoll;
-                d.bottom_open = true;
+                d.show(crate::daw::Win::PianoRoll);
                 focus_piano_roll(d, cid);
                 ui.close();
             }
@@ -362,9 +359,22 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 return;
             }
             let d = &mut app.daw;
-            if ui.button("Duplicate  (Ctrl+D)").clicked() {
+            if ui.button("Duplicate  (Ctrl+D)").on_hover_text(if is_midi { "The copy stays linked to the same pattern" } else { "" }).clicked() {
                 d.duplicate_clip(cid);
                 ui.close();
+            }
+            if ui.button("Copy  (Ctrl+C)").clicked() {
+                d.selected_clip = Some(cid);
+                d.copy_clip();
+                ui.close();
+            }
+            if is_midi {
+                let copies = d.project.clip(cid).map(|(_, c)| c.pattern).map(|p| d.project.tracks.iter().flat_map(|t| t.clips.iter()).filter(|c| c.pattern == p).count()).unwrap_or(0);
+                if copies > 1 && ui.button(format!("Make unique (unlink from {} copies)", copies - 1)).clicked() {
+                    d.push_undo();
+                    d.make_unique(cid);
+                    ui.close();
+                }
             }
             if ui.button("Mute / unmute").clicked() {
                 d.push_undo();
@@ -390,11 +400,12 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 if ui.button("Load into a new sampler track").clicked() {
                     if let Some((_, c)) = d.project.clip(cid) {
                         if let ClipData::Audio(a) = &c.data {
-                            let (buf, name) = (a.buf.clone(), c.name.clone());
+                            let (buf, name, video) = (a.buf.clone(), c.name.clone(), a.video.clone());
                             let tid = d.add_track(TrackKind::Instrument);
-                            d.load_sample_into(tid, None, buf, &name, None, None);
-                            d.bottom = BottomTab::Instrument;
-                            d.bottom_open = true;
+                            if let Some(sid) = d.load_sample_into(tid, None, buf, &name, video.clone(), None) {
+                                d.set_slot_video(tid, sid, video);
+                            }
+                            d.show(crate::daw::Win::Instrument);
                         }
                     }
                     ui.close();
@@ -438,8 +449,15 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         }
     }
     let _ = d;
+    // a pattern dragged from the Patterns window
+    if let Some(pd) = resp.dnd_release_payload::<crate::daw::PatternDrag>() {
+        if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
+            let beat = snap_beat(beat_of(p.x), app.daw.snap).max(0.0);
+            app.daw.insert_pattern(pd.0, row_at(p.y), beat);
+        }
+    }
     for (path, p) in dropped {
-        if path.extension().map(|e| e == "karvus").unwrap_or(false) {
+        if super::is_project(&path) {
             super::open_project_path(app, &path);
             continue;
         }
@@ -460,8 +478,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 let root = meta.root_note.map(|n| (n, meta.fine_cents));
                 app.daw.load_sample_into(tid, None, std::sync::Arc::new(buf), &name, Some(path.clone()), root);
                 app.daw.selected_track = Some(tid);
-                app.daw.bottom = BottomTab::Instrument;
-                app.daw.bottom_open = true;
+                app.daw.show(crate::daw::Win::Instrument);
             }
         } else {
             super::import_audio(app, &path, tid, beat);
@@ -490,6 +507,19 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         let b = x_of(d.project.loop_end);
         let col = if d.project.loop_on { ACCENT } else { TEXT_DIM };
         rp.rect_filled(Rect::from_x_y_ranges(a..=b, ruler.bottom() - 6.0..=ruler.bottom()), 1.0, col);
+    }
+    // video scene cues: a flag with the scene's name
+    for c in &d.project.video.cues {
+        let x = x_of(c.beat);
+        if x < lane_x0 - 2.0 || x > ruler.right() {
+            continue;
+        }
+        let name = d.project.video.scene(c.scene).map(|s| s.name.as_str()).unwrap_or("?");
+        rp.line_segment([pos2(x, ruler.top()), pos2(x, ruler.bottom())], Stroke::new(1.5, TARGET));
+        let g = rp.layout_no_wrap(name.to_string(), FontId::proportional(10.0), Color32::BLACK);
+        let r = Rect::from_min_size(pos2(x, ruler.top() + 1.0), g.size() + vec2(6.0, 1.0));
+        rp.rect_filled(r, 2.0, TARGET);
+        rp.galley(r.min + vec2(3.0, 0.0), g, Color32::BLACK);
     }
     let rr = ui.interact(ruler, ui.scope_id().with("ruler"), Sense::click_and_drag());
     if let Some(p) = rr.interact_pointer_pos() {
@@ -582,8 +612,11 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
                 } else if lr.clicked() {
                     d.selected_track = Some(*id);
                     if t.kind == TrackKind::Instrument {
-                        d.bottom = BottomTab::Instrument;
-                        d.bottom_open = true;
+                        // (field by field: `t` borrows the project)
+                        let w = crate::daw::Win::Instrument;
+                        d.windows.open[w as usize] = true;
+                        d.windows.focus = w;
+                        d.windows.raise = Some(w);
                     }
                 }
             }
@@ -663,7 +696,8 @@ pub fn open_clip_in_editor(app: &mut App, cid: u64) {
     let ClipData::Audio(a) = &c.data else { return };
     let buf = (*a.buf).clone();
     let name = c.name.clone();
-    app.editor_open_buffer(buf, &name, crate::app::EditorLink::Clip(cid));
+    let video = a.video.clone();
+    app.editor_open_buffer(buf, &name, crate::app::EditorLink::Clip(cid), video);
 }
 
 /// Zoom a time axis by `factor`, keeping the beat under `px_from_left` in place.
