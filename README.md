@@ -88,6 +88,13 @@ Made for YTPMV: the picture follows the notes.
 - **Video window:** three tabs. Track (pick the track, its instruments' videos, speed / flip / fit options and the effect chain, each effect folding open to its settings), Scenes (scene list beside the grid) and Cues. Rendering is in the Render window.
 - Video files stay where they are (projects store their paths). Decoding and encoding use `ffmpeg` / `ffprobe`: the nix shell provides them; otherwise they are taken from `PATH` (or `KARVUS_FFMPEG_DIR`).
 
+## Supported systems
+
+- **Linux, x86-64:** supported. Developed and tested on NixOS; other distributions work with ALSA, Rubber Band and ffmpeg installed.
+- **Desktops:** X11 and Wayland. Plugin editor windows open through X11 (XWayland on Wayland).
+- **Plugins:** Linux builds of VST2, VST3 and CLAP plugins.
+- **Windows and macOS:** not supported yet.
+
 ## Run
 
 ```sh

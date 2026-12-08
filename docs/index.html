@@ -292,6 +292,15 @@
       <div>
         <h2>Build it</h2>
         <p class="intro">Karvus runs on Linux. The Nix shell provides ALSA, X11 and Wayland, GL, Rubber Band and ffmpeg, and bakes their paths into the binary.</p>
+        <div class="limits">
+          <h3>Supported systems</h3>
+          <ul>
+            <li><strong>Linux, x86-64:</strong> supported. Developed and tested on NixOS; other distributions work with ALSA, Rubber Band and ffmpeg installed.</li>
+            <li><strong>Desktops:</strong> X11 and Wayland. Plugin editor windows open through X11 (XWayland on Wayland).</li>
+            <li><strong>Plugins:</strong> Linux builds of VST2, VST3 and CLAP plugins.</li>
+            <li><strong>Windows and macOS:</strong> not supported yet.</li>
+          </ul>
+        </div>
       </div>
       <div>
 <pre><code><span class="c"># get the source</span>
