@@ -1,0 +1,955 @@
+//! Application state and top-level layout.
+
+use crate::audio::{load_file, save_wav, AudioBuf, SampleMeta, WavFormat};
+use crate::chain::{self, Slot, SlotKind};
+use crate::dsp::effects::EffectType;
+use crate::dsp::notes::{OctaveConvention, Scale};
+use crate::dsp::pitch::PitchParams;
+use crate::dsp::stretch::StretchParams;
+use crate::dsp::tune::{TuneAnalysis, TuneSettings};
+use crate::playback::Player;
+use crate::plugins::{self, PluginRef};
+use crate::ui;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Daw,
+    Editor,
+}
+
+/// Where the sample editor's buffer came from in the DAW (to send it back).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EditorLink {
+    Clip(u64),
+    /// (track, rack slot)
+    Sampler(u64, u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Tune,
+    StretchPitch,
+    Effects,
+    Plugins,
+    Drums,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum JobTarget {
+    /// Play the result without changing the sample.
+    Preview,
+    /// Replace the selection (or everything) with the result.
+    Apply,
+}
+
+pub struct JobResult {
+    pub target: JobTarget,
+    pub label: String,
+    pub range: Option<(usize, usize)>,
+    pub buf: AudioBuf,
+    pub root: Option<(u8, f32)>,
+}
+
+pub struct Job {
+    pub label: String,
+    pub rx: Receiver<Result<JobResult, String>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    Note,
+    Scale,
+    Hz,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StretchMode {
+    Factor,
+    Seconds,
+    Beats,
+}
+
+/// UI-side settings for the Tune tab.
+pub struct TuneUi {
+    pub settings: TuneSettings,
+    pub kind: TargetKind,
+    pub pitch_class: usize,
+    pub octave: i32,
+    pub scale: Scale,
+    pub scale_root: usize,
+    pub custom_hz: f64,
+    pub manual_source: bool,
+    pub manual_hz: f64,
+    pub analysis: Option<TuneAnalysis>,
+    /// The analysis was computed on this (range, buffer generation).
+    pub analysis_key: Option<(Option<(usize, usize)>, u64)>,
+    pub show_contour: bool,
+    pub write_root: bool,
+    pub ref_tone: bool,
+}
+
+pub struct StretchUi {
+    pub mode: StretchMode,
+    pub factor: f64,
+    pub seconds: f64,
+    pub bpm: f64,
+    pub beats: f64,
+    pub params: StretchParams,
+    pub semis: f64,
+    pub cents: f64,
+    pub pitch: PitchParams,
+}
+
+pub struct DrumUi {
+    pub sensitivity: f32,
+    pub min_gap_ms: f32,
+    pub onsets: Vec<usize>,
+    pub onsets_gen: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum KindFilter {
+    All,
+    Instruments,
+    Effects,
+}
+
+pub struct PluginBrowser {
+    pub db: crate::plugins::db::PluginDb,
+    pub filter: String,
+    pub extra_dir: String,
+    pub inst_kind: KindFilter,
+    pub fx_kind: KindFilter,
+    pub favorites_only: bool,
+    pub highlight: usize,
+    pub show_vst2: bool,
+    pub show_vst3: bool,
+    pub show_clap: bool,
+}
+
+pub struct App {
+    pub mode: Mode,
+    pub daw: crate::daw::DawState,
+    pub editor_link: Option<EditorLink>,
+    pub buf: Arc<AudioBuf>,
+    pub generation: u64,
+    pub meta: SampleMeta,
+    pub path: Option<PathBuf>,
+    pub dirty: bool,
+    pub undo: Vec<(Arc<AudioBuf>, SampleMeta, String)>,
+    pub redo: Vec<(Arc<AudioBuf>, SampleMeta, String)>,
+    pub clipboard: Option<AudioBuf>,
+
+    // view
+    pub view_start: f64,
+    pub spp: f64,
+    pub selection: Option<(usize, usize)>,
+    pub cursor: usize,
+    pub drag_anchor: Option<usize>,
+    pub peak_cache: ui::waveform::PeakCache,
+
+    pub player: Option<Player>,
+    pub player_error: Option<String>,
+    pub loop_play: bool,
+    pub follow_playhead: bool,
+    pub preview: Option<Arc<AudioBuf>>,
+    pub preview_label: String,
+    pub preview_playing: bool,
+    pub zoom_to_fit_next: bool,
+
+    pub tab: Tab,
+    pub tune: TuneUi,
+    pub stretch: StretchUi,
+    pub chain: Vec<Slot>,
+    pub next_slot_id: u64,
+    pub drums: DrumUi,
+    pub browser: PluginBrowser,
+
+    pub convention: OctaveConvention,
+    pub export_format: WavFormat,
+    pub keyboard_octave: i32,
+    pub keyboard_enabled: bool,
+    pub held_keys: Vec<i32>,
+    pub status: String,
+    pub job: Option<Job>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>) -> Self {
+        ui::theme::apply(&cc.egui_ctx);
+        let (player, player_error) = match Player::new() {
+            Ok(p) => (Some(p), None),
+            Err(e) => (None, Some(format!("Audio output unavailable: {e}"))),
+        };
+        let mut app = App {
+            mode: if file.is_some() { Mode::Editor } else { Mode::Daw },
+            daw: crate::daw::DawState::new(),
+            editor_link: None,
+            buf: Arc::new(AudioBuf::new(1, 0, 44100)),
+            generation: 0,
+            meta: SampleMeta::default(),
+            path: None,
+            dirty: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            clipboard: None,
+            view_start: 0.0,
+            spp: 100.0,
+            selection: None,
+            cursor: 0,
+            drag_anchor: None,
+            peak_cache: Default::default(),
+            player,
+            player_error,
+            loop_play: false,
+            follow_playhead: true,
+            preview: None,
+            preview_label: String::new(),
+            preview_playing: false,
+            zoom_to_fit_next: true,
+            tab: Tab::Tune,
+            tune: TuneUi {
+                settings: TuneSettings::default(),
+                kind: TargetKind::Note,
+                pitch_class: 0,
+                octave: 5,
+                scale: Scale::Major,
+                scale_root: 0,
+                custom_hz: 440.0,
+                manual_source: false,
+                manual_hz: 261.63,
+                analysis: None,
+                analysis_key: None,
+                show_contour: true,
+                write_root: true,
+                ref_tone: false,
+            },
+            stretch: StretchUi {
+                mode: StretchMode::Factor,
+                factor: 2.0,
+                seconds: 1.0,
+                bpm: 140.0,
+                beats: 1.0,
+                params: StretchParams::default(),
+                semis: 0.0,
+                cents: 0.0,
+                pitch: PitchParams::default(),
+            },
+            chain: Vec::new(),
+            next_slot_id: 1,
+            drums: DrumUi { sensitivity: 0.5, min_gap_ms: 60.0, onsets: Vec::new(), onsets_gen: u64::MAX },
+            browser: PluginBrowser {
+                db: {
+                    let mut db = crate::plugins::db::PluginDb::new();
+                    db.rescan(Vec::new(), false);
+                    db
+                },
+                filter: String::new(),
+                extra_dir: String::new(),
+                inst_kind: KindFilter::Instruments,
+                fx_kind: KindFilter::Effects,
+                favorites_only: false,
+                highlight: 0,
+                show_vst2: true,
+                show_vst3: true,
+                show_clap: true,
+            },
+            convention: OctaveConvention::FlStudio,
+            export_format: WavFormat::Pcm24,
+            keyboard_octave: 0,
+            keyboard_enabled: true,
+            held_keys: Vec::new(),
+            status: "Open a sample (Ctrl+O) or drop a file onto the window.".into(),
+            job: None,
+        };
+        if let Some(f) = file {
+            if f.extension().map(|e| e == "karvus").unwrap_or(false) {
+                app.mode = Mode::Daw;
+                ui::daw::open_project_path(&mut app, &f);
+            } else {
+                app.open(f);
+            }
+        }
+        app
+    }
+
+    // ------------------------------------------------------------------ DAW <-> editor
+
+    /// Open a buffer from the DAW in the sample editor.
+    pub fn editor_open_buffer(&mut self, buf: AudioBuf, name: &str, link: EditorLink) {
+        self.stop();
+        self.buf = Arc::new(buf);
+        self.meta = SampleMeta::default();
+        self.generation += 1;
+        self.undo.clear();
+        self.redo.clear();
+        self.selection = None;
+        self.cursor = 0;
+        self.dirty = false;
+        self.tune.analysis = None;
+        self.path = None;
+        self.zoom_to_fit_next = true;
+        self.editor_link = Some(link);
+        self.mode = Mode::Editor;
+        self.status = format!("Editing '{name}' from the DAW: use 'Send back to DAW' when done.");
+    }
+
+    pub fn link_label(&self) -> Option<String> {
+        match self.editor_link? {
+            EditorLink::Clip(c) => self.daw.project.clip(c).map(|(_, c)| format!("clip '{}'", c.name)),
+            EditorLink::Sampler(t, _) => self.daw.project.track(t).map(|t| format!("sampler on '{}'", t.name)),
+        }
+    }
+
+    /// Replace the linked DAW clip / sampler sample with the editor's buffer.
+    pub fn send_back_to_daw(&mut self) {
+        let Some(link) = self.editor_link else { return };
+        let buf = self.buf.clone();
+        match link {
+            EditorLink::Clip(cid) => {
+                let sr = self.daw.engine.sample_rate();
+                let b = if buf.sample_rate != sr {
+                    let n = (buf.len() as f64 * sr as f64 / buf.sample_rate as f64).round() as usize;
+                    Arc::new(AudioBuf::from_channels(buf.channels.iter().map(|c| crate::dsp::resample::resample_to_len(c, n, crate::dsp::resample::Interp::Sinc)).collect(), sr))
+                } else {
+                    buf
+                };
+                self.daw.push_undo();
+                let bpm = self.daw.project.bpm;
+                if let Some((t, i)) = self.daw.project.find_clip_mut(cid) {
+                    if let crate::daw::project::ClipData::Audio(a) = &mut t.clips[i].data {
+                        a.buf = b.clone();
+                        a.offset = 0;
+                    }
+                    t.clips[i].len = b.duration_secs() * bpm / 60.0;
+                }
+            }
+            EditorLink::Sampler(tid, sid) => {
+                let root = self.meta.root_note.map(|n| (n, self.meta.fine_cents));
+                let name = self
+                    .daw
+                    .project
+                    .track(tid)
+                    .and_then(|t| t.instruments.iter().find(|s| s.id == sid))
+                    .and_then(|s| s.sampler())
+                    .map(|s| s.sample_name.clone())
+                    .unwrap_or_else(|| "edited".into());
+                self.daw.load_sample_into(tid, Some(sid), buf, &name, None, root);
+            }
+        }
+        self.daw.snap_dirty = true;
+        self.dirty = false;
+        self.mode = Mode::Daw;
+        self.status = "Sent back to the DAW".into();
+    }
+
+    /// Put the editor's sample into the DAW: as a new sampler track or as an audio clip.
+    pub fn send_to_daw(&mut self, as_sampler: bool) {
+        if self.buf.is_empty() {
+            return;
+        }
+        let name = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or("sample".into());
+        if as_sampler {
+            let root = self.meta.root_note.map(|n| (n, self.meta.fine_cents)).or_else(|| {
+                self.tune.analysis.as_ref().and_then(|a| a.source_hz).map(|h| {
+                    let m = crate::dsp::notes::hz_to_midi(h, 440.0);
+                    (m.round() as u8, ((m - m.round()) * 100.0) as f32)
+                })
+            });
+            let tid = self.daw.add_track(crate::daw::project::TrackKind::Instrument);
+            self.daw.load_sample_into(tid, None, self.buf.clone(), &name, self.path.clone(), root);
+            self.daw.bottom = crate::daw::BottomTab::Instrument;
+            self.daw.bottom_open = true;
+        } else {
+            let sr = self.daw.engine.sample_rate();
+            let b = if self.buf.sample_rate != sr {
+                let n = (self.buf.len() as f64 * sr as f64 / self.buf.sample_rate as f64).round() as usize;
+                Arc::new(AudioBuf::from_channels(self.buf.channels.iter().map(|c| crate::dsp::resample::resample_to_len(c, n, crate::dsp::resample::Interp::Sinc)).collect(), sr))
+            } else {
+                self.buf.clone()
+            };
+            let beat = self.daw.position_beats();
+            let track = self.daw.selected_track;
+            self.daw.add_audio_clip(track, beat, b, &name, self.path.clone());
+        }
+        self.mode = Mode::Daw;
+    }
+
+    // ------------------------------------------------------------------ files
+
+    pub fn open(&mut self, path: PathBuf) {
+        match load_file(&path) {
+            Ok((buf, meta)) => {
+                self.stop();
+                self.buf = Arc::new(buf);
+                self.meta = meta;
+                self.generation += 1;
+                self.undo.clear();
+                self.redo.clear();
+                self.selection = None;
+                self.cursor = 0;
+                self.dirty = false;
+                self.tune.analysis = None;
+                self.status = format!(
+                    "Opened {} — {} ch, {} Hz, {:.3} s",
+                    path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+                    self.buf.num_channels(),
+                    self.buf.sample_rate,
+                    self.buf.duration_secs()
+                );
+                self.path = Some(path);
+                self.zoom_to_fit_next = true;
+                self.analyze_tune();
+            }
+            Err(e) => self.status = format!("Could not open: {e:#}"),
+        }
+    }
+
+    pub fn open_dialog(&mut self) {
+        let mut d = rfd::FileDialog::new()
+            .add_filter("Audio", &["wav", "wave", "aif", "aiff", "flac", "mp3", "ogg", "oga", "m4a", "mp4", "caf", "mkv", "webm"])
+            .add_filter("All files", &["*"]);
+        if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
+            d = d.set_directory(dir);
+        }
+        if let Some(p) = d.pick_file() {
+            self.open(p);
+        }
+    }
+
+    pub fn save(&mut self, save_as: bool) {
+        let target = if save_as || self.path.as_ref().map(|p| !is_wav(p)).unwrap_or(true) {
+            let mut d = rfd::FileDialog::new().add_filter("WAV", &["wav"]);
+            if let Some(p) = &self.path {
+                if let Some(dir) = p.parent() {
+                    d = d.set_directory(dir);
+                }
+                let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or("sample".into());
+                d = d.set_file_name(format!("{stem}.wav"));
+            }
+            d.save_file()
+        } else {
+            self.path.clone()
+        };
+        let Some(mut path) = target else { return };
+        if path.extension().is_none() {
+            path.set_extension("wav");
+        }
+        let meta = self.export_meta();
+        match save_wav(&path, &self.buf, self.export_format, &meta) {
+            Ok(()) => {
+                self.status = format!("Saved {}{}", path.display(), root_suffix(&meta, self.convention));
+                self.path = Some(path);
+                self.dirty = false;
+            }
+            Err(e) => self.status = format!("Save failed: {e:#}"),
+        }
+    }
+
+    pub fn export_selection(&mut self) {
+        let Some((s, e)) = self.selection else {
+            self.status = "Select a region first.".into();
+            return;
+        };
+        if let Some(path) = rfd::FileDialog::new().add_filter("WAV", &["wav"]).set_file_name("selection.wav").save_file() {
+            let meta = self.export_meta();
+            let r = save_wav(&path, &self.buf.slice(s, e), self.export_format, &SampleMeta { loop_points: None, ..meta });
+            self.status = match r {
+                Ok(()) => format!("Exported selection to {}", path.display()),
+                Err(e) => format!("Export failed: {e:#}"),
+            };
+        }
+    }
+
+    fn export_meta(&self) -> SampleMeta {
+        let mut m = self.meta.clone();
+        if !self.tune.write_root {
+            m.root_note = None;
+        }
+        m
+    }
+
+    // ------------------------------------------------------------------ editing
+
+    pub fn push_undo(&mut self, label: &str) {
+        self.undo.push((self.buf.clone(), self.meta.clone(), label.to_string()));
+        if self.undo.len() > 100 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    pub fn set_buffer(&mut self, buf: AudioBuf) {
+        self.buf = Arc::new(buf);
+        self.generation += 1;
+        self.dirty = true;
+        let len = self.buf.len();
+        self.cursor = self.cursor.min(len);
+        if let Some((s, e)) = self.selection {
+            let e = e.min(len);
+            self.selection = if s < e { Some((s, e)) } else { None };
+        }
+        if let Some((s, e)) = self.meta.loop_points {
+            if e > len || s >= e {
+                self.meta.loop_points = None;
+            }
+        }
+    }
+
+    pub fn undo(&mut self) {
+        if let Some((b, m, label)) = self.undo.pop() {
+            self.redo.push((self.buf.clone(), self.meta.clone(), label.clone()));
+            self.buf = b;
+            self.meta = m;
+            self.generation += 1;
+            self.dirty = true;
+            self.clamp_selection();
+            self.status = format!("Undid: {label}");
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some((b, m, label)) = self.redo.pop() {
+            self.undo.push((self.buf.clone(), self.meta.clone(), label.clone()));
+            self.buf = b;
+            self.meta = m;
+            self.generation += 1;
+            self.dirty = true;
+            self.clamp_selection();
+            self.status = format!("Redid: {label}");
+        }
+    }
+
+    fn clamp_selection(&mut self) {
+        let len = self.buf.len();
+        self.cursor = self.cursor.min(len);
+        self.selection = self.selection.and_then(|(s, e)| if s < len { Some((s, e.min(len))) } else { None });
+    }
+
+    /// The region effects act on: the selection, or the whole sample.
+    pub fn work_range(&self) -> (usize, usize) {
+        self.selection.unwrap_or((0, self.buf.len()))
+    }
+
+    pub fn work_buf(&self) -> AudioBuf {
+        let (s, e) = self.work_range();
+        self.buf.slice(s, e)
+    }
+
+    /// Replace a range with new audio (length/channels may differ).
+    pub fn replace_range(&mut self, range: Option<(usize, usize)>, new: AudioBuf, label: &str) {
+        self.push_undo(label);
+        let (s, e) = range.unwrap_or((0, self.buf.len()));
+        let mut b = (*self.buf).clone();
+        if new.num_channels() > b.num_channels() {
+            b = b.with_channels(new.num_channels());
+        }
+        let new_len = new.len();
+        if s == 0 && e >= b.len() {
+            b = new.with_channels(b.num_channels().max(new.num_channels()));
+        } else {
+            b.splice(s, e, &new);
+        }
+        self.set_buffer(b);
+        if range.is_some() {
+            self.selection = Some((s, s + new_len));
+        }
+        self.status = format!("Applied: {label}");
+    }
+
+    pub fn delete_selection(&mut self) {
+        if let Some((s, e)) = self.selection {
+            self.push_undo("Delete");
+            let mut b = (*self.buf).clone();
+            b.splice(s, e, &AudioBuf::new(b.num_channels(), 0, b.sample_rate));
+            self.set_buffer(b);
+            self.selection = None;
+            self.cursor = s;
+        }
+    }
+
+    pub fn crop_to_selection(&mut self) {
+        if let Some((s, e)) = self.selection {
+            self.push_undo("Crop");
+            let b = self.buf.slice(s, e);
+            self.set_buffer(b);
+            self.selection = None;
+            self.cursor = 0;
+            self.zoom_to_fit_next = true;
+        }
+    }
+
+    pub fn copy(&mut self) {
+        if let Some((s, e)) = self.selection {
+            self.clipboard = Some(self.buf.slice(s, e));
+            self.status = format!("Copied {:.3} s", (e - s) as f64 / self.buf.sample_rate as f64);
+        }
+    }
+
+    pub fn cut(&mut self) {
+        self.copy();
+        self.delete_selection();
+    }
+
+    pub fn paste(&mut self) {
+        let Some(clip) = self.clipboard.clone() else { return };
+        let (s, e) = self.selection.unwrap_or((self.cursor, self.cursor));
+        let mut clip = clip;
+        if clip.sample_rate != self.buf.sample_rate && !self.buf.is_empty() {
+            let speed = clip.sample_rate as f64 / self.buf.sample_rate as f64;
+            clip = clip.map_channels(|_, c| crate::dsp::resample::resample_speed(c, speed, crate::dsp::resample::Interp::Sinc));
+            clip.sample_rate = self.buf.sample_rate;
+        }
+        if self.buf.is_empty() {
+            self.push_undo("Paste");
+            self.set_buffer(clip);
+            self.zoom_to_fit_next = true;
+            return;
+        }
+        let n = clip.len();
+        self.replace_range(Some((s, e)), clip, "Paste");
+        self.selection = Some((s, s + n));
+    }
+
+    pub fn silence_selection(&mut self) {
+        if let Some((s, e)) = self.selection {
+            let z = AudioBuf::new(self.buf.num_channels(), e - s, self.buf.sample_rate);
+            self.replace_range(Some((s, e)), z, "Silence");
+        }
+    }
+
+    pub fn quick_effect(&mut self, ty: EffectType, values: Option<Vec<f32>>) {
+        let v = values.unwrap_or_else(|| ty.defaults());
+        let range = self.selection;
+        let input = self.work_buf();
+        let out = ty.process(&v, &input);
+        self.replace_range(range, out, ty.name());
+    }
+
+    pub fn convert_sample_rate(&mut self, sr: u32) {
+        if self.buf.sample_rate == sr || self.buf.is_empty() {
+            return;
+        }
+        let speed = self.buf.sample_rate as f64 / sr as f64;
+        let mut b = self.buf.map_channels(|_, c| crate::dsp::resample::resample_speed(c, speed, crate::dsp::resample::Interp::Sinc));
+        b.sample_rate = sr;
+        self.push_undo("Change sample rate");
+        self.selection = None;
+        self.set_buffer(b);
+        self.zoom_to_fit_next = true;
+    }
+
+    // ------------------------------------------------------------------ playback
+
+    pub fn play_buffer(&mut self, buf: Arc<AudioBuf>, start: usize, end: usize, rate: f64, looping: bool) {
+        if let Some(p) = &self.player {
+            p.play(buf, start, end, rate, looping);
+        }
+    }
+
+    pub fn play(&mut self) {
+        let (s, e) = match self.selection {
+            Some(r) => r,
+            None => (self.cursor.min(self.buf.len()), self.buf.len()),
+        };
+        let s = if s >= self.buf.len() { 0 } else { s };
+        self.preview_playing = false;
+        self.play_buffer(self.buf.clone(), s, e, 1.0, self.loop_play);
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(p) = &self.player {
+            p.stop();
+        }
+        self.preview_playing = false;
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.player.as_ref().map(|p| p.state.lock().playing).unwrap_or(false)
+    }
+
+    pub fn play_preview(&mut self) {
+        if let Some(p) = self.preview.clone() {
+            let len = p.len();
+            self.play_buffer(p, 0, len, 1.0, self.loop_play);
+            self.preview_playing = true;
+        }
+    }
+
+    // ------------------------------------------------------------------ jobs
+
+    /// Run DSP on a worker thread.
+    pub fn spawn_job(
+        &mut self,
+        label: &str,
+        target: JobTarget,
+        f: impl FnOnce(&AudioBuf) -> Result<(AudioBuf, Option<(u8, f32)>), String> + Send + 'static,
+    ) {
+        if self.job.is_some() {
+            self.status = "Busy — wait for the current job to finish.".into();
+            return;
+        }
+        let range = self.selection;
+        let input = self.work_buf();
+        if input.is_empty() {
+            self.status = "Nothing to process.".into();
+            return;
+        }
+        let (tx, rx) = channel();
+        let label_s = label.to_string();
+        std::thread::spawn(move || {
+            let r = f(&input).map(|(buf, root)| JobResult { target, label: label_s, range, buf, root });
+            let _ = tx.send(r);
+        });
+        self.job = Some(Job { label: label.to_string(), rx });
+    }
+
+    fn poll_job(&mut self) {
+        let Some(job) = &self.job else { return };
+        match job.rx.try_recv() {
+            Ok(Ok(res)) => {
+                self.job = None;
+                self.finish_job(res);
+            }
+            Ok(Err(e)) => {
+                self.status = format!("{} failed: {e}", job.label);
+                self.job = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(_) => {
+                self.status = format!("{} crashed", job.label);
+                self.job = None;
+            }
+        }
+    }
+
+    pub fn finish_job(&mut self, res: JobResult) {
+        match res.target {
+            JobTarget::Preview => {
+                self.preview = Some(Arc::new(res.buf));
+                self.preview_label = res.label.clone();
+                self.play_preview();
+                self.status = format!("Previewing: {} (original is unchanged)", res.label);
+            }
+            JobTarget::Apply => {
+                let whole = res.range.is_none();
+                self.replace_range(res.range, res.buf, &res.label);
+                if let Some((note, cents)) = res.root {
+                    self.meta.root_note = Some(note);
+                    self.meta.fine_cents = cents.max(0.0);
+                }
+                if whole {
+                    self.zoom_to_fit_next = true;
+                }
+                self.tune.analysis = None;
+                self.analyze_tune();
+            }
+        }
+    }
+
+    /// Render the effects chain (threaded if it has only built-ins).
+    pub fn run_chain(&mut self, target: JobTarget) {
+        if self.chain.iter().all(|s| !s.enabled) {
+            self.status = "The chain is empty (or every effect is bypassed).".into();
+            return;
+        }
+        let label = format!("Effects chain ({} fx)", self.chain.iter().filter(|s| s.enabled).count());
+        if let Some(snap) = chain::builtin_snapshot(&self.chain) {
+            self.spawn_job(&label, target, move |b| Ok((chain::render_builtin(&snap, b), None)));
+        } else {
+            let range = self.selection;
+            let input = self.work_buf();
+            match chain::render(&mut self.chain, &input) {
+                Ok(buf) => self.finish_job(JobResult { target, label, range, buf, root: None }),
+                Err(e) => self.status = format!("Chain failed: {e:#}"),
+            }
+        }
+    }
+
+    pub fn add_builtin(&mut self, ty: EffectType) {
+        let id = self.next_slot_id;
+        self.next_slot_id += 1;
+        for s in self.chain.iter_mut() {
+            s.expanded = false;
+        }
+        self.chain.push(Slot { id, kind: SlotKind::Builtin { ty, values: ty.defaults() }, enabled: true, mix: 1.0, expanded: true });
+        self.tab = Tab::Effects;
+    }
+
+    pub fn add_plugin(&mut self, r: &PluginRef) {
+        let sr = if self.buf.sample_rate > 0 { self.buf.sample_rate as f64 } else { 44100.0 };
+        match plugins::load(r, sr) {
+            Ok(p) => {
+                let id = self.next_slot_id;
+                self.next_slot_id += 1;
+                for s in self.chain.iter_mut() {
+                    s.expanded = false;
+                }
+                self.status = format!("Loaded {} ({})", p.name(), p.format().label());
+                self.chain.push(Slot {
+                    id,
+                    kind: SlotKind::Plugin { plugin: p, tail: 1.0, filter: String::new() },
+                    enabled: true,
+                    mix: 1.0,
+                    expanded: true,
+                });
+                self.tab = Tab::Effects;
+            }
+            Err(e) => self.status = format!("Could not load {}: {e:#}", r.name),
+        }
+    }
+
+    // ------------------------------------------------------------------ tuning
+
+    pub fn sync_tune_target(&mut self) {
+        use crate::dsp::tune::Target;
+        let t = &mut self.tune;
+        t.settings.convention = self.convention;
+        t.settings.target = match t.kind {
+            TargetKind::Note => Target::Note(self.convention.note_to_midi(t.pitch_class, t.octave)),
+            TargetKind::Scale => Target::NearestInScale(t.scale, t.scale_root as i32),
+            TargetKind::Hz => Target::Hz(t.custom_hz),
+        };
+        t.settings.manual_source_hz = if t.manual_source { Some(t.manual_hz) } else { None };
+    }
+
+    pub fn analyze_tune(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+        self.sync_tune_target();
+        let buf = self.work_buf();
+        let a = self.tune.settings.analyze(&buf);
+        self.tune.analysis = Some(a);
+        self.tune.analysis_key = Some((self.selection, self.generation));
+    }
+
+    pub fn run_tune(&mut self, target: JobTarget) {
+        self.sync_tune_target();
+        let stale = self.tune.analysis_key != Some((self.selection, self.generation));
+        if self.tune.analysis.is_none() || stale {
+            self.analyze_tune();
+        }
+        let Some(a) = self.tune.analysis.clone() else { return };
+        if a.source_hz.is_none() {
+            self.status = "No pitch detected — adjust detection settings or enter the pitch manually.".into();
+            return;
+        }
+        let s = self.tune.settings.clone();
+        let label = match (a.source_hz, a.target_hz) {
+            (Some(f), Some(t)) => format!(
+                "Tune {} -> {}",
+                crate::dsp::notes::describe_hz(f, s.a4, self.convention),
+                crate::dsp::notes::describe_hz(t, s.a4, self.convention)
+            ),
+            _ => "Tune".into(),
+        };
+        self.spawn_job(&label, target, move |b| Ok(s.apply(b, &a)));
+    }
+
+    /// Root note used by the audition keyboard.
+    pub fn root_midi(&self) -> f64 {
+        if let Some(n) = self.meta.root_note {
+            return n as f64 + self.meta.fine_cents as f64 / 100.0;
+        }
+        if let Some(h) = self.tune.analysis.as_ref().and_then(|a| a.source_hz) {
+            return crate::dsp::notes::hz_to_midi(h, self.tune.settings.a4);
+        }
+        60.0
+    }
+
+    pub fn audition_note(&mut self, midi: i32) {
+        if self.buf.is_empty() {
+            return;
+        }
+        let ratio = 2f64.powf((midi as f64 - self.root_midi()) / 12.0);
+        let (s, e) = self.selection.unwrap_or((0, self.buf.len()));
+        let buf = self.buf.clone();
+        self.play_buffer(buf, s, e, ratio, self.loop_play);
+    }
+}
+
+fn is_wav(p: &std::path::Path) -> bool {
+    p.extension().map(|e| e.eq_ignore_ascii_case("wav")).unwrap_or(false)
+}
+
+fn root_suffix(m: &SampleMeta, conv: OctaveConvention) -> String {
+    match m.root_note {
+        Some(n) => format!(" (root note {} embedded)", conv.midi_to_name(n as i32)),
+        None => String::new(),
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_job();
+        // DAW: editors, sampler rebuilds, snapshot, meters
+        let pointer_down = ctx.input(|i| i.pointer.any_down());
+        if self.daw.update(pointer_down) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        if let Some(job) = &self.daw.export {
+            if let Ok(buf) = job.rx.try_recv() {
+                let dest = job.dest.clone();
+                self.daw.export = None;
+                match dest {
+                    crate::daw::ExportDest::File(p) => match save_wav(&p, &buf, self.export_format, &SampleMeta::default()) {
+                        Ok(()) => self.daw.status = Some(format!("Exported {} ({:.1} s)", p.display(), buf.duration_secs())),
+                        Err(e) => self.daw.status = Some(format!("Export failed: {e:#}")),
+                    },
+                    crate::daw::ExportDest::Editor => {
+                        self.stop();
+                        self.buf = Arc::new(buf);
+                        self.meta = SampleMeta::default();
+                        self.generation += 1;
+                        self.undo.clear();
+                        self.redo.clear();
+                        self.selection = None;
+                        self.path = None;
+                        self.editor_link = None;
+                        self.zoom_to_fit_next = true;
+                        self.tune.analysis = None;
+                        self.mode = Mode::Editor;
+                        self.status = "Mixdown loaded into the sample editor".into();
+                    }
+                }
+            }
+        }
+        // pump plugin editors
+        let mut any_editor = false;
+        for s in self.chain.iter_mut() {
+            if let SlotKind::Plugin { plugin, .. } = &mut s.kind {
+                if plugin.editor_open() {
+                    plugin.idle();
+                    any_editor = true;
+                }
+            }
+        }
+        if any_editor || self.job.is_some() || self.is_playing() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        // reference tone follows the tuning target
+        if let Some(p) = &self.player {
+            let tone = if self.tune.ref_tone {
+                self.tune.analysis.as_ref().and_then(|a| a.target_hz).or_else(|| {
+                    if let crate::dsp::tune::Target::Note(m) = self.tune.settings.target {
+                        Some(crate::dsp::notes::midi_to_hz(m as f64, self.tune.settings.a4))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            p.state.lock().tone = tone;
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        ui::layout::draw(self, ui);
+    }
+}

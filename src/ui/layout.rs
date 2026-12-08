@@ -1,0 +1,375 @@
+//! Top-level layout: menu + transport, side panel tabs, waveform, keyboard, status bar.
+
+use super::theme::*;
+use crate::app::{App, JobTarget, Mode, Tab};
+use crate::dsp::effects::EffectType;
+use egui::{Key, KeyboardShortcut, Modifiers, RichText, Ui};
+
+pub fn draw(app: &mut App, ui: &mut Ui) {
+    egui::Panel::top("menubar").frame(egui::Frame::new().fill(BG_DEEP).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.label(RichText::new("KARVUS").strong().color(ACCENT));
+            ui.add_space(6.0);
+            for (m, l) in [(Mode::Daw, "DAW"), (Mode::Editor, "Sample editor")] {
+                if ui.selectable_label(app.mode == m, RichText::new(l).strong()).clicked() {
+                    app.mode = m;
+                }
+            }
+            ui.separator();
+            match app.mode {
+                Mode::Daw => super::daw::menus(app, ui),
+                Mode::Editor => menus(app, ui),
+            }
+        });
+    });
+    if app.mode == Mode::Daw {
+        super::daw::draw(app, ui);
+        return;
+    }
+    handle_drop(app, ui);
+    shortcuts(app, ui);
+
+    egui::Panel::top("transport").frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(10, 6))).show(ui, |ui| {
+        transport(app, ui);
+    });
+    egui::Panel::bottom("status").frame(egui::Frame::new().fill(BG_DEEP).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| {
+        status_bar(app, ui);
+    });
+    egui::Panel::bottom("keyboard").resizable(false).exact_size(92.0).frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(10, 6))).show(ui, |ui| {
+        super::keyboard::keyboard(app, ui);
+    });
+    egui::Panel::right("side").resizable(true).default_size(430.0).size_range(340.0..=760.0)
+        .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::same(10)))
+        .show(ui, |ui| side_panel(app, ui));
+    egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::same(8))).show(ui, |ui| {
+        super::waveform::view(app, ui);
+    });
+}
+
+fn handle_drop(app: &mut App, ui: &mut Ui) {
+    let dropped = ui.input(|i| i.raw.dropped_files.clone());
+    if let Some(f) = dropped.first().map(|f| f.path().to_path_buf()) {
+        app.open(f);
+    }
+}
+
+fn shortcuts(app: &mut App, ui: &mut Ui) {
+    let typing = ui.memory(|m| m.focused().is_some());
+    let cmd = |k: Key| KeyboardShortcut::new(Modifiers::COMMAND, k);
+    let cmd_shift = |k: Key| KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, k);
+    if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::O))) {
+        app.open_dialog();
+    }
+    if ui.input_mut(|i| i.consume_shortcut(&cmd_shift(Key::S))) {
+        app.save(true);
+    }
+    if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::S))) {
+        app.save(false);
+    }
+    if typing {
+        return;
+    }
+    if ui.input_mut(|i| i.consume_shortcut(&cmd_shift(Key::Z)) || i.consume_shortcut(&cmd(Key::Y))) {
+        app.redo();
+    }
+    if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::Z))) {
+        app.undo();
+    }
+    if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::A))) {
+        app.selection = Some((0, app.buf.len()));
+    }
+    if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::C))) {
+        app.copy();
+    }
+    if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::X))) {
+        app.cut();
+    }
+    if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::V))) {
+        app.paste();
+    }
+    if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::T))) {
+        app.crop_to_selection();
+    }
+    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete)) {
+        app.delete_selection();
+    }
+    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
+        if app.is_playing() { app.stop() } else { app.play() }
+    }
+    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        app.selection = None;
+        app.stop();
+    }
+    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home)) {
+        app.cursor = 0;
+        app.view_start = 0.0;
+    }
+}
+
+fn menus(app: &mut App, ui: &mut Ui) {
+    ui.menu_button("File", |ui| {
+        if ui.button("Open…  (Ctrl+O)").clicked() {
+            app.open_dialog();
+        }
+        if ui.button("Save  (Ctrl+S)").clicked() {
+            app.save(false);
+        }
+        if ui.button("Save as…  (Ctrl+Shift+S)").clicked() {
+            app.save(true);
+        }
+        if ui.button("Export selection…").clicked() {
+            app.export_selection();
+        }
+        ui.separator();
+        if let Some(l) = app.link_label() {
+            if ui.button(format!("Send back to DAW ({l})")).clicked() {
+                app.send_back_to_daw();
+            }
+        }
+        if ui.add_enabled(!app.buf.is_empty(), egui::Button::new("Send to DAW as new sampler track")).clicked() {
+            app.send_to_daw(true);
+        }
+        if ui.add_enabled(!app.buf.is_empty(), egui::Button::new("Send to DAW as audio clip at playhead")).clicked() {
+            app.send_to_daw(false);
+        }
+        ui.separator();
+        if ui.button("New from clipboard").clicked() {
+            if let Some(c) = app.clipboard.clone() {
+                app.push_undo("New from clipboard");
+                app.set_buffer(c);
+                app.path = None;
+                app.zoom_to_fit_next = true;
+            }
+        }
+        ui.separator();
+        if ui.button("Quit").clicked() {
+            ui.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    });
+    ui.menu_button("Edit", |ui| {
+        let undo_label = app.undo.last().map(|u| format!("Undo {}", u.2)).unwrap_or("Undo".into());
+        if ui.add_enabled(!app.undo.is_empty(), egui::Button::new(format!("{undo_label}  (Ctrl+Z)"))).clicked() {
+            app.undo();
+        }
+        let redo_label = app.redo.last().map(|u| format!("Redo {}", u.2)).unwrap_or("Redo".into());
+        if ui.add_enabled(!app.redo.is_empty(), egui::Button::new(format!("{redo_label}  (Ctrl+Shift+Z)"))).clicked() {
+            app.redo();
+        }
+        ui.separator();
+        let sel = app.selection.is_some();
+        if ui.add_enabled(sel, egui::Button::new("Cut  (Ctrl+X)")).clicked() { app.cut(); }
+        if ui.add_enabled(sel, egui::Button::new("Copy  (Ctrl+C)")).clicked() { app.copy(); }
+        if ui.add_enabled(app.clipboard.is_some(), egui::Button::new("Paste  (Ctrl+V)")).clicked() { app.paste(); }
+        if ui.add_enabled(sel, egui::Button::new("Delete  (Del)")).clicked() { app.delete_selection(); }
+        if ui.add_enabled(sel, egui::Button::new("Crop to selection  (Ctrl+T)")).clicked() { app.crop_to_selection(); }
+        if ui.add_enabled(sel, egui::Button::new("Silence selection")).clicked() { app.silence_selection(); }
+        ui.separator();
+        if ui.button("Select all  (Ctrl+A)").clicked() { app.selection = Some((0, app.buf.len())); }
+        if ui.add_enabled(sel, egui::Button::new("Set loop points from selection")).clicked() {
+            app.push_undo("Set loop");
+            app.meta.loop_points = app.selection;
+        }
+        if ui.add_enabled(app.meta.loop_points.is_some(), egui::Button::new("Clear loop points")).clicked() {
+            app.push_undo("Clear loop");
+            app.meta.loop_points = None;
+        }
+    });
+    ui.menu_button("Process", |ui| {
+        ui.label(RichText::new("Applies to selection (or everything)").color(TEXT_DIM).small());
+        for (label, ty, vals) in [
+            ("Normalize to -0.3 dB", EffectType::Normalize, None),
+            ("Reverse", EffectType::Reverse, None),
+            ("Invert polarity", EffectType::Invert, None),
+            ("Remove DC offset", EffectType::DcRemove, None),
+            ("Fade in", EffectType::FadeIn, None),
+            ("Fade out", EffectType::FadeOut, None),
+            ("Trim silence", EffectType::TrimSilence, None),
+            ("Make mono", EffectType::Stereo, Some(vec![1.0, 1.0])),
+            ("Make loopable (50 ms crossfade)", EffectType::MakeLoop, None),
+        ] {
+            if ui.button(label).clicked() {
+                app.quick_effect(ty, vals);
+            }
+        }
+        ui.separator();
+        ui.menu_button("Resample to…", |ui| {
+            for sr in [22050u32, 32000, 44100, 48000, 88200, 96000] {
+                if ui.button(format!("{sr} Hz")).clicked() {
+                    app.convert_sample_rate(sr);
+                }
+            }
+        });
+        ui.separator();
+        ui.menu_button("Add to effects chain", |ui| {
+            let mut cat = "";
+            for &ty in EffectType::ALL {
+                if ty.category() != cat {
+                    cat = ty.category();
+                    ui.label(RichText::new(cat).color(ACCENT).small());
+                }
+                if ui.button(ty.name()).clicked() {
+                    app.add_builtin(ty);
+                }
+            }
+        });
+    });
+    ui.menu_button("View", |ui| {
+        if ui.button("Zoom to fit").clicked() {
+            app.zoom_to_fit_next = true;
+        }
+        if ui.button("Zoom to selection").clicked() {
+            if let Some((s, e)) = app.selection {
+                let w = ui.ctx().content_rect().width().max(400.0) as f64 - 460.0;
+                app.spp = ((e - s) as f64 / w.max(200.0)).max(0.02);
+                app.zoom_to_fit_next = false;
+                app.view_start = s as f64;
+            }
+        }
+        ui.checkbox(&mut app.follow_playhead, "Follow playhead");
+        ui.checkbox(&mut app.tune.show_contour, "Show pitch contour");
+    });
+}
+
+fn transport(app: &mut App, ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        let playing = app.is_playing();
+        let big = |t: &str| egui::Button::new(RichText::new(t).size(16.0)).min_size(egui::vec2(38.0, 28.0));
+        if ui.add(big(if playing { "Stop" } else { "Play" })).on_hover_text("Play / stop (Space)").clicked() {
+            if playing { app.stop() } else { app.play() }
+        }
+        let loop_btn = egui::Button::new(RichText::new("Loop").size(14.0)).selected(app.loop_play).min_size(egui::vec2(38.0, 28.0));
+        if ui.add(loop_btn).on_hover_text("Loop playback").clicked() {
+            app.loop_play = !app.loop_play;
+        }
+        if let Some(p) = &app.player {
+            let mut vol = p.state.lock().volume;
+            if ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false)).on_hover_text("Volume").changed() {
+                p.state.lock().volume = vol;
+            }
+            let m = {
+                let mut s = p.state.lock();
+                let m = s.meter;
+                s.meter = [m[0] * 0.85, m[1] * 0.85];
+                m
+            };
+            let (r, _) = ui.allocate_exact_size(egui::vec2(60.0, 18.0), egui::Sense::hover());
+            for (i, v) in m.iter().enumerate() {
+                let row = egui::Rect::from_min_size(r.min + egui::vec2(0.0, i as f32 * 9.0), egui::vec2(60.0, 7.0));
+                ui.painter().rect_filled(row, 2.0, BG_DEEP);
+                let wfrac = v.clamp(0.0, 1.0);
+                let col = if *v > 0.98 { egui::Color32::RED } else if *v > 0.7 { WARN } else { GOOD };
+                ui.painter().rect_filled(egui::Rect::from_min_size(row.min, egui::vec2(60.0 * wfrac, 7.0)), 2.0, col);
+            }
+        }
+        if let Some(l) = app.link_label() {
+            ui.separator();
+            if ui.add(egui::Button::new(RichText::new("Send back to DAW").color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(150, 40, 95))).on_hover_text(format!("Replace the {l} with this edited sample")).clicked() {
+                app.send_back_to_daw();
+            }
+        } else if !app.buf.is_empty() {
+            ui.separator();
+            if ui.button("To DAW sampler").on_hover_text("Create a sampler track with this sample (root note included)").clicked() {
+                app.send_to_daw(true);
+            }
+        }
+        if app.preview.is_some() {
+            ui.separator();
+            if ui.button("Preview").on_hover_text(format!("Play last preview: {}", app.preview_label)).clicked() {
+                app.play_preview();
+            }
+        }
+        ui.separator();
+        // file info
+        let name = app.path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or("(untitled)".into());
+        ui.label(RichText::new(format!("{}{}", name, if app.dirty { " •" } else { "" })).strong());
+        if !app.buf.is_empty() {
+            ui.label(RichText::new(format!(
+                "{} Hz · {} · {:.3} s",
+                app.buf.sample_rate,
+                if app.buf.num_channels() == 1 { "mono".to_string() } else if app.buf.num_channels() == 2 { "stereo".to_string() } else { format!("{} ch", app.buf.num_channels()) },
+                app.buf.duration_secs()
+            )).color(TEXT_DIM));
+            if let Some(a) = &app.tune.analysis {
+                if let Some(h) = a.source_hz {
+                    ui.label(RichText::new(format!("{}  ({:.1} Hz)", crate::dsp::notes::describe_hz(h, app.tune.settings.a4, app.convention), h)).color(CONTOUR));
+                }
+            }
+            if let Some(r) = app.meta.root_note {
+                ui.label(RichText::new(format!("root {}", app.convention.midi_to_name(r as i32))).color(TARGET)).on_hover_text("Root note stored in the WAV smpl chunk");
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some((s, e)) = app.selection {
+                let sr = app.buf.sample_rate as f64;
+                ui.label(RichText::new(format!("sel {:.3}–{:.3} s ({:.3} s)", s as f64 / sr, e as f64 / sr, (e - s) as f64 / sr)).color(ACCENT).monospace());
+            }
+        });
+    });
+}
+
+fn status_bar(app: &mut App, ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        if let Some(job) = &app.job {
+            ui.spinner();
+            ui.label(format!("{}…", job.label));
+        }
+        ui.label(RichText::new(&app.status).color(TEXT_DIM));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(e) = &app.player_error {
+                ui.label(RichText::new(e).color(WARN));
+            } else if let Some(p) = &app.player {
+                ui.label(RichText::new(format!("{} @ {} Hz", p.device_name, p.device_rate)).color(TEXT_DIM).small());
+            }
+        });
+    });
+}
+
+fn side_panel(app: &mut App, ui: &mut Ui) {
+    ui.horizontal_wrapped(|ui| {
+        for (t, label) in [
+            (Tab::Tune, "Tune"),
+            (Tab::StretchPitch, "Stretch/Pitch"),
+            (Tab::Effects, "Effects"),
+            (Tab::Plugins, "Plugins"),
+            (Tab::Drums, "Drums"),
+            (Tab::Settings, "Settings"),
+        ] {
+            let text = if t == Tab::Effects && !app.chain.is_empty() { format!("{label} ({})", app.chain.len()) } else { label.to_string() };
+            if ui.selectable_label(app.tab == t, RichText::new(text).size(14.0)).clicked() {
+                app.tab = t;
+            }
+        }
+    });
+    ui.separator();
+    let scope = match app.selection {
+        Some((s, e)) => format!("Acts on: selection ({:.3} s)", (e - s) as f64 / app.buf.sample_rate.max(1) as f64),
+        None => "Acts on: whole sample".to_string(),
+    };
+    if !matches!(app.tab, Tab::Plugins | Tab::Settings) {
+        ui.label(RichText::new(scope).color(TEXT_DIM).small());
+    }
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match app.tab {
+        Tab::Tune => super::tune::panel(app, ui),
+        Tab::StretchPitch => super::stretch::panel(app, ui),
+        Tab::Effects => super::effects::panel(app, ui),
+        Tab::Plugins => super::plugins::panel(app, ui),
+        Tab::Drums => super::drums::panel(app, ui),
+        Tab::Settings => super::settings::panel(app, ui),
+    });
+}
+
+/// Preview / Apply button pair used by several panels.
+pub fn preview_apply(ui: &mut Ui, busy: bool) -> Option<JobTarget> {
+    let mut r = None;
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(!busy, |ui| {
+            if ui.add(egui::Button::new(RichText::new("Preview").size(15.0)).min_size(egui::vec2(110.0, 30.0))).on_hover_text("Render and listen without changing the sample").clicked() {
+                r = Some(JobTarget::Preview);
+            }
+            if ui.add(egui::Button::new(RichText::new("Apply").size(15.0).color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(150, 40, 95)).min_size(egui::vec2(110.0, 30.0))).on_hover_text("Replace the selection / sample (undoable)").clicked() {
+                r = Some(JobTarget::Apply);
+            }
+        });
+    });
+    r
+}

@@ -1,0 +1,256 @@
+//! Mixer: one strip per track + master, each with volume, pan, meter and a plugin FX chain.
+
+use super::{meter, track_color};
+use crate::app::App;
+use crate::plugins::PluginRef;
+use crate::ui::theme::*;
+use egui::{vec2, RichText, Ui};
+
+enum Action {
+    AddFx(Option<u64>, PluginRef),
+    RemoveFx(Option<u64>, u64),
+    Move(Option<u64>, usize, i32),
+    Edit(Option<u64>, u64),
+    Select(Option<u64>, u64),
+}
+
+const PANEL_W: f32 = 460.0;
+
+pub fn view(app: &mut App, ui: &mut Ui) {
+    let mut action: Option<Action> = None;
+    let mut select: Option<u64> = None;
+    // drop a selection whose FX no longer exists
+    if let Some((t, id)) = app.daw.fx_sel {
+        let exists = match t {
+            Some(tid) => app.daw.project.track(tid).map(|t| t.fx.iter().any(|s| s.id == id)).unwrap_or(false),
+            None => app.daw.project.master_fx.iter().any(|s| s.id == id),
+        };
+        if !exists {
+            app.daw.fx_sel = None;
+        }
+    }
+    let full = ui.available_rect_before_wrap();
+    let has_panel = app.daw.fx_sel.is_some();
+    let strips_rect = if has_panel { egui::Rect::from_min_max(full.min, egui::pos2(full.right() - PANEL_W - 8.0, full.bottom())) } else { full };
+    ui.allocate_rect(full, egui::Sense::hover());
+    let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(strips_rect).layout(egui::Layout::top_down(egui::Align::Min)));
+    sui.set_clip_rect(strips_rect);
+    egui::ScrollArea::horizontal().id_salt("mixer_strips").auto_shrink([false, false]).show(&mut sui, |ui| {
+        ui.horizontal_top(|ui| {
+            let ids: Vec<u64> = app.daw.project.tracks.iter().map(|t| t.id).collect();
+            for id in ids {
+                strip(app, ui, Some(id), &mut action, &mut select);
+            }
+            ui.separator();
+            strip(app, ui, None, &mut action, &mut select);
+        });
+    });
+    if has_panel {
+        let pr = egui::Rect::from_min_max(egui::pos2(full.right() - PANEL_W, full.top()), full.max);
+        ui.painter().rect_filled(pr, 6.0, egui::Color32::from_rgb(28, 29, 37));
+        let mut pui = ui.new_child(egui::UiBuilder::new().max_rect(pr.shrink(8.0)).layout(egui::Layout::top_down(egui::Align::Min)));
+        pui.set_clip_rect(pr);
+        fx_panel(app, &mut pui, &mut action);
+    }
+    if let Some(s) = select {
+        app.daw.selected_track = Some(s);
+    }
+    match action {
+        Some(Action::AddFx(t, r)) => app.daw.add_fx(t, &r),
+        Some(Action::RemoveFx(t, id)) => app.daw.remove_fx(t, id),
+        Some(Action::Move(t, i, dir)) => {
+            let list = match t {
+                Some(id) => app.daw.project.track_mut(id).map(|t| &mut t.fx),
+                None => Some(&mut app.daw.project.master_fx),
+            };
+            if let Some(l) = list {
+                let j = i as i32 + dir;
+                if j >= 0 && (j as usize) < l.len() {
+                    l.swap(i, j as usize);
+                }
+            }
+            app.daw.snap_dirty = true;
+        }
+        Some(Action::Select(t, id)) => app.daw.fx_sel = Some((t, id)),
+        Some(Action::Edit(t, id)) => {
+            let list = match t {
+                Some(tid) => app.daw.project.track(tid).map(|t| &t.fx),
+                None => Some(&app.daw.project.master_fx),
+            };
+            if let Some(slot) = list.and_then(|l| l.iter().find(|s| s.id == id)) {
+                let mut p = slot.plugin.lock();
+                if p.editor_open() {
+                    p.close_editor();
+                } else if let Err(e) = p.open_editor() {
+                    app.daw.status = Some(format!("{}: {e:#}", slot.name));
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Action>, select: &mut Option<u64>) {
+    let selected = track.is_some() && app.daw.selected_track == track;
+    let (name, col) = match track.and_then(|id| app.daw.project.track(id)) {
+        Some(t) => (t.name.clone(), track_color(t.color)),
+        None => ("MASTER".to_string(), ACCENT),
+    };
+    let meter_v = match track {
+        Some(id) => app.daw.meters.get(&id).copied().unwrap_or([0.0; 2]),
+        None => app.daw.master_meter,
+    };
+    egui::Frame::new()
+        .fill(if selected { BG_RAISED } else { egui::Color32::from_rgb(28, 29, 37) })
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::same(6))
+        .show(ui, |ui| {
+            ui.set_width(150.0);
+            ui.vertical(|ui| {
+                let r = ui.add(egui::Label::new(RichText::new(&name).strong().color(col)).sense(egui::Sense::click()).truncate());
+                if r.clicked() {
+                    *select = track;
+                }
+                let d = &mut app.daw;
+                let mut changed = false;
+                match track.and_then(|id| d.project.track_mut(id)) {
+                    Some(t) => {
+                        ui.horizontal(|ui| {
+                            changed |= ui.add(egui::Button::new("M").selected(t.mute).min_size(vec2(22.0, 18.0))).clicked() && {
+                                t.mute = !t.mute;
+                                true
+                            };
+                            changed |= ui.add(egui::Button::new("S").selected(t.solo).min_size(vec2(22.0, 18.0))).clicked() && {
+                                t.solo = !t.solo;
+                                true
+                            };
+                            meter(ui, meter_v, 80.0);
+                        });
+                        ui.horizontal(|ui| {
+                            changed |= ui.add(egui::Slider::new(&mut t.volume, 0.0..=1.5).vertical().show_value(false)).changed();
+                            ui.vertical(|ui| {
+                                let db = 20.0 * t.volume.max(1e-6).log10();
+                                ui.label(RichText::new(if t.volume <= 1e-6 { "-inf".into() } else { format!("{db:+.1} dB") }).small().monospace());
+                                ui.label(RichText::new("Pan").small().color(TEXT_DIM));
+                                ui.spacing_mut().slider_width = 70.0;
+                                changed |= ui.add(egui::Slider::new(&mut t.pan, -1.0..=1.0).show_value(false)).changed();
+                                if ui.small_button("C").on_hover_text("Center").clicked() {
+                                    t.pan = 0.0;
+                                    changed = true;
+                                }
+                            });
+                        });
+                    }
+                    None => {
+                        meter(ui, meter_v, 120.0);
+                        ui.horizontal(|ui| {
+                            changed |= ui.add(egui::Slider::new(&mut d.project.master_volume, 0.0..=1.5).vertical().show_value(false)).changed();
+                            let v = d.project.master_volume;
+                            ui.label(RichText::new(format!("{:+.1} dB", 20.0 * v.max(1e-6).log10())).small().monospace());
+                        });
+                    }
+                }
+                if changed {
+                    d.snap_dirty = true;
+                }
+                ui.separator();
+                ui.label(RichText::new("FX").small().color(TEXT_DIM));
+                let fx_sel = d.fx_sel;
+                let list = match track {
+                    Some(id) => d.project.track_mut(id).map(|t| &mut t.fx),
+                    None => Some(&mut d.project.master_fx),
+                };
+                let mut dirty = false;
+                if let Some(list) = list {
+                    let n = list.len();
+                    for (i, slot) in list.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            dirty |= ui.checkbox(&mut slot.enabled, "").on_hover_text("Enable / bypass").changed();
+                            let (open, has_ed) = {
+                                let mut p = slot.plugin.lock();
+                                (p.editor_open(), p.has_editor())
+                            };
+                            let sel = fx_sel == Some((track, slot.id));
+                            let w = ui.available_width() - if has_ed { 34.0 } else { 0.0 };
+                            let name = RichText::new(&slot.name).small().color(if sel { egui::Color32::WHITE } else { egui::Color32::from_rgb(215, 218, 230) });
+                            let r = ui.add_sized([w.max(40.0), 18.0], egui::Button::new(name).selected(sel).truncate());
+                            let r = r.on_hover_text("Show parameters (double-click: open the plugin window)");
+                            if r.double_clicked() && has_ed {
+                                *action = Some(Action::Edit(track, slot.id));
+                            } else if r.clicked() {
+                                *action = Some(Action::Select(track, slot.id));
+                            }
+                            if has_ed && ui.add(egui::Button::new(RichText::new(if open { "Hide" } else { "Edit" }).small()).selected(open)).on_hover_text("Open / close the plugin's own window").clicked() {
+                                *action = Some(Action::Edit(track, slot.id));
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().slider_width = 60.0;
+                            dirty |= ui.add(egui::Slider::new(&mut slot.mix, 0.0..=1.0).show_value(false)).on_hover_text("Dry / wet").changed();
+                            if i > 0 && ui.small_button("^").clicked() {
+                                *action = Some(Action::Move(track, i, -1));
+                            }
+                            if i + 1 < n && ui.small_button("v").clicked() {
+                                *action = Some(Action::Move(track, i, 1));
+                            }
+                            if ui.small_button("x").clicked() {
+                                *action = Some(Action::RemoveFx(track, slot.id));
+                            }
+                        });
+                    }
+                }
+                if dirty {
+                    d.snap_dirty = true;
+                }
+                let r = ui.button("+ FX");
+                egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                    ui.set_width(440.0);
+                    ui.set_max_height(460.0);
+                    if let Some(crate::ui::plugins::Pick::Plugin(r)) = crate::ui::plugins::picker(app, ui, crate::ui::plugins::PickerMode::Effects, &format!("fx{track:?}")) {
+                        *action = Some(Action::AddFx(track, r));
+                        ui.close();
+                    }
+                });
+            });
+        });
+}
+
+/// Editor panel for the selected FX: plugin window button, bypass, dry/wet and every parameter.
+fn fx_panel(app: &mut App, ui: &mut Ui, action: &mut Option<Action>) {
+    let Some((track, id)) = app.daw.fx_sel else { return };
+    let where_ = match track.and_then(|t| app.daw.project.track(t)) {
+        Some(t) => t.name.clone(),
+        None => "Master".into(),
+    };
+    let d = &mut app.daw;
+    let list = match track {
+        Some(t) => d.project.track_mut(t).map(|t| &mut t.fx),
+        None => Some(&mut d.project.master_fx),
+    };
+    let Some(slot) = list.and_then(|l| l.iter_mut().find(|s| s.id == id)) else { return };
+    let mut dirty = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(&slot.name).strong().size(15.0).color(WAVE));
+        ui.label(RichText::new(format!("{} · on {where_}", slot.r.format.label())).small().color(TEXT_DIM)).on_hover_text(slot.r.path.display().to_string());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("Close").on_hover_text("Close this panel").clicked() {
+                d.fx_sel = None;
+            }
+            if ui.small_button("Remove").clicked() {
+                *action = Some(Action::RemoveFx(track, id));
+            }
+        });
+    });
+    ui.horizontal(|ui| {
+        dirty |= ui.checkbox(&mut slot.enabled, "On").on_hover_text("Off = bypassed").changed();
+        ui.label(RichText::new("Dry / wet").small().color(TEXT_DIM));
+        ui.spacing_mut().slider_width = 140.0;
+        dirty |= ui.add(egui::Slider::new(&mut slot.mix, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).changed();
+    });
+    let plugin = slot.plugin.clone();
+    if dirty {
+        d.snap_dirty = true;
+    }
+    ui.separator();
+    super::instrument::plugin_controls(ui, &plugin, &format!("fxp{id}"), &mut d.plugin_filter);
+}

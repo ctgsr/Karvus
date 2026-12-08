@@ -1,0 +1,324 @@
+//! Plugin hosting: VST2, VST3 and CLAP, all processed offline on the UI thread.
+//! Native plugin editors are embedded in X11 windows (works under XWayland too).
+
+pub mod clap;
+pub mod db;
+pub mod vst2;
+pub mod vst3;
+pub mod x11win;
+
+use crate::audio::AudioBuf;
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum Format {
+    Vst2,
+    Vst3,
+    Clap,
+}
+
+impl Format {
+    pub fn label(self) -> &'static str {
+        match self {
+            Format::Vst2 => "VST2",
+            Format::Vst3 => "VST3",
+            Format::Clap => "CLAP",
+        }
+    }
+}
+
+/// One loadable plugin (a file may contain several for VST3/CLAP).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PluginRef {
+    pub format: Format,
+    pub path: PathBuf,
+    /// CLAP plugin id or VST3 class id (hex). None for VST2 / not yet enumerated.
+    pub sub_id: Option<String>,
+    pub name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParamInfo {
+    pub name: String,
+    /// Normalized 0..1 current value.
+    pub value: f64,
+    pub default: f64,
+    /// Number of discrete steps (0 = continuous).
+    pub steps: u32,
+}
+
+/// A MIDI message at a sample offset inside the current block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MidiEvent {
+    pub offset: u32,
+    pub status: u8,
+    pub d1: u8,
+    pub d2: u8,
+}
+
+impl MidiEvent {
+    pub fn note_on(offset: u32, key: u8, vel: u8) -> Self {
+        Self { offset, status: 0x90, d1: key.min(127), d2: vel.clamp(1, 127) }
+    }
+    pub fn note_off(offset: u32, key: u8) -> Self {
+        Self { offset, status: 0x80, d1: key.min(127), d2: 64 }
+    }
+    pub fn all_notes_off(offset: u32) -> Self {
+        Self { offset, status: 0xB0, d1: 123, d2: 0 }
+    }
+    pub fn is_note_on(&self) -> bool {
+        self.status & 0xF0 == 0x90 && self.d2 > 0
+    }
+    pub fn is_note_off(&self) -> bool {
+        self.status & 0xF0 == 0x80 || (self.status & 0xF0 == 0x90 && self.d2 == 0)
+    }
+}
+
+/// Plugins are shared between the UI thread (editor, params, activation) and the audio
+/// thread (process_block) behind a mutex, so they must be Send.
+pub trait Plugin: Send {
+    fn name(&self) -> String;
+    fn format(&self) -> Format;
+    fn param_count(&mut self) -> usize;
+    fn param_info(&mut self, index: usize) -> Option<ParamInfo>;
+    fn set_param(&mut self, index: usize, normalized: f64);
+    fn param_text(&mut self, index: usize) -> String;
+    /// (inputs, outputs) of the main audio bus.
+    fn main_channels(&mut self) -> (usize, usize);
+    /// Instruments take MIDI and usually have no audio input.
+    fn is_instrument(&mut self) -> bool;
+    /// Main thread. Prepare for processing at `sample_rate`; no-op if already active at that rate.
+    fn activate(&mut self, sample_rate: f64, max_block: usize) -> Result<()>;
+    /// Main thread.
+    fn deactivate(&mut self);
+    #[allow(dead_code)]
+    fn is_active(&self) -> bool;
+    /// Audio thread. Process `out[0].len()` frames (<= max_block). Input/output are stereo;
+    /// mono plugins get a mixdown and their output is copied to both sides.
+    fn process_block(&mut self, input: [&[f32]; 2], output: [&mut [f32]; 2], events: &[MidiEvent]);
+    fn latency(&mut self) -> usize;
+    fn has_editor(&mut self) -> bool;
+    fn open_editor(&mut self) -> Result<()>;
+    fn close_editor(&mut self);
+    fn editor_open(&self) -> bool;
+    /// Called every UI frame: pumps editor events, timers, fds.
+    fn idle(&mut self);
+    /// Opaque full plugin state (preset chunk) for project files.
+    fn save_state(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+    fn load_state(&mut self, _data: &[u8]) -> bool {
+        false
+    }
+
+    /// Offline render of `input` (fresh state), appending `tail` seconds of silence.
+    fn process(&mut self, input: &AudioBuf, tail_secs: f32) -> Result<AudioBuf> {
+        self.process_with_events(input, tail_secs, &[])
+    }
+
+    /// Offline render with MIDI events at absolute sample positions.
+    fn process_with_events(&mut self, input: &AudioBuf, tail_secs: f32, events: &[(usize, MidiEvent)]) -> Result<AudioBuf> {
+        let sr = input.sample_rate as f64;
+        self.deactivate();
+        self.activate(sr, BLOCK)?;
+        let lat = self.latency();
+        let tail = (tail_secs.max(0.0) as f64 * sr) as usize;
+        let total = input.len() + tail + lat;
+        let st = input.with_channels(2);
+        let mut out = AudioBuf::new(2, total, input.sample_rate);
+        let zeros = vec![0.0f32; BLOCK];
+        let mut pos = 0;
+        let mut ev: Vec<MidiEvent> = Vec::new();
+        while pos < total {
+            let n = BLOCK.min(total - pos);
+            let l: &[f32] = if pos + n <= st.len() { &st.channels[0][pos..pos + n] } else if pos < st.len() { &st.channels[0][pos..] } else { &zeros[..0] };
+            let r: &[f32] = if pos + n <= st.len() { &st.channels[1][pos..pos + n] } else if pos < st.len() { &st.channels[1][pos..] } else { &zeros[..0] };
+            let mut lb = [0.0f32; BLOCK];
+            let mut rb = [0.0f32; BLOCK];
+            lb[..l.len()].copy_from_slice(l);
+            rb[..r.len()].copy_from_slice(r);
+            ev.clear();
+            ev.extend(events.iter().filter(|(t, _)| *t >= pos && *t < pos + n).map(|(t, e)| MidiEvent { offset: (t - pos) as u32, ..*e }));
+            let (ol, or) = out.channels.split_at_mut(1);
+            self.process_block([&lb[..n], &rb[..n]], [&mut ol[0][pos..pos + n], &mut or[0][pos..pos + n]], &ev);
+            pos += n;
+        }
+        self.deactivate();
+        for c in out.channels.iter_mut() {
+            c.drain(0..lat.min(c.len()));
+        }
+        Ok(out)
+    }
+}
+
+/// Map stereo input onto a plugin's `n` input channels (into preallocated buffers).
+pub(crate) fn fill_inputs(input: [&[f32]; 2], bufs: &mut [Vec<f32>], frames: usize) {
+    match bufs.len() {
+        0 => {}
+        1 => {
+            for i in 0..frames {
+                bufs[0][i] = 0.5 * (input[0].get(i).copied().unwrap_or(0.0) + input[1].get(i).copied().unwrap_or(0.0));
+            }
+        }
+        _ => {
+            for (c, b) in bufs.iter_mut().enumerate() {
+                for i in 0..frames {
+                    b[i] = if c < 2 { input[c].get(i).copied().unwrap_or(0.0) } else { 0.0 };
+                }
+            }
+        }
+    }
+}
+
+/// Map a plugin's output channels to stereo.
+pub(crate) fn copy_outputs(bufs: &[Vec<f32>], output: [&mut [f32]; 2], frames: usize) {
+    let [l, r] = output;
+    match bufs.len() {
+        0 => {
+            l[..frames].fill(0.0);
+            r[..frames].fill(0.0);
+        }
+        1 => {
+            l[..frames].copy_from_slice(&bufs[0][..frames]);
+            r[..frames].copy_from_slice(&bufs[0][..frames]);
+        }
+        _ => {
+            l[..frames].copy_from_slice(&bufs[0][..frames]);
+            r[..frames].copy_from_slice(&bufs[1][..frames]);
+        }
+    }
+}
+
+/// Shared, lockable plugin instance (UI thread + audio thread).
+pub type SharedPlugin = std::sync::Arc<parking_lot::Mutex<Box<dyn Plugin>>>;
+
+pub fn share(p: Box<dyn Plugin>) -> SharedPlugin {
+    std::sync::Arc::new(parking_lot::Mutex::new(p))
+}
+
+pub(crate) fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+/// Standard search paths for a plugin format on Linux (incl. NixOS profile paths).
+pub fn search_paths(fmt: Format) -> Vec<PathBuf> {
+    let (dir, env) = match fmt {
+        Format::Vst2 => ("vst", "VST_PATH"),
+        Format::Vst3 => ("vst3", "VST3_PATH"),
+        Format::Clap => ("clap", "CLAP_PATH"),
+    };
+    let mut v: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os(env) {
+        v.extend(std::env::split_paths(&p));
+    }
+    v.push(home().join(format!(".{dir}")));
+    v.push(home().join(format!(".local/lib/{dir}")));
+    v.push(home().join(format!(".nix-profile/lib/{dir}")));
+    if let Ok(user) = std::env::var("USER") {
+        v.push(PathBuf::from(format!("/etc/profiles/per-user/{user}/lib/{dir}")));
+    }
+    v.push(PathBuf::from(format!("/run/current-system/sw/lib/{dir}")));
+    v.push(PathBuf::from(format!("/usr/lib/{dir}")));
+    v.push(PathBuf::from(format!("/usr/local/lib/{dir}")));
+    v.push(PathBuf::from(format!("/usr/lib64/{dir}")));
+    v.push(PathBuf::from(format!("/opt/{dir}")));
+    v
+}
+
+/// Find plugin files (does not load anything).
+pub fn scan(extra_dirs: &[PathBuf]) -> Vec<PluginRef> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for fmt in [Format::Clap, Format::Vst3, Format::Vst2] {
+        let mut dirs = search_paths(fmt);
+        dirs.extend(extra_dirs.iter().cloned());
+        for d in dirs {
+            walk(&d, fmt, 0, &mut out, &mut seen);
+        }
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.format.label().cmp(b.format.label())));
+    out
+}
+
+fn walk(dir: &Path, fmt: Format, depth: usize, out: &mut Vec<PluginRef>, seen: &mut std::collections::HashSet<PathBuf>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let canon = std::fs::canonicalize(&p).unwrap_or(p.clone());
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string();
+        let is_dir = canon.is_dir();
+        let found = match fmt {
+            Format::Clap => ext == "clap" && !is_dir,
+            Format::Vst3 => ext == "vst3",
+            Format::Vst2 => ext == "so" && !is_dir,
+        };
+        if found {
+            if seen.insert(canon.clone()) {
+                out.push(PluginRef { format: fmt, path: p.clone(), sub_id: None, name: stem });
+            }
+            continue;
+        }
+        if is_dir {
+            walk(&p, fmt, depth + 1, out, seen);
+        }
+    }
+}
+
+/// Enumerate all plugins inside a file (loads the library).
+pub fn enumerate(r: &PluginRef) -> Result<Vec<PluginRef>> {
+    match r.format {
+        Format::Vst2 => Ok(vec![r.clone()]),
+        Format::Clap => clap::enumerate(&r.path),
+        Format::Vst3 => vst3::enumerate(&r.path),
+    }
+}
+
+pub fn load(r: &PluginRef, sample_rate: f64) -> Result<Box<dyn Plugin>> {
+    match r.format {
+        Format::Vst2 => Ok(Box::new(vst2::Vst2Plugin::load(&r.path, sample_rate)?)),
+        Format::Clap => Ok(Box::new(clap::ClapPlugin::load(&r.path, r.sub_id.as_deref(), sample_rate)?)),
+        Format::Vst3 => Ok(Box::new(vst3::Vst3Plugin::load(&r.path, r.sub_id.as_deref(), sample_rate)?)),
+    }
+}
+
+/// Helper for formats: deinterleave/route a buffer into exactly `n` channels.
+pub const BLOCK: usize = 512;
+
+/// Poll a set of fds with zero timeout. Returns those that are readable/writable/errored.
+pub(crate) fn poll_fds(fds: &[(i32, i16)]) -> Vec<(i32, i16)> {
+    if fds.is_empty() {
+        return Vec::new();
+    }
+    let mut p: Vec<libc::pollfd> = fds.iter().map(|(fd, ev)| libc::pollfd { fd: *fd, events: *ev, revents: 0 }).collect();
+    let r = unsafe { libc::poll(p.as_mut_ptr(), p.len() as _, 0) };
+    if r <= 0 {
+        return Vec::new();
+    }
+    p.into_iter().filter(|x| x.revents != 0).map(|x| (x.fd, x.revents)).collect()
+}
+
+/// Render through a plugin. Mono plugins get stereo material one channel at a time
+/// (dual-mono) so the stereo image survives.
+pub fn render(p: &mut dyn Plugin, input: &AudioBuf, tail_secs: f32) -> Result<AudioBuf> {
+    let (ins, outs) = p.main_channels();
+    if input.num_channels() >= 2 && outs == 1 {
+        let _ = ins;
+        let mut chans = Vec::new();
+        for c in &input.channels {
+            let one = AudioBuf::from_channels(vec![c.clone()], input.sample_rate);
+            let mut o = p.process(&one, tail_secs)?;
+            chans.push(o.channels.remove(0));
+        }
+        let len = chans.iter().map(|c| c.len()).max().unwrap_or(0);
+        for c in chans.iter_mut() {
+            c.resize(len, 0.0);
+        }
+        return Ok(AudioBuf::from_channels(chans, input.sample_rate));
+    }
+    p.process(input, tail_secs)
+}

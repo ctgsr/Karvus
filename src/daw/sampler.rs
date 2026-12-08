@@ -1,0 +1,577 @@
+//! The sampler instrument. Every key can be pitched with any of the pitch algorithms
+//! (resample/varispeed, stretch+resample with any stretch algorithm incl. WSOLA and
+//! Rubber Band, PSOLA, spectral with formant control, frequency shift, Rubber Band).
+//!
+//! Non-realtime algorithms are rendered per key in a background thread and cached; until a
+//! key is ready the voice falls back to realtime resampling so nothing is ever silent.
+
+use crate::audio::AudioBuf;
+use crate::dsp::notes::midi_to_hz;
+use crate::dsp::pitch::{shift_constant, PitchAlgo, PitchParams};
+use crate::dsp::resample::{read, Interp};
+use crate::dsp::tune::{Correction, OctaveMode, Target, TuneSettings};
+use crate::plugins::MidiEvent;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LoopMode {
+    Off,
+    Forward,
+    PingPong,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SamplerSettings {
+    /// MIDI note (with fraction = cents) at which the sample plays unshifted.
+    pub root: f64,
+    pub transpose: i32,
+    pub fine_cents: f64,
+    /// Off = every key plays the sample at its root pitch (drum one-shots).
+    pub keytrack: bool,
+    pub pitch: PitchParams,
+    /// Autotune the sample flat onto the root before mapping it to keys.
+    pub flatten: bool,
+    pub flatten_strength: f64,
+    pub flatten_retune_ms: f64,
+    pub flatten_keep_vibrato: f64,
+    /// Region of the sample, 0..1.
+    pub start: f64,
+    pub end: f64,
+    pub reverse: bool,
+    pub loop_mode: LoopMode,
+    /// Loop points, 0..1 of the region.
+    pub loop_start: f64,
+    pub loop_end: f64,
+    /// Ignore note-off: always play to the end (classic YTPMV hits).
+    pub one_shot: bool,
+    /// A new note cuts off older voices (stutter-friendly).
+    pub cut_itself: bool,
+    pub mono: bool,
+    pub glide_ms: f64,
+    pub max_voices: usize,
+    pub attack_ms: f64,
+    pub decay_ms: f64,
+    pub sustain: f64,
+    pub release_ms: f64,
+    /// Short fade at voice start/cut to avoid clicks.
+    pub declick_ms: f64,
+    pub volume_db: f64,
+    pub pan: f64,
+    /// 0 = velocity ignored, 1 = full velocity range.
+    pub vel_sens: f64,
+    /// Realtime interpolation (resample mode and fallback).
+    pub interp: Interp,
+}
+
+impl Default for SamplerSettings {
+    fn default() -> Self {
+        Self {
+            root: 60.0,
+            transpose: 0,
+            fine_cents: 0.0,
+            keytrack: true,
+            pitch: PitchParams { algo: PitchAlgo::Resample, ..Default::default() },
+            flatten: false,
+            flatten_strength: 1.0,
+            flatten_retune_ms: 20.0,
+            flatten_keep_vibrato: 0.0,
+            start: 0.0,
+            end: 1.0,
+            reverse: false,
+            loop_mode: LoopMode::Off,
+            loop_start: 0.0,
+            loop_end: 1.0,
+            one_shot: false,
+            cut_itself: false,
+            mono: false,
+            glide_ms: 60.0,
+            max_voices: 32,
+            attack_ms: 0.0,
+            decay_ms: 0.0,
+            sustain: 1.0,
+            release_ms: 40.0,
+            declick_ms: 2.0,
+            volume_db: 0.0,
+            pan: 0.0,
+            vel_sens: 0.6,
+            interp: Interp::Cubic,
+        }
+    }
+}
+
+impl SamplerSettings {
+    /// Settings that change the prepared source (trim/reverse/flatten) or per-key renders.
+    pub fn render_key(&self) -> String {
+        format!(
+            "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            self.pitch, self.root, self.transpose, self.fine_cents, self.keytrack, self.flatten, self.flatten_strength,
+            self.flatten_retune_ms, self.flatten_keep_vibrato, self.start, self.end
+        ) + &format!("|{}", self.reverse)
+    }
+
+    /// Frequency ratio for a key.
+    pub fn ratio(&self, key: u8) -> f64 {
+        if !self.keytrack {
+            return 2f64.powf((self.transpose as f64 + self.fine_cents / 100.0) / 12.0);
+        }
+        2f64.powf((key as f64 + self.transpose as f64 + self.fine_cents / 100.0 - self.root) / 12.0)
+    }
+
+    /// Does this algorithm need offline per-key rendering?
+    pub fn needs_render(&self) -> bool {
+        self.pitch.algo != PitchAlgo::Resample
+    }
+}
+
+/// Prepare the sample: trim, reverse, optionally flatten onto the root pitch.
+pub fn prepare_source(sample: &AudioBuf, s: &SamplerSettings) -> AudioBuf {
+    let n = sample.len();
+    let a = ((s.start.clamp(0.0, 1.0)) * n as f64) as usize;
+    let b = ((s.end.clamp(0.0, 1.0)) * n as f64) as usize;
+    let (a, b) = (a.min(b), b.max(a));
+    let mut buf = sample.slice(a, b.max(a + 1).min(n));
+    if s.reverse {
+        for c in buf.channels.iter_mut() {
+            c.reverse();
+        }
+    }
+    if s.flatten && buf.len() > 2048 {
+        let ts = TuneSettings {
+            target: Target::Hz(midi_to_hz(s.root, 440.0)),
+            octave_mode: OctaveMode::Closest,
+            correction: Correction::Flatten,
+            strength: s.flatten_strength,
+            retune_ms: s.flatten_retune_ms,
+            keep_vibrato: s.flatten_keep_vibrato,
+            pitch: PitchParams { algo: if s.pitch.algo == PitchAlgo::Resample { PitchAlgo::Spectral } else { s.pitch.algo }, ..s.pitch.clone() },
+            detect: s.pitch.detect.clone(),
+            ..Default::default()
+        };
+        let an = ts.analyze(&buf);
+        if an.source_hz.is_some() {
+            buf = ts.apply(&buf, &an).0;
+        }
+    }
+    buf
+}
+
+struct Inner {
+    settings: SamplerSettings,
+    source: Arc<AudioBuf>,
+    cache: Mutex<HashMap<u8, Arc<AudioBuf>>>,
+    pending: Mutex<HashSet<u8>>,
+}
+
+/// Immutable, shareable realtime state of one sampler configuration.
+pub struct SamplerRt {
+    inner: Arc<Inner>,
+    /// Playback settings (envelope, loop, volume...); may differ from the render settings
+    /// only in fields that don't affect the rendered audio.
+    play: SamplerSettings,
+    tx: Mutex<Sender<u8>>,
+    pub key: String,
+}
+
+impl SamplerRt {
+    pub fn new(settings: SamplerSettings, source: AudioBuf) -> Arc<Self> {
+        let key = settings.render_key();
+        let inner = Arc::new(Inner {
+            settings,
+            source: Arc::new(source),
+            cache: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashSet::new()),
+        });
+        let (tx, rx) = channel::<u8>();
+        let worker = inner.clone();
+        std::thread::Builder::new()
+            .name("sampler-render".into())
+            .spawn(move || {
+                while let Ok(k) = rx.recv() {
+                    if worker.cache.lock().contains_key(&k) {
+                        continue;
+                    }
+                    let r = worker.settings.ratio(k);
+                    let out = if (r - 1.0).abs() < 1e-6 && worker.settings.pitch.formant_shift == 0.0 {
+                        (*worker.source).clone()
+                    } else {
+                        shift_constant(&worker.source, r, &worker.settings.pitch)
+                    };
+                    worker.cache.lock().insert(k, Arc::new(out));
+                    worker.pending.lock().remove(&k);
+                }
+            })
+            .ok();
+        let play = inner.settings.clone();
+        Arc::new(Self { inner, play, tx: Mutex::new(tx), key })
+    }
+
+    /// Same renders/cache, new playback settings (envelope, loop, volume...). Fields that
+    /// shape the rendered audio (pitch algorithm, root, region...) keep the values these
+    /// renders were made with, so a stale sampler can play the new envelope right away
+    /// while its replacement is still being prepared.
+    pub fn with_play_settings(&self, mut play: SamplerSettings) -> Arc<Self> {
+        let r = &self.inner.settings;
+        play.pitch = r.pitch.clone();
+        play.root = r.root;
+        play.transpose = r.transpose;
+        play.fine_cents = r.fine_cents;
+        play.keytrack = r.keytrack;
+        play.flatten = r.flatten;
+        play.flatten_strength = r.flatten_strength;
+        play.flatten_retune_ms = r.flatten_retune_ms;
+        play.flatten_keep_vibrato = r.flatten_keep_vibrato;
+        play.start = r.start;
+        play.end = r.end;
+        play.reverse = r.reverse;
+        Arc::new(Self { inner: self.inner.clone(), play, tx: Mutex::new(self.tx.lock().clone()), key: self.key.clone() })
+    }
+
+    pub fn settings(&self) -> &SamplerSettings {
+        &self.play
+    }
+    pub fn source(&self) -> &Arc<AudioBuf> {
+        &self.inner.source
+    }
+
+    /// Ask the worker to render a key (no-op for realtime algorithms / already cached).
+    pub fn request(&self, key: u8) {
+        if !self.inner.settings.needs_render() || !self.inner.settings.keytrack && key != 60 {
+            if self.inner.settings.needs_render() && !self.inner.settings.keytrack {
+                self.request_raw(60);
+            }
+            return;
+        }
+        self.request_raw(key);
+    }
+
+    fn request_raw(&self, key: u8) {
+        if let Some(c) = self.inner.cache.try_lock() {
+            if c.contains_key(&key) {
+                return;
+            }
+        }
+        if let Some(mut p) = self.inner.pending.try_lock() {
+            if !p.insert(key) {
+                return;
+            }
+        } else {
+            return;
+        }
+        if let Some(tx) = self.tx.try_lock() {
+            let _ = tx.send(key);
+        }
+    }
+
+    /// Keys that already have a rendered buffer.
+    pub fn cached_keys(&self) -> Vec<u8> {
+        self.inner.cache.try_lock().map(|c| c.keys().copied().collect()).unwrap_or_default()
+    }
+
+    pub fn pending(&self) -> usize {
+        self.inner.pending.lock().len()
+    }
+    pub fn cached(&self) -> usize {
+        self.inner.cache.lock().len()
+    }
+
+    /// Rendered buffer for a key if available (never blocks).
+    fn rendered(&self, key: u8) -> Option<Arc<AudioBuf>> {
+        let k = if self.inner.settings.keytrack { key } else { 60 };
+        self.inner.cache.try_lock().and_then(|c| c.get(&k).cloned())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    Attack,
+    Decay,
+    Sustain,
+    Release,
+    Done,
+}
+
+struct Voice {
+    key: u8,
+    buf: Arc<AudioBuf>,
+    pos: f64,
+    /// Buffer samples per output sample.
+    step: f64,
+    target_step: f64,
+    dir: f64,
+    gain: f32,
+    stage: Stage,
+    env: f64,
+    /// Fade-out multiplier for cut voices (declick).
+    cut: Option<f64>,
+    fade_in: f64,
+    released_by_noteoff: bool,
+    loop_a: f64,
+    loop_b: f64,
+}
+
+/// Per-track voice allocator (lives on the audio thread).
+#[derive(Default)]
+pub struct SamplerVoices {
+    voices: Vec<Voice>,
+}
+
+impl SamplerVoices {
+    pub fn all_off(&mut self) {
+        for v in self.voices.iter_mut() {
+            if v.stage != Stage::Done {
+                v.stage = Stage::Release;
+            }
+        }
+    }
+
+    fn note_on(&mut self, rt: &SamplerRt, key: u8, vel: u8, out_sr: f64) {
+        let s = rt.settings();
+        let ratio = s.ratio(key);
+        let (buf, step) = match (s.needs_render(), rt.rendered(key)) {
+            (true, Some(b)) => {
+                let st = b.sample_rate as f64 / out_sr;
+                (b, st)
+            }
+            _ => {
+                rt.request(key);
+                let src = rt.source().clone();
+                let st = ratio * src.sample_rate as f64 / out_sr;
+                (src, st)
+            }
+        };
+        let len = buf.len() as f64;
+        let vel_gain = 1.0 - s.vel_sens * (1.0 - vel as f64 / 127.0);
+        let gain = (10f64.powf(s.volume_db / 20.0) * vel_gain) as f32;
+        let mut prev_step = None;
+        if s.mono || s.cut_itself {
+            for v in self.voices.iter_mut() {
+                if v.cut.is_none() && v.stage != Stage::Done {
+                    prev_step = Some(v.step);
+                    v.cut = Some(1.0);
+                }
+            }
+        }
+        let max = s.max_voices.max(1);
+        let live = self.voices.iter().filter(|v| v.cut.is_none()).count();
+        if live >= max {
+            if let Some(v) = self.voices.iter_mut().find(|v| v.cut.is_none()) {
+                v.cut = Some(1.0);
+            }
+        }
+        let (la, lb) = (s.loop_start.clamp(0.0, 1.0) * len, s.loop_end.clamp(0.0, 1.0) * len);
+        let start_step = if s.mono && s.glide_ms > 0.0 && !s.needs_render() { prev_step.unwrap_or(step) } else { step };
+        self.voices.push(Voice {
+            key,
+            buf,
+            pos: 0.0,
+            step: start_step,
+            target_step: step,
+            dir: 1.0,
+            gain,
+            stage: if s.attack_ms > 0.0 { Stage::Attack } else if s.decay_ms > 0.0 { Stage::Decay } else { Stage::Sustain },
+            env: if s.attack_ms > 0.0 { 0.0 } else { 1.0 },
+            cut: None,
+            fade_in: if s.declick_ms > 0.0 && s.attack_ms <= 0.0 { 0.0 } else { 1.0 },
+            released_by_noteoff: false,
+            loop_a: la.min(lb),
+            loop_b: lb.max(la + 16.0).min(len),
+        });
+        if self.voices.len() > 256 {
+            self.voices.remove(0);
+        }
+    }
+
+    fn note_off(&mut self, rt: &SamplerRt, key: u8) {
+        let s = rt.settings();
+        for v in self.voices.iter_mut() {
+            if v.key == key && !v.released_by_noteoff && v.cut.is_none() {
+                v.released_by_noteoff = true;
+                if !s.one_shot || s.loop_mode != LoopMode::Off {
+                    v.stage = Stage::Release;
+                }
+            }
+        }
+    }
+
+    /// Render `out.len()` frames (adds into out), handling events at their offsets.
+    pub fn render(&mut self, rt: &SamplerRt, events: &[MidiEvent], out: [&mut [f32]; 2], out_sr: f64) {
+        let [l, r] = out;
+        let n = l.len();
+        let mut idx = 0;
+        let mut t = 0usize;
+        while t < n {
+            while idx < events.len() && events[idx].offset as usize <= t {
+                let e = events[idx];
+                if e.is_note_on() {
+                    self.note_on(rt, e.d1, e.d2, out_sr);
+                } else if e.is_note_off() {
+                    self.note_off(rt, e.d1);
+                } else if e.status & 0xF0 == 0xB0 && (e.d1 == 123 || e.d1 == 120) {
+                    self.all_off();
+                }
+                idx += 1;
+            }
+            let next = events.get(idx).map(|e| (e.offset as usize).min(n)).unwrap_or(n).max(t + 1).min(n);
+            self.render_span(rt, &mut l[t..next], &mut r[t..next], out_sr);
+            t = next;
+        }
+        self.voices.retain(|v| v.stage != Stage::Done);
+    }
+
+    fn render_span(&mut self, rt: &SamplerRt, l: &mut [f32], r: &mut [f32], out_sr: f64) {
+        let s = rt.settings();
+        let ms = |m: f64| (m * 0.001 * out_sr).max(1.0);
+        let att = 1.0 / ms(s.attack_ms);
+        let dec = 1.0 / ms(s.decay_ms);
+        let rel = 1.0 / ms(s.release_ms.max(1.0));
+        let declick = 1.0 / ms(s.declick_ms.max(0.5));
+        let glide = if s.glide_ms > 0.0 { 1.0 - (-1.0 / ms(s.glide_ms)).exp() } else { 1.0 };
+        let pan = s.pan.clamp(-1.0, 1.0) as f32;
+        let (pl, pr) = ((1.0 - pan).min(1.0), (1.0 + pan).min(1.0));
+        for v in self.voices.iter_mut() {
+            let nch = v.buf.num_channels().max(1);
+            let len = v.buf.len() as f64;
+            for i in 0..l.len() {
+                if v.stage == Stage::Done {
+                    break;
+                }
+                match v.stage {
+                    Stage::Attack => {
+                        v.env += att;
+                        if v.env >= 1.0 {
+                            v.env = 1.0;
+                            v.stage = if s.decay_ms > 0.0 { Stage::Decay } else { Stage::Sustain };
+                        }
+                    }
+                    Stage::Decay => {
+                        v.env -= dec * (1.0 - s.sustain);
+                        if v.env <= s.sustain {
+                            v.env = s.sustain;
+                            v.stage = Stage::Sustain;
+                        }
+                    }
+                    Stage::Sustain => {}
+                    Stage::Release => {
+                        v.env -= rel;
+                        if v.env <= 0.0 {
+                            v.env = 0.0;
+                            v.stage = Stage::Done;
+                        }
+                    }
+                    Stage::Done => {}
+                }
+                let mut g = v.env * v.fade_in;
+                if v.fade_in < 1.0 {
+                    v.fade_in = (v.fade_in + declick).min(1.0);
+                }
+                if let Some(c) = v.cut.as_mut() {
+                    *c -= declick;
+                    if *c <= 0.0 {
+                        v.stage = Stage::Done;
+                        break;
+                    }
+                    g *= *c;
+                }
+                let g = g as f32 * v.gain;
+                let a = read(&v.buf.channels[0], v.pos, s.interp, v.step);
+                let b = if nch > 1 { read(&v.buf.channels[1], v.pos, s.interp, v.step) } else { a };
+                l[i] += a * g * pl;
+                r[i] += b * g * pr;
+                v.step += (v.target_step - v.step) * glide;
+                v.pos += v.step * v.dir;
+                match s.loop_mode {
+                    LoopMode::Off => {
+                        if v.pos >= len - 1.0 {
+                            v.stage = Stage::Done;
+                        }
+                    }
+                    LoopMode::Forward => {
+                        if v.pos >= v.loop_b {
+                            v.pos = v.loop_a + (v.pos - v.loop_b);
+                        }
+                    }
+                    LoopMode::PingPong => {
+                        if v.dir > 0.0 && v.pos >= v.loop_b {
+                            v.pos = v.loop_b - (v.pos - v.loop_b);
+                            v.dir = -1.0;
+                        } else if v.dir < 0.0 && v.pos <= v.loop_a {
+                            v.pos = v.loop_a + (v.loop_a - v.pos);
+                            v.dir = 1.0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::MidiEvent;
+
+    fn tone(sr: u32, secs: f64) -> AudioBuf {
+        let n = (sr as f64 * secs) as usize;
+        let ch: Vec<f32> = (0..n).map(|i| (i as f64 * 2.0 * std::f64::consts::PI * 261.63 / sr as f64).sin() as f32 * 0.5).collect();
+        AudioBuf { channels: vec![ch], sample_rate: sr }
+    }
+
+    /// Peak in [a, b) ms of the output.
+    fn peak(x: &[f32], sr: f64, a: f64, b: f64) -> f32 {
+        x[(a * sr / 1000.0) as usize..(b * sr / 1000.0) as usize].iter().fold(0.0f32, |m, v| m.max(v.abs()))
+    }
+
+    fn play(rt: &SamplerRt, key: u8) -> Vec<f32> {
+        let sr = 44100.0;
+        let n = (sr * 1.5) as usize;
+        let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
+        let mut v = SamplerVoices::default();
+        let off = (sr * 0.8) as u32;
+        let mut t = 0;
+        while t < n {
+            let e = (t + 512).min(n);
+            let mut ev = Vec::new();
+            if t == 0 {
+                ev.push(MidiEvent::note_on(0, key, 127));
+            }
+            if (t as u32) <= off && off < e as u32 {
+                ev.push(MidiEvent::note_off(off - t as u32, key));
+            }
+            v.render(rt, &ev, [&mut l[t..e], &mut r[t..e]], sr);
+            t = e;
+        }
+        l
+    }
+
+    #[test]
+    fn envelope_applies_rendered_and_unrendered() {
+        let src = tone(44100, 3.0);
+        for algo in [crate::dsp::pitch::PitchAlgo::Resample, crate::dsp::pitch::PitchAlgo::Psola] {
+            let mut s = SamplerSettings { root: 60.0, attack_ms: 300.0, decay_ms: 0.0, sustain: 1.0, release_ms: 200.0, ..Default::default() };
+            s.pitch.algo = algo;
+            let rt = SamplerRt::new(s.clone(), prepare_source(&src, &s));
+            // unrendered key (fallback) first, then the same key once it's rendered
+            for pass in 0..2 {
+                if pass == 1 {
+                    rt.request(64);
+                    let t0 = std::time::Instant::now();
+                    while rt.pending() > 0 && t0.elapsed().as_secs() < 30 {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+                let out = play(&rt, 64);
+                let early = peak(&out, 44100.0, 0.0, 30.0);
+                let full = peak(&out, 44100.0, 400.0, 700.0);
+                let tail = peak(&out, 44100.0, 1100.0, 1400.0);
+                println!("{algo:?} pass {pass}: early {early:.3} full {full:.3} tail {tail:.3}");
+                assert!(early < full * 0.25, "{algo:?} pass {pass}: no attack ({early} vs {full})");
+                assert!(tail < full * 0.05, "{algo:?} pass {pass}: no release ({tail} vs {full})");
+            }
+        }
+    }
+}
