@@ -60,11 +60,15 @@ pub fn exe_name(name: &str) -> String {
 
 /// Set up the main thread: on Windows, COM in a single-threaded apartment, which many
 /// plugins expect of the thread that loads them (the GUI's event loop agrees with it, and
-/// the CLIs and the `--describe-plugin` child get it too).
+/// the CLIs and the `--describe-plugin` child get it too). Also takes the current folder
+/// out of the DLL search, so a DLL planted next to a project (a double-clicked file makes
+/// its folder the current one) is never loaded by a bare name such as `rubberband.dll`.
 pub fn init_thread() {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW;
+        SetDllDirectoryW([0u16].as_ptr());
         CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
     }
 }

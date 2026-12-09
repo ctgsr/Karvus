@@ -52,7 +52,8 @@ fn candidates() -> Vec<std::path::PathBuf> {
     for d in dirs {
         v.extend(LIB_NAMES.iter().map(|n| d.join(n)).filter(|p| p.is_file()));
     }
-    // bare names: the system's own search (ld.so cache, PATH on Windows…)
+    // bare names: the system's own search (ld.so cache; on Windows the exe folder, System32
+    // and PATH: platform::init_thread takes the current folder out of it)
     v.extend(LIB_NAMES.iter().map(PathBuf::from));
     v
 }
