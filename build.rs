@@ -8,6 +8,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LD_LIBRARY_PATH");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
     println!("cargo:rerun-if-env-changed=KARVUS_FFMPEG_DIR");
+    println!("cargo:rerun-if-env-changed=KARVUS_MUSCRIPTOR");
+    // the MuScriptor helper from the nix shell (src/models.rs also looks next to the binary and on PATH)
+    println!("cargo:rustc-env=KARVUS_MUSCRIPTOR={}", std::env::var("KARVUS_MUSCRIPTOR").unwrap_or_default());
     // ffmpeg / ffprobe from the nix shell (src/video/mod.rs falls back to PATH)
     println!("cargo:rustc-env=KARVUS_FFMPEG_DIR={}", std::env::var("KARVUS_FFMPEG_DIR").unwrap_or_default());
     if let Ok(out) = std::process::Command::new("pkg-config").args(["--libs-only-L", "rubberband"]).output() {

@@ -366,7 +366,7 @@ pub fn import(d: &mut DawState, path: &Path, mut db: Option<&mut PluginDb>) -> R
                     name,
                     start,
                     len,
-                    data: ClipData::Audio(AudioClip { buf, offset: offset.min(usize::MAX / 2), gain, video: None, path: Some(found) }),
+                    data: ClipData::Audio(AudioClip { buf, offset: offset.min(usize::MAX / 2), gain, video: None, path: Some(found), fade_in: Default::default(), fade_out: Default::default() }),
                     muted: it.muted(),
                     pattern: 0,
                 });
@@ -414,8 +414,7 @@ pub fn import(d: &mut DawState, path: &Path, mut db: Option<&mut PluginDb>) -> R
     }
     d.selected_track = d.project.tracks.first().map(|t| t.id);
     d.selected_clip = None;
-    d.undo.clear();
-    d.redo.clear();
+    d.clear_history();
     d.snap_dirty = true;
     d.forget_unused_video();
     Ok(warnings)

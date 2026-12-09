@@ -21,13 +21,14 @@ pub enum VideoFxType {
     Invert,
     Posterize,
     Scanlines,
+    Tv,
     ChromaKey,
     Opacity,
     NoteFade,
 }
 
 impl VideoFxType {
-    pub const ALL: [VideoFxType; 15] = [
+    pub const ALL: [VideoFxType; 16] = [
         Self::Transform,
         Self::Pulse,
         Self::Hit,
@@ -40,6 +41,7 @@ impl VideoFxType {
         Self::Invert,
         Self::Posterize,
         Self::Scanlines,
+        Self::Tv,
         Self::ChromaKey,
         Self::Opacity,
         Self::NoteFade,
@@ -60,6 +62,7 @@ impl VideoFxType {
             Invert => "Invert",
             Posterize => "Posterize",
             Scanlines => "Scanlines",
+            Tv => "Old TV / VHS",
             ChromaKey => "Chroma key",
             Opacity => "Opacity",
             NoteFade => "Note fade",
@@ -81,6 +84,7 @@ impl VideoFxType {
             Invert => "Negative image",
             Posterize => "Fewer colour levels",
             Scanlines => "Dark horizontal lines, like an old screen",
+            Tv => "Wobbling lines, colour bleed, noise, a dark border and a rolling picture, like a worn tape on an old set",
             ChromaKey => "Make one colour (green screen) transparent",
             Opacity => "See-through cell",
             NoteFade => "Fade every note's video in and out",
@@ -143,6 +147,16 @@ impl VideoFxType {
                 const P: &[ParamDesc] = &[lin("Amount", 0.0, 1.0, 0.4, ""), lin("Spacing", 2.0, 16.0, 3.0, "px")];
                 P
             }
+            Tv => {
+                const P: &[ParamDesc] = &[
+                    lin("Noise", 0.0, 1.0, 0.15, ""),
+                    lin("Jitter", 0.0, 1.0, 0.2, ""),
+                    lin("Bleed", 0.0, 16.0, 3.0, "px"),
+                    lin("Vignette", 0.0, 1.0, 0.4, ""),
+                    lin("Roll", -2.0, 2.0, 0.0, "/s"),
+                ];
+                P
+            }
             ChromaKey => {
                 const P: &[ParamDesc] = &[lin("Key hue", 0.0, 360.0, 120.0, "°"), lin("Tolerance", 0.0, 1.0, 0.25, ""), lin("Softness", 0.0, 1.0, 0.1, ""), lin("Spill", 0.0, 1.0, 0.5, "")];
                 P
@@ -165,6 +179,9 @@ impl VideoFxType {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VideoFx {
+    /// Unique within its track (automation finds the effect by it); 0 until it is added.
+    #[serde(default)]
+    pub id: u64,
     pub kind: VideoFxType,
     pub enabled: bool,
     pub params: Vec<f32>,
@@ -172,7 +189,7 @@ pub struct VideoFx {
 
 impl VideoFx {
     pub fn new(kind: VideoFxType) -> Self {
-        Self { kind, enabled: true, params: kind.defaults() }
+        Self { id: 0, kind, enabled: true, params: kind.defaults() }
     }
     /// Parameter `i`, falling back to the default (older files may have fewer values).
     pub fn p(&self, i: usize) -> f32 {

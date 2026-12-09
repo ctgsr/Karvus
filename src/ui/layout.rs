@@ -6,9 +6,9 @@ use crate::dsp::effects::EffectType;
 use egui::{Key, KeyboardShortcut, Modifiers, RichText, Ui};
 
 pub fn draw(app: &mut App, ui: &mut Ui) {
-    egui::Panel::top("menubar").frame(egui::Frame::new().fill(BG_DEEP).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| {
+    egui::Panel::top("menubar").frame(egui::Frame::new().fill(pal::bg_deep()).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.label(RichText::new("KARVUS").strong().color(ACCENT));
+            ui.label(RichText::new("KARVUS").strong().color(pal::accent()));
             ui.add_space(6.0);
             for (m, l) in [(Mode::Daw, "DAW"), (Mode::Editor, "Sample editor")] {
                 if ui.selectable_label(app.mode == m, RichText::new(l).strong()).clicked() {
@@ -20,8 +20,19 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
                 Mode::Daw => super::daw::menus(app, ui),
                 Mode::Editor => menus(app, ui),
             }
+            if ui.add(egui::Button::new("Find sounds").selected(app.finder.open)).on_hover_text("Look through a long video or recording for drums, notes and noises to sample").clicked() {
+                app.finder.open = !app.finder.open;
+            }
+            if ui.add(egui::Button::new("Settings").selected(app.settings_open)).on_hover_text("Theme, transcription models, autosave, note names… (Ctrl+,)").clicked() {
+                app.settings_open = !app.settings_open;
+            }
         });
     });
+    if ui.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma))) {
+        app.settings_open = !app.settings_open;
+    }
+    super::settings::window(app, ui);
+    super::finder::window(app, ui);
     if app.mode == Mode::Daw {
         super::daw::draw(app, ui);
         return;
@@ -29,19 +40,19 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     handle_drop(app, ui);
     shortcuts(app, ui);
 
-    egui::Panel::top("transport").frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(10, 6))).show(ui, |ui| {
+    egui::Panel::top("transport").frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::symmetric(10, 6))).show(ui, |ui| {
         transport(app, ui);
     });
-    egui::Panel::bottom("status").frame(egui::Frame::new().fill(BG_DEEP).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| {
+    egui::Panel::bottom("status").frame(egui::Frame::new().fill(pal::bg_deep()).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| {
         status_bar(app, ui);
     });
-    egui::Panel::bottom("keyboard").resizable(false).exact_size(92.0).frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(10, 6))).show(ui, |ui| {
+    egui::Panel::bottom("keyboard").resizable(false).exact_size(92.0).frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::symmetric(10, 6))).show(ui, |ui| {
         super::keyboard::keyboard(app, ui);
     });
     egui::Panel::right("side").resizable(true).default_size(430.0).size_range(340.0..=760.0)
-        .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::same(10)))
+        .frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::same(10)))
         .show(ui, |ui| side_panel(app, ui));
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::same(8))).show(ui, |ui| {
+    egui::CentralPanel::default().frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::same(8))).show(ui, |ui| {
         super::waveform::view(app, ui);
     });
 }
@@ -178,7 +189,7 @@ fn menus(app: &mut App, ui: &mut Ui) {
         }
     });
     ui.menu_button("Process", |ui| {
-        ui.label(RichText::new("Applies to selection (or everything)").color(TEXT_DIM).small());
+        ui.label(RichText::new("Applies to selection (or everything)").color(pal::text_dim()).small());
         for (label, ty, vals) in [
             ("Normalize to -0.3 dB", EffectType::Normalize, None),
             ("Reverse", EffectType::Reverse, None),
@@ -208,7 +219,7 @@ fn menus(app: &mut App, ui: &mut Ui) {
             for &ty in EffectType::ALL {
                 if ty.category() != cat {
                     cat = ty.category();
-                    ui.label(RichText::new(cat).color(ACCENT).small());
+                    ui.label(RichText::new(cat).color(pal::accent()).small());
                 }
                 if ui.button(ty.name()).clicked() {
                     app.add_builtin(ty);
@@ -258,9 +269,9 @@ fn transport(app: &mut App, ui: &mut Ui) {
             let (r, _) = ui.allocate_exact_size(egui::vec2(60.0, 18.0), egui::Sense::hover());
             for (i, v) in m.iter().enumerate() {
                 let row = egui::Rect::from_min_size(r.min + egui::vec2(0.0, i as f32 * 9.0), egui::vec2(60.0, 7.0));
-                ui.painter().rect_filled(row, 2.0, BG_DEEP);
+                ui.painter().rect_filled(row, 2.0, pal::bg_deep());
                 let wfrac = v.clamp(0.0, 1.0);
-                let col = if *v > 0.98 { egui::Color32::RED } else if *v > 0.7 { WARN } else { GOOD };
+                let col = if *v > 0.98 { egui::Color32::RED } else if *v > 0.7 { pal::warn() } else { pal::good() };
                 ui.painter().rect_filled(egui::Rect::from_min_size(row.min, egui::vec2(60.0 * wfrac, 7.0)), 2.0, col);
             }
         }
@@ -271,7 +282,7 @@ fn transport(app: &mut App, ui: &mut Ui) {
             let name = v.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let edited = !app.video_map.is_identity(app.buf.sample_rate);
             let tip = format!("This sample comes from {name}. With Video on, sending it to the DAW also sends the video, cut / reversed / stretched like the audio{}. Off: the audio only.", if edited { " (edited: a new video is cut when you send)" } else { "" });
-            let col = if app.send_video { TARGET } else { TEXT_DIM };
+            let col = if app.send_video { pal::target() } else { pal::text_dim() };
             ui.checkbox(&mut app.send_video, RichText::new(if edited { "Video (edited)" } else { "Video" }).color(col)).on_hover_text(tip);
         }
         if let Some(l) = app.link_label() {
@@ -281,6 +292,17 @@ fn transport(app: &mut App, ui: &mut Ui) {
         } else if !app.buf.is_empty() {
             if ui.button("To DAW sampler").on_hover_text("Create a sampler track with this sample (root note included)").clicked() {
                 app.send_to_daw(true);
+            }
+            if let Some(p) = app.path.clone().filter(|_| !app.dirty) {
+                if ui.button("Find sounds…").on_hover_text("Look through this file for drums, notes and noises to sample").clicked() {
+                    super::finder::open_file(app, p);
+                }
+            }
+            if ui.button("To DAW as MIDI…").on_hover_text("Write this sample's notes out as MIDI in the DAW (a melody, or a whole mix with MuScriptor)").clicked() {
+                let name = app.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or("sample".into());
+                let buf = app.buf.clone();
+                app.mode = crate::app::Mode::Daw;
+                crate::ui::daw::transcribe::open_buffer(app, &name, buf);
             }
         }
         if app.preview.is_some() {
@@ -299,20 +321,20 @@ fn transport(app: &mut App, ui: &mut Ui) {
                 app.buf.sample_rate,
                 if app.buf.num_channels() == 1 { "mono".to_string() } else if app.buf.num_channels() == 2 { "stereo".to_string() } else { format!("{} ch", app.buf.num_channels()) },
                 app.buf.duration_secs()
-            )).color(TEXT_DIM));
+            )).color(pal::text_dim()));
             if let Some(a) = &app.tune.analysis {
                 if let Some(h) = a.source_hz {
-                    ui.label(RichText::new(format!("{}  ({:.1} Hz)", crate::dsp::notes::describe_hz(h, app.tune.settings.a4, app.convention), h)).color(CONTOUR));
+                    ui.label(RichText::new(format!("{}  ({:.1} Hz)", crate::dsp::notes::describe_hz(h, app.tune.settings.a4, app.convention), h)).color(pal::contour()));
                 }
             }
             if let Some(r) = app.meta.root_note {
-                ui.label(RichText::new(format!("root {}", app.convention.midi_to_name(r as i32))).color(TARGET)).on_hover_text("Root note stored in the WAV smpl chunk");
+                ui.label(RichText::new(format!("root {}", app.convention.midi_to_name(r as i32))).color(pal::target())).on_hover_text("Root note stored in the WAV smpl chunk");
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if let Some((s, e)) = app.selection {
                 let sr = app.buf.sample_rate as f64;
-                ui.label(RichText::new(format!("sel {:.3}–{:.3} s ({:.3} s)", s as f64 / sr, e as f64 / sr, (e - s) as f64 / sr)).color(ACCENT).monospace());
+                ui.label(RichText::new(format!("sel {:.3}–{:.3} s ({:.3} s)", s as f64 / sr, e as f64 / sr, (e - s) as f64 / sr)).color(pal::accent()).monospace());
             }
         });
     });
@@ -324,12 +346,12 @@ fn status_bar(app: &mut App, ui: &mut Ui) {
             ui.spinner();
             ui.label(format!("{}…", job.label));
         }
-        ui.label(RichText::new(&app.status).color(TEXT_DIM));
+        ui.label(RichText::new(&app.status).color(pal::text_dim()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if let Some(e) = &app.player_error {
-                ui.label(RichText::new(e).color(WARN));
+                ui.label(RichText::new(e).color(pal::warn()));
             } else if let Some(p) = &app.player {
-                ui.label(RichText::new(format!("{} @ {} Hz", p.device_name, p.device_rate)).color(TEXT_DIM).small());
+                ui.label(RichText::new(format!("{} @ {} Hz", p.device_name, p.device_rate)).color(pal::text_dim()).small());
             }
         });
     });
@@ -357,7 +379,7 @@ fn side_panel(app: &mut App, ui: &mut Ui) {
         None => "Acts on: whole sample".to_string(),
     };
     if !matches!(app.tab, Tab::Plugins | Tab::Settings) {
-        ui.label(RichText::new(scope).color(TEXT_DIM).small());
+        ui.label(RichText::new(scope).color(pal::text_dim()).small());
     }
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match app.tab {
         Tab::Tune => super::tune::panel(app, ui),

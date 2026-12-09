@@ -5,7 +5,9 @@ use super::fx::VideoFx;
 use super::model::*;
 use crate::daw::project::{ClipData, Project, TrackKind};
 use crate::dsp::pitch::PitchAlgo;
+use std::borrow::Cow;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// One note (or audio clip) showing video, times in seconds of the song.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,10 +46,10 @@ pub struct Layer {
     pub end: NoteEnd,
     pub fx: Vec<VideoFx>,
     pub sources: Vec<PathBuf>,
-    /// Sorted by start.
-    pub events: Vec<Event>,
+    /// Sorted by start (shared: `VideoSnap::at` copies layers every frame).
+    pub events: Arc<Vec<Event>>,
     /// Per voice (from 1): indices into `events`, sorted by start.
-    pub voices: Vec<Vec<usize>>,
+    pub voices: Arc<Vec<Vec<usize>>>,
     /// Smart note ends: rests up to this long (seconds) are held.
     pub hold_gap: f64,
 }
@@ -109,6 +111,32 @@ pub fn assign_voices(events: &mut [Event]) -> Vec<Vec<usize>> {
     voices
 }
 
+/// Split held notes into steps of `step` seconds on the song's grid: each step shows one
+/// of the notes sounding then (chosen by `mode`), restarted like a retriggered sample.
+pub fn arpeggiate(events: &[Event], mode: Arp, step: f64) -> Vec<Event> {
+    let mut out = Vec::new();
+    let Some(first) = events.first() else { return out };
+    let end = events.iter().map(|e| e.end).fold(0.0, f64::max);
+    let mut k = (first.start / step + 1e-9).floor() as u64;
+    loop {
+        let t0 = k as f64 * step;
+        if t0 >= end {
+            break;
+        }
+        let t1 = t0 + step;
+        // notes sounding in this step (started before its end, not yet over)
+        let mut held: Vec<&Event> = events.iter().filter(|e| e.start < t1 - 1e-9 && e.end > t0 + 1e-9).collect();
+        if !held.is_empty() {
+            held.sort_by_key(|e| e.key);
+            let e = held[mode.pick(k, held.len())];
+            let start = t0.max(e.start);
+            out.push(Event { start, end: t1.min(e.end), ..e.clone() });
+        }
+        k += 1;
+    }
+    out
+}
+
 /// Rests between the merged events, in beats.
 fn rests(events: &[Event], spb: f64) -> Vec<f64> {
     let mut out = Vec::new();
@@ -140,11 +168,93 @@ pub struct VideoSnap {
     pub cues: Vec<CueSnap>,
     pub layers: Vec<Layer>,
     pub end_secs: f64,
-    /// Seconds per beat (trail cells are delayed in beats).
+    /// Seconds per beat at the start (trail delays and drifts, in beats, use it).
     pub spb: f64,
+    /// The tempo map (song seconds <-> beats).
+    pub tempo: Arc<crate::daw::tempo::Tempo>,
+    /// Automation of video effect parameters.
+    pub auto: Option<Arc<VideoAuto>>,
+    /// Motion blur: (frames averaged, seconds they span).
+    pub blur: (u32, f64),
+}
+
+/// Automated video effect parameters: lanes and modulators routed to them.
+#[derive(Debug)]
+pub struct VideoAuto {
+    pub snap: crate::daw::automation::AutoSnap,
+    /// (layer, effect index, parameter, target index in `snap`)
+    pub links: Vec<(usize, usize, usize, usize)>,
+}
+
+impl VideoAuto {
+    fn build(p: &Project, layers: &[Layer]) -> Option<Arc<Self>> {
+        use crate::daw::automation::{AutoSnap, Target};
+        let snap = AutoSnap::build(&p.automation, p.automation.out.0.clone(), |t| p.target_base(t), |t| t.is_video());
+        let mut links = Vec::new();
+        for (ti, t) in snap.targets.iter().enumerate() {
+            let Target::VideoFx { track, fx, param } = t.target else { continue };
+            let Some(li) = layers.iter().position(|l| l.track == track) else { continue };
+            let Some(fi) = layers[li].fx.iter().position(|f| f.id == fx) else { continue };
+            links.push((li, fi, param as usize, ti));
+        }
+        (!links.is_empty()).then(|| Arc::new(Self { snap, links }))
+    }
+
+    /// Each modulator's output at song time `t` (note modulators replay the notes so far).
+    fn mods(&self, layers: &[Layer], t: f64, tempo: &crate::daw::tempo::Tempo) -> Vec<f32> {
+        use crate::daw::automation::{note_event, NoteState};
+        let beat = tempo.beat(t);
+        let bpm = tempo.bpm(beat);
+        self.snap
+            .lfos
+            .iter()
+            .zip(&self.snap.sources)
+            .map(|(l, src)| match src {
+                None => l.output(&NoteState::default(), beat, t, t, bpm).1,
+                Some(tracks) => {
+                    let mut evs: Vec<(f64, bool, u8, u8)> = Vec::new();
+                    for layer in layers.iter().filter(|x| tracks.is_empty() || tracks.contains(&x.track)) {
+                        let n = layer.events.partition_point(|e| e.start <= t);
+                        for e in &layer.events[..n] {
+                            evs.push((e.start, true, e.key, e.vel));
+                            if e.end <= t {
+                                evs.push((e.end, false, e.key, e.vel));
+                            }
+                        }
+                    }
+                    // offs before ons at the same time (a note ending as the next starts)
+                    evs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                    let mut n = NoteState::default();
+                    for (time, on, key, vel) in evs {
+                        note_event(l, &mut n, time, on, key, vel);
+                    }
+                    l.output(&n, beat, t, t, bpm).1
+                }
+            })
+            .collect()
+    }
 }
 
 impl VideoSnap {
+    /// The snapshot at song time `t`: with automated video effect parameters set (a cheap
+    /// copy), or itself when nothing is automated.
+    pub fn at(&self, t: f64) -> Cow<'_, VideoSnap> {
+        let Some(a) = &self.auto else { return Cow::Borrowed(self) };
+        let mods = a.mods(&self.layers, t, &self.tempo);
+        let beat = self.tempo.beat(t);
+        let mut s = self.clone();
+        for &(li, fi, pi, ti) in &a.links {
+            let f = &mut s.layers[li].fx[fi];
+            let Some(d) = f.kind.params().get(pi) else { continue };
+            let v = crate::plugins::builtin::from_norm(d, a.snap.value_with(ti, beat, &mods) as f64);
+            if f.params.len() <= pi {
+                f.params = (0..=pi).map(|i| f.p(i)).collect();
+            }
+            f.params[pi] = v;
+        }
+        Cow::Owned(s)
+    }
+
     pub fn layer(&self, track: u64) -> Option<&Layer> {
         self.layers.iter().find(|l| l.track == track)
     }
@@ -159,6 +269,8 @@ impl VideoSnap {
 
     pub fn build(p: &Project) -> Self {
         let spb = 60.0 / p.bpm.max(1.0);
+        let tempo = Arc::new(p.tempo());
+        let tm = &*tempo;
         let any_solo = p.tracks.iter().any(|t| t.solo);
         let mut layers = Vec::new();
         for t in &p.tracks {
@@ -192,8 +304,8 @@ impl VideoSnap {
                         for c in t.clips.iter().filter(|c| !c.muted) {
                             let ClipData::Midi(notes) = &c.data else { continue };
                             for n in notes.iter().filter(|n| !n.slide && n.start < c.len && n.key >= slot.key_lo && n.key <= slot.key_hi) {
-                                let start = (c.start + n.start) * spb;
-                                let end = (c.start + (n.start + n.len).min(c.len)) * spb;
+                                let start = tm.secs(c.start + n.start);
+                                let end = tm.secs(c.start + (n.start + n.len).min(c.len));
                                 let mut e = Event { start, end, index: 0, key: n.key, vel: n.vel, source: si, src_start: v.offset, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1 };
                                 if follow {
                                     let semis = match sm {
@@ -234,7 +346,7 @@ impl VideoSnap {
                             }
                         };
                         let off = a.offset as f64 / a.buf.sample_rate.max(1) as f64 + v.offset;
-                        events.push(Event { start: c.start * spb, end: c.end() * spb, index: 0, key: 60, vel: 100, source: si, src_start: off, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1 });
+                        events.push(Event { start: tm.secs(c.start), end: tm.secs(c.end()), index: 0, key: 60, vel: 100, source: si, src_start: off, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1 });
                     }
                 }
             }
@@ -242,25 +354,29 @@ impl VideoSnap {
                 continue;
             }
             events.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.key.cmp(&b.key)));
+            if v.arp != Arp::Off {
+                events = arpeggiate(&events, v.arp, v.arp_rate.max(1.0 / 64.0) * spb);
+            }
             let root = t.instruments.iter().find_map(|s| s.sampler()).map(|s| s.settings.root).unwrap_or(60.0);
             let bpb = p.beats_per_bar.max(1) as f64;
             for (i, e) in events.iter_mut().enumerate() {
                 e.index = i as u32;
-                e.flip = v.flip.flips(i as u32, e.key, root, e.start / spb, bpb);
+                e.flip = v.flip.flips(i as u32, e.key, root, tm.beat(e.start), bpb);
             }
             let voices = assign_voices(&mut events);
             let hold_gap = phrase_gap(rests(&events, spb)) * spb;
-            layers.push(Layer { track: t.id, fit: v.fit, end: v.end, fx: v.fx.clone(), sources, events, voices, hold_gap });
+            layers.push(Layer { track: t.id, fit: v.fit, end: v.end, fx: v.fx.clone(), sources, events: Arc::new(events), voices: Arc::new(voices), hold_gap });
         }
         let vs = &p.video;
         let scenes = if vs.scenes.is_empty() { vec![Scene::auto(0, "Auto", &layers.iter().map(|l| l.track).collect::<Vec<_>>())] } else { vs.scenes.clone() };
         let mut cues: Vec<CueSnap> = vs
             .cues
             .iter()
-            .filter_map(|c| Some(CueSnap { start: c.beat * spb, len: c.len.max(0.0) * spb, scene: scenes.iter().position(|s| s.id == c.scene)?, transition: c.transition }))
+            .filter_map(|c| Some(CueSnap { start: tm.secs(c.beat), len: tm.dur(c.beat, c.beat + c.len.max(0.0)), scene: scenes.iter().position(|s| s.id == c.scene)?, transition: c.transition }))
             .collect();
         cues.sort_by(|a, b| a.start.total_cmp(&b.start));
-        VideoSnap { width: vs.width.max(16), height: vs.height.max(16), fps: vs.fps.clamp(1, 120), scenes, cues, layers, end_secs: p.song_end() * spb, spb }
+        let auto = VideoAuto::build(p, &layers);
+        VideoSnap { width: vs.width.max(16), height: vs.height.max(16), fps: vs.fps.clamp(1, 120), scenes, cues, layers, end_secs: tm.secs(p.song_end()), spb, tempo: tempo.clone(), auto, blur: (vs.motion_blur.min(16), vs.shutter.clamp(0.0, 1.0) as f64 / vs.fps.clamp(1, 120) as f64) }
     }
 
     /// Scenes showing at `t`: (previous scene, current scene, transition, progress 0..1).
@@ -362,4 +478,20 @@ mod tests {
         assert!((l.events[0].rate - 2.0).abs() < 1e-9 && l.events[0].src_start == 0.0);
     }
 
+
+    /// A held chord turns into steps that walk its notes; a lone note retriggers each step.
+    #[test]
+    fn arpeggio_steps() {
+        let ev = |start: f64, end: f64, key: u8| Event { start, end, index: 0, key, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 9.0, flip: (false, false), voice: 1 };
+        let chord = vec![ev(0.0, 1.0, 60), ev(0.0, 1.0, 64), ev(0.0, 1.0, 67)];
+        let up = arpeggiate(&chord, Arp::Up, 0.25);
+        assert_eq!(up.iter().map(|e| (e.start, e.key)).collect::<Vec<_>>(), vec![(0.0, 60), (0.25, 64), (0.5, 67), (0.75, 60)]);
+        assert!(up.iter().all(|e| (e.end - e.start - 0.25).abs() < 1e-9));
+        let ud = arpeggiate(&chord, Arp::UpDown, 0.125);
+        assert_eq!(ud.iter().map(|e| e.key).collect::<Vec<_>>(), vec![60, 64, 67, 64, 60, 64, 67, 64]);
+        assert_eq!(arpeggiate(&chord, Arp::Down, 0.5).iter().map(|e| e.key).collect::<Vec<_>>(), vec![67, 64]);
+        // a short note keeps its own end; rests stay empty
+        let solo = arpeggiate(&[ev(0.1, 0.3, 60), ev(2.0, 2.5, 62)], Arp::Up, 0.25);
+        assert_eq!(solo.iter().map(|e| (e.start, e.end)).collect::<Vec<_>>(), vec![(0.1, 0.25), (0.25, 0.3), (2.0, 2.25), (2.25, 2.5)]);
+    }
 }

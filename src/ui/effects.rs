@@ -14,7 +14,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                 for &ty in EffectType::ALL {
                     if ty.category() != cat {
                         cat = ty.category();
-                        ui.label(RichText::new(cat).color(ACCENT).small());
+                        ui.label(RichText::new(cat).color(pal::accent()).small());
                     }
                     if ui.button(ty.name()).clicked() {
                         app.add_builtin(ty);
@@ -32,7 +32,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
     });
     if app.chain.is_empty() {
         ui.add_space(10.0);
-        ui.label(RichText::new("The chain is empty. Add built-in effects or VST2 / VST3 / CLAP plugins; they run top to bottom over the selection (or the whole sample).").color(TEXT_DIM));
+        ui.label(RichText::new("The chain is empty. Add built-in effects or VST2 / VST3 / CLAP plugins; they run top to bottom over the selection (or the whole sample).").color(pal::text_dim()));
         return;
     }
     ui.add_space(4.0);
@@ -41,7 +41,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
     let mut status: Option<String> = None;
     for (i, slot) in app.chain.iter_mut().enumerate() {
         egui::Frame::new()
-            .fill(if slot.enabled { BG_RAISED } else { BG_DEEP })
+            .fill(if slot.enabled { pal::bg_raised() } else { pal::bg_deep() })
             .corner_radius(6.0)
             .inner_margin(egui::Margin::same(6))
             .show(ui, |ui| {
@@ -49,7 +49,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut slot.enabled, "").on_hover_text("Enable / bypass");
                     let arrow = if slot.expanded { "[-]" } else { "[+]" };
-                    let name = RichText::new(format!("{arrow} {}", slot.name())).strong().color(if slot.is_plugin() { WAVE } else { egui::Color32::WHITE });
+                    let name = RichText::new(format!("{arrow} {}", slot.name())).strong().color(if slot.is_plugin() { pal::wave() } else { egui::Color32::WHITE });
                     if ui.add(egui::Label::new(name).sense(egui::Sense::click()).truncate()).clicked() {
                         slot.expanded = !slot.expanded;
                     }
@@ -69,7 +69,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                     return;
                 }
                 ui.horizontal(|ui| {
-                    ui.add_sized([118.0, 18.0], egui::Label::new(RichText::new("Dry / wet").color(TEXT_DIM)));
+                    ui.add_sized([118.0, 18.0], egui::Label::new(RichText::new("Dry / wet").color(pal::text_dim())));
                     ui.add(egui::Slider::new(&mut slot.mix, 0.0..=1.0));
                 });
                 match &mut slot.kind {
@@ -78,7 +78,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                             param(ui, (slot.id, pi), d, &mut values[pi]);
                         }
                         if ty.params().is_empty() {
-                            ui.label(RichText::new("No parameters.").color(TEXT_DIM).small());
+                            ui.label(RichText::new("No parameters.").color(pal::text_dim()).small());
                         }
                     }
                     SlotKind::Plugin { plugin, tail, filter } => {
@@ -100,7 +100,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                         });
                         let count = plugin.param_count();
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("{count} parameters")).color(TEXT_DIM).small());
+                            ui.label(RichText::new(format!("{count} parameters")).color(pal::text_dim()).small());
                             ui.add(egui::TextEdit::singleline(filter).hint_text("filter…").desired_width(140.0));
                         });
                         let f = filter.to_lowercase();
@@ -111,7 +111,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                             for &k in &indices[rows] {
                                 let Some(info) = plugin.param_info(k) else { continue };
                                 ui.horizontal(|ui| {
-                                    ui.add_sized([130.0, 18.0], egui::Label::new(RichText::new(&info.name).color(TEXT_DIM)).truncate());
+                                    ui.add_sized([130.0, 18.0], egui::Label::new(RichText::new(&info.name).color(pal::text_dim())).truncate());
                                     let mut v = info.value;
                                     let slider = egui::Slider::new(&mut v, 0.0..=1.0).show_value(false);
                                     let slider = if info.steps > 0 { slider.step_by(1.0 / info.steps as f64) } else { slider };
@@ -146,7 +146,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
     ui.add_space(6.0);
     let has_plugins = app.chain.iter().any(|s| s.is_plugin());
     if has_plugins {
-        ui.label(RichText::new("Plugins render on the UI thread; the window may pause briefly.").small().color(TEXT_DIM));
+        ui.label(RichText::new("Plugins render on the UI thread; the window may pause briefly.").small().color(pal::text_dim()));
     }
     if let Some(t) = preview_apply(ui, app.job.is_some()) {
         app.run_chain(t);

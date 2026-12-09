@@ -22,6 +22,9 @@ struct PluginFile {
     mix: f32,
     state_file: Option<String>,
     params: Vec<f64>,
+    /// Sidechain source: a track index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sidechain: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,8 +68,16 @@ enum ClipKind {
         gain: f32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         video: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "is_no_fade")]
+        fade_in: super::project::Fade,
+        #[serde(default, skip_serializing_if = "is_no_fade")]
+        fade_out: super::project::Fade,
     },
     Midi { notes: Vec<Note> },
+}
+
+fn is_no_fade(f: &super::project::Fade) -> bool {
+    *f == Default::default()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -122,6 +133,10 @@ struct ProjectFile {
     automation: super::automation::Automation,
     #[serde(default)]
     render: super::render::RenderSettings,
+    #[serde(default)]
+    key_scale: super::project::KeyScale,
+    #[serde(default, skip_serializing_if = "super::tempo::TempoMap::is_empty")]
+    tempo_map: super::tempo::TempoMap,
 }
 
 fn files_dir(path: &Path) -> PathBuf {
@@ -132,14 +147,29 @@ fn files_dir(path: &Path) -> PathBuf {
 struct Writer {
     /// None: write nothing, just name things (for `fingerprint`).
     dir: Option<PathBuf>,
+    /// Skip plugin states and parameters (no plugin locks): for the undo history.
+    light: bool,
+    /// Autosave: audio to write later (on a background thread) instead of now.
+    defer: Option<Vec<(PathBuf, Arc<AudioBuf>)>>,
+    /// Buffers this build used, with their file names.
+    used: HashMap<usize, (String, Arc<AudioBuf>)>,
+    /// Plugin state files this build wrote.
+    states: Vec<String>,
+    /// Track ids to indices (sidechain sources are saved by index).
+    tracks: HashMap<u64, usize>,
     written: HashMap<usize, String>,
     n: usize,
 }
 
 impl Writer {
+    fn new(dir: Option<PathBuf>, light: bool) -> Self {
+        Self { dir, light, defer: None, used: HashMap::new(), states: Vec::new(), tracks: HashMap::new(), written: HashMap::new(), n: 0 }
+    }
+
     fn audio(&mut self, buf: &Arc<AudioBuf>, hint: &str) -> Result<String> {
         let key = Arc::as_ptr(buf) as usize;
         if let Some(n) = self.written.get(&key) {
+            self.used.insert(key, (n.clone(), buf.clone()));
             return Ok(n.clone());
         }
         self.n += 1;
@@ -147,17 +177,25 @@ impl Writer {
         let name = match &self.dir {
             Some(dir) => {
                 let name = format!("{:03}_{clean}.wav", self.n);
-                save_wav(&dir.join(&name), buf, WavFormat::Float32, &SampleMeta::default())?;
+                match &mut self.defer {
+                    Some(v) => v.push((dir.join(&name), buf.clone())),
+                    None => save_wav(&dir.join(&name), buf, WavFormat::Float32, &SampleMeta::default())?,
+                }
                 name
             }
             // the same buffer (edits replace the Arc) has the same name
             None => format!("{key:x}_{}", buf.len()),
         };
         self.written.insert(key, name.clone());
+        self.used.insert(key, (name.clone(), buf.clone()));
         Ok(name)
     }
 
     fn plugin(&mut self, s: &PluginSlot) -> Result<PluginFile> {
+        if self.light {
+            let r = &s.r;
+            return Ok(PluginFile { format: r.format.label().to_string(), path: r.path.clone(), sub_id: r.sub_id.clone(), name: r.name.clone(), enabled: s.enabled, mix: s.mix, state_file: Some(format!("{:x}", Arc::as_ptr(&s.plugin) as *const () as usize)), params: Vec::new(), sidechain: s.sidechain.and_then(|id| self.tracks.get(&id).copied()) });
+        }
         let mut p = s.plugin.lock();
         let state_file = match p.save_state() {
             Some(data) => {
@@ -166,6 +204,7 @@ impl Writer {
                     Some(dir) => {
                         let name = format!("{:03}_plugin.bin", self.n);
                         std::fs::write(dir.join(&name), data)?;
+                        self.states.push(name.clone());
                         Some(name)
                     }
                     None => Some(format!("{:x}", hash(&data))),
@@ -184,6 +223,7 @@ impl Writer {
             mix: s.mix,
             state_file,
             params,
+            sidechain: s.sidechain.and_then(|id| self.tracks.get(&id).copied()),
         })
     }
 }
@@ -207,7 +247,7 @@ pub fn save(d: &DawState, path: &Path) -> Result<()> {
             }
         }
     }
-    let f = build(d, &mut Writer { dir: Some(dir), written: HashMap::new(), n: 0 })?;
+    let f = build(d, &mut Writer::new(Some(dir), false))?;
     std::fs::write(path, serde_json::to_string_pretty(&f)?)?;
     Ok(())
 }
@@ -215,7 +255,17 @@ pub fn save(d: &DawState, path: &Path) -> Result<()> {
 /// A hash of everything `save` would write (samples by identity, plugin states by
 /// content). Equal fingerprints: nothing to save.
 pub fn fingerprint(d: &DawState) -> u64 {
-    match build(d, &mut Writer { dir: None, written: HashMap::new(), n: 0 }).ok().and_then(|f| serde_json::to_vec(&f).ok()) {
+    fingerprint_with(d, false)
+}
+
+/// Like `fingerprint`, but plugins count by identity only (no locks, cheap): the undo
+/// history uses it to see whether an edit changed the project.
+pub fn edit_fingerprint(d: &DawState) -> u64 {
+    fingerprint_with(d, true)
+}
+
+fn fingerprint_with(d: &DawState, light: bool) -> u64 {
+    match build(d, &mut Writer::new(None, light)).ok().and_then(|f| serde_json::to_vec(&f).ok()) {
         Some(j) => hash(&j),
         None => 0,
     }
@@ -223,6 +273,7 @@ pub fn fingerprint(d: &DawState) -> u64 {
 
 fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
     let p = &d.project;
+    w.tracks = p.tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
     let mut tracks = Vec::new();
     for t in &p.tracks {
         let mut instruments = Vec::new();
@@ -245,7 +296,7 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
         let mut clips = Vec::new();
         for c in &t.clips {
             let kind = match &c.data {
-                ClipData::Audio(a) => ClipKind::Audio { file: w.audio(&a.buf, &c.name)?, offset: a.offset, gain: a.gain, video: a.video.clone() },
+                ClipData::Audio(a) => ClipKind::Audio { file: w.audio(&a.buf, &c.name)?, offset: a.offset, gain: a.gain, video: a.video.clone(), fade_in: a.fade_in, fade_out: a.fade_out },
                 ClipData::Midi(n) => ClipKind::Midi { notes: n.clone() },
             };
             clips.push(ClipFile { pattern: c.pattern, name: c.name.clone(), start: c.start, len: c.len, muted: c.muted, kind });
@@ -277,6 +328,8 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
         video,
         automation,
         render: p.render.clone(),
+        key_scale: p.key_scale,
+        tempo_map: p.tempo_map.clone(),
     };
     Ok(f)
 }
@@ -309,6 +362,8 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
             Ok(mut slot) => {
                 slot.enabled = pf.enabled;
                 slot.mix = pf.mix;
+                // (a track index until every track exists, mapped below)
+                slot.sidechain = pf.sidechain.map(|i| i as u64);
                 let mut restored = false;
                 if let Some(sf) = &pf.state_file {
                     if let Ok(data) = std::fs::read(dir.join(sf)) {
@@ -403,7 +458,7 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
         for cf in &tf.clips {
             let data = match &cf.kind {
                 ClipKind::Midi { notes } => ClipData::Midi(notes.clone()),
-                ClipKind::Audio { file, offset, gain, video } => {
+                ClipKind::Audio { file, offset, gain, video, fade_in, fade_out } => {
                     let buf = match audio_cache.get(file) {
                         Some(b) => b.clone(),
                         None => match DawState::load_audio(&dir.join(file), sr) {
@@ -417,7 +472,7 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
                             }
                         },
                     };
-                    ClipData::Audio(AudioClip { buf, offset: *offset, gain: *gain, path: None, video: video.clone() })
+                    ClipData::Audio(AudioClip { buf, offset: *offset, gain: *gain, path: None, video: video.clone(), fade_in: *fade_in, fade_out: *fade_out })
                 }
             };
             let cid = d.project.new_id();
@@ -440,6 +495,7 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
             t.solo = tf.solo;
             t.color = tf.color;
             t.video = tf.video.clone();
+            t.video.fix_ids();
             // older projects: the track's video goes to its first sampler (or first slot)
             if let Some(src) = t.video.legacy_source.take() {
                 let free = |s: &&mut InstSlot| s.video.is_none();
@@ -464,6 +520,14 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
     let mfx: Vec<PluginSlot> = mfx.into_iter().flatten().collect();
     d.project.master_fx = mfx;
     let ids: Vec<u64> = d.project.tracks.iter().map(|t| t.id).collect();
+    for t in d.project.tracks.iter_mut() {
+        for f in t.fx.iter_mut() {
+            f.sidechain = f.sidechain.and_then(|i| ids.get(i as usize).copied());
+        }
+    }
+    for f in d.project.master_fx.iter_mut() {
+        f.sidechain = f.sidechain.and_then(|i| ids.get(i as usize).copied());
+    }
     let mut video = f.video.clone();
     video.map_tracks(|i| ids.get(i as usize).copied());
     d.project.video = video;
@@ -484,6 +548,9 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
     );
     d.project.automation = automation;
     d.project.render = f.render.clone();
+    d.project.key_scale = f.key_scale;
+    d.project.tempo_map = f.tempo_map.clone();
+    d.project.tempo_map.normalise();
     d.video.scene = None;
     d.forget_unused_video();
     d.selected_track = d.project.tracks.first().map(|t| t.id);
@@ -496,4 +563,158 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
 fn clone_inst(i: &InstrumentFile) -> InstrumentFile {
     // InstrumentFile isn't Clone (PluginFile carries no handles, so a JSON round trip is fine)
     serde_json::from_value(serde_json::to_value(i).unwrap_or_default()).unwrap_or(InstrumentFile::None)
+}
+
+// ---------------------------------------------------------------------- autosave
+
+/// Where autosaves go: `~/.local/share/karvus/autosave/<pid>.karvus` (+ `<pid>_files/`,
+/// `<pid>.json` with the project's own path and the time).
+pub fn autosave_dir() -> PathBuf {
+    data_dir().join("autosave")
+}
+
+/// Karvus's own data: `$XDG_DATA_HOME/karvus` (`~/.local/share/karvus`).
+pub fn data_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share"))).unwrap_or_else(std::env::temp_dir);
+    base.join("karvus")
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct AutosaveInfo {
+    /// The project's own file (None: never saved).
+    pub original: Option<PathBuf>,
+    pub name: String,
+    /// Seconds since 1970.
+    pub time: u64,
+    #[serde(skip)]
+    pub file: PathBuf,
+}
+
+/// Autosave state of this process: the files already written (reused while their audio
+/// doesn't change, so a big sample is written once), the last saved fingerprint.
+pub struct Autosave {
+    pub path: PathBuf,
+    files: HashMap<usize, (String, Arc<AudioBuf>)>,
+    n: usize,
+    pub last_fp: u64,
+    pub last_time: std::time::Instant,
+    job: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Autosave {
+    pub fn new(dir: &Path) -> Self {
+        Self::at(dir.join(format!("{}.karvus", std::process::id())))
+    }
+
+    pub fn at(path: PathBuf) -> Self {
+        Self { path, files: HashMap::new(), n: 0, last_fp: 0, last_time: std::time::Instant::now(), job: None }
+    }
+
+    /// Wait for the write in progress.
+    pub fn wait(&mut self) {
+        if let Some(j) = self.job.take() {
+            let _ = j.join();
+        }
+    }
+
+    /// A write is still running.
+    pub fn busy(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| !j.is_finished())
+    }
+
+    /// Save the project here. Plugin states are taken now; audio and the project file are
+    /// written on a background thread (the project file last, so a crash mid-way leaves the
+    /// previous autosave whole).
+    pub fn save(&mut self, d: &DawState) -> Result<()> {
+        let dir = files_dir(&self.path);
+        std::fs::create_dir_all(&dir)?;
+        let mut w = Writer::new(Some(dir.clone()), false);
+        w.defer = Some(Vec::new());
+        w.n = self.n;
+        w.written = self.files.iter().map(|(k, v)| (*k, v.0.clone())).collect();
+        // plugin states: new files each time; the old ones go below
+        let f = build(d, &mut w)?;
+        self.n = w.n;
+        let json = serde_json::to_string(&f)?;
+        let info = AutosaveInfo { original: d.project.path.clone(), name: d.project.name.clone(), time: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_secs()).unwrap_or(0), file: PathBuf::new() };
+        let info = serde_json::to_string(&info)?;
+        let keep: std::collections::HashSet<String> = w.used.values().map(|v| v.0.clone()).chain(w.states.iter().cloned()).collect();
+        let writes = w.defer.take().unwrap_or_default();
+        self.files = w.used;
+        let path = self.path.clone();
+        self.wait();
+        self.job = Some(std::thread::spawn(move || {
+            for (p, b) in writes {
+                let _ = save_wav(&p, &b, WavFormat::Float32, &SampleMeta::default());
+            }
+            let tmp = path.with_extension("karvus.tmp");
+            if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+                let _ = std::fs::write(path.with_extension("json"), info);
+                // files no longer used
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    for e in rd.flatten() {
+                        let n = e.file_name().to_string_lossy().to_string();
+                        if !keep.contains(&n) {
+                            let _ = std::fs::remove_file(e.path());
+                        }
+                    }
+                }
+            }
+        }));
+        Ok(())
+    }
+
+    /// Remove this process's autosave (the work is saved, or thrown away on purpose).
+    pub fn remove(&mut self) {
+        self.wait();
+        remove_autosave(&self.path);
+        self.files.clear();
+        self.last_fp = 0;
+    }
+
+    pub fn exists(&self) -> bool {
+        self.path.exists() || self.job.is_some()
+    }
+}
+
+pub fn remove_autosave(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(path.with_extension("json"));
+    let _ = std::fs::remove_dir_all(files_dir(path));
+}
+
+/// Autosaves left by Karvus processes that are gone (crashed or killed), newest first.
+pub fn find_recoverable(dir: &Path) -> Vec<AutosaveInfo> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else { return out };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("karvus") {
+            continue;
+        }
+        let Some(pid) = p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u32>().ok()) else { continue };
+        if pid == std::process::id() || process_alive(pid) {
+            continue;
+        }
+        let Some(mut info) = std::fs::read_to_string(p.with_extension("json")).ok().and_then(|t| serde_json::from_str::<AutosaveInfo>(&t).ok()) else { continue };
+        info.file = p;
+        out.push(info);
+    }
+    out.sort_by(|a, b| b.time.cmp(&a.time));
+    out
+}
+
+/// Is a Karvus process with this id running?
+fn process_alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|c| c.trim() == "karvus").unwrap_or(false)
+}
+
+/// Open an autosave as the current project: it keeps the project's own path (so Save
+/// writes there) and counts as unsaved. The autosave files stay until it is saved again.
+pub fn recover(d: &mut DawState, info: &AutosaveInfo) -> Result<Vec<String>> {
+    let w = load(d, &info.file)?;
+    d.project.path = info.original.clone();
+    d.project.name = info.name.clone();
+    d.saved = 0;
+    Ok(w)
 }

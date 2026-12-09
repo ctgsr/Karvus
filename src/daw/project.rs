@@ -61,6 +61,44 @@ pub struct AudioClip {
     pub path: Option<PathBuf>,
     /// The video this audio came from: shown in the track's video cell.
     pub video: Option<PathBuf>,
+    pub fade_in: Fade,
+    pub fade_out: Fade,
+}
+
+/// A clip fade: its length in beats and the shape of the curve.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Fade {
+    pub len: f64,
+    /// -1..1: 0 straight, > 0 slow start (exponential), < 0 fast start (logarithmic).
+    pub curve: f32,
+}
+
+impl Fade {
+    /// Gain at `t` (0 = silent end, 1 = full).
+    pub fn gain(&self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        if self.curve.abs() < 1e-4 { t } else { t.powf(2f32.powf(self.curve * 2.0)) }
+    }
+}
+
+/// Samples of the automatic anti-click fade where a clip cuts into its audio (about 4 ms).
+pub const DECLICK_SECS: f64 = 0.004;
+
+/// The fade gain at sample `i` of a clip `len` samples long: user fades (in samples), plus a
+/// short anti-click where the clip starts or ends inside the audio (`cut_in`, `cut_out`).
+pub fn clip_fade_gain(i: f64, len: f64, fin: (f64, Fade), fout: (f64, Fade), declick: f64, cut_in: bool, cut_out: bool) -> f32 {
+    let mut g = 1.0f32;
+    let a = if fin.0 > 0.0 { fin.0 } else if cut_in { declick } else { 0.0 };
+    if a > 0.0 && i < a {
+        g *= if fin.0 > 0.0 { fin.1.gain((i / a) as f32) } else { (i / a) as f32 };
+    }
+    let b = if fout.0 > 0.0 { fout.0 } else if cut_out { declick } else { 0.0 };
+    let left = len - i;
+    if b > 0.0 && left < b {
+        g *= if fout.0 > 0.0 { fout.1.gain((left / b) as f32) } else { (left / b).max(0.0) as f32 };
+    }
+    g
 }
 
 #[derive(Clone)]
@@ -92,6 +130,7 @@ impl Clip {
     }
 }
 
+#[derive(Clone)]
 pub struct Sampler {
     pub sample: Option<Arc<AudioBuf>>,
     pub sample_name: String,
@@ -110,6 +149,7 @@ impl Default for Sampler {
     }
 }
 
+#[derive(Clone)]
 pub struct PluginSlot {
     pub id: u64,
     pub plugin: SharedPlugin,
@@ -119,8 +159,12 @@ pub struct PluginSlot {
     pub mix: f32,
     /// Built-in devices: their parameters and meters, for the UI (no plugin lock needed).
     pub builtin: Option<std::sync::Arc<crate::plugins::builtin::Shared>>,
+    /// Effects with a key input: the track whose output (after its effects and fader)
+    /// drives it.
+    pub sidechain: Option<u64>,
 }
 
+#[derive(Clone)]
 pub enum InstKind {
     Sampler(Box<Sampler>),
     Plugin(PluginSlot),
@@ -128,6 +172,7 @@ pub enum InstKind {
 
 /// One instrument in a track's rack. Several slots play together (layering); each can be
 /// limited to a key range and transposed.
+#[derive(Clone)]
 pub struct InstSlot {
     pub id: u64,
     pub kind: InstKind,
@@ -176,6 +221,7 @@ pub enum TrackKind {
     Instrument,
 }
 
+#[derive(Clone)]
 pub struct Track {
     pub id: u64,
     pub name: String,
@@ -196,6 +242,7 @@ pub struct Track {
     pub video: crate::video::model::TrackVideo,
 }
 
+#[derive(Clone)]
 pub struct Project {
     pub name: String,
     pub path: Option<PathBuf>,
@@ -213,6 +260,51 @@ pub struct Project {
     pub automation: super::automation::Automation,
     /// How "Render" writes the song (format, range, output file).
     pub render: super::render::RenderSettings,
+    /// The song's key and scale (piano roll highlight and snap).
+    pub key_scale: KeyScale,
+    /// Tempo and time signature changes after the start (`bpm` / `beats_per_bar` hold there).
+    pub tempo_map: super::tempo::TempoMap,
+}
+
+/// The song's key and scale: the piano roll shades the scale's rows and can keep notes on
+/// them.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyScale {
+    pub scale: crate::dsp::notes::Scale,
+    /// Pitch class of the root (0 = C).
+    pub root: u8,
+    /// New and moved notes land on the scale.
+    pub snap: bool,
+}
+
+impl Default for KeyScale {
+    fn default() -> Self {
+        Self { scale: crate::dsp::notes::Scale::Chromatic, root: 0, snap: false }
+    }
+}
+
+impl KeyScale {
+    pub fn active(&self) -> bool {
+        self.scale != crate::dsp::notes::Scale::Chromatic
+    }
+    pub fn contains(&self, key: i32) -> bool {
+        self.scale.intervals().contains(&(key - self.root as i32).rem_euclid(12))
+    }
+    /// The nearest key on the scale (the lower one on a tie).
+    pub fn nearest(&self, key: i32) -> i32 {
+        (0..12).flat_map(|d| [key - d, key + d]).find(|k| self.contains(*k)).unwrap_or(key).clamp(0, 127)
+    }
+    /// The next key on the scale up (`dir` > 0) or down.
+    pub fn step(&self, key: i32, dir: i32) -> i32 {
+        let s = dir.signum().max(-1);
+        let s = if s == 0 { 1 } else { s };
+        (1..=12).map(|d| key + s * d).find(|k| self.contains(*k)).unwrap_or(key + s).clamp(0, 127)
+    }
+    /// Snap `key` if snapping is on.
+    pub fn snap_key(&self, key: i32) -> i32 {
+        if self.snap && self.active() { self.nearest(key) } else { key }
+    }
 }
 
 impl Default for Project {
@@ -233,6 +325,8 @@ impl Default for Project {
             video: Default::default(),
             automation: Default::default(),
             render: Default::default(),
+            key_scale: Default::default(),
+            tempo_map: Default::default(),
         }
     }
 }
@@ -297,8 +391,13 @@ impl Project {
         self.tracks.iter().flat_map(|t| t.clips.iter()).map(|c| c.end()).fold(0.0, f64::max)
     }
 
+    /// The compiled tempo map (beats <-> seconds, bars).
+    pub fn tempo(&self) -> super::tempo::Tempo {
+        super::tempo::Tempo::new(self.bpm, self.beats_per_bar, &self.tempo_map)
+    }
+
     pub fn beats_to_secs(&self, b: f64) -> f64 {
-        b * 60.0 / self.bpm
+        if self.tempo_map.points.is_empty() { b * 60.0 / self.bpm.max(1.0) } else { self.tempo().secs(b) }
     }
 
     /// Static (unautomated) normalised value of an automation target.
@@ -312,15 +411,20 @@ impl Project {
             Target::SlotVolume(tr, s) => slot(tr, s).map(|x| vol_to_norm(x.volume)),
             Target::SlotPan(tr, s) => slot(tr, s).map(|x| pan_to_norm(x.pan)),
             Target::Param { .. } => None,
+            Target::VideoFx { track, fx, param } => {
+                let f = self.track(track)?.video.fx.iter().find(|f| f.id == fx)?;
+                let d = f.kind.params().get(param as usize)?;
+                Some(crate::plugins::builtin::to_norm(d, f.p(param as usize)) as f32)
+            }
         }
     }
 
     pub fn snapshot(&self) -> Snap {
         let any_solo = self.tracks.iter().any(|t| t.solo);
-        Snap {
-            auto: super::automation::AutoSnap::build(&self.automation, self.automation.out.0.clone(), |t| self.target_base(t)),
-            bpm: self.bpm,
+        let mut s = Snap {
+            auto: super::automation::AutoSnap::build(&self.automation, self.automation.out.0.clone(), |t| self.target_base(t), |_| true),
             beats_per_bar: self.beats_per_bar,
+            tempo: Arc::new(self.tempo()),
             loop_range: if self.loop_on && self.loop_end > self.loop_start { Some((self.loop_start, self.loop_end)) } else { None },
             metronome: self.metronome,
             master_volume: self.master_volume,
@@ -341,7 +445,7 @@ impl Project {
                             start: c.start,
                             len: c.len,
                             data: match &c.data {
-                                ClipData::Audio(a) => ClipSnapData::Audio { buf: a.buf.clone(), offset: a.offset, gain: a.gain },
+                                ClipData::Audio(a) => ClipSnapData::Audio { buf: a.buf.clone(), offset: a.offset, gain: a.gain, fade_in: a.fade_in, fade_out: a.fade_out },
                                 ClipData::Midi(n) => ClipSnapData::Midi(Arc::new(n.clone())),
                             },
                         })
@@ -365,7 +469,10 @@ impl Project {
                     fx: t.fx.iter().map(FxSnap::from).collect(),
                 })
                 .collect(),
-        }
+            order: Vec::new(),
+        };
+        s.order = track_order(&s.tracks);
+        s
     }
 }
 
@@ -376,16 +483,43 @@ pub struct FxSnap {
     pub plugin: SharedPlugin,
     pub enabled: bool,
     pub mix: f32,
+    pub sidechain: Option<u64>,
 }
 
 impl From<&PluginSlot> for FxSnap {
     fn from(p: &PluginSlot) -> Self {
-        Self { id: p.id, plugin: p.plugin.clone(), enabled: p.enabled, mix: p.mix }
+        Self { id: p.id, plugin: p.plugin.clone(), enabled: p.enabled, mix: p.mix, sidechain: p.sidechain }
     }
 }
 
+/// The order the engine runs tracks in: a track that feeds a sidechain runs before the
+/// tracks it keys, so they hear this block. (In a loop, a key hears the previous block.)
+pub fn track_order(tracks: &[TrackSnap]) -> Vec<usize> {
+    let n = tracks.len();
+    let idx = |id: u64| tracks.iter().position(|t| t.id == id);
+    let deps: Vec<Vec<usize>> = tracks.iter().map(|t| t.fx.iter().filter_map(|f| f.sidechain.and_then(idx)).filter(|&j| tracks[j].id != t.id).collect()).collect();
+    let mut done = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    while order.len() < n {
+        let before = order.len();
+        for i in 0..n {
+            if !done[i] && deps[i].iter().all(|&j| done[j]) {
+                done[i] = true;
+                order.push(i);
+            }
+        }
+        if order.len() == before {
+            // a loop: run the first waiting track anyway
+            let i = (0..n).find(|&i| !done[i]).expect("some track waits");
+            done[i] = true;
+            order.push(i);
+        }
+    }
+    order
+}
+
 pub enum ClipSnapData {
-    Audio { buf: Arc<AudioBuf>, offset: usize, gain: f32 },
+    Audio { buf: Arc<AudioBuf>, offset: usize, gain: f32, fade_in: Fade, fade_out: Fade },
     Midi(Arc<Vec<Note>>),
 }
 
@@ -424,18 +558,20 @@ pub struct TrackSnap {
 
 pub struct Snap {
     pub auto: super::automation::AutoSnap,
-    pub bpm: f64,
     pub beats_per_bar: u32,
+    pub tempo: Arc<super::tempo::Tempo>,
     pub loop_range: Option<(f64, f64)>,
     pub metronome: bool,
     pub master_volume: f32,
     pub master_fx: Vec<FxSnap>,
     pub tracks: Vec<TrackSnap>,
+    /// Indices into `tracks`, in the order to run them (`track_order`).
+    pub order: Vec<usize>,
 }
 
 impl Default for Snap {
     fn default() -> Self {
-        Self { auto: Default::default(), bpm: 120.0, beats_per_bar: 4, loop_range: None, metronome: false, master_volume: 0.8, master_fx: Vec::new(), tracks: Vec::new() }
+        Self { auto: Default::default(), beats_per_bar: 4, tempo: Default::default(), loop_range: None, metronome: false, master_volume: 0.8, master_fx: Vec::new(), tracks: Vec::new(), order: Vec::new() }
     }
 }
 

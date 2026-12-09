@@ -8,6 +8,7 @@ pub mod mixer;
 pub mod patterns;
 pub mod pianoroll;
 pub mod render;
+pub mod transcribe;
 pub mod video;
 
 use super::theme::*;
@@ -39,6 +40,28 @@ pub fn is_project(p: &std::path::Path) -> bool {
     p.extension().map(|e| e == "karvus").unwrap_or(false) || crate::daw::flp::is_flp(p)
 }
 
+/// Import a MIDI file: onto `track` as one clip, or as new tracks.
+pub fn import_midi(app: &mut App, p: &std::path::Path, track: Option<u64>, beat: f64) {
+    let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    match crate::daw::midi_import::read(p) {
+        Ok(f) if f.parts.is_empty() => app.daw.status = Some(format!("{} has no notes", p.display())),
+        Ok(f) => {
+            let inst = track.filter(|t| app.daw.project.track(*t).is_some_and(|t| t.kind == crate::daw::project::TrackKind::Instrument));
+            match inst {
+                Some(t) => {
+                    crate::daw::midi_import::import_clip(&mut app.daw, &f, &name, t, beat);
+                    app.daw.status = Some(format!("Imported {name}: {} notes", f.parts.iter().map(|p| p.notes.len()).sum::<usize>()));
+                }
+                None => {
+                    let ids = crate::daw::midi_import::import_tracks(&mut app.daw, &f, &name, beat);
+                    app.daw.status = Some(format!("Imported {name}: {} tracks", ids.len()));
+                }
+            }
+        }
+        Err(e) => app.daw.status = Some(format!("Couldn't read {}: {e:#}", p.display())),
+    }
+}
+
 pub fn is_audio(p: &std::path::Path) -> bool {
     p.extension().and_then(|e| e.to_str()).map(|e| MEDIA_EXT.contains(&e.to_ascii_lowercase().as_str())).unwrap_or(false)
 }
@@ -46,16 +69,17 @@ pub fn is_audio(p: &std::path::Path) -> bool {
 pub fn draw(app: &mut App, ui: &mut Ui) {
     shortcuts(app, ui);
     computer_keyboard(app, ui);
-    egui::Panel::top("daw_transport").frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(10, 6))).show(ui, |ui| transport(app, ui));
-    egui::Panel::bottom("daw_status").frame(egui::Frame::new().fill(BG_DEEP).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| status(app, ui));
+    egui::Panel::top("daw_transport").frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::symmetric(10, 6))).show(ui, |ui| transport(app, ui));
+    egui::Panel::bottom("daw_status").frame(egui::Frame::new().fill(pal::bg_deep()).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| status(app, ui));
     egui::Panel::left("daw_browser")
         .resizable(true)
         .default_size(220.0)
         .size_range(150.0..=480.0)
-        .frame(egui::Frame::new().fill(BG_DEEP).inner_margin(egui::Margin::same(6)))
+        .frame(egui::Frame::new().fill(pal::bg_deep()).inner_margin(egui::Margin::same(6)))
         .show(ui, |ui| browser(app, ui));
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(BG_DEEP)).show(ui, |ui| arrange::view(app, ui));
+    egui::CentralPanel::default().frame(egui::Frame::new().fill(pal::bg_deep())).show(ui, |ui| arrange::view(app, ui));
     windows(app, ui);
+    transcribe::window(app, ui);
 }
 
 /// Where a window first appears, inside `area` (the screen).
@@ -82,7 +106,7 @@ fn windows(app: &mut App, ui: &mut Ui) {
             continue;
         }
         let mut open = true;
-        let frame = egui::Frame::window(ui.style()).fill(BG).inner_margin(egui::Margin::same(6));
+        let frame = egui::Frame::window(ui.style()).fill(pal::bg()).inner_margin(egui::Margin::same(6));
         let r = egui::Window::new(w.title())
             .id(egui::Id::NULL.with(("karvus_window", w as usize)))
             .open(&mut open)
@@ -133,7 +157,7 @@ fn window_buttons(app: &mut App, ui: &mut Ui) {
         Some(p) => format!("Rendering {p:.0}%"),
         None => "Render…".into(),
     };
-    let b = egui::Button::new(RichText::new(label).strong().color(if app.daw.is_open(Win::Render) { Color32::BLACK } else { ACCENT })).fill(if app.daw.is_open(Win::Render) { ACCENT } else { BG_RAISED });
+    let b = egui::Button::new(RichText::new(label).strong().color(if app.daw.is_open(Win::Render) { Color32::BLACK } else { pal::accent() })).fill(if app.daw.is_open(Win::Render) { pal::accent() } else { pal::bg_raised() });
     if ui.add(b).on_hover_text("Render the song to an audio or video file (F5)").clicked() {
         app.daw.toggle(Win::Render);
     }
@@ -156,6 +180,13 @@ pub fn menus(app: &mut App, ui: &mut Ui) {
         ui.separator();
         if ui.button("Import FL Studio project (.flp)…").on_hover_text("Open an FL Studio project as a new Karvus project: channels, patterns, playlist and samples").clicked() {
             replace_project(app, Pending::ImportFlpDialog);
+        }
+        if ui.button("Import MIDI file (.mid)…").on_hover_text("Add the file's parts as new instrument tracks at the playhead (an empty project also takes its tempo and time signature). Or drop a .mid on an instrument track for one clip.").clicked() {
+            if let Some(f) = rfd::FileDialog::new().add_filter("MIDI file", &["mid", "midi", "smf", "rmi"]).pick_file() {
+                let beat = snap_beat(app.daw.position_beats(), 1.0);
+                import_midi(app, &f, None, beat);
+            }
+            ui.close();
         }
         if ui.button("Import audio / video as clip…").clicked() {
             if let Some(files) = rfd::FileDialog::new().add_filter("Audio or video", &MEDIA_EXT).pick_files() {
@@ -200,15 +231,46 @@ pub fn menus(app: &mut App, ui: &mut Ui) {
             app.daw.redo();
         }
         ui.separator();
-        if let Some(c) = app.daw.selected_clip {
-            if ui.button("Duplicate clip  (Ctrl+D)").clicked() {
-                app.daw.duplicate_clip(c);
-            }
-            if ui.button("Delete clip  (Del)").clicked() {
-                app.daw.delete_clip(c);
-            }
+        let n = app.daw.selected_clips().len();
+        let what = if n > 1 { format!("{n} clips") } else { "clip".into() };
+        if ui.add_enabled(n > 0, egui::Button::new(format!("Cut {what}  (Ctrl+X)"))).clicked() {
+            clip_copy(app, ui);
+            app.daw.cut_clips();
+            ui.close();
+        }
+        if ui.add_enabled(n > 0, egui::Button::new(format!("Copy {what}  (Ctrl+C)"))).clicked() {
+            clip_copy(app, ui);
+            ui.close();
+        }
+        let m = app.daw.clip_clipboard.len();
+        if ui.add_enabled(m > 0, egui::Button::new(if m > 1 { format!("Paste {m} clips  (Ctrl+V)") } else { "Paste  (Ctrl+V)".into() })).on_hover_text("At the playhead, on the selected track (Ctrl+V pastes where the pointer is)").clicked() {
+            app.daw.paste_clips(None);
+            ui.close();
+        }
+        if ui.add_enabled(n > 0, egui::Button::new(format!("Duplicate {what}  (Ctrl+D)"))).clicked() {
+            app.daw.duplicate_clips();
+            ui.close();
+        }
+        if ui.add_enabled(n > 0, egui::Button::new(format!("Delete {what}  (Del)"))).clicked() {
+            app.daw.delete_clips();
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Select all clips  (Ctrl+A)").clicked() {
+            app.daw.select_all_clips();
+            ui.close();
         }
     });
+}
+
+/// Copy the selected clips, and say so.
+fn clip_copy(app: &mut App, ui: &Ui) {
+    let n = app.daw.copy_clips();
+    if n > 0 {
+        // something on the system clipboard, so the next Ctrl+V arrives
+        ui.ctx().copy_text(format!("{n} Karvus clip(s)"));
+        app.daw.status = Some(format!("Copied {n} clip{}", if n == 1 { "" } else { "s" }));
+    }
 }
 
 fn shortcuts(app: &mut App, ui: &mut Ui) {
@@ -244,17 +306,32 @@ fn shortcuts(app: &mut App, ui: &mut Ui) {
     let pr_focus = app.daw.is_open(Win::PianoRoll) && app.daw.windows.focus == Win::PianoRoll;
     let note_dup = pr_focus && pianoroll::keys(app, ui);
     if !pr_focus {
-        if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::C))) {
-            app.daw.copy_clip();
+        // clips: egui turns Ctrl+C / X / V into Copy / Cut / Paste events
+        let (copy, cut, paste) = ui.input_mut(|i| {
+            let ev = |i: &egui::InputState, f: fn(&egui::Event) -> bool| i.events.iter().any(f);
+            let (c, x, v) = (ev(i, |e| matches!(e, egui::Event::Copy)), ev(i, |e| matches!(e, egui::Event::Cut)), ev(i, |e| matches!(e, egui::Event::Paste(_))));
+            (i.consume_shortcut(&cmd(Key::C)) || c, i.consume_shortcut(&cmd(Key::X)) || x, i.consume_shortcut(&cmd(Key::V)) || v)
+        });
+        if copy {
+            clip_copy(app, ui);
         }
-        if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::V))) {
-            app.daw.paste_clip();
+        if cut {
+            clip_copy(app, ui);
+            app.daw.cut_clips();
+        }
+        if paste {
+            let at = app.daw.arrange_hover;
+            app.daw.paste_clips(at);
+        }
+        if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::A))) {
+            app.daw.select_all_clips();
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            app.daw.select_clips(Vec::new());
         }
     }
     if !note_dup && ui.input_mut(|i| i.consume_shortcut(&cmd(Key::D))) {
-        if let Some(c) = app.daw.selected_clip {
-            app.daw.duplicate_clip(c);
-        }
+        app.daw.duplicate_clips();
     }
     if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace)) {
         let has_sel_notes = app.daw.selected_notes_mut().map(|n| n.iter().any(|n| n.selected)).unwrap_or(false);
@@ -264,8 +341,8 @@ fn shortcuts(app: &mut App, ui: &mut Ui) {
                 n.retain(|n| !n.selected);
             }
             app.daw.snap_dirty = true;
-        } else if let Some(c) = app.daw.selected_clip {
-            app.daw.delete_clip(c);
+        } else {
+            app.daw.delete_clips();
         }
     }
     if pr_focus && ui.input_mut(|i| i.consume_shortcut(&cmd(Key::A))) {
@@ -324,23 +401,47 @@ fn transport(app: &mut App, ui: &mut Ui) {
         }
         // position
         let beats = d.position_beats();
-        let bpb = d.project.beats_per_bar.max(1) as f64;
-        let bar = (beats / bpb).floor() as i64 + 1;
-        let beat = (beats % bpb).floor() as i64 + 1;
-        let tick = ((beats.fract()) * 96.0) as i64;
+        let tempo = d.project.tempo();
+        let (bar, bar_start) = tempo.bar_at(beats);
+        let unit = 4.0 / tempo.sig(beats).1 as f64;
+        let bar = bar + 1;
+        let beat = ((beats - bar_start) / unit + 1e-9).floor() as i64 + 1;
+        let tick = ((((beats - bar_start) / unit).fract()) * 96.0) as i64;
         let secs = d.project.beats_to_secs(beats);
-        ui.label(RichText::new(format!("{bar:>3}.{beat}.{tick:02}")).monospace().size(18.0).color(ACCENT));
-        ui.label(RichText::new(format!("{}:{:06.3}", (secs / 60.0) as i64, secs % 60.0)).monospace().color(TEXT_DIM));
+        ui.label(RichText::new(format!("{bar:>3}.{beat}.{tick:02}")).monospace().size(18.0).color(pal::accent()));
+        ui.label(RichText::new(format!("{}:{:06.3}", (secs / 60.0) as i64, secs % 60.0)).monospace().color(pal::text_dim()));
         ui.separator();
+        let changes = !d.project.tempo_map.points.is_empty();
         ui.label("BPM");
-        if ui.add(egui::DragValue::new(&mut d.project.bpm).range(20.0..=999.0).speed(0.2).fixed_decimals(2)).changed() {
+        let r = ui.add(egui::DragValue::new(&mut d.project.bpm).range(20.0..=999.0).speed(0.2).fixed_decimals(2));
+        if r.changed() {
             d.snap_dirty = true;
+        }
+        if changes {
+            r.on_hover_text(format!("Tempo at the start; {:.2} at the playhead (the tempo lane has the changes)", tempo.bpm(beats)));
         }
         ui.label("Bar");
-        if ui.add(egui::DragValue::new(&mut d.project.beats_per_bar).range(1..=16)).on_hover_text("Beats per bar").changed() {
+        // the signature at the start: a 6/8 start is kept in the tempo map
+        let s0 = d.project.tempo_map.sigs.iter().position(|s| s.beat <= 1e-9);
+        let (mut num, mut den) = match s0 {
+            Some(i) => (d.project.tempo_map.sigs[i].num, d.project.tempo_map.sigs[i].den),
+            None => (d.project.beats_per_bar, 4),
+        };
+        if super::daw::arrange::sig_editor(ui, &mut num, &mut den) {
+            d.push_undo();
+            if let Some(i) = s0 {
+                d.project.tempo_map.sigs.remove(i);
+            }
+            d.project.beats_per_bar = ((num as f64 * 4.0 / den as f64).round() as u32).clamp(1, 32);
+            if den != 4 {
+                d.project.tempo_map.sigs.push(crate::daw::tempo::SigPoint { beat: 0.0, num, den });
+                d.project.tempo_map.normalise();
+            }
             d.snap_dirty = true;
         }
-        ui.label(RichText::new("/4").color(TEXT_DIM));
+        if ui.add(egui::Button::new("Tempo map").selected(d.tempo_lane || !d.project.tempo_map.is_empty())).on_hover_text("Show the tempo lane: tempo changes, glides and time signatures over the song").clicked() {
+            d.tempo_lane = !d.tempo_lane;
+        }
         ui.separator();
         if ui.add(egui::Button::new("Loop").selected(d.project.loop_on)).on_hover_text("Loop region (Ctrl+drag on the ruler to set it)").clicked() {
             d.project.loop_on = !d.project.loop_on;
@@ -376,7 +477,7 @@ fn transport(app: &mut App, ui: &mut Ui) {
         }
     });
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Windows").small().color(TEXT_DIM));
+        ui.label(RichText::new("Windows").small().color(pal::text_dim()));
         window_buttons(app, ui);
     });
 }
@@ -391,6 +492,16 @@ pub fn snap_combo(ui: &mut Ui, id: &str, snap: &mut f64) {
     });
 }
 
+/// Snapping is off while Shift (or Alt) is held during a drag.
+pub fn free(ui: &Ui) -> bool {
+    ui.input(|i| i.modifiers.shift || i.modifiers.alt)
+}
+
+/// `snap`, or 0 (no snap) while Shift / Alt is held.
+pub fn drag_snap(ui: &Ui, snap: f64) -> f64 {
+    if free(ui) { 0.0 } else { snap }
+}
+
 pub fn snap_beat(b: f64, snap: f64) -> f64 {
     if snap <= 0.0 { b } else { (b / snap).round() * snap }
 }
@@ -403,8 +514,8 @@ pub fn meter(ui: &mut Ui, m: [f32; 2], w: f32) {
     let (r, _) = ui.allocate_exact_size(egui::vec2(w, 16.0), egui::Sense::hover());
     for (i, v) in m.iter().enumerate() {
         let row = egui::Rect::from_min_size(r.min + egui::vec2(0.0, i as f32 * 8.0), egui::vec2(w, 6.0));
-        ui.painter().rect_filled(row, 2.0, BG_DEEP);
-        let col = if *v > 0.98 { Color32::RED } else if *v > 0.7 { WARN } else { GOOD };
+        ui.painter().rect_filled(row, 2.0, pal::bg_deep());
+        let col = if *v > 0.98 { Color32::RED } else if *v > 0.7 { pal::warn() } else { pal::good() };
         ui.painter().rect_filled(egui::Rect::from_min_size(row.min, egui::vec2(w * v.clamp(0.0, 1.0), 6.0)), 2.0, col);
     }
 }
@@ -412,13 +523,13 @@ pub fn meter(ui: &mut Ui, m: [f32; 2], w: f32) {
 fn status(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
         let msg = app.daw.status.clone().unwrap_or_else(|| app.status.clone());
-        ui.label(RichText::new(msg).color(TEXT_DIM));
+        ui.label(RichText::new(msg).color(pal::text_dim()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let e = &app.daw.engine;
             if let Some(err) = &e.error {
-                ui.label(RichText::new(format!("Audio: {err}")).color(WARN));
+                ui.label(RichText::new(format!("Audio: {err}")).color(pal::warn()));
             } else {
-                ui.label(RichText::new(format!("{} @ {} Hz", e.device_name, e.sample_rate())).color(TEXT_DIM).small());
+                ui.label(RichText::new(format!("{} @ {} Hz", e.device_name, e.sample_rate())).color(pal::text_dim()).small());
             }
         });
     });
@@ -428,7 +539,7 @@ fn status(app: &mut App, ui: &mut Ui) {
 
 fn browser(app: &mut App, ui: &mut Ui) {
     let d = &mut app.daw;
-    ui.label(RichText::new("BROWSER").small().strong().color(ACCENT));
+    ui.label(RichText::new("BROWSER").small().strong().color(pal::accent()));
     ui.horizontal(|ui| {
         if ui.small_button("Up").clicked() {
             if let Some(p) = d.browser_dir.parent() {
@@ -446,7 +557,7 @@ fn browser(app: &mut App, ui: &mut Ui) {
             }
         }
     });
-    ui.label(RichText::new(d.browser_dir.display().to_string()).small().color(TEXT_DIM));
+    ui.label(RichText::new(d.browser_dir.display().to_string()).small().color(pal::text_dim()));
     ui.add(egui::TextEdit::singleline(&mut d.browser_filter).hint_text("filter…").desired_width(f32::INFINITY));
     if d.browser_cache.as_ref().map(|(p, _)| p != &d.browser_dir).unwrap_or(true) {
         let mut entries: Vec<(String, PathBuf, bool)> = std::fs::read_dir(&d.browser_dir)
@@ -459,7 +570,7 @@ fn browser(app: &mut App, ui: &mut Ui) {
                             return None;
                         }
                         let dir = p.is_dir();
-                        if dir || is_audio(&p) || is_project(&p) {
+                        if dir || is_audio(&p) || is_project(&p) || crate::video::is_image(&p) {
                             Some((name, p, dir))
                         } else {
                             None
@@ -475,32 +586,43 @@ fn browser(app: &mut App, ui: &mut Ui) {
     let f = d.browser_filter.to_lowercase();
     let mut go: Option<PathBuf> = None;
     let mut open_project: Option<PathBuf> = None;
+    let mut find_in: Option<PathBuf> = None;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         for (name, path, dir) in entries.iter() {
             if !f.is_empty() && !name.to_lowercase().contains(&f) {
                 continue;
             }
             if *dir {
-                if ui.add(egui::Label::new(RichText::new(format!("[{name}]")).color(WARN)).sense(egui::Sense::click()).truncate()).clicked() {
+                if ui.add(egui::Label::new(RichText::new(format!("[{name}]")).color(pal::warn())).sense(egui::Sense::click()).truncate()).clicked() {
                     go = Some(path.clone());
                 }
             } else if is_project(path) {
-                if ui.add(egui::Label::new(RichText::new(name).color(GOOD)).sense(egui::Sense::click()).truncate()).on_hover_text("Click to open project").clicked() {
+                if ui.add(egui::Label::new(RichText::new(name).color(pal::good())).sense(egui::Sense::click()).truncate()).on_hover_text("Click to open project").clicked() {
                     open_project = Some(path.clone());
                 }
             } else {
                 let id = ui.scope_id().with(("browser_file", path));
                 let r = ui
                     .dnd_drag_source(id, path.clone(), |ui| {
-                        ui.add(egui::Label::new(RichText::new(name).color(if crate::video::is_video(path) { TARGET } else { WAVE })).selectable(false).truncate());
+                        ui.add(egui::Label::new(RichText::new(name).color(if crate::video::is_video(path) || crate::video::is_image(path) { pal::target() } else { pal::wave() })).selectable(false).truncate());
                     })
                     .response;
+                if crate::video::is_image(path) {
+                    r.on_hover_text("A picture: drag it onto an instrument track to show it for that track's notes.");
+                    continue;
+                }
                 if r.clicked() {
                     if let Ok((b, _)) = crate::daw::DawState::load_audio(path, d.engine.sample_rate()) {
                         d.engine.shared.preview(b);
                     }
                 }
-                r.on_hover_text("Click: preview. Drag onto a track: audio clip. Drag onto the sampler: load sample.");
+                r.context_menu(|ui| {
+                    if ui.button("Find sounds in this file…").on_hover_text("Look through it for drums, notes and noises to sample").clicked() {
+                        find_in = Some(path.clone());
+                        ui.close();
+                    }
+                });
+                r.on_hover_text("Click: preview. Drag onto a track: audio clip. Drag onto the sampler: load sample. Right-click: find sounds in it.");
             }
         }
     });
@@ -509,6 +631,9 @@ fn browser(app: &mut App, ui: &mut Ui) {
     }
     if let Some(p) = open_project {
         replace_project(app, Pending::Open(p));
+    }
+    if let Some(p) = find_in {
+        crate::ui::finder::open_file(app, p);
     }
 }
 
@@ -551,6 +676,76 @@ fn run_pending(app: &mut App, p: Pending) {
 }
 
 /// "Save changes?" before quitting, a new project or opening another one.
+/// At start, after a crash: offer the work that was autosaved.
+pub fn recover_dialog(app: &mut App, ui: &mut Ui) {
+    if app.recover.is_empty() || app.confirm.is_some() {
+        return;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_secs()).unwrap_or(0);
+    let ago = |t: u64| {
+        let s = now.saturating_sub(t);
+        match s {
+            0..=89 => "just now".to_string(),
+            90..=5399 => format!("{} minutes ago", (s + 30) / 60),
+            5400..=129_599 => format!("{} hours ago", (s + 1800) / 3600),
+            _ => format!("{} days ago", (s + 43_200) / 86_400),
+        }
+    };
+    let mut act: Option<(usize, bool)> = None;
+    let mut later = false;
+    let m = egui::Modal::new(Id::NULL.with("recover")).show(ui.ctx(), |ui| {
+        ui.set_width(420.0);
+        ui.label(RichText::new("Karvus closed without saving").strong());
+        ui.label(RichText::new("This work was saved automatically before that:").color(pal::text_dim()));
+        ui.add_space(6.0);
+        for (i, r) in app.recover.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&r.name).strong());
+                    let from = r.original.as_ref().map(|p| p.display().to_string()).unwrap_or("never saved".into());
+                    ui.label(RichText::new(format!("{} · {from}", ago(r.time))).small().color(pal::text_dim()));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Delete").on_hover_text("Throw this copy away").clicked() {
+                        act = Some((i, false));
+                    }
+                    if ui.button(RichText::new("Recover").strong()).clicked() {
+                        act = Some((i, true));
+                    }
+                });
+            });
+            ui.separator();
+        }
+        if ui.button("Later").on_hover_text("Keep the copies and ask again next time").clicked() {
+            later = true;
+        }
+    });
+    if m.should_close() {
+        later = true;
+    }
+    match act {
+        Some((i, true)) => {
+            let r = app.recover.remove(i);
+            app.mode = crate::app::Mode::Daw;
+            match crate::daw::file::recover(&mut app.daw, &r) {
+                Ok(w) => {
+                    app.daw.recovered = Some(r.file.clone());
+                    app.daw.status = Some(if w.is_empty() { format!("Recovered “{}”: save it to keep it", r.name) } else { format!("Recovered “{}” with warnings: {}", r.name, w.join("; ")) });
+                }
+                Err(e) => app.daw.status = Some(format!("Couldn't recover: {e:#}")),
+            }
+            // only one project can be open: keep the rest for next time
+            app.recover.clear();
+        }
+        Some((i, false)) => {
+            let r = app.recover.remove(i);
+            crate::daw::file::remove_autosave(&r.file);
+        }
+        None if later => app.recover.clear(),
+        None => {}
+    }
+}
+
 pub fn confirm_dialog(app: &mut App, ui: &mut Ui) {
     let Some(p) = app.confirm.clone() else {
         app.confirm_project = None;
@@ -579,7 +774,7 @@ pub fn confirm_dialog(app: &mut App, ui: &mut Ui) {
         if project && sample {
             ui.label("The sample in the sample editor has unsaved changes too.");
         }
-        ui.label(RichText::new("Your changes are lost if you don't save them.").color(TEXT_DIM));
+        ui.label(RichText::new("Your changes are lost if you don't save them.").color(pal::text_dim()));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui.button(RichText::new("Save").strong()).clicked() {

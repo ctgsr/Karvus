@@ -5,6 +5,10 @@ mod daw;
 mod dsp;
 mod playback;
 mod plugins;
+mod models;
+mod presets;
+mod finder;
+mod settings;
 mod ui;
 mod video;
 
@@ -234,7 +238,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
                 let mut p = Project { bpm: 120.0, ..Default::default() };
                 let tid = p.add_track(TrackKind::Instrument, "synth");
                 let t = p.track_mut(tid).unwrap();
-                t.instruments = vec![InstSlot::new(78, InstKind::Plugin(PluginSlot { id: 5, plugin: shared_pl.clone(), r: r.clone(), name: "synth".into(), enabled: true, mix: 1.0, builtin: None }))];
+                t.instruments = vec![InstSlot::new(78, InstKind::Plugin(PluginSlot { sidechain: None, id: 5, plugin: shared_pl.clone(), r: r.clone(), name: "synth".into(), enabled: true, mix: 1.0, builtin: None }))];
                 t.clips.push(Clip { id: 9, name: "c".into(), start: 0.0, len: 4.0, data: ClipData::Midi(vec![Note { start: 0.0, len: 1.5, key: 60, vel: 110, selected: false, slide: false }]), muted: false, pattern: 0 });
                 let shared = daw::engine::Shared::offline(sr);
                 let out = shared.render_offline(&p.snapshot(), sr as u64 * 2, &|_| {});
@@ -348,6 +352,100 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             // round trip
             let w = daw::file::load(&mut d, &out)?;
             println!("reloaded: {} tracks, {} clips, warnings {:?}", d.project.tracks.len(), d.project.tracks.iter().map(|t| t.clips.len()).sum::<usize>(), w);
+            Ok(())
+        }
+        "--download-model" => {
+            // download a MuScriptor model the way the Convert to MIDI window does
+            let size = match args.get(1).map(|s| s.to_lowercase()).as_deref() {
+                Some("small") => models::ModelSize::Small,
+                Some("medium") => models::ModelSize::Medium,
+                Some("large") => models::ModelSize::Large,
+                _ => return Err(anyhow!("usage: --download-model small|medium|large")),
+            };
+            let mut dl = models::Downloads::default();
+            dl.start(size);
+            let j = dl.get(size);
+            while j.busy() {
+                eprint!("\r{:?} {:.1} / {:.1} MB   ", j.phase(), j.done() as f64 / 1e6, size.entry().bytes as f64 / 1e6);
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            eprintln!();
+            if j.phase() == models::Phase::Failed {
+                return Err(anyhow!("download failed: {}", j.error()));
+            }
+            println!("installed: {}", size.path().display());
+            Ok(())
+        }
+        "--transcribe" => {
+            // audio -> MIDI: --transcribe FILE [melody|small|medium|large] [OUT.mid]
+            let path = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing FILE"))?);
+            let engine = match args.get(2).map(|s| s.to_lowercase()).as_deref() {
+                None | Some("melody") => daw::transcribe::Engine::Melody,
+                Some("small") => daw::transcribe::Engine::MuScriptor(models::ModelSize::Small),
+                Some("medium") => daw::transcribe::Engine::MuScriptor(models::ModelSize::Medium),
+                Some("large") => daw::transcribe::Engine::MuScriptor(models::ModelSize::Large),
+                Some(e) => return Err(anyhow!("unknown engine {e}")),
+            };
+            let (buf, _) = audio::load_file(&path)?;
+            let len = buf.len();
+            let t0 = std::time::Instant::now();
+            let job = daw::transcribe::start(std::sync::Arc::new(buf), 0, len, daw::transcribe::Options { engine, ..Default::default() });
+            let r = loop {
+                if let Ok(r) = job.rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                    break r;
+                }
+                eprint!("\r{} {:.0}%   ", job.phase.lock().unwrap(), job.fraction() * 100.0);
+            };
+            eprintln!();
+            let t = r?;
+            println!("{} notes in {:.1} s on {}", t.notes.len(), t0.elapsed().as_secs_f64(), t.device);
+            let parts = daw::transcribe::to_parts(&t, &daw::transcribe::at_bpm(120.0));
+            for (name, notes) in &parts {
+                println!("  {name:<24} {} notes", notes.len());
+            }
+            if let Some(out) = args.get(3) {
+                let all: Vec<daw::project::Note> = parts.into_iter().flat_map(|p| p.1).collect();
+                std::fs::write(out, daw::midi_import::write(&all, 120.0, 480))?;
+                println!("wrote {out}");
+            }
+            Ok(())
+        }
+        "--find-sounds" => {
+            // source finder: --find-sounds FILE [PER_CATEGORY] [strict|loose]
+            let path = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing FILE"))?);
+            let mut f = finder::Filter { per_role: args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5), ..Default::default() };
+            match args.get(3).map(|s| s.as_str()) {
+                Some("strict") => f.roles.iter_mut().for_each(|r| r.strict = 0.8),
+                Some("loose") => f.roles.iter_mut().for_each(|r| r.strict = 0.2),
+                _ => {}
+            }
+            let t0 = std::time::Instant::now();
+            let job = finder::start(path, finder::Detect::default());
+            let r = loop {
+                if let Ok(r) = job.rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                    break r;
+                }
+                eprint!("\r{} {:.0}%   ", job.phase.lock().unwrap(), job.fraction() * 100.0);
+            };
+            eprintln!();
+            let scan = r?;
+            println!("{} candidates in {} of sound, {:.1} s", scan.cands.len(), finder::clock(scan.duration), t0.elapsed().as_secs_f64());
+            let counts = finder::counts(&scan.cands, &f);
+            let picks = finder::select(&scan.cands, &f);
+            let conv = dsp::notes::OctaveConvention::FlStudio;
+            for (i, role) in finder::Role::ALL.iter().enumerate() {
+                println!("{:<10} {:>5} fit", role.label(), counts[i]);
+                for p in picks.iter().filter(|p| p.role == *role) {
+                    let c = &scan.cands[p.cand];
+                    let note = c.pitch.filter(|_| role.tonal()).map(|p| format!("{} {:+.0}c ±{:.0}c", conv.midi_to_name(p.midi.round() as i32), (p.midi - p.midi.round()) * 100.0, p.spread / 2.0)).unwrap_or_default();
+                    println!("    {:>10}  {:5.2} s  clean {:3.0} dB  score {:.2}  {note}", finder::clock(c.t), c.dur, c.clean, p.score);
+                }
+            }
+            Ok(())
+        }
+        "--midi-info" => {
+            let path = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing FILE.mid"))?);
+            print!("{}", daw::midi_import::describe(&daw::midi_import::read(&path)?));
             Ok(())
         }
         "--flp-info" => {
@@ -657,7 +755,7 @@ fn video_test(args: &[String]) -> anyhow::Result<()> {
     {
         let t = d.project.track_mut(tid).unwrap();
         t.video.flip = FlipMode::AlternateH;
-        t.video.fx.push(video::fx::VideoFx::new(video::fx::VideoFxType::NoteFade));
+        t.video.add_fx(video::fx::VideoFx::new(video::fx::VideoFxType::NoteFade));
     }
     let (b2, _) = daw::DawState::load_audio(&src, d.engine.sample_rate()).map_err(|e| anyhow!(e))?;
     let aud = d.project.tracks[1].id;
@@ -666,7 +764,7 @@ fn video_test(args: &[String]) -> anyhow::Result<()> {
         let t = d.project.track_mut(aud).unwrap();
         let mut c = video::fx::VideoFx::new(video::fx::VideoFxType::Color);
         c.params[2] = 0.0; // greyscale
-        t.video.fx.push(c);
+        t.video.add_fx(c);
     }
     d.project.bpm = 120.0;
     let v = &mut d.project.video;
@@ -684,6 +782,10 @@ fn video_test(args: &[String]) -> anyhow::Result<()> {
         sc.layers[0].grid.slots.push(Slot::new(tid, col, row, 1, 1));
     }
     sc.layers[0].grid.gap = 0.1;
+    // the centre cell turned and zoomed in (roam + lens)
+    sc.layers[0].grid.slots[2].roam.rotate = 12.0;
+    sc.layers[0].grid.slots[2].roam.scale = 1.2;
+    sc.layers[0].grid.slots[2].lens.zoom = 1.5;
     sc.add_layer(l2, 4, 4);
     sc.layers[1].area = [0.5, 0.0, 1.0, 0.5];
     sc.layers[1].bg = Some([20, 20, 30]);

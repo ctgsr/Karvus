@@ -121,7 +121,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
     let selected = track.is_some() && app.daw.selected_track == track;
     let (name, col) = match track.and_then(|id| app.daw.project.track(id)) {
         Some(t) => (t.name.clone(), track_color(t.color)),
-        None => ("MASTER".to_string(), ACCENT),
+        None => ("MASTER".to_string(), pal::accent()),
     };
     let meter_v = match track {
         Some(id) => app.daw.meters.get(&id).copied().unwrap_or([0.0; 2]),
@@ -134,7 +134,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
     }
     let clip_names: Vec<String> = app.daw.fx_clipboard.iter().map(|c| c.r.name.clone()).collect();
     egui::Frame::new()
-        .fill(if selected { BG_RAISED } else { egui::Color32::from_rgb(28, 29, 37) })
+        .fill(if selected { pal::bg_raised() } else { egui::Color32::from_rgb(28, 29, 37) })
         .corner_radius(6.0)
         .inner_margin(egui::Margin::same(6))
         .show(ui, |ui| {
@@ -164,7 +164,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                             ui.vertical(|ui| {
                                 let db = 20.0 * t.volume.max(1e-6).log10();
                                 ui.label(RichText::new(if t.volume <= 1e-6 { "-inf".into() } else { format!("{db:+.1} dB") }).small().monospace());
-                                ui.label(RichText::new("Pan").small().color(TEXT_DIM));
+                                ui.label(RichText::new("Pan").small().color(pal::text_dim()));
                                 ui.spacing_mut().slider_width = 70.0;
                                 changed |= ui.add(egui::Slider::new(&mut t.pan, -1.0..=1.0).show_value(false)).changed();
                                 if ui.small_button("C").on_hover_text("Center").clicked() {
@@ -188,7 +188,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("FX").small().color(TEXT_DIM));
+                    ui.label(RichText::new("FX").small().color(pal::text_dim()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let paste = ui.add_enabled(!clip_names.is_empty(), egui::Button::new(RichText::new("Paste").small()));
                         let paste = paste.on_hover_text(format!("Add the copied effects to this chain: {}. Right-click to replace the chain.", clip_names.join(", ")));
@@ -311,8 +311,8 @@ fn fx_panel(app: &mut App, ui: &mut Ui, action: &mut Option<Action>) {
     let Some(slot) = list.and_then(|l| l.iter_mut().find(|s| s.id == id)) else { return };
     let mut dirty = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(&slot.name).strong().size(15.0).color(WAVE));
-        ui.label(RichText::new(format!("{} · on {where_}", slot.r.format.label())).small().color(TEXT_DIM)).on_hover_text(slot.r.path.display().to_string());
+        ui.label(RichText::new(&slot.name).strong().size(15.0).color(pal::wave()));
+        ui.label(RichText::new(format!("{} · on {where_}", slot.r.format.label())).small().color(pal::text_dim())).on_hover_text(slot.r.path.display().to_string());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.small_button("Close").on_hover_text("Close this panel").clicked() {
                 d.fx_sel = None;
@@ -324,12 +324,36 @@ fn fx_panel(app: &mut App, ui: &mut Ui, action: &mut Option<Action>) {
     });
     ui.horizontal(|ui| {
         dirty |= ui.checkbox(&mut slot.enabled, "On").on_hover_text("Off = bypassed").changed();
-        ui.label(RichText::new("Dry / wet").small().color(TEXT_DIM));
+        ui.label(RichText::new("Dry / wet").small().color(pal::text_dim()));
         ui.spacing_mut().slider_width = 140.0;
         dirty |= ui.add(egui::Slider::new(&mut slot.mix, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).changed();
     });
     let plugin = slot.plugin.clone();
     let shared = slot.builtin.clone();
+    // sidechain: another track's output drives the detector / carrier
+    let keyed = match &shared {
+        Some(sh) => crate::plugins::builtin::takes_sidechain(sh.desc.id),
+        None => plugin.lock().takes_sidechain(),
+    };
+    if keyed {
+        let tracks: Vec<(u64, String)> = d.project.tracks.iter().filter(|t| Some(t.id) != track).map(|t| (t.id, t.name.clone())).collect();
+        let slot = match track {
+            Some(t) => d.project.track_mut(t).and_then(|t| t.fx.iter_mut().find(|s| s.id == id)),
+            None => d.project.master_fx.iter_mut().find(|s| s.id == id),
+        };
+        if let Some(slot) = slot {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Sidechain").small().color(pal::text_dim())).on_hover_text("Another track's output (after its effects and fader, heard even when muted) drives this effect: ducking, keyed gating, a vocoder's carrier");
+                let name = slot.sidechain.and_then(|s| tracks.iter().find(|t| t.0 == s)).map(|t| t.1.clone()).unwrap_or("None (own input)".into());
+                egui::ComboBox::from_id_salt(("sc", id)).width(150.0).selected_text(name).show_ui(ui, |ui| {
+                    dirty |= ui.selectable_value(&mut slot.sidechain, None, "None (own input)").changed();
+                    for (tid, n) in &tracks {
+                        dirty |= ui.selectable_value(&mut slot.sidechain, Some(*tid), n).changed();
+                    }
+                });
+            });
+        }
+    }
     if dirty {
         d.snap_dirty = true;
     }

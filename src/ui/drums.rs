@@ -141,7 +141,7 @@ pub fn detect_onsets(buf: &AudioBuf, sensitivity: f32, min_gap_ms: f32) -> Vec<u
             }
         }
     }
-    let _ = TEXT_DIM;
+    let _ = pal::text_dim();
     let _ = RichText::new("");
     out
 }

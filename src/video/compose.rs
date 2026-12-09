@@ -6,7 +6,7 @@
 
 use super::fx::{VideoFx, VideoFxType};
 use super::media::{Image, Source};
-use super::model::{Cell, Fit, Scene, Transition};
+use super::model::{Cell, Fit, Lens, Roam, Scene, Transition};
 use super::snap::{Layer, VideoSnap};
 use std::path::Path;
 use std::sync::Arc;
@@ -25,13 +25,17 @@ struct Placement<'a> {
     voice: u32,
     /// Trail: seconds late.
     delay: f64,
+    lens: Lens,
+    roam: Roam,
+    /// Seconds per beat (drift).
+    spb: f64,
 }
 
 impl<'a> Placement<'a> {
     fn of(snap: &'a VideoSnap, c: &Cell, alpha: f32) -> Option<Self> {
         match c.slot {
-            Some(s) => Some(Self { layer: Some(snap.layer(s.track)?), fill: [0; 3], rect: c.rect, alpha: c.alpha * alpha, voice: s.voice, delay: s.delay.max(0.0) * snap.spb }),
-            None => Some(Self { layer: None, fill: c.fill, rect: c.rect, alpha: c.alpha * alpha, voice: 0, delay: 0.0 }),
+            Some(s) => Some(Self { layer: Some(snap.layer(s.track)?), fill: [0; 3], rect: c.rect, alpha: c.alpha * alpha, voice: s.voice, delay: s.delay.max(0.0) * snap.spb, lens: s.lens, roam: s.roam, spb: snap.spb }),
+            None => Some(Self { layer: None, fill: c.fill, rect: c.rect, alpha: c.alpha * alpha, voice: 0, delay: 0.0, lens: Lens::default(), roam: Roam::default(), spb: snap.spb }),
         }
     }
 }
@@ -62,6 +66,28 @@ struct Prepared {
     pix: f32,
     ops: Vec<Op>,
     alpha: f32,
+    /// Source region drawn (crop): x, y, width, height in pixels.
+    src: [f32; 4],
+    /// A turned cell: (cx, cy, cos, sin, half width, half height); pixels outside are skipped.
+    cell: Option<[f32; 6]>,
+    tv: Option<Tv>,
+}
+
+/// The old TV effect, resolved for one frame.
+#[derive(Clone, Copy)]
+struct Tv {
+    noise: f32,
+    /// Line wobble, in output pixels.
+    jitter: f32,
+    /// Colour bleed, in output pixels.
+    bleed: f32,
+    vignette: f32,
+    /// Picture roll, as a fraction of the height.
+    roll: f32,
+    /// Changes 30 times a second (noise and wobble).
+    frame: u32,
+    /// Half the cell size (vignette).
+    half: [f32; 2],
 }
 
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
@@ -185,6 +211,9 @@ fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
             pix: 0.0,
             ops: Vec::new(),
             alpha: p.alpha.min(1.0),
+            src: [0.0, 0.0, 1.0, 1.0],
+            cell: None,
+            tv: None,
         });
     };
     // a trail cell shows the track as it was `delay` seconds ago
@@ -192,7 +221,9 @@ fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
     let (ev, at) = layer.active_voice(t, p.voice)?;
     let path = layer.sources.get(ev.source)?;
     let img = frames(path)?.frame_at(ev.src_time(at))?;
-    let (sw, sh) = (img.w as f32, img.h as f32);
+    let cr = p.roam.crop_rect();
+    let src = [cr[0] * img.w as f32, cr[1] * img.h as f32, (cr[2] - cr[0]) * img.w as f32, (cr[3] - cr[1]) * img.h as f32];
+    let (sw, sh) = (src[2].max(1.0), src[3].max(1.0));
     let (mut sx, mut sy) = match layer.fit {
         Fit::Cover => {
             let s = (w / sw).max(h / sh);
@@ -205,13 +236,31 @@ fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
         Fit::Stretch => (w / sw, h / sh),
     };
     let dt = (t - ev.start).max(0.0) as f32;
-    let (mut cx, mut cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
-    let mut zoom = 1.0f32;
-    let mut rot = 0.0f32;
+    // the cell: its centre wanders with the drift, and it may be turned
+    let (mut ccx, mut ccy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+    if p.roam.drift > 0.0 {
+        let ph = (t / (p.roam.drift_beats.max(0.25) as f64 * p.spb).max(1e-3) * std::f64::consts::TAU) as f32;
+        ccx += p.roam.drift * w * ph.sin();
+        ccy += p.roam.drift * h * (ph * 0.73 + 1.3).sin();
+    }
+    let (cell, clip) = if p.roam.rotate != 0.0 || p.roam.drift > 0.0 {
+        let (s, c) = p.roam.rotate.to_radians().sin_cos();
+        let (hw, hh) = (w * 0.5, h * 0.5);
+        let ex = hw * c.abs() + hh * s.abs();
+        let ey = hw * s.abs() + hh * c.abs();
+        let clip = [(ccx - ex).floor().max(0.0) as i32, (ccy - ey).floor().max(0.0) as i32, (ccx + ex).ceil() as i32, (ccy + ey).ceil() as i32];
+        (Some([ccx, ccy, c, s, hw, hh]), clip)
+    } else {
+        (None, clip)
+    };
+    let (mut cx, mut cy) = (ccx + p.lens.x * w, ccy + p.lens.y * h);
+    let mut zoom = p.lens.zoom.max(0.01);
+    let mut rot = p.lens.rotate + p.roam.rotate;
     let mut mirror = None;
     let mut pix = 0.0f32;
     let mut alpha = p.alpha;
     let mut ops = Vec::new();
+    let mut tv = None;
     for fx in layer.fx.iter().filter(|f| f.enabled) {
         let v = |i: usize| VideoFx::p(fx, i);
         match fx.kind {
@@ -237,6 +286,10 @@ fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
             VideoFxType::Invert => ops.push(Op::Invert(v(0))),
             VideoFxType::Posterize => ops.push(Op::Posterize(v(0).round().max(2.0))),
             VideoFxType::Scanlines => ops.push(Op::Scanlines(v(0), (v(1) * k).max(1.0))),
+            VideoFxType::Tv => {
+                let roll = (v(4) as f64 * t).rem_euclid(1.0) as f32;
+                tv = Some(Tv { noise: v(0), jitter: v(1) * 0.02 * w, bleed: v(2) * k, vignette: v(3), roll, frame: (t * 30.0).max(0.0) as u32, half: [w * 0.5, h * 0.5] });
+            }
             VideoFxType::ChromaKey => {
                 let (cb, cr) = cbcr(hue_rgb(v(0)));
                 ops.push(Op::Key { cb, cr, tol: v(1), soft: v(2), spill: v(3) });
@@ -270,12 +323,15 @@ fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
         sin,
         inv_sx: 1.0 / sx,
         inv_sy: 1.0 / sy,
-        flip_h: ev.flip.0,
-        flip_v: ev.flip.1,
+        flip_h: ev.flip.0 != p.lens.flip_h,
+        flip_v: ev.flip.1 != p.lens.flip_v,
         mirror,
         pix,
         ops,
         alpha: alpha.min(1.0),
+        src,
+        cell,
+        tv,
     })
 }
 
@@ -309,12 +365,28 @@ fn raster(p: &Prepared, band: &mut [u8], y_start: i32, width: i32) {
     let yb = p.clip[3].min(y_start + rows);
     let xa = p.clip[0].max(0);
     let xb = p.clip[2].min(width);
-    let (sw, sh) = (p.img.w as f32, p.img.h as f32);
+    let (sw, sh) = (p.src[2], p.src[3]);
     for y in ya..yb {
         let row = ((y - y_start) * width) as usize * 4;
         for x in xa..xb {
+            if let Some([ccx, ccy, c, s, hw, hh]) = p.cell {
+                let (dx, dy) = (x as f32 + 0.5 - ccx, y as f32 + 0.5 - ccy);
+                if (c * dx + s * dy).abs() > hw || (-s * dx + c * dy).abs() > hh {
+                    continue;
+                }
+            }
             let mut lx = x as f32 + 0.5 - p.cx;
             let mut ly = y as f32 + 0.5 - p.cy;
+            // (cell-centred position, for the vignette)
+            let (vx, vy) = (lx, ly);
+            if let Some(tv) = &p.tv {
+                if tv.jitter > 0.0 {
+                    // each line wobbles; now and then a band tears further
+                    let line = (y as u32) / 2;
+                    let tear = if noise(tv.frame, line / 24) > 0.85 { 4.0 } else { 1.0 };
+                    lx += tv.jitter * tear * noise(tv.frame.wrapping_mul(7919), line);
+                }
+            }
             if p.pix > 1.0 {
                 lx = ((lx / p.pix).floor() + 0.5) * p.pix;
                 ly = ((ly / p.pix).floor() + 0.5) * p.pix;
@@ -346,7 +418,33 @@ fn raster(p: &Prepared, band: &mut [u8], y_start: i32, width: i32) {
             if u < 0.0 || v < 0.0 || u >= sw || v >= sh {
                 continue;
             }
-            let mut c = sample(&p.img, u, v);
+            let mut c = match &p.tv {
+                Some(tv) => {
+                    let v = if tv.roll > 0.0 { (v + tv.roll * sh).rem_euclid(sh) } else { v };
+                    let mut c = sample(&p.img, u + p.src[0], v + p.src[1]);
+                    if tv.bleed > 0.0 {
+                        // red and blue smear sideways
+                        let b = tv.bleed * p.inv_sx;
+                        c[0] = sample(&p.img, (u + b).clamp(0.0, sw - 0.01) + p.src[0], v + p.src[1])[0];
+                        c[2] = sample(&p.img, (u - b).clamp(0.0, sw - 0.01) + p.src[0], v + p.src[1])[2];
+                    }
+                    if tv.noise > 0.0 {
+                        let n = noise(tv.frame.wrapping_mul(31).wrapping_add(x as u32), y as u32) * 0.35 * tv.noise;
+                        for ch in c.iter_mut() {
+                            *ch += n;
+                        }
+                    }
+                    if tv.vignette > 0.0 {
+                        let d = (vx / tv.half[0]).powi(2) + (vy / tv.half[1]).powi(2);
+                        let g = (1.0 - tv.vignette * d * 0.6).max(0.0);
+                        for ch in c.iter_mut() {
+                            *ch *= g;
+                        }
+                    }
+                    c
+                }
+                None => sample(&p.img, u + p.src[0], v + p.src[1]),
+            };
             let mut a = p.alpha;
             for op in &p.ops {
                 match *op {
@@ -470,7 +568,28 @@ fn render_scene(snap: &VideoSnap, sc: usize, t: f64, out: &mut Image, k: f32, fr
 }
 
 /// Draw the frame at song time `t` (seconds) into `out` (any size: the layout scales).
+/// With motion blur, several moments up to `t` are averaged.
 pub fn render(snap: &VideoSnap, t: f64, out: &mut Image, frames: Frames) {
+    let (n, span) = snap.blur;
+    if n < 2 || span <= 0.0 {
+        return render_at(snap, t, out, frames);
+    }
+    let mut acc = vec![0u32; out.px.len()];
+    let mut tmp = Image::new(out.w, out.h);
+    for i in 0..n {
+        let ti = t - span * (n - 1 - i) as f64 / (n - 1) as f64;
+        render_at(snap, ti.max(0.0), &mut tmp, frames);
+        for (a, p) in acc.iter_mut().zip(&tmp.px) {
+            *a += *p as u32;
+        }
+    }
+    for (o, a) in out.px.iter_mut().zip(&acc) {
+        *o = ((*a + n / 2) / n) as u8;
+    }
+}
+
+fn render_at(snap: &VideoSnap, t: f64, out: &mut Image, frames: Frames) {
+    let snap = &*snap.at(t);
     let k = out.h as f32 / snap.height.max(1) as f32;
     let (prev, cur, tr, p) = snap.scene_at(t);
     if p >= 1.0 || prev == cur && tr != Transition::Flash {
@@ -585,11 +704,11 @@ mod tests {
     /// A layer showing the file `name` (a solid colour in the tests) during `events`.
     fn layer(track: u64, name: &str, mut events: Vec<Event>, end: NoteEnd) -> Layer {
         let voices = assign_voices(&mut events);
-        Layer { track, fit: Fit::Stretch, end, fx: vec![], sources: vec![PathBuf::from(name)], events, voices, hold_gap: 0.0 }
+        Layer { track, fit: Fit::Stretch, end, fx: vec![], sources: vec![PathBuf::from(name)], events: Arc::new(events), voices: Arc::new(voices), hold_gap: 0.0 }
     }
 
     fn snap(scene: Scene, layers: Vec<Layer>) -> VideoSnap {
-        VideoSnap { width: 120, height: 120, fps: 30, scenes: vec![scene], cues: vec![], layers, end_secs: 10.0, spb: 0.5 }
+        VideoSnap { width: 120, height: 120, fps: 30, scenes: vec![scene], cues: vec![], layers, end_secs: 10.0, spb: 0.5, tempo: Arc::new(crate::daw::tempo::Tempo::new(120.0, 4, &Default::default())), auto: None, blur: (0, 0.0) }
     }
 
     fn colours() -> impl Fn(&Path) -> Option<Arc<Source>> + Sync {
@@ -701,5 +820,102 @@ mod tests {
         // swell: peaks mid-note
         assert!(hit_zoom(2, 0.2, 0.1, 0.5, 1.0) > hit_zoom(2, 0.2, 0.1, 0.1, 1.0));
         assert!((hit_zoom(2, 0.2, 0.1, 1.0, 1.0) - 1.0).abs() < 1e-5);
+    }
+
+    /// Left half red, right half blue.
+    fn halves() -> Arc<Source> {
+        let mut img = Image::new(8, 8);
+        for (i, px) in img.px.chunks_exact_mut(4).enumerate() {
+            let c = if i % 8 < 4 { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+            px.copy_from_slice(&c);
+        }
+        Source::image(img, PathBuf::new())
+    }
+
+    fn one_cell(slot: Slot) -> (VideoSnap, Arc<Source>) {
+        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![slot] }, bg: [0; 3], layers: vec![] };
+        (snap(sc, vec![layer(1, "halves", vec![ev(0.0, 10.0, 60)], NoteEnd::Hold)]), halves())
+    }
+
+    fn draw_one(slot: Slot) -> Image {
+        let (s, src) = one_cell(slot);
+        let mut out = Image::new(120, 120);
+        render(&s, 1.0, &mut out, &move |_: &Path| Some(src.clone()));
+        out
+    }
+
+    /// Lens: zoom, move and mirror the picture inside the cell. Roam: crop the source,
+    /// move / scale / turn the cell itself.
+    #[test]
+    fn lens_and_roam() {
+        let red = |p: [u8; 3]| p[0] > 200 && p[2] < 50;
+        let blue = |p: [u8; 3]| p[2] > 200 && p[0] < 50;
+        let base = draw_one(Slot::new(1, 0, 0, 1, 1));
+        assert!(red(px(&base, 10, 60)) && blue(px(&base, 110, 60)));
+        // mirrored
+        let mut s = Slot::new(1, 0, 0, 1, 1);
+        s.lens.flip_h = true;
+        let o = draw_one(s);
+        assert!(blue(px(&o, 10, 60)) && red(px(&o, 110, 60)), "flip");
+        // zoomed 2x and moved a quarter cell right: the red half now fills the cell's
+        // middle, and the left edge is beyond the picture (black)
+        s = Slot::new(1, 0, 0, 1, 1);
+        s.lens.zoom = 2.0;
+        s.lens.x = 0.25;
+        let o = draw_one(s);
+        assert!(red(px(&o, 60, 60)), "{:?}", px(&o, 60, 60));
+        // crop the right half away: only red, stretched over the cell
+        s = Slot::new(1, 0, 0, 1, 1);
+        s.roam.crop = [0.0, 0.0, 0.5, 0.0];
+        let o = draw_one(s);
+        assert!(red(px(&o, 10, 60)) && red(px(&o, 110, 60)), "crop");
+        // half size, moved to the top-left quarter
+        s = Slot::new(1, 0, 0, 1, 1);
+        s.roam.scale = 0.5;
+        s.roam.x = -0.25;
+        s.roam.y = -0.25;
+        let o = draw_one(s);
+        assert!(red(px(&o, 10, 10)) && blue(px(&o, 50, 10)), "moved");
+        assert_eq!(px(&o, 100, 100), [0, 0, 0], "outside the moved cell");
+        // turned 90°: the cell's left half (red) is now on top
+        s = Slot::new(1, 0, 0, 1, 1);
+        s.roam.rotate = 90.0;
+        s.roam.scale = 0.5;
+        let o = draw_one(s);
+        assert!(red(px(&o, 60, 40)) && blue(px(&o, 60, 80)), "{:?} {:?}", px(&o, 60, 40), px(&o, 60, 80));
+        assert_eq!(px(&o, 20, 60), [0, 0, 0], "outside the turned cell");
+    }
+
+    /// Motion blur averages moments within the shutter: a cell that appears half way
+    /// through the span shows at half strength.
+    #[test]
+    fn motion_blur_averages() {
+        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+        let mut s = snap(sc, vec![layer(1, "red", vec![ev(1.0, 10.0, 60)], NoteEnd::Hide)]);
+        s.blur = (4, 0.3);
+        let mut out = Image::new(120, 120);
+        // samples at 0.85, 0.95, 1.05, 1.15: the note starts at 1.0 -> half are red
+        render(&s, 1.15, &mut out, &colours());
+        let r = px(&out, 60, 60)[0];
+        assert!((r as i32 - 128).abs() < 6, "{r}");
+        s.blur = (0, 0.3);
+        render(&s, 1.15, &mut out, &colours());
+        assert_eq!(px(&out, 60, 60)[0], 255);
+    }
+
+    /// The TV effect changes the picture (noise / bleed) but keeps it recognisable.
+    #[test]
+    fn tv_effect() {
+        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+        let mut l = layer(1, "halves", vec![ev(0.0, 10.0, 60)], NoteEnd::Hold);
+        l.fx.push(crate::video::fx::VideoFx::new(VideoFxType::Tv));
+        let s = snap(sc, vec![l]);
+        let src = halves();
+        let mut out = Image::new(120, 120);
+        render(&s, 1.0, &mut out, &move |_: &Path| Some(src.clone()));
+        let (a, b) = (px(&out, 20, 60), px(&out, 100, 60));
+        assert!(a[0] > a[2] && b[2] > b[0], "{a:?} {b:?}");
+        // the corners are darker than the middle (vignette)
+        assert!(px(&out, 2, 2)[0] < px(&out, 30, 60)[0]);
     }
 }

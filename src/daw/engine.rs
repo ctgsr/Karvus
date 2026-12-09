@@ -58,8 +58,14 @@ struct TrackRt {
     r: Vec<f32>,
     tl: Vec<f32>,
     tr: Vec<f32>,
+    /// The track's output after its effects and fader (mute aside): sidechain keys.
+    ol: Vec<f32>,
+    or: Vec<f32>,
     peak: [f32; 2],
 }
+
+/// Sidechain keys copied for one track's effects (at most this many keyed effects).
+const MAX_KEYS: usize = 8;
 
 struct Rt {
     sr: f64,
@@ -68,6 +74,8 @@ struct Rt {
     tracks: HashMap<u64, TrackRt>,
     was_playing: bool,
     zeros: Vec<f32>,
+    /// Sidechain keys of the track being processed (`MAX_KEYS`).
+    keys: Vec<[Vec<f32>; 2]>,
     ml: Vec<f32>,
     mr: Vec<f32>,
     mtl: Vec<f32>,
@@ -135,6 +143,7 @@ impl Rt {
             tracks: HashMap::new(),
             was_playing: false,
             zeros: vec![0.0; BLOCK],
+            keys: (0..MAX_KEYS).map(|_| [vec![0.0; BLOCK], vec![0.0; BLOCK]]).collect(),
             ml: vec![0.0; BLOCK],
             mr: vec![0.0; BLOCK],
             mtl: vec![0.0; BLOCK],
@@ -165,8 +174,8 @@ impl Rt {
             self.release_all(true);
         }
         self.was_playing = playing;
-        let spb = self.sr * 60.0 / snap.bpm.max(1.0);
-        let loop_s = if use_loop { snap.loop_range.map(|(a, b)| ((a * spb) as u64, (b * spb) as u64)) } else { None };
+        let tm = snap.tempo.clone();
+        let loop_s = if use_loop { snap.loop_range.map(|(a, b)| ((tm.secs(a) * self.sr) as u64, (tm.secs(b) * self.sr) as u64)) } else { None };
         let total = out_l.len();
         let mut done = 0;
         let mut first = true;
@@ -183,7 +192,7 @@ impl Rt {
                 }
             }
             let n = n.max(1).min(total - done);
-            self.block(snap, playing, pos, if first { live } else { &[] }, &mut out_l[done..done + n], &mut out_r[done..done + n], spb);
+            self.block(snap, playing, pos, if first { live } else { &[] }, &mut out_l[done..done + n], &mut out_r[done..done + n]);
             first = false;
             done += n;
             if playing {
@@ -199,17 +208,22 @@ impl Rt {
         pos
     }
 
-    fn block(&mut self, snap: &Snap, playing: bool, p: u64, live: &[(u64, MidiEvent)], out_l: &mut [f32], out_r: &mut [f32], spb: f64) {
+    fn block(&mut self, snap: &Snap, playing: bool, p: u64, live: &[(u64, MidiEvent)], out_l: &mut [f32], out_r: &mut [f32]) {
         let n = out_l.len();
         let sr = self.sr;
+        let tm = &*snap.tempo;
+        // beats -> song samples, and back
+        let smp = |b: f64| tm.secs(b) * sr;
+        let beat_of = |s: f64| tm.beat(s / sr);
         self.ml[..n].fill(0.0);
         self.mr[..n].fill(0.0);
         let p_end = p + n as u64;
         // automation and LFOs: values at the block's start and end
         let mut av = std::mem::take(&mut self.auto_vals);
         av.clear();
-        let (b0, b1) = (p as f64 / spb, p_end as f64 / spb);
-        let tp = crate::plugins::Transport { bpm: snap.bpm, beat: b0, playing, beats_per_bar: snap.beats_per_bar, sample_pos: p };
+        let (b0, b1) = (beat_of(p as f64), beat_of(p_end as f64));
+        let bpm = tm.bpm(b0);
+        let tp = crate::plugins::Transport { bpm, beat: b0, playing, beats_per_bar: snap.beats_per_bar, sample_pos: p };
         let (s0, s1) = (self.free_secs, self.free_secs + n as f64 / sr);
         self.free_secs = s1 % 1.0e6;
         let ramp = |i: usize, g: [[f32; 2]; 2], k: usize| g[0][k] + (g[1][k] - g[0][k]) * (i as f32 / n as f32);
@@ -223,6 +237,8 @@ impl Rt {
                 trt.tr = vec![0.0; BLOCK];
                 trt.il = vec![0.0; BLOCK];
                 trt.ir = vec![0.0; BLOCK];
+                trt.ol = vec![0.0; BLOCK];
+                trt.or = vec![0.0; BLOCK];
             }
             trt.events.clear();
             if trt.flush {
@@ -244,8 +260,8 @@ impl Rt {
             if playing {
                 for c in &t.clips {
                     let ClipSnapData::Midi(notes) = &c.data else { continue };
-                    let cs = c.start * spb;
-                    let ce = (c.start + c.len) * spb;
+                    let cs = smp(c.start);
+                    let ce = smp(c.start + c.len);
                     if ce <= p as f64 || cs >= p_end as f64 {
                         continue;
                     }
@@ -254,10 +270,10 @@ impl Rt {
                         if note.start >= c.len || note.start < 0.0 || note.slide {
                             continue;
                         }
-                        let on = (cs + note.start * spb).round() as u64;
-                        let off = (cs + (note.start + note.len).min(c.len) * spb).round() as u64;
+                        let on = smp(c.start + note.start).round() as u64;
+                        let off = smp(c.start + (note.start + note.len).min(c.len)).round() as u64;
                         if has_slides && on < p_end && off > p {
-                            slide_events(&mut trt.events, notes, note, cs, spb, p, n, on, off, c.len);
+                            slide_events(&mut trt.events, notes, note, c.start, &smp, &beat_of, p, n, on, off, c.len);
                         }
                         if off >= p && off < p_end {
                             if let Some(i) = trt.held.iter().position(|k| *k == note.key) {
@@ -288,7 +304,7 @@ impl Rt {
         m1.clear();
         for (li, l) in lfos.iter().enumerate() {
             let ns = &mut self.mod_notes[li].1;
-            m0.push(l.output(ns, b0, s0, c0, snap.bpm).1);
+            m0.push(l.output(ns, b0, s0, c0, bpm).1);
             if let Some(src) = &snap.auto.sources[li] {
                 for t in snap.tracks.iter().filter(|t| src.is_empty() || src.contains(&t.id)) {
                     let Some(trt) = self.tracks.get(&t.id) else { continue };
@@ -304,7 +320,7 @@ impl Rt {
                     }
                 }
             }
-            let (cy, v) = l.output(ns, b1, s1, c1, snap.bpm);
+            let (cy, v) = l.output(ns, b1, s1, c1, bpm);
             snap.auto.out.set(li, l.id, cy, v);
             m1.push(v);
         }
@@ -315,7 +331,29 @@ impl Rt {
             av.push([snap.auto.value_with(i, b0, &m0), snap.auto.value_with(i, b1, &m1)]);
         }
         self.mod_v = [m0, m1];
-        for t in snap.tracks.iter() {
+        for &ti in snap.order.iter() {
+            let Some(t) = snap.tracks.get(ti) else { continue };
+            // sidechain keys: the source tracks' outputs (this block's, as sources run
+            // first; the previous block's in a loop)
+            let mut k = 0;
+            for fx in t.fx.iter().filter(|f| f.enabled) {
+                if let Some(src) = fx.sidechain {
+                    if k < MAX_KEYS {
+                        let [kl, kr] = &mut self.keys[k];
+                        match self.tracks.get(&src) {
+                            Some(s) if s.ol.len() >= n => {
+                                kl[..n].copy_from_slice(&s.ol[..n]);
+                                kr[..n].copy_from_slice(&s.or[..n]);
+                            }
+                            _ => {
+                                kl[..n].fill(0.0);
+                                kr[..n].fill(0.0);
+                            }
+                        }
+                    }
+                    k += 1;
+                }
+            }
             let trt = self.tracks.get_mut(&t.id).expect("added above");
             trt.l[..n].fill(0.0);
             trt.r[..n].fill(0.0);
@@ -363,9 +401,9 @@ impl Rt {
             // audio clips
             if playing {
                 for c in &t.clips {
-                    let ClipSnapData::Audio { buf, offset, gain } = &c.data else { continue };
-                    let cs = (c.start * spb) as i64;
-                    let ce = ((c.start + c.len) * spb) as i64;
+                    let ClipSnapData::Audio { buf, offset, gain, fade_in, fade_out } = &c.data else { continue };
+                    let cs = smp(c.start) as i64;
+                    let ce = smp(c.start + c.len) as i64;
                     let a = (p as i64).max(cs);
                     let b = (p_end as i64).min(ce);
                     if a >= b || buf.is_empty() {
@@ -374,6 +412,13 @@ impl Rt {
                     let ratio = buf.sample_rate as f64 / sr;
                     let ch0 = &buf.channels[0];
                     let ch1 = &buf.channels[(buf.num_channels() - 1).min(1)];
+                    // fades (in output samples) and a short anti-click where the clip cuts into the audio
+                    let clip_n = (ce - cs) as f64;
+                    let audio_end = cs as f64 + (ch0.len() as f64 - *offset as f64) / ratio;
+                    let (fi, fo) = (smp(c.start + fade_in.len.min(c.len)) - cs as f64, ce as f64 - smp(c.start + c.len - fade_out.len.min(c.len)));
+                    let declick = super::project::DECLICK_SECS * sr;
+                    let (cut_in, cut_out) = (*offset > 0, audio_end > ce as f64 + 1.0);
+                    let fading = fi > 0.0 || fo > 0.0 || cut_in || cut_out;
                     for i in a..b {
                         let src = *offset as f64 + (i - cs) as f64 * ratio;
                         let k = src as usize;
@@ -382,12 +427,14 @@ impl Rt {
                         }
                         let f = (src - k as f64) as f32;
                         let o = (i - p as i64) as usize;
-                        trt.l[o] += (ch0[k] + (ch0[k + 1] - ch0[k]) * f) * gain;
-                        trt.r[o] += (ch1[k] + (ch1[k + 1] - ch1[k]) * f) * gain;
+                        let g = if fading { gain * super::project::clip_fade_gain((i - cs) as f64, clip_n, (fi, *fade_in), (fo, *fade_out), declick, cut_in, cut_out) } else { *gain };
+                        trt.l[o] += (ch0[k] + (ch0[k + 1] - ch0[k]) * f) * g;
+                        trt.r[o] += (ch1[k] + (ch1[k + 1] - ch1[k]) * f) * g;
                     }
                 }
             }
             // fx
+            let mut k = 0;
             for fx in &t.fx {
                 if !fx.enabled {
                     continue;
@@ -396,6 +443,15 @@ impl Rt {
                     let mut g = fx.plugin.lock();
                     apply_params(&snap.auto, &av, &mut self.sent, fx.id, &mut **g);
                     g.set_transport(&tp);
+                    if fx.sidechain.is_some() {
+                        match self.keys.get(k) {
+                            Some([kl, kr]) => g.set_sidechain(Some([&kl[..n], &kr[..n]])),
+                            None => g.set_sidechain(None),
+                        }
+                        k += 1;
+                    } else {
+                        g.set_sidechain(None);
+                    }
                     g.process_block([&trt.l[..n], &trt.r[..n]], [&mut trt.tl[..n], &mut trt.tr[..n]], &[]);
                 }
                 let m = fx.mix;
@@ -406,10 +462,14 @@ impl Rt {
             }
             let g = ramp_gains(t.volume, t.pan, auto_val(&snap.auto, &av, Target::TrackVolume(t.id)), auto_val(&snap.auto, &av, Target::TrackPan(t.id)));
             let mut pk = [0.0f32; 2];
+            for i in 0..n {
+                trt.ol[i] = trt.l[i] * ramp(i, g, 0);
+                trt.or[i] = trt.r[i] * ramp(i, g, 1);
+            }
             if t.audible {
                 for i in 0..n {
-                    let a = trt.l[i] * ramp(i, g, 0);
-                    let b = trt.r[i] * ramp(i, g, 1);
+                    let a = trt.ol[i];
+                    let b = trt.or[i];
                     pk[0] = pk[0].max(a.abs());
                     pk[1] = pk[1].max(b.abs());
                     self.ml[i] += a;
@@ -420,11 +480,12 @@ impl Rt {
         }
         // metronome
         if playing && snap.metronome {
+            let mut prev = beat_of(p as f64 - 1.0);
             for i in 0..n {
-                let s = p + i as u64;
-                let beat = s as f64 / spb;
-                if (beat - beat.floor()) * spb < 1.0 {
-                    let bar = (beat.floor() as u64) % snap.beats_per_bar.max(1) as u64 == 0;
+                let beat = beat_of((p + i as u64) as f64);
+                let click = tm.click_at(prev, beat);
+                prev = beat;
+                if let Some(bar) = click {
                     self.click_hz = if bar { 1600.0 } else { 1000.0 };
                     self.click_left = (0.03 * sr) as usize;
                     self.click_phase = 0.0;
@@ -700,16 +761,16 @@ where
 /// Tuning events for one sounding note bent by slide notes, every few samples while a
 /// slide moves it and at the end of each slide. `on` / `off`: the note's sample range.
 #[allow(clippy::too_many_arguments)]
-fn slide_events(out: &mut Vec<MidiEvent>, notes: &[Note], note: &Note, cs: f64, spb: f64, p: u64, n: usize, on: u64, off: u64, clip_len: f64) {
+fn slide_events(out: &mut Vec<MidiEvent>, notes: &[Note], note: &Note, clip_start: f64, smp: &dyn Fn(f64) -> f64, beat_of: &dyn Fn(f64) -> f64, p: u64, n: usize, on: u64, off: u64, clip_len: f64) {
     const STEP: usize = 32;
     let p_end = p + n as u64;
     let ramps = || {
-        notes.iter().filter(|s| s.slide && s.start >= note.start && s.start < (note.start + note.len).min(clip_len)).map(|s| ((cs + s.start * spb).round() as u64, (cs + (s.start + s.len) * spb).round() as u64))
+        notes.iter().filter(|s| s.slide && s.start >= note.start && s.start < (note.start + note.len).min(clip_len)).map(|s| (smp(clip_start + s.start).round() as u64, smp(clip_start + s.start + s.len).round() as u64))
     };
     if !ramps().any(|(a, b)| a < p_end && b >= p) {
         return;
     }
-    let at = |x: u64| MidiEvent::tuning((x - p) as u32, note.key, slide_bend(notes, note, (x as f64 - cs) / spb));
+    let at = |x: u64| MidiEvent::tuning((x - p) as u32, note.key, slide_bend(notes, note, beat_of(x as f64) - clip_start));
     for o in (0..n).step_by(STEP) {
         let x = p + o as u64;
         if x >= on && x < off {

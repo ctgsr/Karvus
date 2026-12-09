@@ -79,12 +79,12 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
             detect_changed |= ui.checkbox(&mut t.manual_source, "I know the pitch:").changed();
             ui.add_enabled_ui(t.manual_source, |ui| {
                 detect_changed |= ui.add(egui::DragValue::new(&mut t.manual_hz).range(10.0..=10000.0).suffix(" Hz").speed(0.5)).changed();
-                ui.label(RichText::new(describe_hz(t.manual_hz, a4, conv)).color(TEXT_DIM));
+                ui.label(RichText::new(describe_hz(t.manual_hz, a4, conv)).color(pal::text_dim()));
             });
         });
         if t.manual_source {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("nudge").color(TEXT_DIM));
+                ui.label(RichText::new("nudge").color(pal::text_dim()));
                 for (l, st) in [("-1 oct", -12.0), ("-1 st", -1.0), ("-10c", -0.1), ("+10c", 0.1), ("+1 st", 1.0), ("+1 oct", 12.0)] {
                     if ui.small_button(l).clicked() {
                         t.manual_hz *= 2f64.powf(st / 12.0);
@@ -117,15 +117,15 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         Some(a) => match a.source_hz {
             Some(h) => {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Detected").color(TEXT_DIM));
-                    ui.label(RichText::new(describe_hz(h, a4, conv)).size(22.0).strong().color(CONTOUR));
+                    ui.label(RichText::new("Detected").color(pal::text_dim()));
+                    ui.label(RichText::new(describe_hz(h, a4, conv)).size(22.0).strong().color(pal::contour()));
                     ui.label(RichText::new(format!("{h:.2} Hz")).monospace());
                 });
-                ui.label(RichText::new(format!("voiced {:.0}% of frames", a.track.voiced_ratio() * 100.0)).color(TEXT_DIM).small());
+                ui.label(RichText::new(format!("voiced {:.0}% of frames", a.track.voiced_ratio() * 100.0)).color(pal::text_dim()).small());
                 if let Some(t) = a.target_hz {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Target").color(TEXT_DIM));
-                        ui.label(RichText::new(describe_hz(t, a4, conv)).size(22.0).strong().color(TARGET));
+                        ui.label(RichText::new("Target").color(pal::text_dim()));
+                        ui.label(RichText::new(describe_hz(t, a4, conv)).size(22.0).strong().color(pal::target()));
                         ui.label(RichText::new(format!("{t:.2} Hz")).monospace());
                     });
                     let st = a.shift_semitones();
@@ -133,8 +133,8 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                 }
             }
             None => {
-                ui.label(RichText::new("No stable pitch found.").color(WARN));
-                ui.label(RichText::new("Try another algorithm, widen the range, lower the gate, or enter the pitch manually.").small().color(TEXT_DIM));
+                ui.label(RichText::new("No stable pitch found.").color(pal::warn()));
+                ui.label(RichText::new("Try another algorithm, widen the range, lower the gate, or enter the pitch manually.").small().color(pal::text_dim()));
             }
         },
         None => {
@@ -157,7 +157,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     for (i, n) in NOTE_NAMES.iter().enumerate() {
                         let black = n.contains('#');
-                        let b = egui::Button::new(RichText::new(*n).monospace().color(if black { TEXT_DIM } else { egui::Color32::WHITE }))
+                        let b = egui::Button::new(RichText::new(*n).monospace().color(if black { pal::text_dim() } else { egui::Color32::WHITE }))
                             .selected(t.pitch_class == i)
                             .min_size(egui::vec2(28.0, 22.0));
                         if ui.add(b).clicked() {
@@ -169,10 +169,10 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                     ui.label("Octave");
                     ui.add(egui::DragValue::new(&mut t.octave).range(-2..=10));
                     let midi = conv.note_to_midi(t.pitch_class, t.octave);
-                    ui.label(RichText::new(format!("= {} · {:.2} Hz · MIDI {}", conv.midi_to_name(midi), midi_to_hz(midi as f64, a4), midi)).color(TARGET));
+                    ui.label(RichText::new(format!("= {} · {:.2} Hz · MIDI {}", conv.midi_to_name(midi), midi_to_hz(midi as f64, a4), midi)).color(pal::target()));
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("presets").color(TEXT_DIM));
+                    ui.label(RichText::new("presets").color(pal::text_dim()));
                     for (pc, oct_fl) in [(0usize, 5i32), (0, 4), (0, 6), (9, 4), (2, 5), (4, 5), (5, 5), (7, 5)] {
                         let midi = OctaveConvention::FlStudio.note_to_midi(pc, oct_fl);
                         if ui.small_button(conv.midi_to_name(midi)).clicked() {
@@ -193,12 +193,12 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                     ui.label("Root");
                     combo(ui, "scale_root", &mut t.scale_root, &NOTE_NAMES);
                 });
-                ui.label(RichText::new("Snaps to the closest note of the scale. With \"Flatten\" every frame snaps separately (autotune).").small().color(TEXT_DIM));
+                ui.label(RichText::new("Snaps to the closest note of the scale. With \"Flatten\" every frame snaps separately (autotune).").small().color(pal::text_dim()));
             }
             TargetKind::Hz => {
                 ui.horizontal(|ui| {
                     ui.add(egui::DragValue::new(&mut t.custom_hz).range(10.0..=20000.0).suffix(" Hz").speed(0.5));
-                    ui.label(RichText::new(describe_hz(t.custom_hz, a4, conv)).color(TEXT_DIM));
+                    ui.label(RichText::new(describe_hz(t.custom_hz, a4, conv)).color(pal::text_dim()));
                 });
             }
         }
@@ -248,7 +248,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
             ui.add(egui::Slider::new(&mut s.retune_ms, 0.0..=500.0).text("Retune speed").suffix(" ms").logarithmic(true).smallest_positive(1.0));
             ui.add(egui::Slider::new(&mut s.keep_vibrato, 0.0..=1.0).text("Keep vibrato"));
             if !s.pitch.algo.supports_varying() {
-                ui.label(RichText::new("This algorithm can't vary over time; the average correction is used. Use Spectral, PSOLA or Resample for real flattening.").small().color(WARN));
+                ui.label(RichText::new("This algorithm can't vary over time; the average correction is used. Use Spectral, PSOLA or Resample for real flattening.").small().color(pal::warn()));
             }
         }
         if s.correction != Correction::RootNoteOnly {
@@ -304,7 +304,7 @@ pub fn pitch_params_ui(ui: &mut Ui, p: &mut crate::dsp::pitch::PitchParams, id: 
         }
         PitchAlgo::Psola => {
             ui.add(egui::Slider::new(&mut p.formant_shift, -12.0..=12.0).text("Formant shift").suffix(" st"));
-            ui.label(RichText::new("PSOLA follows the detected pitch: set the detection range to fit the sample.").small().color(TEXT_DIM));
+            ui.label(RichText::new("PSOLA follows the detected pitch: set the detection range to fit the sample.").small().color(pal::text_dim()));
         }
         PitchAlgo::RubberBand => {
             ui.checkbox(&mut p.preserve_formants, "Preserve formants");
@@ -312,7 +312,7 @@ pub fn pitch_params_ui(ui: &mut Ui, p: &mut crate::dsp::pitch::PitchParams, id: 
             rb_ui(ui, &mut p.stretch.rb, id);
         }
         PitchAlgo::FrequencyShift => {
-            ui.label(RichText::new("Moves every partial by the same Hz amount: the fundamental lands on target, harmonics go inharmonic (metallic).").small().color(TEXT_DIM));
+            ui.label(RichText::new("Moves every partial by the same Hz amount: the fundamental lands on target, harmonics go inharmonic (metallic).").small().color(pal::text_dim()));
         }
     }
 }
@@ -338,7 +338,7 @@ pub fn fft_ui(ui: &mut Ui, n: &mut usize, id: &str) {
         if combo(ui, id, &mut i, &lr) {
             *n = SIZES[i];
         }
-        ui.label(RichText::new("smaller = tighter timing, larger = smoother tone").small().color(TEXT_DIM));
+        ui.label(RichText::new("smaller = tighter timing, larger = smoother tone").small().color(pal::text_dim()));
     });
 }
 
@@ -371,7 +371,7 @@ pub fn stretch_algo_ui(ui: &mut Ui, p: &mut crate::dsp::stretch::StretchParams, 
         }
         StretchAlgo::PaulStretch => {
             fft_ui(ui, &mut p.fft_size, &format!("{id}_fft"));
-            ui.label(RichText::new("Bigger FFT = smoother, more smeared. Use 8192+ for pads.").small().color(TEXT_DIM));
+            ui.label(RichText::new("Bigger FFT = smoother, more smeared. Use 8192+ for pads.").small().color(pal::text_dim()));
         }
         StretchAlgo::RubberBand => rb_ui(ui, &mut p.rb, id),
         StretchAlgo::Granular => {

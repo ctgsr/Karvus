@@ -5,7 +5,220 @@ use crate::audio::WavFormat;
 use crate::dsp::notes::OctaveConvention;
 use egui::{RichText, Ui};
 
+/// The Settings window (top bar "Settings", Ctrl+,): the same panel as the sample editor's
+/// Settings tab.
+pub fn window(app: &mut App, ui: &mut Ui) {
+    let mut open = app.settings_open;
+    if !open {
+        return;
+    }
+    egui::Window::new("Settings")
+        .id(egui::Id::NULL.with("karvus_settings"))
+        .open(&mut open)
+        .default_size([520.0, 640.0])
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ui.ctx().content_rect().center())
+        .show(ui.ctx(), |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| panel(app, ui));
+        });
+    app.settings_open = open;
+}
+
+/// Save changed settings once the pointer is up (not on every frame of a drag), and apply
+/// the ones that only apply then (the UI scale).
+fn commit(app: &mut App, ui: &Ui) {
+    if app.prefs != crate::settings::get() && !ui.input(|i| i.pointer.any_down()) {
+        app.prefs.sanitize();
+        if let Err(e) = crate::settings::save(&app.prefs) {
+            app.status = format!("Couldn't save the settings: {e}");
+        }
+        app.apply_settings(ui.ctx());
+    }
+}
+
+fn appearance(app: &mut App, ui: &mut Ui) {
+    use crate::ui::theme::PRESETS;
+    section(ui, "Appearance");
+    card(ui, |ui| {
+        let p = &mut app.prefs;
+        ui.horizontal(|ui| {
+            ui.label("Theme");
+            egui::ComboBox::from_id_salt("set_theme").selected_text(p.theme.clone()).show_ui(ui, |ui| {
+                for (name, pal) in PRESETS {
+                    if ui.selectable_label(p.theme == *name, *name).clicked() {
+                        p.theme = name.to_string();
+                        p.palette = *pal;
+                    }
+                }
+            });
+            if let Some((_, pal)) = PRESETS.iter().find(|(n, _)| *n == p.theme).filter(|(_, pal)| *pal != p.palette) {
+                if ui.small_button("Reset colours").clicked() {
+                    p.palette = *pal;
+                }
+            }
+        });
+        // the colours, live
+        let before = p.palette;
+        let c = &mut p.palette;
+        egui::Grid::new("set_colours").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
+            let rows: [(&str, &mut [u8; 3], &str); 11] = [
+                ("Accent", &mut c.accent, "Highlights, selections, notes"),
+                ("Waveform", &mut c.wave, "Waveforms and second highlights"),
+                ("Playhead", &mut c.playhead, "The playhead"),
+                ("Markers", &mut c.target, "Targets, roots, scenes"),
+                ("Contour", &mut c.contour, "Pitch contours"),
+                ("Good", &mut c.good, "OK messages"),
+                ("Warning", &mut c.warn, "Warnings"),
+                ("Editors", &mut c.bg_deep, "Behind grids and editors"),
+                ("Panels", &mut c.bg, "Panels"),
+                ("Windows", &mut c.bg_raised, "Windows and cards"),
+                ("Dim text", &mut c.text_dim, "Secondary text"),
+            ];
+            for (i, (name, rgb, help)) in rows.into_iter().enumerate() {
+                ui.label(name).on_hover_text(help);
+                egui::color_picker::color_edit_button_srgb(ui, rgb).on_hover_text(help);
+                if i % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+        });
+        if p.palette != before {
+            if !PRESETS.iter().any(|(n, pal)| *n == p.theme && *pal == p.palette) {
+                p.theme = PRESETS.iter().find(|(_, pal)| *pal == p.palette).map(|(n, _)| n.to_string()).unwrap_or_else(|| "Custom".into());
+            }
+            // colours show at once
+            crate::ui::theme::set(ui.ctx(), p.palette);
+        }
+        ui.horizontal(|ui| {
+            ui.label("Interface size");
+            ui.add(egui::Slider::new(&mut p.ui_scale, 0.6..=2.0).step_by(0.05).custom_formatter(|v, _| format!("{:.0} %", v * 100.0))).on_hover_text("Scales the whole window (applied when you let go)");
+            if (p.ui_scale - 1.0).abs() > 1e-3 && ui.small_button("100 %").clicked() {
+                p.ui_scale = 1.0;
+            }
+        });
+    });
+}
+
+fn transcription(app: &mut App, ui: &mut Ui) {
+    section(ui, "Convert to MIDI (transcription models)");
+    card(ui, |ui| {
+        let busy = app.daw.transcribe.downloads.any_busy() || app.models_moving.is_some();
+        let cur = crate::models::dir();
+        ui.label(RichText::new("MuScriptor models (as in NeuralNote). They're downloaded here once and used by Convert to MIDI.").small().color(pal::text_dim()));
+        ui.horizontal(|ui| {
+            ui.label("Folder");
+            ui.label(RichText::new(cur.display().to_string()).monospace().small());
+        });
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Choose folder…").on_hover_text("Keep the models somewhere else (another disk, a shared folder)").clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().set_directory(&cur).pick_folder() {
+                        app.models_change = Some(dir);
+                    }
+                }
+                if app.prefs.models_dir.is_some() && ui.button("Default folder").on_hover_text(crate::models::default_dir().display().to_string()).clicked() {
+                    app.models_change = Some(crate::models::default_dir());
+                }
+                if ui.button("Open folder").clicked() {
+                    let _ = std::fs::create_dir_all(&cur);
+                    let _ = std::process::Command::new("xdg-open").arg(&cur).spawn();
+                }
+            });
+        });
+        if busy && app.models_moving.is_none() {
+            ui.label(RichText::new("(the folder can't change while a model downloads)").small().color(pal::text_dim()));
+        }
+        // a new folder picked: move the models there, or just use it
+        if let Some(to) = app.models_change.clone() {
+            let installed = crate::models::ModelSize::ALL.iter().any(|s| s.installed());
+            ui.separator();
+            ui.label(format!("Use {} for the models?", to.display()));
+            ui.horizontal(|ui| {
+                if installed && ui.button("Move my models there").clicked() {
+                    let (from, to2) = (cur.clone(), to.clone());
+                    let slot = std::sync::Arc::new(parking_lot::Mutex::new(None));
+                    let out = slot.clone();
+                    std::thread::spawn(move || {
+                        let r = crate::models::move_models(&from, &to2);
+                        *out.lock() = Some(r.map_err(|e| e.to_string()));
+                    });
+                    app.models_moving = Some((to.clone(), slot));
+                    app.models_change = None;
+                }
+                if ui.button(if installed { "Use it, leave them" } else { "Use it" }).clicked() {
+                    app.prefs.models_dir = (to != crate::models::default_dir()).then_some(to.clone());
+                    app.models_change = None;
+                }
+                if ui.button("Cancel").clicked() {
+                    app.models_change = None;
+                }
+            });
+        }
+        if let Some((to, slot)) = app.models_moving.clone() {
+            let done = slot.lock().take();
+            match done {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Moving the models…");
+                    });
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                }
+                Some(r) => {
+                    app.models_moving = None;
+                    match r {
+                        Ok(n) => {
+                            app.prefs.models_dir = (to != crate::models::default_dir()).then_some(to.clone());
+                            app.status = format!("Moved {n} model file(s) to {}", to.display());
+                        }
+                        Err(e) => app.status = format!("Couldn't move the models: {e}"),
+                    }
+                }
+            }
+        }
+        ui.add_space(4.0);
+        crate::ui::daw::transcribe::model_rows(ui, &mut app.daw.transcribe.downloads, None);
+        ui.label(RichText::new(crate::models::LICENSE_NOTE).small().color(pal::text_dim()));
+        ui.add_space(4.0);
+        ui.checkbox(&mut app.prefs.transcribe_gpu, "Use the GPU (Vulkan) when there is one").on_hover_text("The default in the Convert to MIDI window; the CPU works too, more slowly");
+        ui.horizontal(|ui| {
+            ui.label("Helper");
+            match crate::models::helper() {
+                Some(h) => ui.label(RichText::new(h.display().to_string()).monospace().small().color(pal::good())),
+                None => ui.label(RichText::new("karvus-muscriptor not found").small().color(pal::warn())),
+            };
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Choose helper…").on_hover_text("Use your own build of karvus-muscriptor").clicked() {
+                if let Some(f) = rfd::FileDialog::new().pick_file() {
+                    app.prefs.helper = Some(f);
+                }
+            }
+            if app.prefs.helper.is_some() && ui.button("Find it by itself").on_hover_text("Next to karvus, the nix shell's, or on the PATH").clicked() {
+                app.prefs.helper = None;
+            }
+        });
+    });
+}
+
+fn projects(app: &mut App, ui: &mut Ui) {
+    section(ui, "Projects");
+    card(ui, |ui| {
+        let p = &mut app.prefs;
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut p.autosave, "Autosave every").on_hover_text("While a project has unsaved changes, keep a copy for crash recovery");
+            ui.add_enabled(p.autosave, egui::DragValue::new(&mut p.autosave_secs).range(10..=3600).speed(1.0).suffix(" s"));
+        });
+        ui.label(RichText::new(format!("Copies go to {}", crate::daw::file::autosave_dir().display())).small().color(pal::text_dim()));
+        ui.checkbox(&mut p.follow, "Follow the playhead (at start)").on_hover_text("The Follow button's setting when Karvus starts");
+    });
+}
+
 pub fn panel(app: &mut App, ui: &mut Ui) {
+    appearance(app, ui);
+    transcription(app, ui);
+    projects(app, ui);
+
     section(ui, "Note naming");
     card(ui, |ui| {
         let mut i = OctaveConvention::ALL.iter().position(|c| *c == app.convention).unwrap_or(0);
@@ -15,10 +228,11 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
             let midi = app.convention.note_to_midi(app.tune.pitch_class, app.tune.octave);
             app.convention = OctaveConvention::ALL[i];
             app.tune.octave = app.convention.midi_octave(midi);
+            app.prefs.note_names = app.convention;
         }
-        ui.label(RichText::new("YTPMV tip: FL Studio's sampler root is \"C5\" = middle C (261.63 Hz). In scientific naming that same note is C4.").small().color(TEXT_DIM));
+        ui.label(RichText::new("YTPMV tip: FL Studio's sampler root is \"C5\" = middle C (261.63 Hz). In scientific naming that same note is C4.").small().color(pal::text_dim()));
     });
-    section(ui, "Export");
+    section(ui, "Sample editor: export");
     card(ui, |ui| {
         let mut i = WavFormat::ALL.iter().position(|f| *f == app.export_format).unwrap_or(1);
         let labels: Vec<&str> = WavFormat::ALL.iter().map(|f| f.label()).collect();
@@ -42,7 +256,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
     card(ui, |ui| {
         match &app.player {
             Some(p) => ui.label(format!("Output: {} at {} Hz", p.device_name, p.device_rate)),
-            None => ui.label(RichText::new(app.player_error.clone().unwrap_or_default()).color(WARN)),
+            None => ui.label(RichText::new(app.player_error.clone().unwrap_or_default()).color(pal::warn())),
         };
         if let Some(p) = &app.player {
             let mut s = p.state.lock();
@@ -68,10 +282,12 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
     });
     section(ui, "Keyboard");
     card(ui, |ui| {
-        ui.checkbox(&mut app.keyboard_enabled, "Computer keyboard plays the sample (Z–M, Q–I rows)");
-        ui.label(RichText::new("Keys transpose the sample relative to its root note (stored root, else detected pitch), so you hear it the way a sampler would play it.").small().color(TEXT_DIM));
+        if ui.checkbox(&mut app.keyboard_enabled, "Computer keyboard plays notes (Z–M, Q–I rows)").changed() {
+            app.prefs.computer_keyboard = app.keyboard_enabled;
+        }
+        ui.label(RichText::new("Keys transpose the sample relative to its root note (stored root, else detected pitch), so you hear it the way a sampler would play it.").small().color(pal::text_dim()));
     });
-    section(ui, "Shortcuts");
+    section(ui, "Sample editor: shortcuts");
     card(ui, |ui| {
         for (k, d) in [
             ("Space", "Play / stop (selection if any)"),
@@ -87,9 +303,10 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
             ("Esc", "Clear selection, stop"),
         ] {
             ui.horizontal(|ui| {
-                ui.add_sized([150.0, 16.0], egui::Label::new(RichText::new(k).monospace().color(ACCENT)));
+                ui.add_sized([150.0, 16.0], egui::Label::new(RichText::new(k).monospace().color(pal::accent())));
                 ui.label(d);
             });
         }
     });
+    commit(app, ui);
 }

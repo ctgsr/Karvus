@@ -1,0 +1,143 @@
+//! App settings (Settings window): theme, UI scale, where the transcription models live,
+//! the MuScriptor helper, autosave, note naming… Saved as JSON in
+//! `$XDG_CONFIG_HOME/karvus/settings.json` (`~/.config/karvus/settings.json`).
+//!
+//! `get()` returns the current settings; code that needs a value reads it from there (e.g.
+//! `models::dir()`), so a change applies at once.
+
+use crate::dsp::notes::OctaveConvention;
+use crate::ui::theme::Palette;
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Name of the theme preset the palette came from ("Custom" once edited).
+    pub theme: String,
+    pub palette: Palette,
+    /// Size of the whole interface (1 = normal).
+    pub ui_scale: f32,
+    /// Where transcription models are kept (None: `~/.local/share/karvus/models`).
+    pub models_dir: Option<PathBuf>,
+    /// A MuScriptor helper to use instead of the one Karvus finds by itself.
+    pub helper: Option<PathBuf>,
+    /// Run MuScriptor on the GPU when there is one.
+    pub transcribe_gpu: bool,
+    pub autosave: bool,
+    /// Seconds between autosaves.
+    pub autosave_secs: u32,
+    pub note_names: OctaveConvention,
+    /// The computer keyboard plays notes.
+    pub computer_keyboard: bool,
+    /// Follow the playhead in the arrangement and piano roll.
+    pub follow: bool,
+    /// Ask before quitting or closing a project with unsaved changes.
+    pub confirm_unsaved: bool,
+    /// Find sounds: how to scan, and which sounds to show.
+    pub finder_detect: crate::finder::Detect,
+    pub finder_filter: crate::finder::Filter,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: crate::ui::theme::PRESETS[0].0.into(),
+            palette: Palette::default(),
+            ui_scale: 1.0,
+            models_dir: None,
+            helper: None,
+            transcribe_gpu: true,
+            autosave: true,
+            autosave_secs: 60,
+            note_names: OctaveConvention::FlStudio,
+            computer_keyboard: true,
+            follow: true,
+            confirm_unsaved: true,
+            finder_detect: Default::default(),
+            finder_filter: Default::default(),
+        }
+    }
+}
+
+static CURRENT: RwLock<Option<Settings>> = RwLock::new(None);
+
+/// The current settings.
+pub fn get() -> Settings {
+    CURRENT.read().clone().unwrap_or_default()
+}
+
+/// Make `s` current (without saving).
+pub fn set(s: Settings) {
+    *CURRENT.write() = Some(s);
+}
+
+/// `$XDG_CONFIG_HOME/karvus` (`~/.config/karvus`).
+pub fn config_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))).unwrap_or_else(std::env::temp_dir);
+    base.join("karvus")
+}
+
+pub fn path() -> PathBuf {
+    config_dir().join("settings.json")
+}
+
+/// Load the saved settings (defaults if there are none or they don't parse) and make them
+/// current.
+pub fn load() -> Settings {
+    let mut s: Settings = std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    s.sanitize();
+    set(s.clone());
+    s
+}
+
+/// Save `s` and make it current.
+pub fn save(s: &Settings) -> anyhow::Result<()> {
+    set(s.clone());
+    let p = path();
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    // write then rename, so a crash never leaves half a file
+    let tmp = p.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(s)?)?;
+    std::fs::rename(&tmp, &p)?;
+    Ok(())
+}
+
+impl Settings {
+    pub fn sanitize(&mut self) {
+        if !self.ui_scale.is_finite() {
+            self.ui_scale = 1.0;
+        }
+        self.ui_scale = self.ui_scale.clamp(0.5, 2.5);
+        self.autosave_secs = self.autosave_secs.clamp(10, 3600);
+        if self.models_dir.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+            self.models_dir = None;
+        }
+        if self.helper.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+            self.helper = None;
+        }
+        self.finder_detect.sanitize();
+        self.finder_filter.sanitize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_round_trip() {
+        let mut s = Settings { ui_scale: 9.0, models_dir: Some(PathBuf::from("/x/models")), autosave_secs: 1, ..Default::default() };
+        s.palette.accent = [1, 2, 3];
+        s.sanitize();
+        assert_eq!((s.ui_scale, s.autosave_secs), (2.5, 10));
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        // older / partial files fill in the rest
+        let partial: Settings = serde_json::from_str(r#"{"ui_scale": 1.25}"#).unwrap();
+        assert_eq!((partial.ui_scale, partial.autosave, partial.palette), (1.25, true, Palette::default()));
+    }
+}

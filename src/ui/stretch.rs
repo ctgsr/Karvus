@@ -54,7 +54,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                 st.factor = st.beats * 60.0 / st.bpm / in_secs.max(1e-6);
             }
         }
-        ui.label(RichText::new(format!("{:.3} s -> {:.3} s  (×{:.4})", in_secs, in_secs * st.factor, st.factor)).color(TARGET).monospace());
+        ui.label(RichText::new(format!("{:.3} s -> {:.3} s  (×{:.4})", in_secs, in_secs * st.factor, st.factor)).color(pal::target()).monospace());
         stretch_algo_ui(ui, &mut st.params, "stretch");
     });
     if let Some(t) = preview_apply(ui, app.job.is_some()) {
@@ -80,7 +80,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
             }
         });
         let r = semitones_to_ratio(st.semis + st.cents / 100.0);
-        ui.label(RichText::new(format!("ratio {:.5}", r)).color(TEXT_DIM).monospace());
+        ui.label(RichText::new(format!("ratio {:.5}", r)).color(pal::text_dim()).monospace());
         pitch_algo_ui(ui, &mut st.pitch, "ps");
     });
     if let Some(t) = preview_apply(ui, app.job.is_some()) {

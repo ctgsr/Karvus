@@ -3,7 +3,7 @@
 //! Mouse: click empty space to add a note (drag right while holding to set its length),
 //! drag a note's body to move, its left / right edge to change start / length, Ctrl+drag a
 //! note to duplicate, right-click / right-drag to erase, Ctrl+drag empty space to box-select.
-//! Alt disables snapping. Keys: arrows move / transpose (Shift = octave / length),
+//! Shift or Alt while dragging disables snapping. Keys: arrows move / transpose (Shift = octave / length),
 //! Ctrl+C/X/V/D, Delete, Ctrl+A, Esc.
 
 use super::{snap_beat, snap_combo, snap_floor, track_color};
@@ -34,9 +34,24 @@ fn sort_notes(ns: &mut [Note]) {
     ns.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal).then(a.key.cmp(&b.key)));
 }
 
+const NOTES_TAG: &str = "karvus-notes:";
+
+/// Notes as clipboard text (JSON after a tag).
+fn notes_to_text(notes: &[Note]) -> String {
+    let plain: Vec<Note> = notes.iter().map(|n| Note { selected: false, ..*n }).collect();
+    format!("{NOTES_TAG}{}", serde_json::to_string(&plain).unwrap_or_default())
+}
+
+/// Notes from clipboard text written by `notes_to_text`.
+fn text_to_notes(t: &str) -> Option<Vec<Note>> {
+    let ns: Vec<Note> = serde_json::from_str(t.trim().strip_prefix(NOTES_TAG)?).ok()?;
+    let ok = |n: &Note| n.start.is_finite() && n.len.is_finite() && n.len > 0.0 && n.key < 128;
+    (!ns.is_empty() && ns.len() < 100_000 && ns.iter().all(ok)).then_some(ns)
+}
+
 /// Make the clip long enough for its notes (rounded up to a bar).
 fn grow_clip(d: &mut DawState, cid: u64) {
-    let bpb = d.project.beats_per_bar.max(1) as f64;
+    let bpb = d.project.clip(cid).map(|(_, c)| d.project.tempo().bar_len(c.start)).unwrap_or(4.0);
     if let Some((t, i)) = d.project.find_clip_mut(cid) {
         let c = &mut t.clips[i];
         if let ClipData::Midi(ns) = &c.data {
@@ -72,7 +87,11 @@ fn zoom_keys_at(d: &mut DawState, factor: f32, py_from_top: f32) {
 /// Note editing keys (called from the DAW shortcuts while the piano roll is open).
 /// Returns true if it consumed Ctrl+D (so the clip isn't duplicated too).
 pub fn keys(app: &mut App, ui: &mut Ui) -> bool {
-    let d = &mut app.daw;
+    note_keys(&mut app.daw, ui)
+}
+
+/// The note keys on the DAW state (headless tests call this).
+fn note_keys(d: &mut DawState, ui: &mut Ui) -> bool {
     let Some(cid) = d.selected_clip.filter(|c| d.project.clip(*c).map(|(_, c)| c.is_midi()).unwrap_or(false)) else { return false };
     let clip_start = d.project.clip(cid).map(|(_, c)| c.start).unwrap_or(0.0);
     let clip_len = d.project.clip(cid).map(|(_, c)| c.len).unwrap_or(0.0);
@@ -81,33 +100,55 @@ pub fn keys(app: &mut App, ui: &mut Ui) -> bool {
     let cmd = |k: Key| egui::KeyboardShortcut::new(Modifiers::COMMAND, k);
     let mut consumed_d = false;
 
-    // copy / cut / paste / duplicate
+    // copy / cut / paste / duplicate. Notes also go on the system clipboard as text, so they
+    // paste into another project or another Karvus.
     if has_sel && ui.input_mut(|i| i.consume_shortcut(&cmd(Key::C)) || i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
         d.pr.clipboard = d.selected_notes_mut().map(|n| n.iter().filter(|n| n.selected).copied().collect()).unwrap_or_default();
-        // egui only reports Ctrl+V when the system clipboard holds text
-        ui.ctx().copy_text(format!("{} Karvus notes", d.pr.clipboard.len()));
+        d.pr.last_paste = None;
+        ui.ctx().copy_text(notes_to_text(&d.pr.clipboard));
+        d.status = Some(format!("Copied {} notes", d.pr.clipboard.len()));
     }
     if has_sel && ui.input_mut(|i| i.consume_shortcut(&cmd(Key::X)) || i.events.iter().any(|e| matches!(e, egui::Event::Cut))) {
         d.pr.clipboard = d.selected_notes_mut().map(|n| n.iter().filter(|n| n.selected).copied().collect()).unwrap_or_default();
-        ui.ctx().copy_text(format!("{} Karvus notes", d.pr.clipboard.len()));
+        d.pr.last_paste = None;
+        ui.ctx().copy_text(notes_to_text(&d.pr.clipboard));
         d.push_undo();
         if let Some(n) = d.selected_notes_mut() {
             n.retain(|n| !n.selected);
         }
         d.snap_dirty = true;
     }
-    let paste = ui.input_mut(|i| i.consume_shortcut(&cmd(Key::V)) || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+    let (paste, text) = ui.input_mut(|i| {
+        let text = i.events.iter().find_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None });
+        (i.consume_shortcut(&cmd(Key::V)) || text.is_some(), text)
+    });
+    // notes copied in another project / Karvus arrive as text
+    if let Some(ns) = text.as_deref().and_then(text_to_notes) {
+        if ns != d.pr.clipboard {
+            d.pr.clipboard = ns;
+            d.pr.last_paste = None;
+        }
+    }
     if paste && !d.pr.clipboard.is_empty() {
         let cb = d.pr.clipboard.clone();
         let first = cb.iter().map(|n| n.start).fold(f64::MAX, f64::min);
+        let last = cb.iter().map(|n| n.start + n.len).fold(0.0, f64::max);
         let ph = d.position_beats() - clip_start;
-        // at the playhead when it's inside the clip, else right after the copied notes
-        let at = if ph >= 0.0 && ph < clip_len {
+        // where the pointer is, else at the playhead when it's inside the clip, else right
+        // after the copied notes; pasting again at the same spot goes after the last paste
+        let asked = if let Some(b) = d.pr.hover_beat {
+            snap_floor(b.max(0.0), d.pr.snap)
+        } else if ph >= 0.0 && ph < clip_len {
             snap_floor(ph, d.pr.snap)
         } else {
-            let last = cb.iter().map(|n| n.start + n.len).fold(0.0, f64::max);
             snap_beat(last, step).max(last)
         };
+        let at = match d.pr.last_paste {
+            Some((a, next)) if (a - asked).abs() < 1e-9 => next,
+            _ => asked,
+        };
+        let span = ((last - first) / step - 1e-9).ceil().max(1.0) * step;
+        d.pr.last_paste = Some((asked, at + span));
         d.push_undo();
         if let Some(ns) = d.selected_notes_mut() {
             for n in ns.iter_mut() {
@@ -158,13 +199,14 @@ pub fn keys(app: &mut App, ui: &mut Ui) -> bool {
     });
     if up || down || left || right {
         d.push_undo();
+        let ks = d.project.key_scale;
         let mut audition = None;
         if let Some(ns) = d.selected_notes_mut() {
             let dk: i32 = if up { if shift { 12 } else { 1 } } else if down { if shift { -12 } else { -1 } } else { 0 };
             let min_start = ns.iter().filter(|n| n.selected).map(|n| n.start).fold(f64::MAX, f64::min);
             for n in ns.iter_mut().filter(|n| n.selected) {
                 if dk != 0 {
-                    n.key = (n.key as i32 + dk).clamp(0, 127) as u8;
+                    n.key = if ks.snap && ks.active() && !shift { ks.step(n.key as i32, dk) } else { (n.key as i32 + dk).clamp(0, 127) } as u8;
                     audition = Some(n.key);
                 }
                 if shift && (left || right) {
@@ -202,8 +244,8 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
     let Some(cid) = d.selected_clip.filter(|c| d.project.clip(*c).map(|(_, c)| c.is_midi()).unwrap_or(false)) else {
         ui.add_space(20.0);
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new("No MIDI clip selected.").color(TEXT_DIM));
-            ui.label(RichText::new("Double-click an empty spot on an instrument track to create one, or double-click a clip to edit it.").color(TEXT_DIM));
+            ui.label(RichText::new("No MIDI clip selected.").color(pal::text_dim()));
+            ui.label(RichText::new("Double-click an empty spot on an instrument track to create one, or double-click a clip to edit it.").color(pal::text_dim()));
         });
         return;
     };
@@ -224,6 +266,7 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
     }
 
     toolbar(d, ui, cid, track_col, clip_len);
+    tool_panel(d, ui, cid);
 
     let full = ui.available_rect_before_wrap();
     let ruler = Rect::from_min_max(pos2(full.left() + KEYS_W, full.top()), pos2(full.right(), full.top() + RULER_H));
@@ -262,12 +305,14 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
     let y_of = move |k: i32| grid.top() + (top_key - k as f32 - 1.0) * kh;
     let key_of = move |y: f32| (top_key - (y - grid.top()) / kh).floor() as i32;
     let (shift, ctrl, alt) = ui.input(|i| (i.modifiers.shift, i.modifiers.command, i.modifiers.alt));
-    let snap = if alt { 0.0 } else { d.pr.snap };
+    // Shift / Alt: no snapping (Shift+click still adds to the selection)
+    let free = alt || shift;
+    let snap = if free { 0.0 } else { d.pr.snap };
     let mlen = min_len(snap);
 
     // ---------------------------------------------------------------- background
     let painter = ui.painter_at(grid);
-    painter.rect_filled(grid, 0.0, BG_DEEP);
+    painter.rect_filled(grid, 0.0, pal::bg_deep());
     let kmin = key_of(grid.bottom()).max(0);
     let kmax = key_of(grid.top()).min(127);
     let hover_key = ui.input(|i| i.pointer.hover_pos()).filter(|p| grid.contains(*p)).map(|p| key_of(p.y));
@@ -275,6 +320,17 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
         let y = y_of(k);
         let r = Rect::from_min_size(pos2(grid.left(), y), vec2(grid.width(), kh));
         let mut fill = if is_black(k) { Color32::from_rgb(20, 21, 27) } else { Color32::from_rgb(28, 29, 37) };
+        let ks = d.project.key_scale;
+        if ks.active() {
+            // scale rows lit, others dark, the root tinted
+            fill = if (k - ks.root as i32).rem_euclid(12) == 0 {
+                Color32::from_rgb(44, 32, 46)
+            } else if ks.contains(k) {
+                Color32::from_rgb(32, 33, 43)
+            } else {
+                Color32::from_rgb(16, 16, 21)
+            };
+        }
         if hover_key == Some(k) {
             fill = Color32::from_rgb(36, 37, 50);
         }
@@ -283,7 +339,7 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
             painter.line_segment([pos2(grid.left(), r.bottom()), pos2(grid.right(), r.bottom())], Stroke::new(1.0, Color32::from_rgb(60, 62, 78)));
         }
     }
-    let bpb = d.project.beats_per_bar.max(1) as f64;
+    let bpb = d.project.tempo().bar_len(clip_start);
     let sub = if d.pr.snap > 0.0 && d.pr.snap as f32 * ppb > 6.0 { d.pr.snap } else if ppb > 12.0 { 1.0 } else { bpb };
     let mut b = snap_floor(vb, sub);
     while x_of(b) < grid.right() {
@@ -355,11 +411,13 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
     let ph = d.position_beats() - clip_start;
     if ph >= 0.0 && ph <= clip_len {
         let x = x_of(ph);
-        painter.line_segment([pos2(x, grid.top()), pos2(x, grid.bottom())], Stroke::new(1.5, PLAYHEAD));
+        painter.line_segment([pos2(x, grid.top()), pos2(x, grid.bottom())], Stroke::new(1.5, pal::playhead()));
     }
 
     // ---------------------------------------------------------------- grid interaction
     let resp = ui.interact(grid, ui.scope_id().with("pr_grid"), Sense::click_and_drag());
+    // where Ctrl+V pastes
+    d.pr.hover_beat = resp.hover_pos().map(|p| beat_of(p.x));
     let (pressed_l, pressed_r, origin, ptr, any_down) = ui.input(|i| {
         (i.pointer.primary_pressed(), i.pointer.secondary_pressed(), i.pointer.press_origin(), i.pointer.interact_pos(), i.pointer.any_down())
     });
@@ -439,6 +497,7 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
                 None if ctrl => d.pr.box_sel = Some((p, p)),
                 None => {
                     let k = key_of(p.y);
+                    let k = if (0..128).contains(&k) { d.project.key_scale.snap_key(k) } else { k };
                     let start = snap_floor(beat_of(p.x), snap).max(0.0);
                     if (0..128).contains(&k) && start < clip_len {
                         d.push_undo();
@@ -492,13 +551,19 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
                 }
                 let min_start = drag.orig.iter().map(|(_, o)| o.start).fold(f64::MAX, f64::min);
                 let mut new_key = None;
+                let ks = d.project.key_scale;
                 if let Some(ns) = d.selected_notes_mut() {
                     match drag.kind {
                         NoteDragKind::Move => {
                             let delta = (snap_beat(anchor.start + db, snap) - anchor.start).max(-min_start);
                             let kmin = drag.orig.iter().map(|(_, o)| o.key as f64).fold(127.0, f64::min);
                             let kmax = drag.orig.iter().map(|(_, o)| o.key as f64).fold(0.0, f64::max);
-                            let dk = dk.clamp(-kmin, 127.0 - kmax);
+                            let mut dk = dk.clamp(-kmin, 127.0 - kmax);
+                            if !free {
+                                let target = ks.snap_key(anchor.key as i32 + dk as i32);
+                                dk = (target - anchor.key as i32) as f64;
+                                dk = dk.clamp(-kmin, 127.0 - kmax);
+                            }
                             for (i, o) in &drag.orig {
                                 if let Some(n) = ns.get_mut(*i) {
                                     n.start = o.start + delta;
@@ -571,8 +636,8 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
         if let Some(p) = ptr {
             d.pr.box_sel = Some((a, p));
             let r = Rect::from_two_pos(a, p);
-            painter.rect_filled(r, 0.0, SEL);
-            painter.rect_stroke(r, 0.0, Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
+            painter.rect_filled(r, 0.0, pal::sel());
+            painter.rect_stroke(r, 0.0, Stroke::new(1.0, pal::accent()), egui::StrokeKind::Inside);
             let sel: Vec<bool> = notes.iter().map(|n| note_rect(n).intersects(r)).collect();
             if let Some(ns) = d.selected_notes_mut() {
                 for (n, s) in ns.iter_mut().zip(sel) {
@@ -669,6 +734,7 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
         snap_combo(ui, "pr_snap", &mut d.pr.snap);
         ui.label("New note");
         ui.add(egui::DragValue::new(&mut d.pr.last_len).range(0.015625..=64.0).speed(0.02).custom_formatter(|v, _| len_label(v))).on_hover_text("Length of new notes (clicking a note copies its length)");
+        scale_controls(d, ui, cid);
         ui.toggle_value(&mut d.pr.slide, "Slide").on_hover_text("Draw slide notes: a slide note makes no sound, it glides the notes it overlaps to its key over its length");
         ui.separator();
         // selected notes: length & velocity
@@ -677,7 +743,7 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
             _ => Vec::new(),
         };
         if let Some(first) = sel.first() {
-            ui.label(RichText::new(format!("{} selected", sel.len())).color(ACCENT));
+            ui.label(RichText::new(format!("{} selected", sel.len())).color(pal::accent()));
             let mut len = first.len;
             let lr = ui.add(egui::DragValue::new(&mut len).range(0.015625..=256.0).speed(0.02).custom_formatter(|v, _| len_label(v))).on_hover_text("Length of the selected notes");
             let mut vel = first.vel as i32;
@@ -706,7 +772,7 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
                 d.snap_dirty = true;
             }
         } else {
-            ui.label(RichText::new("no selection").color(TEXT_DIM));
+            ui.label(RichText::new("no selection").color(pal::text_dim()));
         }
         ui.separator();
         let mut op: Option<&str> = None;
@@ -729,6 +795,16 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
         if ui.button("Select all").clicked() {
             op = Some("all");
         }
+        ui.menu_button("Tools", |ui| {
+            for f in crate::daw::notefn::NoteFn::ALL {
+                if ui.button(f.name()).on_hover_text(f.help()).clicked() {
+                    open_tool(d, cid, f);
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text(format!("Strum, flam, arpeggiate, chop, humanize, velocity ramps… on {target} notes, previewed as you change them"));
         ui.separator();
         ui.label("Clip");
         let mut len = clip_len;
@@ -739,7 +815,7 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
             d.snap_dirty = true;
         }
         ui.separator();
-        ui.label(RichText::new("Zoom").small().color(TEXT_DIM));
+        ui.label(RichText::new("Zoom").small().color(pal::text_dim()));
         let mid_x = ui.max_rect().width() * 0.5;
         if ui.small_button("-").on_hover_text("Zoom out (Ctrl+wheel)").clicked() {
             super::arrange::zoom_time_at(&mut d.pr.view_beat, &mut d.pr.px_per_beat, 1.0 / 1.4, mid_x, 8.0, 800.0);
@@ -756,12 +832,12 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
         if ui.small_button("Fit").on_hover_text("Show the whole clip and its notes").clicked() {
             fit_view(d, cid, ui.max_rect().width() - KEYS_W, 260.0);
         }
-        ui.label(RichText::new("?").color(TEXT_DIM)).on_hover_text(
+        ui.label(RichText::new("?").color(pal::text_dim())).on_hover_text(
             "Click: add note · drag while adding: set its length\n\
              Drag note: move · drag left/right edge: change start/length\n\
              Ctrl+drag note: duplicate · Shift+click: add to selection\n\
              Ctrl+drag empty: box select · Right click/drag: erase\n\
-             Alt: no snap · Alt+wheel: key height · Ctrl+wheel: zoom\n\
+             Shift (or Alt) while dragging: no snap · Alt+wheel: key height · Ctrl+wheel: zoom\n\
              Up/Down: transpose (Shift = octave) · Left/Right: move · Shift+Left/Right: length\n\
              Ctrl+C / X / V / D · Delete · Esc deselect",
         );
@@ -794,17 +870,139 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
     });
 }
 
+/// Key / scale pickers, snap toggle, and "Fit to scale".
+fn scale_controls(d: &mut DawState, ui: &mut Ui, cid: u64) {
+    use crate::dsp::notes::{Scale, NOTE_NAMES};
+    let ks = &mut d.project.key_scale;
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(ui.scope_id().with("pr_root"))
+        .width(44.0)
+        .selected_text(NOTE_NAMES[ks.root as usize % 12])
+        .show_ui(ui, |ui| {
+            for (i, n) in NOTE_NAMES.iter().enumerate() {
+                changed |= ui.selectable_value(&mut ks.root, i as u8, *n).changed();
+            }
+        })
+        .response
+        .on_hover_text("Key of the song");
+    egui::ComboBox::from_id_salt(ui.scope_id().with("pr_scale"))
+        .width(118.0)
+        .selected_text(if ks.active() { ks.scale.label() } else { "No scale" })
+        .show_ui(ui, |ui| {
+            for sc in Scale::ALL {
+                changed |= ui.selectable_value(&mut ks.scale, sc, if sc == Scale::Chromatic { "No scale" } else { sc.label() }).changed();
+            }
+        })
+        .response
+        .on_hover_text("Scale: its rows are lit in the piano roll");
+    if ks.active() {
+        changed |= ui.toggle_value(&mut ks.snap, "On scale").on_hover_text("New and moved notes land on the scale; Up/Down step along it (Shift or Alt while dragging: free)").changed();
+        if ui.button("Fit to scale").on_hover_text("Move notes that are off the scale to the nearest scale note (the selected ones, or all)").clicked() {
+            d.push_undo();
+            let ks = d.project.key_scale;
+            if let Some((t, i)) = d.project.find_clip_mut(cid) {
+                if let ClipData::Midi(ns) = &mut t.clips[i].data {
+                    let any = ns.iter().any(|n| n.selected);
+                    for n in ns.iter_mut().filter(|n| !any || n.selected) {
+                        n.key = ks.nearest(n.key as i32) as u8;
+                    }
+                }
+            }
+            d.snap_dirty = true;
+        }
+    }
+    let _ = changed;
+}
+
+/// Beats per second where the clip starts (for note tools set in ms).
+fn clip_bps(d: &DawState, cid: u64) -> f64 {
+    let start = d.project.clip(cid).map(|(_, c)| c.start).unwrap_or(0.0);
+    d.project.tempo().bpm(start) / 60.0
+}
+
+/// Open a note tool on the clip (closing one already open, keeping its result).
+pub fn open_tool(d: &mut DawState, cid: u64, f: crate::daw::notefn::NoteFn) {
+    close_tool(d, true);
+    let Some((_, c)) = d.project.clip(cid) else { return };
+    let ClipData::Midi(notes) = &c.data else { return };
+    let notes = notes.clone();
+    d.push_undo();
+    let params = d.pr.tool_params.get(f.name()).cloned().filter(|p| p.len() == f.params().len()).unwrap_or_else(|| f.defaults());
+    d.pr.tool = Some(crate::daw::NoteTool { f, params, clip: cid, original: notes, preview: true, shown: None });
+}
+
+/// Close the note tool: keep what it did (`keep`) or put the notes back.
+fn close_tool(d: &mut DawState, keep: bool) {
+    let Some(t) = d.pr.tool.take() else { return };
+    d.pr.tool_params.insert(t.f.name(), t.params.clone());
+    let grid = d.pr.snap;
+    let bps = clip_bps(d, t.clip);
+    let notes = if keep { crate::daw::notefn::apply(t.f, &t.params, &t.original, grid, bps) } else { t.original };
+    if let Some((tr, i)) = d.project.find_clip_mut(t.clip) {
+        tr.clips[i].data = ClipData::Midi(notes);
+    }
+    grow_clip(d, t.clip);
+    d.snap_dirty = true;
+}
+
+/// The open note tool: its settings, live preview, Apply / Cancel.
+fn tool_panel(d: &mut DawState, ui: &mut Ui, cid: u64) {
+    let Some(t) = &mut d.pr.tool else { return };
+    if t.clip != cid {
+        close_tool(d, false);
+        return;
+    }
+    let mut action = None;
+    egui::Frame::new().fill(pal::bg_raised()).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(t.f.name()).strong().color(pal::accent())).on_hover_text(t.f.help());
+            let sel = t.original.iter().filter(|n| n.selected).count();
+            ui.label(RichText::new(if sel > 0 { format!("{sel} selected notes") } else { "all notes".into() }).small().color(pal::text_dim()));
+            for (j, pd) in t.f.params().iter().enumerate() {
+                ui.scope(|ui| {
+                    ui.set_max_width(300.0);
+                    crate::ui::widgets::param(ui, ("note_tool", t.f.name(), j), pd, &mut t.params[j]);
+                });
+            }
+            ui.checkbox(&mut t.preview, "Preview").on_hover_text("Hear and see the result while you change the settings");
+            if ui.button(RichText::new("Apply").strong()).clicked() {
+                action = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                action = Some(false);
+            }
+        });
+    });
+    if let Some(keep) = action {
+        close_tool(d, keep);
+        return;
+    }
+    // live preview: recompute only when the settings change
+    let state = (t.params.clone(), t.preview);
+    let bps = clip_bps(d, cid);
+    let Some(t) = &mut d.pr.tool else { return };
+    if t.shown.as_ref() != Some(&state) {
+        let notes = if t.preview { crate::daw::notefn::apply(t.f, &t.params, &t.original, d.pr.snap, bps) } else { t.original.clone() };
+        t.shown = Some(state);
+        if let Some((tr, i)) = d.project.find_clip_mut(cid) {
+            tr.clips[i].data = ClipData::Midi(notes);
+        }
+        grow_clip(d, cid);
+        d.snap_dirty = true;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ruler_ui(d: &mut DawState, ui: &mut Ui, ruler: Rect, x_of: impl Fn(f64) -> f32, beat_of: impl Fn(f32) -> f64, clip_start: f64, clip_len: f64, track_col: Color32, bpb: f64, cid: u64) {
     let rp = ui.painter_at(ruler);
-    rp.rect_filled(ruler, 0.0, BG);
+    rp.rect_filled(ruler, 0.0, pal::bg());
     let ppb = x_of(1.0) - x_of(0.0);
     let bar_step = if ppb * bpb as f32 > 40.0 { 1.0 } else { (40.0 / (ppb * bpb as f32)).ceil() as f64 };
     let mut bar = (beat_of(ruler.left()) / bpb).floor().max(0.0);
     while x_of(bar * bpb) < ruler.right() {
         let x = x_of(bar * bpb);
         if (bar / bar_step).fract().abs() < 1e-6 {
-            rp.line_segment([pos2(x, ruler.top() + 6.0), pos2(x, ruler.bottom())], Stroke::new(1.0, TEXT_DIM));
+            rp.line_segment([pos2(x, ruler.top() + 6.0), pos2(x, ruler.bottom())], Stroke::new(1.0, pal::text_dim()));
             rp.text(pos2(x + 3.0, ruler.top() + 1.0), Align2::LEFT_TOP, format!("{}", bar as i64 + 1), FontId::proportional(10.0), Color32::from_rgb(180, 182, 196));
         }
         bar += 1.0;
@@ -814,7 +1012,7 @@ fn ruler_ui(d: &mut DawState, ui: &mut Ui, ruler: Rect, x_of: impl Fn(f64) -> f3
     let ph = d.position_beats() - clip_start;
     if ph >= 0.0 {
         let x = x_of(ph);
-        rp.add(egui::Shape::convex_polygon(vec![pos2(x - 5.0, ruler.top() + 4.0), pos2(x + 5.0, ruler.top() + 4.0), pos2(x, ruler.bottom())], PLAYHEAD, Stroke::NONE));
+        rp.add(egui::Shape::convex_polygon(vec![pos2(x - 5.0, ruler.top() + 4.0), pos2(x + 5.0, ruler.top() + 4.0), pos2(x, ruler.bottom())], pal::playhead(), Stroke::NONE));
     }
     let r = ui.interact(ruler, ui.scope_id().with("pr_ruler"), Sense::click_and_drag());
     let id = ui.scope_id().with("pr_ruler_end");
@@ -832,7 +1030,7 @@ fn ruler_ui(d: &mut DawState, ui: &mut Ui, ruler: Rect, x_of: impl Fn(f64) -> f3
     }
     if let Some(p) = r.interact_pointer_pos() {
         if r.dragged() && on_end {
-            let snap = if d.pr.snap > 0.0 { d.pr.snap } else { 0.25 };
+            let snap = if super::free(ui) { 1.0 / 64.0 } else if d.pr.snap > 0.0 { d.pr.snap } else { 0.25 };
             let l = snap_beat(beat_of(p.x), snap).max(snap);
             if let Some((t, i)) = d.project.find_clip_mut(cid) {
                 t.clips[i].len = l;
@@ -857,16 +1055,21 @@ fn ruler_ui(d: &mut DawState, ui: &mut Ui, ruler: Rect, x_of: impl Fn(f64) -> f3
 fn keys_ui(d: &mut DawState, ui: &mut Ui, keys: Rect, kmin: i32, kmax: i32, y_of: impl Fn(i32) -> f32, key_of: impl Fn(f32) -> i32, track_id: u64, conv: crate::dsp::notes::OctaveConvention) {
     let kh = d.pr.key_h;
     let kp = ui.painter_at(keys);
-    kp.rect_filled(keys, 0.0, BG);
+    kp.rect_filled(keys, 0.0, pal::bg());
     let kr = ui.interact(keys, ui.scope_id().with("pr_keys"), Sense::click_and_drag());
     for k in kmin..=kmax {
         let y = y_of(k);
         let r = Rect::from_min_size(pos2(keys.left(), y), vec2(KEYS_W - 2.0, kh));
         let black = is_black(k);
         let sounding = d.pr.sounding == Some(k as u8);
-        let fill = if sounding { ACCENT } else if black { Color32::from_rgb(30, 30, 38) } else { Color32::from_rgb(210, 212, 222) };
+        let fill = if sounding { pal::accent() } else if black { Color32::from_rgb(30, 30, 38) } else { Color32::from_rgb(210, 212, 222) };
         let rr = if black { Rect::from_min_size(r.min, vec2(KEYS_W * 0.62, kh)) } else { r };
         kp.rect_filled(rr.shrink2(vec2(0.0, 0.5)), 1.0, fill);
+        let ks = d.project.key_scale;
+        if ks.active() && ks.contains(k) {
+            let col = if (k - ks.root as i32).rem_euclid(12) == 0 { pal::accent() } else { pal::accent().gamma_multiply(0.45) };
+            kp.rect_filled(Rect::from_min_size(pos2(r.right() - 3.0, r.top() + 1.0), vec2(3.0, (kh - 2.0).max(1.0))), 0.0, col);
+        }
         if k % 12 == 0 || kh >= 13.0 && !black {
             kp.text(pos2(r.right() - 3.0, r.center().y), Align2::RIGHT_CENTER, conv.midi_to_name(k), FontId::proportional(9.0), if k % 12 == 0 { Color32::BLACK } else { Color32::from_rgb(110, 110, 120) });
         }
@@ -891,9 +1094,9 @@ fn keys_ui(d: &mut DawState, ui: &mut Ui, keys: Rect, kmin: i32, kmax: i32, y_of
 
 fn velocity_ui(d: &mut DawState, ui: &mut Ui, vel: Rect, full: Rect, notes: &[Note], x_of: impl Fn(f64) -> f32, track_col: Color32) {
     let vp = ui.painter_at(vel);
-    vp.rect_filled(vel, 0.0, BG);
+    vp.rect_filled(vel, 0.0, pal::bg());
     vp.line_segment([vel.left_top(), vel.right_top()], Stroke::new(1.0, Color32::from_rgb(60, 62, 78)));
-    ui.painter().text(pos2(full.left() + 4.0, vel.center().y), Align2::LEFT_CENTER, "VEL", FontId::proportional(10.0), TEXT_DIM);
+    ui.painter().text(pos2(full.left() + 4.0, vel.center().y), Align2::LEFT_CENTER, "VEL", FontId::proportional(10.0), pal::text_dim());
     for n in notes {
         let x = x_of(n.start);
         if x < vel.left() || x > vel.right() {
@@ -981,6 +1184,7 @@ mod tests {
             let _ = self.ctx.run_ui(input, |ui| {
                 // the grid starts KEYS_W right of the panel and RULER_H + toolbar below its top
                 let top = ui.available_rect_before_wrap();
+                note_keys(d, ui);
                 view_daw(d, crate::dsp::notes::OctaveConvention::FlStudio, ui);
                 origin = (top.left(), top.top());
             });
@@ -1026,6 +1230,111 @@ mod tests {
         let p = h.pos(3.1, 60);
         h.drag(p, p, Default::default());
         assert!(h.notes().iter().any(|n| n.key == 60 && !n.slide));
+    }
+
+    /// Notes paste where the pointer is, again right after, and from clipboard text.
+    #[test]
+    fn copy_paste_notes() {
+        let mut h = Harness::new();
+        for (s, k) in [(0.0, 60u8), (0.5, 62)] {
+            h.d.selected_notes_mut().unwrap().push(Note { start: s, len: 1.0, key: k, vel: 100, selected: true, slide: false });
+        }
+        h.frame(vec![Event::Copy]);
+        assert_eq!(h.d.pr.clipboard.len(), 2);
+        let text = notes_to_text(&h.d.pr.clipboard);
+        assert_eq!(text_to_notes(&text).unwrap().len(), 2);
+        assert!(text_to_notes("hello").is_none() && text_to_notes("karvus-notes:[]").is_none());
+        // the pointer at beat 4.1: pasted from beat 4 (the 1/4 grid)
+        let p = h.pos(4.1, 70);
+        h.frame(vec![Event::PointerMoved(p)]);
+        h.frame(vec![Event::Paste(text.clone())]);
+        let starts = |h: &mut Harness| { let mut v: Vec<f64> = h.notes().iter().map(|n| n.start).collect(); v.sort_by(f64::total_cmp); v };
+        assert_eq!(starts(&mut h), vec![0.0, 0.5, 4.0, 4.5]);
+        // again at the same spot: right after (the copied notes span 1.5 beats)
+        h.frame(vec![Event::Paste(text)]);
+        assert_eq!(starts(&mut h), vec![0.0, 0.5, 4.0, 4.5, 5.5, 6.0]);
+        // notes copied somewhere else (another project or Karvus) arrive as text
+        let other = notes_to_text(&[Note { start: 2.0, len: 0.5, key: 72, vel: 90, selected: false, slide: false }]);
+        let p = h.pos(1.0, 70);
+        h.frame(vec![Event::PointerMoved(p)]);
+        h.frame(vec![Event::Paste(other)]);
+        assert!(h.notes().iter().any(|n| n.key == 72 && n.start == 1.0 && n.selected));
+    }
+
+    /// Holding Shift while drawing or dragging ignores the grid.
+    #[test]
+    fn shift_drag_ignores_snap() {
+        let mut h = Harness::new();
+        let p = h.pos(1.1, 60);
+        h.drag(p, p, egui::Modifiers::SHIFT);
+        let n = h.notes();
+        assert_eq!(n.len(), 1);
+        assert!((n[0].start - 1.1).abs() < 0.02 && (n[0].start - 1.0).abs() > 0.05, "unsnapped start: {}", n[0].start);
+        // without Shift a drag snaps
+        let start = n[0].start;
+        let b = h.pos(start + 0.5, 60);
+        h.drag(b, b + vec2(0.13 * 80.0, 0.0), Default::default());
+        let s1 = h.notes()[0].start;
+        assert!(((s1 / 0.25).round() * 0.25 - s1).abs() < 1e-9, "snapped: {s1}");
+        // with Shift it moves by exactly the drag
+        let b = h.pos(s1 + 0.5, 60);
+        h.drag(b, b + vec2(0.13 * 80.0, 0.0), egui::Modifiers::SHIFT);
+        assert!((h.notes()[0].start - (s1 + 0.13)).abs() < 0.01, "free move: {}", h.notes()[0].start);
+    }
+
+    #[test]
+    fn scale_snap() {
+        use crate::dsp::notes::Scale;
+        let mut h = Harness::new();
+        h.d.project.key_scale = crate::daw::project::KeyScale { scale: Scale::Major, root: 0, snap: true };
+        h.frame(vec![]);
+        // a click on C# lands on C (C major, the lower one on a tie)
+        let p = h.pos(0.1, 61);
+        h.drag(p, p, Default::default());
+        assert_eq!(h.notes()[0].key, 60);
+        // drag it up to D#: lands on D
+        let p = h.pos(0.3, 60);
+        h.drag(p, h.pos(0.3, 63), Default::default());
+        assert_eq!(h.notes()[0].key, 62);
+        // Alt drags freely
+        let p = h.pos(0.3, 62);
+        h.drag(p, h.pos(0.3, 63), egui::Modifiers::ALT);
+        assert_eq!(h.notes()[0].key, 63);
+        // Up / Down step along the scale (keys() uses step); Fit to scale uses nearest
+        let ks = h.d.project.key_scale;
+        assert_eq!((ks.step(63, 1), ks.step(64, 1), ks.step(72, -1)), (64, 65, 71));
+        assert_eq!((ks.nearest(66), ks.nearest(70)), (65, 69));
+    }
+
+    #[test]
+    fn note_tool_preview_apply_cancel() {
+        use crate::daw::notefn::NoteFn;
+        let mut h = Harness::new();
+        for k in [60u8, 64, 67] {
+            h.d.selected_notes_mut().unwrap().push(Note { start: 1.0, len: 1.0, key: k, vel: 100, selected: false, slide: false });
+        }
+        let before = h.notes();
+        let cid = h.d.selected_clip.unwrap();
+        // open the arpeggiator: the clip shows the preview at once
+        open_tool(&mut h.d, cid, NoteFn::Arpeggiate);
+        h.frame(vec![]);
+        assert_eq!(h.notes().len(), 4, "1/16 arpeggio over a beat");
+        // change a setting: the preview follows
+        h.d.pr.tool.as_mut().unwrap().params[0] = 1.0; // 1/8
+        h.frame(vec![]);
+        assert_eq!(h.notes().len(), 2);
+        // cancel puts the chord back
+        close_tool(&mut h.d, false);
+        assert_eq!(h.notes(), before);
+        // reopening remembers the settings; Apply keeps the result as one undo step
+        open_tool(&mut h.d, cid, NoteFn::Arpeggiate);
+        assert_eq!(h.d.pr.tool.as_ref().unwrap().params[0], 1.0);
+        h.frame(vec![]);
+        close_tool(&mut h.d, true);
+        h.d.checkpoint();
+        assert_eq!(h.notes().len(), 2);
+        h.d.undo();
+        assert_eq!(h.notes(), before);
     }
 
     #[test]

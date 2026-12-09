@@ -29,6 +29,9 @@ pub struct Info {
     pub duration: f64,
     pub has_video: bool,
     pub has_audio: bool,
+    /// Seconds from the start of the file to its first sound (a decoded sound track starts
+    /// there).
+    pub audio_offset: f64,
 }
 
 fn parse_rate(s: &str) -> f64 {
@@ -55,7 +58,7 @@ pub fn local_input(path: &Path) -> Result<String> {
 pub fn probe(path: &Path) -> Result<Info> {
     let input = local_input(path)?;
     let out = Command::new(super::tool("ffprobe"))
-        .args(["-v", "error", "-protocol_whitelist", "file", "-show_entries", "stream=codec_type,width,height,avg_frame_rate,r_frame_rate:format=duration", "-of", "json", "-i"])
+        .args(["-v", "error", "-protocol_whitelist", "file", "-show_entries", "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,start_time:format=duration,start_time", "-of", "json", "-i"])
         .arg(&input)
         .stdin(Stdio::null())
         .output()
@@ -74,7 +77,13 @@ pub fn probe(path: &Path) -> Result<Info> {
                 let avg = parse_rate(s["avg_frame_rate"].as_str().unwrap_or(""));
                 info.fps = if avg > 0.0 { avg } else { parse_rate(s["r_frame_rate"].as_str().unwrap_or("")) };
             }
-            Some("audio") => info.has_audio = true,
+            Some("audio") if !info.has_audio => {
+                info.has_audio = true;
+                let start = |v: &serde_json::Value| v["start_time"].as_str().and_then(|s| s.parse::<f64>().ok()).filter(|t| t.is_finite());
+                if let (Some(a), f) = (start(s), start(&v["format"]).unwrap_or(0.0)) {
+                    info.audio_offset = (a - f).clamp(0.0, 10.0);
+                }
+            }
             _ => {}
         }
     }
@@ -108,6 +117,50 @@ pub fn extract_audio(path: &Path) -> Result<AudioBuf> {
         r.push(f32::from_le_bytes([f[4], f[5], f[6], f[7]]));
     }
     Ok(AudioBuf { channels: vec![l, r], sample_rate: SR })
+}
+
+/// `dur` seconds of sound from `start` seconds into a file (video or audio), at 48 kHz stereo.
+pub fn extract_audio_range(path: &Path, start: f64, dur: f64) -> Result<AudioBuf> {
+    const SR: u32 = 48_000;
+    let input = local_input(path)?;
+    let out = Command::new(super::tool("ffmpeg"))
+        .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-ss", &format!("{:.6}", start.max(0.0)), "-i"])
+        .arg(&input)
+        .args(["-t", &format!("{:.6}", dur.max(0.001)), "-vn", "-ac", "2", "-ar", &SR.to_string(), "-f", "f32le", "-"])
+        .stdin(Stdio::null())
+        .output()
+        .context("running ffmpeg (is ffmpeg installed?)")?;
+    if !out.status.success() {
+        return Err(anyhow!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let mut l = Vec::with_capacity(out.stdout.len() / 8);
+    let mut r = Vec::with_capacity(out.stdout.len() / 8);
+    for f in out.stdout.chunks_exact(8) {
+        l.push(f32::from_le_bytes([f[0], f[1], f[2], f[3]]));
+        r.push(f32::from_le_bytes([f[4], f[5], f[6], f[7]]));
+    }
+    if l.is_empty() {
+        return Err(anyhow!("no sound at {start:.2} s"));
+    }
+    Ok(AudioBuf { channels: vec![l, r], sample_rate: SR })
+}
+
+/// One frame of a video at `secs`, scaled into `w`×`h` (letterboxed).
+pub fn grab_frame(path: &Path, secs: f64, w: u32, h: u32) -> Result<Image> {
+    let input = local_input(path)?;
+    let vf = format!("scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2");
+    let out = Command::new(super::tool("ffmpeg"))
+        .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-ss", &format!("{:.3}", secs.max(0.0)), "-i"])
+        .arg(&input)
+        .args(["-frames:v", "1", "-an", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .stdin(Stdio::null())
+        .output()
+        .context("running ffmpeg (is ffmpeg installed?)")?;
+    let n = (w * h * 4) as usize;
+    if !out.status.success() || out.stdout.len() < n {
+        return Err(anyhow!("no frame at {secs:.2} s"));
+    }
+    Ok(Image { w, h, px: out.stdout[..n].to_vec() })
 }
 
 /// An RGBA image.
@@ -217,13 +270,19 @@ impl Source {
         for px in img.px.chunks_exact_mut(4) {
             px.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
         }
+        Self::image(img, PathBuf::new())
+    }
+
+    /// A one-frame source showing `img` (colour sources, tests).
+    pub fn image(img: Image, path: PathBuf) -> Arc<Self> {
+        let h = img.h;
         let mut lru = HashMap::new();
         lru.insert(0, (Arc::new(img), 0));
         Arc::new(Self {
-            path: PathBuf::new(),
+            path,
             max_h: h,
             fps_cap: 1.0,
-            state: RwLock::new(State { fps: 1.0, duration: 1.0, frames: vec![Arc::from(&[0u8][..])], done: true, error: None }),
+            state: RwLock::new(State { fps: 1.0, duration: f64::INFINITY, frames: vec![Arc::from(&[0u8][..])], done: true, error: None }),
             lru: Mutex::new((lru, 0)),
             cancel: AtomicBool::new(false),
         })
@@ -383,6 +442,15 @@ impl VideoCache {
         if let Some(s) = map.get(&key) {
             return s.clone();
         }
+        if let Some(c) = super::source_color(path) {
+            let mut img = Image::new(16, 16);
+            for px in img.px.chunks_exact_mut(4) {
+                px.copy_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+            let s = Source::image(img, path.to_path_buf());
+            map.insert(key, s.clone());
+            return s;
+        }
         let s = Arc::new(Source {
             path: path.to_path_buf(),
             max_h,
@@ -452,5 +520,34 @@ mod tests {
         let mut two = j.clone();
         two.extend_from_slice(&j);
         assert_eq!(jpeg_len(&two), Some(j.len()));
+    }
+
+    /// A still picture and a colour source show their picture at any time.
+    #[test]
+    fn pictures_and_colours() {
+        let dir = std::env::temp_dir().join(format!("karvus_pic_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("red.png");
+        let ok = Command::new(super::super::tool("ffmpeg"))
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=32x32", "-frames:v", "1"])
+            .arg(&png)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let cache = VideoCache::default();
+        if ok {
+            let s = cache.preview(&png);
+            assert_eq!(s.wait(), None);
+            for t in [0.0, 3.0, 100.0] {
+                let f = s.frame_at(t).expect("a frame at any time");
+                assert!(f.px[0] > 200 && f.px[2] < 60, "red at {t}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let c = super::super::color_source([0, 128, 255]);
+        assert_eq!(super::super::source_color(&c), Some([0, 128, 255]));
+        let f = cache.preview(&c).frame_at(42.0).unwrap();
+        assert_eq!(&f.px[..3], &[0, 128, 255]);
+        assert!(super::super::source_color(Path::new("color:#12")).is_none());
     }
 }

@@ -209,6 +209,7 @@ const VOCODER_P: &[ParamDesc] = &[
     log("Release", 5.0, 500.0, 40.0, "ms"),
     lin("Sibilance", 0.0, 100.0, 30.0, "%"),
     lin("Mix", 0.0, 100.0, 100.0, "%"),
+    choice("Carrier", &["Built-in", "Sidechain"], 0.0),
 ];
 
 pub static VOCODER: Desc = Desc {
@@ -216,7 +217,7 @@ pub static VOCODER: Desc = Desc {
     name: "Vocoder",
     category: "Glitch",
     instrument: false,
-    help: "Makes the input speak through a synth: its band levels shape a built-in saw carrier at Note with an optional chord. Formant moves the bands; Sibilance lets the input's S and T sounds through.",
+    help: "Makes the input speak through a synth: its band levels shape a built-in saw carrier at Note with an optional chord. Formant moves the bands; Sibilance lets the input's S and T sounds through. With Carrier on Sidechain, another track (picked in the mixer) is the synth instead.",
     params: VOCODER_P,
     meters: 0,
     scope: 0,
@@ -287,10 +288,17 @@ impl Dsp for Vocoder {
             let (l, r) = (input[0][i], input[1][i]);
             let m = 0.5 * (l + r);
             let mut carrier = 0.0;
-            for (k, st) in chord.iter().enumerate() {
-                carrier += self.saws[k].next(f0 * 2f32.powf(*st as f32 / 12.0), sr);
+            match cx.key.filter(|_| p[9] > 0.5) {
+                // another track plays the synth
+                Some(k) => carrier = 0.5 * (k[0][i] + k[1][i]) * 2.0,
+                None => {
+                    for (k, st) in chord.iter().enumerate() {
+                        carrier += self.saws[k].next(f0 * 2f32.powf(*st as f32 / 12.0), sr);
+                    }
+                    carrier /= voices;
+                }
             }
-            carrier = carrier / voices * (1.0 - noise_amt) + self.noise.next() * noise_amt;
+            carrier = carrier * (1.0 - noise_amt) + self.noise.next() * noise_amt;
             let mut y = 0.0;
             for b in 0..bands {
                 let level = self.env[b].next(self.modf[b].next(m).abs());

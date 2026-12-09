@@ -66,7 +66,7 @@ pub fn preview(app: &mut App, ui: &mut Ui) {
     if snap.layers.is_empty() {
         status = "No video yet: load a video file into a sampler, or import one as an audio clip".into();
     }
-    ui.label(RichText::new(status).small().color(TEXT_DIM));
+    ui.label(RichText::new(status).small().color(pal::text_dim()));
     if busy {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
     }
@@ -107,15 +107,26 @@ fn enum_combo<T: Copy + PartialEq>(ui: &mut Ui, id: &str, v: &mut T, all: &[T], 
 }
 
 fn dim(t: impl Into<String>) -> RichText {
-    RichText::new(t.into()).color(TEXT_DIM)
-}
-
-fn file_name(p: &std::path::Path) -> String {
-    p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+    RichText::new(t.into()).color(pal::text_dim())
 }
 
 fn pick_video() -> Option<std::path::PathBuf> {
-    rfd::FileDialog::new().add_filter("Video", &crate::video::VIDEO_EXT).pick_file()
+    rfd::FileDialog::new().add_filter("Video or picture", &crate::video::picture_ext()).add_filter("Video", &crate::video::VIDEO_EXT).add_filter("Picture (still or GIF)", &crate::video::IMAGE_EXT).pick_file()
+}
+
+/// "Colour…": make the instrument show a solid colour (returns the new source when picked).
+fn colour_button(ui: &mut Ui, current: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    let c = current.and_then(crate::video::source_color).unwrap_or([255, 255, 255]);
+    let r = ui.small_button("Colour…").on_hover_text("Show a solid colour for the notes (flashes, backgrounds)");
+    let mut out = None;
+    egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        let mut col = Color32::from_rgb(c[0], c[1], c[2]);
+        let changed = egui::color_picker::color_picker_color32(ui, &mut col, egui::color_picker::Alpha::Opaque);
+        if changed || (current.is_none() && ui.button("Use white").clicked()) {
+            out = Some(crate::video::color_source([col.r(), col.g(), col.b()]));
+        }
+    });
+    out
 }
 
 fn track_panel(d: &mut DawState, ui: &mut Ui) {
@@ -146,7 +157,7 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
     let mut sources_changed = false;
 
     // where the picture comes from
-    egui::Frame::new().fill(BG_DEEP).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+    egui::Frame::new().fill(pal::bg_deep()).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         match t.kind {
             TrackKind::Instrument => {
@@ -157,12 +168,21 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
                         });
                         match &slot.video {
                             Some(v) => {
-                                ui.add(egui::Label::new(RichText::new(file_name(v)).color(WAVE)).truncate()).on_hover_text(v.display().to_string());
-                                if ui.small_button("Change…").clicked() {
+                                if let Some(c) = crate::video::source_color(v) {
+                                    let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                                    ui.painter().rect_filled(r, 2.0, Color32::from_rgb(c[0], c[1], c[2]));
+                                }
+                                ui.add(egui::Label::new(RichText::new(crate::video::source_label(v)).color(pal::wave())).truncate()).on_hover_text(v.display().to_string());
+                                if ui.small_button("Change…").on_hover_text("A video, a picture or a GIF").clicked() {
                                     if let Some(p) = pick_video() {
                                         slot.video = Some(p);
                                         sources_changed = true;
                                     }
+                                }
+                                let cur = slot.video.clone();
+                                if let Some(p) = colour_button(ui, cur.as_deref()) {
+                                    slot.video = Some(p);
+                                    sources_changed = true;
                                 }
                                 if ui.small_button("×").on_hover_text("No video for this instrument (the sound stays)").clicked() {
                                     slot.video = None;
@@ -170,11 +190,15 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
                                 }
                             }
                             None => {
-                                if ui.small_button("Set video…").on_hover_text("Pick a video for the notes this instrument plays").clicked() {
+                                if ui.small_button("Set video…").on_hover_text("Pick a video, a picture or a GIF for the notes this instrument plays").clicked() {
                                     if let Some(p) = pick_video() {
                                         slot.video = Some(p);
                                         sources_changed = true;
                                     }
+                                }
+                                if let Some(p) = colour_button(ui, None) {
+                                    slot.video = Some(p);
+                                    sources_changed = true;
                                 }
                             }
                         }
@@ -216,6 +240,27 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
             ui.label(dim("Fit"));
             enum_combo(ui, "vid_fit", &mut v.fit, &Fit::ALL, Fit::label);
             ui.end_row();
+            ui.label(dim("Arpeggio")).on_hover_text("For a track played through an arpeggiator: the picture steps through the held notes like the sound does");
+            ui.horizontal(|ui| {
+                enum_combo(ui, "vid_arp", &mut v.arp, &Arp::ALL, Arp::label);
+                if v.arp != Arp::Off {
+                    let label = |b: f64| match b {
+                        x if (x - 1.0).abs() < 1e-9 => "1/4".to_string(),
+                        x if (x - 0.5).abs() < 1e-9 => "1/8".to_string(),
+                        x if (x - 0.25).abs() < 1e-9 => "1/16".to_string(),
+                        x if (x - 0.125).abs() < 1e-9 => "1/32".to_string(),
+                        x if (x - 1.0 / 3.0).abs() < 1e-9 => "1/8T".to_string(),
+                        x if (x - 1.0 / 6.0).abs() < 1e-9 => "1/16T".to_string(),
+                        x => format!("{x:.3} b"),
+                    };
+                    egui::ComboBox::from_id_salt("vid_arp_rate").width(60.0).selected_text(label(v.arp_rate)).show_ui(ui, |ui| {
+                        for r in [1.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125] {
+                            ui.selectable_value(&mut v.arp_rate, r, label(r));
+                        }
+                    });
+                }
+            });
+            ui.end_row();
             ui.label(dim("Offset"));
             ui.add(egui::DragValue::new(&mut v.offset).speed(0.01).range(-600.0..=600.0).suffix(" s"));
             ui.end_row();
@@ -226,6 +271,7 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
             }
         });
     };
+    let mut removed = Vec::new();
     if wide {
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
@@ -233,12 +279,15 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
                 options(ui, v);
             });
             ui.separator();
-            ui.vertical(|ui| effects(ui, v));
+            ui.vertical(|ui| removed = effects(ui, v));
         });
     } else {
         options(ui, v);
         ui.add_space(6.0);
-        effects(ui, v);
+        removed = effects(ui, v);
+    }
+    for fx in removed {
+        d.project.automation.forget(|t| matches!(t, crate::daw::automation::Target::VideoFx { track, fx: f, .. } if track == tid && f == fx));
     }
     if open_inst {
         d.show(crate::daw::Win::Instrument);
@@ -249,17 +298,20 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
 }
 
 /// The track's video effect chain: compact rows that fold open to show their settings.
-fn effects(ui: &mut Ui, v: &mut TrackVideo) {
+/// Returns the id of an effect the user removed.
+fn effects(ui: &mut Ui, v: &mut TrackVideo) -> Vec<u64> {
+    let mut removed = Vec::new();
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Effects").strong().color(ACCENT));
+        ui.label(RichText::new("Effects").strong().color(pal::accent()));
         ui.menu_button("+ Add", |ui| {
             for k in VideoFxType::ALL {
                 if ui.button(k.name()).on_hover_text(k.help()).clicked() {
-                    v.fx.push(VideoFx::new(k));
+                    v.add_fx(VideoFx::new(k));
                     ui.close();
                 }
             }
         });
+        ui.menu_button("Presets", |ui| removed = chain_presets(ui, v)).response.on_hover_text("Ready-made effect chains, and your own");
     });
     if v.fx.is_empty() {
         ui.label(dim("None. Effects run in order, top first.").small());
@@ -268,12 +320,12 @@ fn effects(ui: &mut Ui, v: &mut TrackVideo) {
     let n = v.fx.len();
     for (i, fx) in v.fx.iter_mut().enumerate() {
         let id = ui.scope_id().with(("vfx", i, fx.kind as usize));
-        egui::Frame::new().fill(BG_RAISED).corner_radius(4.0).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+        egui::Frame::new().fill(pal::bg_raised()).corner_radius(4.0).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
                 .show_header(ui, |ui| {
                     ui.checkbox(&mut fx.enabled, "");
-                    ui.label(RichText::new(fx.kind.name()).color(if fx.enabled { egui::Color32::WHITE } else { TEXT_DIM })).on_hover_text(fx.kind.help());
+                    ui.label(RichText::new(fx.kind.name()).color(if fx.enabled { egui::Color32::WHITE } else { pal::text_dim() })).on_hover_text(fx.kind.help());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("×").on_hover_text("Remove").clicked() {
                             action = Some((i, 0));
@@ -296,12 +348,59 @@ fn effects(ui: &mut Ui, v: &mut TrackVideo) {
         ui.add_space(2.0);
     }
     match action {
-        Some((i, 0)) => {
-            v.fx.remove(i);
-        }
+        Some((i, 0)) => removed.push(v.fx.remove(i).id),
         Some((i, dir)) => v.fx.swap(i, (i as i32 + dir) as usize),
         None => {}
     }
+    removed
+}
+
+/// The chain preset menu: click a chain to use it in place of the track's effects
+/// (Shift+click adds it after them); save the current chain under a name. Returns the ids
+/// of effects that were replaced.
+fn chain_presets(ui: &mut Ui, v: &mut TrackVideo) -> Vec<u64> {
+    let mut removed = Vec::new();
+    let name_id = egui::Id::NULL.with("vfx_chain_name");
+    let mut name: String = ui.data(|d| d.get_temp(name_id)).unwrap_or_default();
+    let mut delete = None;
+    for c in crate::presets::chains() {
+        ui.horizontal(|ui| {
+            let kinds: Vec<&str> = c.fx.iter().map(|f| f.kind.name()).collect();
+            let r = ui.button(&c.name).on_hover_text(format!("{}\nClick: use instead of this track's effects. Shift+click: add after them.", kinds.join(" → ")));
+            if r.clicked() {
+                if !ui.input(|i| i.modifiers.shift) {
+                    removed.extend(v.fx.drain(..).map(|f| f.id));
+                }
+                for f in c.fx.iter().cloned() {
+                    v.add_fx(f);
+                }
+                ui.close();
+            }
+            if c.user && ui.small_button("×").on_hover_text("Delete this preset").clicked() {
+                delete = Some(c.name.clone());
+            }
+        });
+    }
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.add(egui::TextEdit::singleline(&mut name).hint_text("name").desired_width(120.0));
+        if ui.add_enabled(!name.trim().is_empty() && !v.fx.is_empty(), egui::Button::new("Save chain")).on_disabled_hover_text("Give it a name; the track needs effects").clicked() {
+            match crate::presets::save_chain(&name, &v.fx) {
+                Ok(()) => name.clear(),
+                Err(e) => ui.data_mut(|d| {
+                    d.insert_temp(name_id.with("err"), format!("{e:#}"));
+                }),
+            }
+        }
+    });
+    if let Some(e) = ui.data(|d| d.get_temp::<String>(name_id.with("err"))) {
+        ui.label(RichText::new(e).small().color(pal::warn()));
+    }
+    if let Some(n) = delete {
+        let _ = crate::presets::delete_chain(&n);
+    }
+    ui.data_mut(|d| d.insert_temp(name_id, name));
+    removed
 }
 
 /// Tracks that can show video, in track order.
@@ -594,7 +693,7 @@ fn scene_edit(d: &mut DawState, ui: &mut Ui, tracks: &[(u64, String, usize)]) {
         ui.spacing_mut().item_spacing.x = 3.0;
         for (id, name, col) in tracks {
             let sel = !d.video.eraser && d.video.paint == Some(*id);
-            let b = egui::Button::new(RichText::new(name).small().color(if sel { Color32::BLACK } else { track_color(*col) })).fill(if sel { track_color(*col) } else { BG_RAISED });
+            let b = egui::Button::new(RichText::new(name).small().color(if sel { Color32::BLACK } else { track_color(*col) })).fill(if sel { track_color(*col) } else { pal::bg_raised() });
             if ui.add(b).on_hover_text("Paint this track: drag over the grid").clicked() {
                 d.video.paint = Some(*id);
                 d.video.eraser = false;
@@ -635,7 +734,7 @@ fn scene_edit(d: &mut DawState, ui: &mut Ui, tracks: &[(u64, String, usize)]) {
         }
         ui.label(dim("right-click a cell to clear it").small());
     });
-    cell_list(ui, g, tracks);
+    cell_list(ui, g, tracks, &mut d.video.cell_open);
 }
 
 /// Voices the track's notes need (the most notes sounding at once).
@@ -663,8 +762,8 @@ fn spread_voices(g: &mut Grid, track: u64, n: u32) {
 }
 
 /// The cells of the edited layer, with what each shows: all notes or one voice, a trail
-/// delay, opacity.
-fn cell_list(ui: &mut Ui, g: &mut Grid, tracks: &[(u64, String, usize)]) {
+/// delay, opacity, and (under "Frame") the lens and roam settings.
+fn cell_list(ui: &mut Ui, g: &mut Grid, tracks: &[(u64, String, usize)], open: &mut Option<usize>) {
     if g.slots.is_empty() {
         return;
     }
@@ -673,7 +772,7 @@ fn cell_list(ui: &mut Ui, g: &mut Grid, tracks: &[(u64, String, usize)]) {
         for (i, s) in g.slots.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
                 ui.horizontal(|ui| {
-                    let (name, col) = tracks.iter().find(|t| t.0 == s.track).map(|t| (t.1.clone(), track_color(t.2))).unwrap_or(("?".into(), TEXT_DIM));
+                    let (name, col) = tracks.iter().find(|t| t.0 == s.track).map(|t| (t.1.clone(), track_color(t.2))).unwrap_or(("?".into(), pal::text_dim()));
                     ui.add_sized([90.0, 16.0], egui::Label::new(RichText::new(format!("{name} {},{}", s.col + 1, s.row + 1)).small().color(col)).truncate());
                     let vt = if s.voice == 0 { "All notes".to_string() } else { format!("Voice {}", s.voice) };
                     egui::ComboBox::from_id_salt("voice").width(80.0).selected_text(RichText::new(vt).small()).show_ui(ui, |ui| {
@@ -684,15 +783,68 @@ fn cell_list(ui: &mut Ui, g: &mut Grid, tracks: &[(u64, String, usize)]) {
                     });
                     ui.add(egui::DragValue::new(&mut s.delay).range(0.0..=16.0).speed(0.05).prefix("trail ").suffix(" b")).on_hover_text("Show the track this many beats late: an echo of it");
                     ui.add(egui::DragValue::new(&mut s.opacity).range(0.0..=1.0).speed(0.01).max_decimals(2)).on_hover_text("Opacity");
+                    let framed = !s.lens.is_default() || !s.roam.is_default();
+                    let label = RichText::new("Frame").small();
+                    if ui.add(egui::Button::new(if framed { label.color(pal::accent()) } else { label }).selected(*open == Some(i))).on_hover_text("Lens (zoom, move, turn, mirror the picture) and roam (move, scale, turn, crop, drift the cell)").clicked() {
+                        *open = if *open == Some(i) { None } else { Some(i) };
+                    }
                     if ui.small_button("x").clicked() {
                         del = Some(i);
                     }
                 });
+                if *open == Some(i) {
+                    frame_editor(ui, s);
+                }
             });
         }
         if let Some(i) = del {
             g.slots.remove(i);
+            *open = None;
         }
+    });
+}
+
+/// Lens and roam settings of one cell.
+fn frame_editor(ui: &mut Ui, s: &mut Slot) {
+    use crate::video::model::{Lens, Roam};
+    egui::Frame::new().fill(pal::bg_deep()).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+        let pct = |ui: &mut Ui, v: &mut f32, lo: f32, hi: f32, tip: &str| {
+            let mut x = *v * 100.0;
+            if ui.add(egui::DragValue::new(&mut x).range(lo * 100.0..=hi * 100.0).speed(0.5).suffix("%").max_decimals(0)).on_hover_text(tip).changed() {
+                *v = x / 100.0;
+            }
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Lens").small().color(pal::wave())).on_hover_text("The picture inside the cell; the cell stays put");
+            ui.add(egui::DragValue::new(&mut s.lens.zoom).range(0.1..=8.0).speed(0.01).prefix("zoom ").suffix("×").max_decimals(2));
+            pct(ui, &mut s.lens.x, -2.0, 2.0, "Move the picture left / right (cell widths)");
+            pct(ui, &mut s.lens.y, -2.0, 2.0, "Move the picture up / down (cell heights)");
+            ui.add(egui::DragValue::new(&mut s.lens.rotate).range(-360.0..=360.0).speed(0.5).suffix("°").max_decimals(0)).on_hover_text("Turn the picture");
+            ui.toggle_value(&mut s.lens.flip_h, RichText::new("Flip H").small()).on_hover_text("Mirror left / right (on top of the track's flips)");
+            ui.toggle_value(&mut s.lens.flip_v, RichText::new("Flip V").small());
+            if ui.small_button("Reset").clicked() {
+                s.lens = Lens::default();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Roam").small().color(pal::wave())).on_hover_text("The cell itself: its picture goes along");
+            pct(ui, &mut s.roam.x, -4.0, 4.0, "Move the cell left / right (cell widths)");
+            pct(ui, &mut s.roam.y, -4.0, 4.0, "Move the cell up / down (cell heights)");
+            ui.add(egui::DragValue::new(&mut s.roam.scale).range(0.05..=8.0).speed(0.01).prefix("size ").suffix("×").max_decimals(2));
+            ui.add(egui::DragValue::new(&mut s.roam.rotate).range(-360.0..=360.0).speed(0.5).suffix("°").max_decimals(0)).on_hover_text("Turn the cell");
+            if ui.small_button("Reset").clicked() {
+                s.roam = Roam::default();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("crop").small().color(pal::text_dim()));
+            for (k, tip) in ["Cut from the left of the source", "Cut from the top", "Cut from the right", "Cut from the bottom"].iter().enumerate() {
+                pct(ui, &mut s.roam.crop[k], 0.0, 0.95, tip);
+            }
+            ui.label(RichText::new("drift").small().color(pal::text_dim()));
+            pct(ui, &mut s.roam.drift, 0.0, 1.0, "Wander around its place, this far (cell sizes)");
+            ui.add_enabled(s.roam.drift > 0.0, egui::DragValue::new(&mut s.roam.drift_beats).range(0.25..=64.0).speed(0.1).prefix("every ").suffix(" b").max_decimals(2)).on_hover_text("One round of the drift, in beats");
+        });
     });
 }
 
@@ -720,7 +872,7 @@ pub fn layout_grid(d: &mut DawState, ui: &mut Ui, size: egui::Vec2) -> Rect {
         let r = Rect::from_min_max(rect.min + vec2(c.rect[0], c.rect[1]), rect.min + vec2(c.rect[2], c.rect[3]));
         match c.slot {
             Some(s) => {
-                let col = names.iter().find(|n| n.0 == s.track).map(|n| track_color(n.2)).unwrap_or(TEXT_DIM);
+                let col = names.iter().find(|n| n.0 == s.track).map(|n| track_color(n.2)).unwrap_or(pal::text_dim());
                 painter.rect_filled(r.shrink(1.0), 2.0, col.gamma_multiply(0.12));
             }
             None => {
@@ -764,7 +916,7 @@ pub fn layout_grid(d: &mut DawState, ui: &mut Ui, size: egui::Vec2) -> Rect {
         }
     }
     // the edited grid
-    painter.rect_stroke(area, 2.0, Stroke::new(1.0, ACCENT.gamma_multiply(if layer.is_some() { 0.8 } else { 0.0 })), egui::StrokeKind::Inside);
+    painter.rect_stroke(area, 2.0, Stroke::new(1.0, pal::accent().gamma_multiply(if layer.is_some() { 0.8 } else { 0.0 })), egui::StrokeKind::Inside);
     for c in 1..cols {
         let x = area.left() + area.width() * c as f32 / cols as f32;
         painter.line_segment([pos2(x, area.top()), pos2(x, area.bottom())], Stroke::new(1.0, Color32::from_rgb(60, 62, 78)));
@@ -777,7 +929,7 @@ pub fn layout_grid(d: &mut DawState, ui: &mut Ui, size: egui::Vec2) -> Rect {
     for s in &g.slots {
         let [x0, y0, x1, y1] = g.slot_rect_in(s, local);
         let r = Rect::from_min_max(area.min + vec2(x0, y0), area.min + vec2(x1, y1)).shrink(1.5);
-        let (name, col) = names.iter().find(|n| n.0 == s.track).map(|n| (n.1.clone(), track_color(n.2))).unwrap_or(("?".into(), TEXT_DIM));
+        let (name, col) = names.iter().find(|n| n.0 == s.track).map(|n| (n.1.clone(), track_color(n.2))).unwrap_or(("?".into(), pal::text_dim()));
         painter.rect_filled(r, 3.0, col.gamma_multiply(0.35));
         painter.rect_stroke(r, 3.0, Stroke::new(1.5, col), egui::StrokeKind::Inside);
         let mut tag = String::new();
@@ -800,19 +952,19 @@ pub fn layout_grid(d: &mut DawState, ui: &mut Ui, size: egui::Vec2) -> Rect {
             area.min + vec2(c0.min(c1) as f32 * cw, r0.min(r1) as f32 * ch),
             area.min + vec2((c0.max(c1) + 1) as f32 * cw, (r0.max(r1) + 1) as f32 * ch),
         );
-        painter.rect_stroke(r, 3.0, Stroke::new(2.0, if d.video.eraser { WARN } else { ACCENT }), egui::StrokeKind::Inside);
+        painter.rect_stroke(r, 3.0, Stroke::new(2.0, if d.video.eraser { pal::warn() } else { pal::accent() }), egui::StrokeKind::Inside);
     }
     rect
 }
 
-fn beat_label(b: f64, bpb: f64) -> String {
-    format!("{}.{}", (b / bpb).floor() as i64 + 1, (b % bpb).floor() as i64 + 1)
+fn beat_label(b: f64, tempo: &crate::daw::tempo::Tempo) -> String {
+    tempo.bar_beat_label(b)
 }
 
 fn cues_panel(d: &mut DawState, ui: &mut Ui) {
     ui.label(dim("A cue switches to a scene at a beat, with a transition. Cues show as flags on the ruler.").small());
     let pos = d.position_beats();
-    let bpb = d.project.beats_per_bar.max(1) as f64;
+    let tempo = d.project.tempo();
     if ui.add_enabled(!d.project.video.scenes.is_empty(), egui::Button::new("Add cue at the playhead")).on_disabled_hover_text("Make a scene first").clicked() {
         let scene = d.video.scene.or(d.project.video.scenes.first().map(|s| s.id)).unwrap_or(0);
         let beat = super::snap_beat(pos, if d.snap > 0.0 { d.snap } else { 1.0 });
@@ -835,7 +987,7 @@ fn cues_panel(d: &mut DawState, ui: &mut Ui) {
         ui.end_row();
         for c in d.project.video.cues.iter_mut() {
             ui.push_id(c.id, |ui| {
-                if ui.add(egui::DragValue::new(&mut c.beat).speed(0.05).range(0.0..=100_000.0).custom_formatter(|b, _| beat_label(b, bpb))).on_hover_text("Bar.beat (drag)").changed() {
+                if ui.add(egui::DragValue::new(&mut c.beat).speed(0.05).range(0.0..=100_000.0).custom_formatter(|b, _| beat_label(b, &tempo))).on_hover_text("Bar.beat (drag)").changed() {
                     resort = true;
                 }
             });

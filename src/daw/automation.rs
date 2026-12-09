@@ -31,6 +31,8 @@ pub enum Target {
     /// A plugin parameter. `track` None = master FX; `plugin` is the slot id (instrument
     /// slot or FX slot).
     Param { track: Option<u64>, plugin: u64, index: u32 },
+    /// A parameter of a track's video effect (`fx` is the effect's id in its track).
+    VideoFx { track: u64, fx: u64, param: u32 },
 }
 
 impl Target {
@@ -49,6 +51,7 @@ impl Target {
                 };
                 Target::Param { track: nt, plugin: plugin(t, p)?, index }
             }
+            Target::VideoFx { track: t, fx, param } => Target::VideoFx { track: track(t)?, fx, param },
         })
     }
     pub fn track(self) -> Option<u64> {
@@ -56,7 +59,12 @@ impl Target {
             Target::MasterVolume => None,
             Target::TrackVolume(t) | Target::TrackPan(t) | Target::SlotVolume(t, _) | Target::SlotPan(t, _) => Some(t),
             Target::Param { track, .. } => track,
+            Target::VideoFx { track, .. } => Some(track),
         }
+    }
+    /// Changes the picture, not the sound (the engine skips it).
+    pub fn is_video(self) -> bool {
+        matches!(self, Target::VideoFx { .. })
     }
     pub fn is_pan(self) -> bool {
         matches!(self, Target::TrackPan(_) | Target::SlotPan(..))
@@ -629,9 +637,15 @@ impl ModOut {
 }
 
 impl AutoSnap {
-    /// `base` gives the static value of a target (from the project).
-    pub fn build(a: &Automation, out: Arc<ModOut>, base: impl Fn(Target) -> Option<f32>) -> Self {
-        let lfos: Vec<Lfo> = a.lfos.iter().filter(|l| l.enabled && !l.routes.is_empty()).cloned().collect();
+    /// `base` gives the static value of a target (from the project); only targets `keep`
+    /// accepts are included (the engine takes the sound ones, the video the picture ones).
+    pub fn build(a: &Automation, out: Arc<ModOut>, base: impl Fn(Target) -> Option<f32>, keep: impl Fn(Target) -> bool) -> Self {
+        let lfos: Vec<Lfo> = a
+            .lfos
+            .iter()
+            .filter(|l| l.enabled && l.routes.iter().any(|r| keep(r.target)))
+            .map(|l| Lfo { routes: l.routes.iter().filter(|r| keep(r.target)).cloned().collect(), ..l.clone() })
+            .collect();
         let mut targets: Vec<TargetSnap> = Vec::new();
         let entry = |t: Target, fallback: f32, targets: &mut Vec<TargetSnap>| -> usize {
             if let Some(i) = targets.iter().position(|x| x.target == t) {
@@ -640,7 +654,7 @@ impl AutoSnap {
             targets.push(TargetSnap { target: t, base: base(t).unwrap_or(fallback), lane: None, mods: Vec::new() });
             targets.len() - 1
         };
-        for l in a.lanes.iter().filter(|l| l.enabled && !l.points.is_empty()) {
+        for l in a.lanes.iter().filter(|l| l.enabled && !l.points.is_empty() && keep(l.target)) {
             let i = entry(l.target, 0.5, &mut targets);
             targets[i].lane = Some(l.points.clone());
         }
@@ -720,14 +734,14 @@ mod tests {
         a.lanes.push(Lane { id: 1, target: Target::TrackVolume(7), enabled: true, points: vec![Point { beat: 0.0, value: 0.4, curve: 0.0 }] });
         let route = Route { target: Target::TrackVolume(7), amount: 0.5, base: 0.5 };
         a.lfos.push(Lfo { id: 2, shape: Shape::Square, skew: 0.5, routes: vec![route], ..Default::default() });
-        let s = AutoSnap::build(&a, Default::default(), |_| Some(0.9));
+        let s = AutoSnap::build(&a, Default::default(), |_| Some(0.9), |_| true);
         let i = s.index(Target::TrackVolume(7)).unwrap();
         // square high (+1) in the first half of the cycle: 0.4 + 0.5
         assert!((s.value(i, 0.1, 0.0) - 0.9).abs() < 1e-6);
         assert!((s.value(i, 0.6, 0.0) - 0.0).abs() < 1e-6, "0.4 - 0.5 clamps to 0");
         // without the lane the static value is the centre
         a.lanes.clear();
-        let s = AutoSnap::build(&a, Default::default(), |_| Some(0.3));
+        let s = AutoSnap::build(&a, Default::default(), |_| Some(0.3), |_| true);
         assert!((s.value(0, 0.1, 0.0) - 0.8).abs() < 1e-6);
     }
 

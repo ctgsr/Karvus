@@ -22,7 +22,7 @@ fn source_heights(snap: &VideoSnap) -> HashMap<PathBuf, u32> {
             let Some(s) = c.slot else { continue };
             let Some(l) = snap.layer(s.track) else { continue };
             let r = c.rect;
-            let zoom = l.fx.iter().filter(|f| f.enabled && f.kind == super::fx::VideoFxType::Transform).map(|f| f.p(0)).fold(1.0f32, |a, z| a * z.max(1.0));
+            let zoom = s.lens.zoom.max(1.0) / { let c = s.roam.crop_rect(); (c[2] - c[0]).min(c[3] - c[1]) } * l.fx.iter().filter(|f| f.enabled && f.kind == super::fx::VideoFxType::Transform).map(|f| f.p(0)).fold(1.0f32, |a, z| a * z.max(1.0));
             let need = ((r[3] - r[1]).max(r[2] - r[0]) * zoom * 1.25).ceil() as u32;
             for p in &l.sources {
                 let e = m.entry(p.clone()).or_insert(0);
@@ -57,17 +57,19 @@ pub fn render_to_file(snap: &VideoSnap, audio: &AudioBuf, out: &Path, cache: &Vi
     }
     // 2. audio to a temporary WAV
     // padded to the video's length, so both streams end together
-    let tmp = std::env::temp_dir().join(format!("karvus_export_{}.wav", std::process::id()));
+    let output = super::local_output(out)?;
+    let tmp = super::TempFile::new("karvus_export", "wav")?;
     let mut padded = audio.clone();
     let n = (frames_total as f64 / fps * audio.sample_rate as f64).ceil() as usize;
     for c in padded.channels.iter_mut() {
         c.resize(n, 0.0);
     }
-    save_wav(&tmp, &padded, WavFormat::Float32, &SampleMeta::default())?;
+    save_wav(&tmp.0, &padded, WavFormat::Float32, &SampleMeta::default())?;
     let (w, h) = (snap.width & !1, snap.height & !1);
     let mut cmd = Command::new(super::tool("ffmpeg"));
-    cmd.args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{w}x{h}"), "-r", &snap.fps.to_string(), "-i", "-", "-i"]).arg(&tmp);
-    cmd.args(codec).arg(out);
+    // frames come through stdin (pipe), the audio and the output are local files only
+    cmd.args(["-v", "error", "-y", "-protocol_whitelist", "pipe", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{w}x{h}"), "-r", &snap.fps.to_string(), "-i", "pipe:0", "-protocol_whitelist", "file", "-i"]).arg(format!("file:{}", tmp.0.display()));
+    cmd.args(codec).args(["-protocol_whitelist", "file"]).arg(output);
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().context("running ffmpeg (is ffmpeg installed?)")?;
     let mut stdin = child.stdin.take().expect("piped stdin");
     let get = |p: &Path| sources.get(p).cloned();
@@ -94,7 +96,7 @@ pub fn render_to_file(snap: &VideoSnap, audio: &AudioBuf, out: &Path, cache: &Vi
         let _ = e.read_to_string(&mut err);
     }
     let status = child.wait()?;
-    let _ = std::fs::remove_file(&tmp);
+    drop(tmp);
     result?;
     if !status.success() {
         return Err(anyhow!("ffmpeg failed: {}", err.trim()));

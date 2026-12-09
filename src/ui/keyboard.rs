@@ -21,8 +21,8 @@ pub fn keyboard(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_width(118.0);
-            ui.label(RichText::new("AUDITION").small().strong().color(ACCENT));
-            ui.label(RichText::new(format!("root {}", app.convention.midi_to_name(root_key))).color(TARGET));
+            ui.label(RichText::new("AUDITION").small().strong().color(pal::accent()));
+            ui.label(RichText::new(format!("root {}", app.convention.midi_to_name(root_key))).color(pal::target()));
             ui.horizontal(|ui| {
                 if ui.small_button("<").clicked() {
                     app.keyboard_octave -= 1;
@@ -86,10 +86,10 @@ pub fn keyboard(app: &mut App, ui: &mut Ui) {
                 let Some(r) = key_rect(m) else { continue };
                 let mut fill = if pass == 1 { Color32::from_rgb(30, 30, 38) } else { Color32::from_rgb(220, 222, 230) };
                 if m == root_key {
-                    fill = TARGET;
+                    fill = pal::target();
                 }
                 if held.contains(&m) {
-                    fill = ACCENT;
+                    fill = pal::accent();
                 }
                 painter.rect_filled(r, 2.0, fill);
                 painter.rect_stroke(r, 2.0, Stroke::new(1.0, Color32::from_rgb(60, 60, 70)), egui::StrokeKind::Inside);

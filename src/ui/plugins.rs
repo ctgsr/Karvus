@@ -21,13 +21,13 @@ pub enum Pick {
 /// The Plugins tab of the sample editor: add effects to the chain.
 pub fn panel(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Extra folders").color(TEXT_DIM).small());
+        ui.label(RichText::new("Extra folders").color(pal::text_dim()).small());
         let r = ui.add(egui::TextEdit::singleline(&mut app.browser.extra_dir).hint_text("/path/one:/path/two").desired_width(220.0));
         if r.lost_focus() {
             rescan(app, false);
         }
     });
-    ui.label(RichText::new("Click a plugin to add it to the effects chain.").small().color(TEXT_DIM));
+    ui.label(RichText::new("Click a plugin to add it to the effects chain.").small().color(pal::text_dim()));
     ui.separator();
     if let Some(Pick::Plugin(r)) = picker(app, ui, PickerMode::Effects, "editor_tab") {
         app.add_plugin(&r);
@@ -41,10 +41,10 @@ pub fn rescan(app: &mut App, force: bool) {
 
 fn badge(f: Format) -> (Color32, &'static str) {
     match f {
-        Format::Clap => (GOOD, "CLAP"),
-        Format::Vst3 => (WAVE, "VST3"),
-        Format::Vst2 => (WARN, "VST2"),
-        Format::Builtin => (ACCENT, "KARVUS"),
+        Format::Clap => (pal::good(), "CLAP"),
+        Format::Vst3 => (pal::wave(), "VST3"),
+        Format::Vst2 => (pal::warn(), "VST2"),
+        Format::Builtin => (pal::accent(), "KARVUS"),
     }
 }
 
@@ -93,7 +93,7 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
     if running {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(RichText::new(format!("Scanning plugins {done}/{total}…")).small().color(WARN));
+            ui.label(RichText::new(format!("Scanning plugins {done}/{total}…")).small().color(pal::warn()));
         });
     }
 
@@ -168,7 +168,7 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
     }
     b.highlight = b.highlight.min(n_rows.saturating_sub(1));
     let highlight = b.highlight;
-    ui.label(RichText::new(format!("{} plugins{}", groups.len(), if q.is_empty() { "" } else { " match" })).small().color(TEXT_DIM));
+    ui.label(RichText::new(format!("{} plugins{}", groups.len(), if q.is_empty() { "" } else { " match" })).small().color(pal::text_dim()));
 
     let mut toggle_fav: Option<String> = None;
     egui::ScrollArea::vertical().id_salt(("plugin_list", id)).auto_shrink([false, true]).max_height(ui.available_height().max(200.0)).show(ui, |ui| {
@@ -178,12 +178,12 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
             // row click area sits below the row's own widgets (UiBuilder::sense)
             let resp = ui
                 .scope_builder(egui::UiBuilder::new().id_salt(("pick_builtin", id)).sense(Sense::click()), |ui| {
-                    egui::Frame::new().fill(if hl { BG_RAISED } else { Color32::TRANSPARENT }).corner_radius(4.0).inner_margin(egui::Margin::symmetric(4, 3)).show(ui, |ui| {
+                    egui::Frame::new().fill(if hl { pal::bg_raised() } else { Color32::TRANSPARENT }).corner_radius(4.0).inner_margin(egui::Margin::symmetric(4, 3)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            star(ui, true, ACCENT);
-                            ui.label(RichText::new("Karvus Sampler").strong().color(ACCENT));
-                            ui.label(RichText::new("built-in · every pitch algorithm, root detection, flatten").small().color(TEXT_DIM));
+                            star(ui, true, pal::accent());
+                            ui.label(RichText::new("Karvus Sampler").strong().color(pal::accent()));
+                            ui.label(RichText::new("built-in · every pitch algorithm, root detection, flatten").small().color(pal::text_dim()));
                         });
                     });
                 })
@@ -200,20 +200,20 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
             let hl = highlight == row;
             let mut chosen: Option<PluginRef> = None;
             let resp = ui.scope_builder(egui::UiBuilder::new().id_salt(("pick_row", id, row)).sense(Sense::click()), |ui| {
-            egui::Frame::new().fill(if hl { BG_RAISED } else { Color32::TRANSPARENT }).corner_radius(4.0).inner_margin(egui::Margin::symmetric(4, 3)).show(ui, |ui| {
+            egui::Frame::new().fill(if hl { pal::bg_raised() } else { Color32::TRANSPARENT }).corner_radius(4.0).inner_margin(egui::Margin::symmetric(4, 3)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    if star(ui, g.fav, if g.fav { TARGET } else { TEXT_DIM }).on_hover_text("Favorite (favorites stay on top)").clicked() {
+                    if star(ui, g.fav, if g.fav { pal::target() } else { pal::text_dim() }).on_hover_text("Favorite (favorites stay on top)").clicked() {
                         toggle_fav = Some(key_of(&g.refs[0]));
                     }
                     let col = match g.instrument {
-                        Some(true) => ACCENT,
+                        Some(true) => pal::accent(),
                         Some(false) => Color32::WHITE,
-                        None => TEXT_DIM,
+                        None => pal::text_dim(),
                     };
                     ui.label(RichText::new(&g.name).strong().color(col));
                     if !g.vendor.is_empty() {
-                        ui.label(RichText::new(&g.vendor).small().color(TEXT_DIM));
+                        ui.label(RichText::new(&g.vendor).small().color(pal::text_dim()));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         for r in g.refs.iter().rev() {
@@ -245,7 +245,7 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
             row += 1;
         }
         if groups.len() > 400 {
-            ui.label(RichText::new(format!("… {} more, refine the search", groups.len() - 400)).small().color(TEXT_DIM));
+            ui.label(RichText::new(format!("… {} more, refine the search", groups.len() - 400)).small().color(pal::text_dim()));
         }
     });
     ui.horizontal(|ui| {
@@ -255,7 +255,7 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
         if ui.small_button("Full rescan").on_hover_text("Describe every plugin again").clicked() {
             rescan(app, true);
         }
-        ui.label(RichText::new("Up / Down + Enter to pick · click the star to favorite").small().color(TEXT_DIM));
+        ui.label(RichText::new("Up / Down + Enter to pick · click the star to favorite").small().color(pal::text_dim()));
     });
     if let Some(k) = toggle_fav {
         app.browser.db.toggle_favorite(&k);

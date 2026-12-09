@@ -1,6 +1,6 @@
 //! Arrangement: track headers, ruler, clips (drag / resize / duplicate), loop, playhead.
 
-use super::{snap_beat, snap_floor, track_color};
+use super::{snap_beat, track_color};
 use crate::app::App;
 use crate::daw::project::{ClipData, TrackKind};
 use crate::daw::{ClipDrag, ClipDragKind};
@@ -10,14 +10,22 @@ use std::path::PathBuf;
 
 const HEADER_W: f32 = 210.0;
 const RULER_H: f32 = 26.0;
+const SCENE_H: f32 = 20.0;
+const TEMPO_H: f32 = 28.0;
 const EDGE: f32 = 9.0;
 
 pub fn view(app: &mut App, ui: &mut Ui) {
     let full = ui.available_rect_before_wrap();
     let lane_x0 = full.left() + HEADER_W;
     let ruler = Rect::from_min_max(pos2(lane_x0, full.top()), pos2(full.right(), full.top() + RULER_H));
-    let lanes = Rect::from_min_max(pos2(lane_x0, full.top() + RULER_H), full.max);
-    let headers = Rect::from_min_max(pos2(full.left(), full.top() + RULER_H), pos2(lane_x0, full.bottom()));
+    // the scene lane (cues as blocks) shows once the project has scenes
+    // the tempo lane: when asked for, or while the song has tempo / signature changes
+    let tempo_h = if app.daw.tempo_lane || !app.daw.project.tempo_map.is_empty() { TEMPO_H } else { 0.0 };
+    let tempo_rect = Rect::from_min_max(pos2(lane_x0, ruler.bottom()), pos2(full.right(), ruler.bottom() + tempo_h));
+    let scene_h = if app.daw.project.video.scenes.is_empty() { 0.0 } else { SCENE_H };
+    let scene_rect = Rect::from_min_max(pos2(lane_x0, tempo_rect.bottom()), pos2(full.right(), tempo_rect.bottom() + scene_h));
+    let lanes = Rect::from_min_max(pos2(lane_x0, scene_rect.bottom()), full.max);
+    let headers = Rect::from_min_max(pos2(full.left(), scene_rect.bottom()), pos2(lane_x0, full.bottom()));
 
     // ---------------------------------------------------------------- scroll / zoom
     let hover = ui.rect_contains_pointer(Rect::from_min_max(pos2(full.left(), full.top()), full.max));
@@ -41,7 +49,8 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let view_beat = d.view_beat;
     let x_of = move |b: f64| lane_x0 + ((b - view_beat) as f32) * ppb;
     let beat_of = move |x: f32| view_beat + ((x - lane_x0) / ppb) as f64;
-    let bpb = d.project.beats_per_bar.max(1) as f64;
+    let tempo = d.project.tempo();
+    let bpb = tempo.bar_len(0.0);
 
     // follow playhead
     let pos_beats = d.position_beats();
@@ -53,7 +62,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     }
 
     let painter = ui.painter_at(full);
-    painter.rect_filled(full, 0.0, BG_DEEP);
+    painter.rect_filled(full, 0.0, pal::bg_deep());
 
     // ---------------------------------------------------------------- track rows
     let mut rows: Vec<(u64, Rect)> = Vec::new();
@@ -75,17 +84,25 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         let fill = if i % 2 == 0 { Color32::from_rgb(22, 23, 30) } else { Color32::from_rgb(26, 27, 35) };
         lane_painter.rect_filled(*r, 0.0, fill);
     }
-    let first = view_beat.floor() as i64;
-    let last = beat_of(full.right()).ceil() as i64;
-    let beat_step = if ppb < 6.0 { bpb as i64 * 4 } else if ppb < 12.0 { bpb as i64 } else { 1 };
-    for b in first..=last {
-        if b % beat_step != 0 {
-            continue;
+    let (first, last) = (view_beat, beat_of(full.right()));
+    // bar lines (every 4th when zoomed far out), beats between them when there's room
+    let bars: Vec<(i64, f64)> = tempo.bar_lines(first, last).collect();
+    let bar_every = if ppb * bpb as f32 > 20.0 { 1 } else if ppb * bpb as f32 > 6.0 { 4 } else { 16 };
+    for (i, &(n, b)) in bars.iter().enumerate() {
+        let x = x_of(b);
+        if n % bar_every == 0 {
+            lane_painter.line_segment([pos2(x, lanes.top()), pos2(x, lanes.bottom())], Stroke::new(1.0, Color32::from_rgb(52, 54, 68)));
         }
-        let x = x_of(b as f64);
-        let bar = b as f64 % bpb == 0.0;
-        let col = if bar { Color32::from_rgb(52, 54, 68) } else { Color32::from_rgb(34, 35, 45) };
-        lane_painter.line_segment([pos2(x, lanes.top()), pos2(x, lanes.bottom())], Stroke::new(1.0, col));
+        if ppb >= 12.0 {
+            let end = bars.get(i + 1).map(|b| b.1).unwrap_or(b + tempo.bar_len(b));
+            let unit = 4.0 / tempo.sig(b).1 as f64;
+            let mut k = b + unit;
+            while k < end - 1e-9 {
+                let x = x_of(k);
+                lane_painter.line_segment([pos2(x, lanes.top()), pos2(x, lanes.bottom())], Stroke::new(1.0, Color32::from_rgb(34, 35, 45)));
+                k += unit;
+            }
+        }
     }
     if let Some((_, r)) = rows.last() {
         lane_painter.line_segment([pos2(lanes.left(), r.bottom()), pos2(lanes.right(), r.bottom())], Stroke::new(1.0, Color32::from_rgb(52, 54, 68)));
@@ -99,7 +116,6 @@ pub fn view(app: &mut App, ui: &mut Ui) {
 
     // ---------------------------------------------------------------- clips
     let sel_clip = d.selected_clip;
-    let spb_secs = 60.0 / d.project.bpm;
     for (ti, t) in d.project.tracks.iter().enumerate() {
         let row = rows[ti].1;
         if row.bottom() < lanes.top() || row.top() > lanes.bottom() {
@@ -111,7 +127,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             if r.right() < lanes.left() || r.left() > lanes.right() {
                 continue;
             }
-            let selected = sel_clip == Some(c.id);
+            let selected = sel_clip == Some(c.id) || d.clip_sel.contains(&c.id);
             let alpha = if c.muted { 60 } else { 200 };
             let body = Color32::from_rgba_unmultiplied(col.r() / 3, col.g() / 3, col.b() / 3, alpha + 40);
             lane_painter.rect_filled(r, 4.0, body);
@@ -140,6 +156,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     }
                 }
                 ClipData::Audio(a) => {
+                    draw_fades(&lane_painter, r, inner, c.start, c.len, a, &x_of, col);
                     // mini waveform
                     let buf = &a.buf;
                     if !buf.is_empty() && inner.height() > 4.0 {
@@ -149,11 +166,11 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                         let x_start = inner.left().max(lanes.left());
                         let x_end = inner.right().min(lanes.right());
                         let mut x = x_start;
-                        let sps = buf.sample_rate as f64 * spb_secs / ppb as f64; // samples per pixel
+                        let cs = tempo.secs(c.start);
                         while x < x_end {
                             let beat_in = beat_of(x) - c.start;
-                            let s0 = a.offset as f64 + beat_in * spb_secs * buf.sample_rate as f64;
-                            let s1 = s0 + sps;
+                            let s0 = a.offset as f64 + (tempo.secs(c.start + beat_in) - cs) * buf.sample_rate as f64;
+                            let s1 = a.offset as f64 + (tempo.secs(beat_of(x + 1.0)) - cs) * buf.sample_rate as f64;
                             let (i0, i1) = (s0.max(0.0) as usize, (s1.max(0.0) as usize).min(ch.len()));
                             if i0 >= ch.len() {
                                 break;
@@ -181,11 +198,28 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let row_at = |y: f32| rows.iter().find(|(_, r)| y >= r.top() && y < r.bottom()).map(|(id, _)| *id);
     let clip_at = |d: &crate::daw::DawState, p: egui::Pos2| -> Option<(u64, u64, ClipDragKind)> {
         let tid = row_at(p.y)?;
+        let row = rows.iter().find(|(id, _)| *id == tid)?.1;
         let t = d.project.track(tid)?;
         for c in t.clips.iter().rev() {
             let x0 = x_of(c.start);
             let x1 = x_of(c.end());
-            if p.x >= x0 && p.x <= x1 {
+            if p.x >= x0 - 2.0 && p.x <= x1 + 2.0 {
+                // fade handles: in the clip's header row, near the handle
+                if let ClipData::Audio(a) = &c.data {
+                    if p.y < row.top() + 18.0 && x1 - x0 > 24.0 {
+                        let hi = x_of(c.start + a.fade_in.len.min(c.len));
+                        let ho = x_of(c.end() - a.fade_out.len.min(c.len));
+                        if (p.x - ho).abs() < 6.0 && (a.fade_out.len > 0.0 || p.x < x1) {
+                            return Some((tid, c.id, ClipDragKind::FadeOut));
+                        }
+                        if (p.x - hi).abs() < 6.0 {
+                            return Some((tid, c.id, ClipDragKind::FadeIn));
+                        }
+                    }
+                }
+                if p.x < x0 || p.x > x1 {
+                    continue;
+                }
                 let kind = if p.x > x1 - EDGE && x1 - x0 > EDGE * 2.5 {
                     ClipDragKind::ResizeRight
                 } else if p.x < x0 + EDGE && x1 - x0 > EDGE * 2.5 {
@@ -202,26 +236,60 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         if d.clip_drag.is_none() {
             match clip_at(d, p) {
                 Some((_, _, ClipDragKind::ResizeLeft | ClipDragKind::ResizeRight)) => ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal),
+                Some((_, _, ClipDragKind::FadeIn | ClipDragKind::FadeOut)) => {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+                    resp.clone().on_hover_text_at_pointer("Drag: fade length (Shift: no snap) · Ctrl+drag up/down: curve · double-click: no fade");
+                }
                 Some(_) => ui.ctx().set_cursor_icon(egui::CursorIcon::Grab),
                 None => {}
             }
         }
     }
 
+    // where Ctrl+V pastes
+    d.arrange_hover = resp.hover_pos().map(|p| (beat_of(p.x).max(0.0), row_at(p.y)));
     if resp.drag_started_by(egui::PointerButton::Primary) || resp.clicked() || resp.double_clicked() || resp.secondary_clicked() {
         // a drag only starts after the pointer moved a few pixels: hit-test where it was pressed
         let p0 = if resp.drag_started() { ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) } else { resp.interact_pointer_pos() };
         if let Some(p) = p0 {
+            let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
             match clip_at(d, p) {
                 Some((tid, cid, kind)) => {
-                    d.selected_clip = Some(cid);
+                    // Shift+click adds / removes a clip; a plain click on one clip selects just
+                    // it; dragging a selected clip moves the whole selection
+                    let dragging = resp.drag_started_by(egui::PointerButton::Primary);
+                    if shift && resp.clicked() {
+                        d.toggle_clip(cid);
+                    } else if shift && dragging {
+                        if !d.is_clip_selected(cid) {
+                            d.toggle_clip(cid);
+                        }
+                    } else if !d.is_clip_selected(cid) || (resp.clicked() && !resp.secondary_clicked()) {
+                        d.select_clips(vec![cid]);
+                    }
+                    if d.is_clip_selected(cid) {
+                        d.selected_clip = Some(cid);
+                    }
                     d.selected_track = Some(tid);
-                    if resp.drag_started_by(egui::PointerButton::Primary) {
+                    if dragging {
                         if let Some((_, c)) = d.project.clip(cid) {
-                            d.clip_drag = Some(ClipDrag { kind, clip: cid, grab_beat: beat_of(p.x), orig: c.clone(), moved: false });
+                            let group: Vec<(u64, f64)> = if kind == ClipDragKind::Move {
+                                d.selected_clips().into_iter().filter(|o| *o != cid).filter_map(|o| d.project.clip(o).map(|(_, c)| (o, c.start))).collect()
+                            } else {
+                                Vec::new()
+                            };
+                            d.clip_drag = Some(ClipDrag { kind, clip: cid, grab_beat: beat_of(p.x), orig: c.clone(), moved: false, group });
                         }
                     }
-                    if resp.double_clicked() {
+                    if resp.double_clicked() && matches!(kind, ClipDragKind::FadeIn | ClipDragKind::FadeOut) {
+                        d.push_undo();
+                        if let Some((t, i)) = d.project.find_clip_mut(cid) {
+                            if let ClipData::Audio(a) = &mut t.clips[i].data {
+                                *if kind == ClipDragKind::FadeIn { &mut a.fade_in } else { &mut a.fade_out } = Default::default();
+                            }
+                        }
+                        d.snap_dirty = true;
+                    } else if resp.double_clicked() {
                         let is_midi = d.project.clip(cid).map(|(_, c)| c.is_midi()).unwrap_or(false);
                         if is_midi {
                             d.show(crate::daw::Win::PianoRoll);
@@ -240,14 +308,20 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     if tid.is_some() {
                         d.selected_track = tid;
                     }
-                    d.selected_clip = None;
+                    // Ctrl+drag on empty space: box select (Shift+Ctrl adds to the selection)
+                    if ctrl && resp.drag_started_by(egui::PointerButton::Primary) {
+                        d.clip_box = Some((p, p, shift));
+                    } else if !shift {
+                        d.select_clips(Vec::new());
+                    }
                     d.ctx_clip = None;
                     if resp.double_clicked() {
                         if let Some(tid) = tid {
                             let is_inst = d.project.track(tid).map(|t| t.kind == TrackKind::Instrument).unwrap_or(false);
                             if is_inst {
-                                let start = snap_floor(beat_of(p.x), bpb);
-                                if let Some(cid) = d.add_midi_clip(tid, start, bpb) {
+                                let tempo = d.project.tempo();
+                                let (_, start) = tempo.bar_at(beat_of(p.x));
+                                if let Some(cid) = d.add_midi_clip(tid, start, tempo.bar_len(start)) {
                                     d.show(crate::daw::Win::PianoRoll);
                                     focus_piano_roll(d, cid);
                                 }
@@ -274,13 +348,15 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     cd.moved = true;
                 }
             }
-            let snap = d.snap;
-            let bpm = d.project.bpm;
+            let snap = super::drag_snap(ui, d.snap);
+            let tempo = d.project.tempo();
             let o = &drag.orig;
             let min_len = if snap > 0.0 { snap } else { 0.0625 };
             // move between tracks of the same kind
             let mut target_track = None;
-            if drag.kind == ClipDragKind::Move {
+            let mut group_moved = None;
+            // (a group stays on its tracks)
+            if drag.kind == ClipDragKind::Move && drag.group.is_empty() {
                 if let Some(tid) = row_at(p.y) {
                     let cur = d.project.tracks.iter().find(|t| t.clips.iter().any(|c| c.id == drag.clip)).map(|t| t.id);
                     let ok = d.project.track(tid).map(|t| (t.kind == TrackKind::Instrument) == o.is_midi()).unwrap_or(false);
@@ -302,7 +378,32 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 let c = &mut t.clips[i];
                 match drag.kind {
                     ClipDragKind::Move => {
-                        c.start = snap_beat(o.start + delta, snap).max(0.0);
+                        // the group moves by the same (snapped) amount and never before 0
+                        let earliest = drag.group.iter().map(|g| g.1).fold(o.start, f64::min);
+                        let moved = (snap_beat(o.start + delta, snap) - o.start).max(-earliest);
+                        c.start = o.start + moved;
+                        group_moved = Some(moved);
+                    }
+                    ClipDragKind::FadeIn | ClipDragKind::FadeOut => {
+                        let fade_in = drag.kind == ClipDragKind::FadeIn;
+                        // Ctrl+drag: the curve; Shift / Alt: no snap
+                        let curve = ui.input(|i| i.modifiers.command);
+                        let total_dy = ui.input(|i| i.pointer.press_origin().map(|o| p.y - o.y)).unwrap_or(0.0);
+                        if let (ClipData::Audio(oa), ClipData::Audio(ca)) = (&o.data, &mut c.data) {
+                            let (of, f) = if fade_in { (oa.fade_in, &mut ca.fade_in) } else { (oa.fade_out, &mut ca.fade_out) };
+                            if curve {
+                                // up: slow start (exponential), down: fast start
+                                f.curve = (of.curve - total_dy / 80.0).clamp(-1.0, 1.0);
+                            } else {
+                                let raw = if fade_in { of.len + delta } else { of.len - delta };
+                                let len = if snap <= 0.0 { raw } else { snap_beat(raw, snap / 4.0) };
+                                f.len = len.clamp(0.0, o.len);
+                            }
+                            // the fades never overlap
+                            let other = if fade_in { ca.fade_out.len } else { ca.fade_in.len };
+                            let f = if fade_in { &mut ca.fade_in } else { &mut ca.fade_out };
+                            f.len = f.len.min((o.len - other).max(0.0));
+                        }
                     }
                     ClipDragKind::ResizeRight => {
                         let end = snap_beat(o.end() + delta, snap);
@@ -314,13 +415,14 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                         let mut db = ns - o.start;
                         match (&o.data, &mut c.data) {
                             (ClipData::Audio(oa), ClipData::Audio(ca)) => {
-                                let samples_per_beat = oa.buf.sample_rate as f64 * 60.0 / bpm;
-                                let off = oa.offset as f64 + db * samples_per_beat;
+                                // the audio under the new start (time between the starts, through the tempo map)
+                                let sr = oa.buf.sample_rate as f64;
+                                let off = oa.offset as f64 + tempo.dur(o.start, ns) * sr;
                                 if off < 0.0 {
-                                    db -= off / samples_per_beat;
-                                    ns = o.start + db;
+                                    ns = tempo.add_secs(o.start, -(oa.offset as f64) / sr).max(0.0);
+                                    db = ns - o.start;
                                 }
-                                ca.offset = (oa.offset as f64 + db * samples_per_beat).max(0.0) as usize;
+                                ca.offset = (oa.offset as f64 + tempo.dur(o.start, ns) * sr).max(0.0).round() as usize;
                             }
                             (ClipData::Midi(on), ClipData::Midi(cn)) => {
                                 for (a, b) in on.iter().zip(cn.iter_mut()) {
@@ -334,7 +436,41 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     }
                 }
             }
+            if let Some(moved) = group_moved {
+                for &(gid, gs) in &drag.group {
+                    if let Some((gt, gi)) = d.project.find_clip_mut(gid) {
+                        gt.clips[gi].start = gs + moved;
+                    }
+                }
+            }
             d.snap_dirty = true;
+        }
+    }
+    // box select
+    if let Some((a, _, add)) = d.clip_box {
+        if let Some(p) = pointer.filter(|_| resp.dragged()) {
+            d.clip_box = Some((a, p, add));
+            let r = Rect::from_two_pos(a, p);
+            lane_painter.rect_filled(r, 2.0, pal::sel());
+            lane_painter.rect_stroke(r, 2.0, Stroke::new(1.0, pal::accent()), egui::StrokeKind::Inside);
+        }
+        if resp.drag_stopped() {
+            let (a, b, add) = d.clip_box.take().unwrap_or((a, a, add));
+            let r = Rect::from_two_pos(a, b);
+            let mut ids = if add { d.selected_clips() } else { Vec::new() };
+            for (tid, row) in rows.iter() {
+                if row.bottom() < r.top() || row.top() > r.bottom() {
+                    continue;
+                }
+                if let Some(t) = d.project.track(*tid) {
+                    for c in &t.clips {
+                        if x_of(c.end()) >= r.left() && x_of(c.start) <= r.right() && !ids.contains(&c.id) {
+                            ids.push(c.id);
+                        }
+                    }
+                }
+            }
+            d.select_clips(ids);
         }
     }
     if resp.drag_stopped() {
@@ -359,14 +495,26 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 return;
             }
             let d = &mut app.daw;
-            if ui.button("Duplicate  (Ctrl+D)").on_hover_text(if is_midi { "The copy stays linked to the same pattern" } else { "" }).clicked() {
-                d.duplicate_clip(cid);
+            // acts on the whole selection when this clip is part of it
+            if !d.is_clip_selected(cid) {
+                d.select_clips(vec![cid]);
+            }
+            let n = d.selected_clips().len();
+            let what = if n > 1 { format!(" {n} clips") } else { String::new() };
+            if ui.button(format!("Duplicate{what}  (Ctrl+D)")).on_hover_text(if is_midi { "The copy stays linked to the same pattern" } else { "" }).clicked() {
+                d.duplicate_clips();
                 ui.close();
             }
-            if ui.button("Copy  (Ctrl+C)").clicked() {
-                d.selected_clip = Some(cid);
-                d.copy_clip();
+            if ui.button(format!("Copy{what}  (Ctrl+C)")).clicked() {
+                let n = d.copy_clips();
+                ui.ctx().copy_text(format!("{n} Karvus clip(s)"));
                 ui.close();
+            }
+            if ui.button(format!("Cut{what}  (Ctrl+X)")).clicked() {
+                d.cut_clips();
+                ui.ctx().copy_text(format!("{} Karvus clip(s)", d.clip_clipboard.len()));
+                ui.close();
+                return;
             }
             if is_midi {
                 let copies = d.project.clip(cid).map(|(_, c)| c.pattern).map(|p| d.project.tracks.iter().flat_map(|t| t.clips.iter()).filter(|c| c.pattern == p).count()).unwrap_or(0);
@@ -374,6 +522,21 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     d.push_undo();
                     d.make_unique(cid);
                     ui.close();
+                }
+                if ui.button("Export as MIDI file…").clicked() {
+                    ui.close();
+                    if let Some((_, c)) = d.project.clip(cid) {
+                        if let ClipData::Midi(notes) = &c.data {
+                            let notes: Vec<_> = notes.iter().filter(|n| n.start < c.len).copied().collect();
+                            let bytes = crate::daw::midi_import::write(&notes, d.project.bpm, 480);
+                            if let Some(f) = rfd::FileDialog::new().add_filter("MIDI file", &["mid"]).set_file_name(format!("{}.mid", c.name)).save_file() {
+                                d.status = Some(match std::fs::write(&f, bytes) {
+                                    Ok(()) => format!("Wrote {}", f.display()),
+                                    Err(e) => format!("Couldn't write {}: {e}", f.display()),
+                                });
+                            }
+                        }
+                    }
                 }
             }
             if ui.button("Mute / unmute").clicked() {
@@ -387,15 +550,22 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             if !is_midi {
                 if ui.button("Fit clip to sample length").clicked() {
                     d.push_undo();
-                    let bpm = d.project.bpm;
+                    let tempo = d.project.tempo();
                     if let Some((t, i)) = d.project.find_clip_mut(cid) {
                         if let ClipData::Audio(a) = &t.clips[i].data {
                             let secs = (a.buf.len().saturating_sub(a.offset)) as f64 / a.buf.sample_rate as f64;
-                            t.clips[i].len = secs * bpm / 60.0;
+                            let start = t.clips[i].start;
+                            t.clips[i].len = tempo.add_secs(start, secs) - start;
                         }
                     }
                     d.snap_dirty = true;
                     ui.close();
+                }
+                fade_menu(d, ui, cid);
+                if ui.button("Convert to MIDI…").on_hover_text("Write the clip's notes out as MIDI: a melody, or a whole mix (drums too) with MuScriptor").clicked() {
+                    ui.close();
+                    super::transcribe::open_clip(app, cid);
+                    return;
                 }
                 if ui.button("Load into a new sampler track").clicked() {
                     if let Some((_, c)) = d.project.clip(cid) {
@@ -412,8 +582,8 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 }
             }
             ui.separator();
-            if ui.button("Delete  (Del)").clicked() {
-                d.delete_clip(cid);
+            if ui.button(format!("Delete{what}  (Del)")).clicked() {
+                d.delete_clips();
                 ui.close();
             }
         } else {
@@ -437,7 +607,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         }
     }
     if let Some(p) = resp.dnd_hover_payload::<PathBuf>().and(ui.input(|i| i.pointer.hover_pos())) {
-        lane_painter.line_segment([pos2(p.x, lanes.top()), pos2(p.x, lanes.bottom())], Stroke::new(1.0, ACCENT));
+        lane_painter.line_segment([pos2(p.x, lanes.top()), pos2(p.x, lanes.bottom())], Stroke::new(1.0, pal::accent()));
     }
     let os_files: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
     if !os_files.is_empty() {
@@ -449,6 +619,24 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         }
     }
     let _ = d;
+    // a sound dragged from Find sounds: the sampler on an instrument track, else a clip
+    if let Some(p) = resp.dnd_hover_payload::<crate::ui::finder::Found>().and(ui.input(|i| i.pointer.hover_pos())) {
+        lane_painter.line_segment([pos2(p.x, lanes.top()), pos2(p.x, lanes.bottom())], Stroke::new(1.0, pal::accent()));
+    }
+    if let Some(s) = resp.dnd_release_payload::<crate::ui::finder::Found>() {
+        if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
+            let beat = snap_beat(beat_of(p.x), app.daw.snap).max(0.0);
+            let tid = row_at(p.y);
+            let inst = tid.filter(|t| app.daw.project.track(*t).is_some_and(|t| t.kind == TrackKind::Instrument));
+            let r = match inst {
+                Some(t) => crate::ui::finder::to_sampler(app, &s, Some(t)),
+                None => crate::ui::finder::to_clip(app, &s, tid, beat),
+            };
+            if let Err(e) = r {
+                app.daw.status = Some(format!("Could not cut {}: {e:#}", s.name));
+            }
+        }
+    }
     // a pattern dragged from the Patterns window
     if let Some(pd) = resp.dnd_release_payload::<crate::daw::PatternDrag>() {
         if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
@@ -459,6 +647,24 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     for (path, p) in dropped {
         if super::is_project(&path) {
             super::replace_project(app, crate::app::Pending::Open(path));
+            continue;
+        }
+        // a MIDI file: one clip on an instrument track, else new tracks
+        if crate::daw::midi_import::is_midi(&path) {
+            let beat = snap_beat(beat_of(p.x), app.daw.snap).max(0.0);
+            super::import_midi(app, &path, row_at(p.y), beat);
+            continue;
+        }
+        // a picture dropped on an instrument track: its first instrument shows it
+        if crate::video::is_image(&path) {
+            let tid = row_at(p.y).filter(|t| app.daw.project.track(*t).is_some_and(|t| t.kind == TrackKind::Instrument));
+            match tid.and_then(|t| app.daw.project.track_mut(t)).and_then(|t| t.instruments.first_mut()) {
+                Some(slot) => {
+                    slot.video = Some(path.clone());
+                    app.daw.status = Some(format!("{} now shows {}", slot.name(), crate::video::source_label(&path)));
+                }
+                None => app.daw.status = Some("Drop a picture on an instrument track (with an instrument) to show it for its notes".into()),
+            }
             continue;
         }
         if !super::is_audio(&path) {
@@ -488,43 +694,36 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let d = &mut app.daw;
     // ---------------------------------------------------------------- ruler
     let rp = ui.painter_at(ruler);
-    rp.rect_filled(ruler, 0.0, BG);
+    rp.rect_filled(ruler, 0.0, pal::bg());
     let label_every = if ppb * bpb as f32 > 50.0 { 1 } else if ppb * bpb as f32 > 18.0 { 4 } else { 16 };
-    for b in first..=last {
-        let x = x_of(b as f64);
-        if b as f64 % bpb == 0.0 {
-            let bar = (b as f64 / bpb) as i64;
-            rp.line_segment([pos2(x, ruler.top() + 12.0), pos2(x, ruler.bottom())], Stroke::new(1.0, TEXT_DIM));
-            if bar % label_every == 0 {
-                rp.text(pos2(x + 3.0, ruler.top() + 2.0), Align2::LEFT_TOP, format!("{}", bar + 1), FontId::monospace(11.0), TEXT_DIM);
+    for (i, &(bar, b)) in bars.iter().enumerate() {
+        let x = x_of(b);
+        rp.line_segment([pos2(x, ruler.top() + 12.0), pos2(x, ruler.bottom())], Stroke::new(1.0, pal::text_dim()));
+        if bar % label_every == 0 {
+            rp.text(pos2(x + 3.0, ruler.top() + 2.0), Align2::LEFT_TOP, format!("{}", bar + 1), FontId::monospace(11.0), pal::text_dim());
+        }
+        if ppb > 10.0 {
+            let end = bars.get(i + 1).map(|b| b.1).unwrap_or(b + tempo.bar_len(b));
+            let unit = 4.0 / tempo.sig(b).1 as f64;
+            let mut k = b + unit;
+            while k < end - 1e-9 {
+                let x = x_of(k);
+                rp.line_segment([pos2(x, ruler.bottom() - 5.0), pos2(x, ruler.bottom())], Stroke::new(1.0, Color32::from_rgb(70, 72, 90)));
+                k += unit;
             }
-        } else if ppb > 10.0 {
-            rp.line_segment([pos2(x, ruler.bottom() - 5.0), pos2(x, ruler.bottom())], Stroke::new(1.0, Color32::from_rgb(70, 72, 90)));
         }
     }
     if d.project.loop_on || d.loop_drag.is_some() {
         let a = x_of(d.project.loop_start);
         let b = x_of(d.project.loop_end);
-        let col = if d.project.loop_on { ACCENT } else { TEXT_DIM };
+        let col = if d.project.loop_on { pal::accent() } else { pal::text_dim() };
         rp.rect_filled(Rect::from_x_y_ranges(a..=b, ruler.bottom() - 6.0..=ruler.bottom()), 1.0, col);
-    }
-    // video scene cues: a flag with the scene's name
-    for c in &d.project.video.cues {
-        let x = x_of(c.beat);
-        if x < lane_x0 - 2.0 || x > ruler.right() {
-            continue;
-        }
-        let name = d.project.video.scene(c.scene).map(|s| s.name.as_str()).unwrap_or("?");
-        rp.line_segment([pos2(x, ruler.top()), pos2(x, ruler.bottom())], Stroke::new(1.5, TARGET));
-        let g = rp.layout_no_wrap(name.to_string(), FontId::proportional(10.0), Color32::BLACK);
-        let r = Rect::from_min_size(pos2(x, ruler.top() + 1.0), g.size() + vec2(6.0, 1.0));
-        rp.rect_filled(r, 2.0, TARGET);
-        rp.galley(r.min + vec2(3.0, 0.0), g, Color32::BLACK);
     }
     let rr = ui.interact(ruler, ui.scope_id().with("ruler"), Sense::click_and_drag());
     if let Some(p) = rr.interact_pointer_pos() {
         let ctrl = ui.input(|i| i.modifiers.command);
-        let b = snap_beat(beat_of(p.x), if d.snap > 0.0 { d.snap } else { 1.0 }).max(0.0);
+        let free = super::free(ui);
+        let b = snap_beat(beat_of(p.x), if free { 0.0 } else if d.snap > 0.0 { d.snap } else { 1.0 }).max(0.0);
         if rr.drag_started() && (ctrl || rr.dragged_by(egui::PointerButton::Secondary)) {
             d.loop_drag = Some(b);
         }
@@ -536,7 +735,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 d.snap_dirty = true;
             }
         } else if rr.dragged() || rr.clicked() {
-            d.seek_beat(snap_beat(beat_of(p.x), d.snap).max(0.0));
+            d.seek_beat(snap_beat(beat_of(p.x), if free { 0.0 } else { d.snap }).max(0.0));
         }
     }
     if rr.drag_stopped() {
@@ -553,23 +752,393 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     }
     rr.on_hover_text("Click/drag: move playhead. Ctrl+drag (or right-drag): set loop region.");
 
+    if tempo_h > 0.0 {
+        tempo_lane(d, ui, tempo_rect, view_beat, ppb);
+    }
+    if scene_h > 0.0 {
+        scene_lane(d, ui, scene_rect, view_beat, ppb);
+    }
+
     // playhead
     let px = x_of(pos_beats);
     if px >= lane_x0 {
-        painter.line_segment([pos2(px, full.top()), pos2(px, full.bottom())], Stroke::new(1.5, PLAYHEAD));
+        painter.line_segment([pos2(px, full.top()), pos2(px, full.bottom())], Stroke::new(1.5, pal::playhead()));
     }
 
     // ---------------------------------------------------------------- headers
-    headers_ui(app, ui, headers, &rows, content_bottom);
+    headers_ui(app, ui, headers, &rows, content_bottom, full.top(), tempo_h, scene_h);
 }
 
-fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], content_bottom: f32) {
+/// What the tempo lane is dragging or has a menu open on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TempoHit {
+    /// Index into `tempo_map.points`.
+    Point(usize),
+    /// Index into `tempo_map.sigs`.
+    Sig(usize),
+    /// Empty lane at a beat.
+    Empty(f64),
+}
+
+/// The tempo lane's interaction state.
+#[derive(Default)]
+pub struct TempoUi {
+    /// What is dragged, with its beat and bpm when the drag started.
+    pub drag: Option<(TempoHit, f64, f64)>,
+    pub menu: Option<TempoHit>,
+}
+
+/// The tempo lane under the ruler: the tempo as a curve with its change points (drag them:
+/// sideways to move, up / down for the tempo), time signature changes as labels on top.
+/// Double-click adds a tempo change; right-click for tempo, ramp, signatures, delete.
+fn tempo_lane(d: &mut crate::daw::DawState, ui: &mut Ui, rect: Rect, view_beat: f64, ppb: f32) {
+    use crate::daw::tempo::{SigPoint, TempoPoint};
+    let x_of = |b: f64| rect.left() + ((b - view_beat) as f32) * ppb;
+    let beat_of = |x: f32| view_beat + ((x - rect.left()) / ppb) as f64;
+    let snap = if d.snap > 0.0 { d.snap } else { 1.0 };
+    let tempo = d.project.tempo();
+    let map = &d.project.tempo_map;
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 0.0, Color32::from_rgb(22, 24, 30));
+    // the curve's range
+    let (mut lo, mut hi) = map.points.iter().fold((d.project.bpm, d.project.bpm), |(lo, hi), t| (lo.min(t.bpm), hi.max(t.bpm)));
+    if hi - lo < 20.0 {
+        let m = (hi + lo) / 2.0;
+        (lo, hi) = (m - 10.0, m + 10.0);
+    }
+    let curve_top = rect.top() + 11.0;
+    let y_of = |bpm: f64| rect.bottom() - 3.0 - ((bpm - lo) / (hi - lo)) as f32 * (rect.bottom() - 3.0 - curve_top);
+    let mut pts = Vec::new();
+    let mut x = rect.left();
+    while x <= rect.right() + 3.0 {
+        pts.push(pos2(x, y_of(tempo.bpm(beat_of(x).max(0.0)))));
+        x += 3.0;
+    }
+    p.add(egui::Shape::line(pts, Stroke::new(1.5, pal::wave().gamma_multiply(0.8))));
+    p.text(pos2(rect.left().max(x_of(0.0)) + 4.0, rect.top() + 1.0), Align2::LEFT_TOP, format!("{:.0} bpm", d.project.bpm), FontId::proportional(9.0), pal::text_dim());
+    // tempo points
+    let pointer = ui.input(|i| i.pointer.hover_pos());
+    for (i, t) in map.points.iter().enumerate() {
+        let x = x_of(t.beat);
+        if x < rect.left() - 40.0 || x > rect.right() + 4.0 {
+            continue;
+        }
+        let c = pos2(x, y_of(t.bpm));
+        let active = d.tempo_ui.drag.is_some_and(|g| g.0 == TempoHit::Point(i)) || d.tempo_ui.menu == Some(TempoHit::Point(i));
+        p.circle_filled(c, if active { 4.5 } else { 3.5 }, if t.ramp { pal::wave() } else { Color32::WHITE });
+        // (a glide shows as "~")
+        let label = format!("{}{}", if t.ramp { "~" } else { "" }, if t.bpm.fract().abs() < 1e-6 { format!("{:.0}", t.bpm) } else { format!("{:.2}", t.bpm) });
+        p.text(pos2(x + 5.0, rect.top() + 1.0), Align2::LEFT_TOP, label, FontId::proportional(9.0), Color32::WHITE);
+    }
+    // signatures
+    for s in map.sigs.iter() {
+        let x = x_of(s.beat);
+        if x < rect.left() - 30.0 || x > rect.right() {
+            continue;
+        }
+        p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, pal::accent().gamma_multiply(0.7)));
+        p.text(pos2(x + 3.0, rect.bottom() - 1.0), Align2::LEFT_BOTTOM, format!("{}/{}", s.num, s.den), FontId::proportional(10.0), pal::accent());
+    }
+    let hit = |d: &crate::daw::DawState, pos: egui::Pos2| -> TempoHit {
+        let m = &d.project.tempo_map;
+        if pos.y > rect.bottom() - 12.0 {
+            if let Some(i) = m.sigs.iter().position(|s| (pos.x - x_of(s.beat)).abs() < 6.0 || (pos.x > x_of(s.beat) && pos.x < x_of(s.beat) + 24.0)) {
+                return TempoHit::Sig(i);
+            }
+        }
+        match m.points.iter().enumerate().map(|(i, t)| (i, (pos.x - x_of(t.beat)).abs())).filter(|(_, dx)| *dx < 7.0).min_by(|a, b| a.1.total_cmp(&b.1)) {
+            Some((i, _)) => TempoHit::Point(i),
+            None => TempoHit::Empty(beat_of(pos.x).max(0.0)),
+        }
+    };
+    let r = ui.interact(rect, ui.scope_id().with("tempo_lane"), Sense::click_and_drag());
+    if let Some(pos) = pointer.filter(|p| rect.contains(*p)) {
+        if d.tempo_ui.drag.is_none() && !matches!(hit(d, pos), TempoHit::Empty(_)) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+    }
+    if r.drag_started_by(egui::PointerButton::Primary) {
+        if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
+            let h = hit(d, o);
+            let m = &d.project.tempo_map;
+            d.tempo_ui.drag = match h {
+                TempoHit::Point(i) => Some((h, m.points[i].beat, m.points[i].bpm)),
+                TempoHit::Sig(i) => Some((h, m.sigs[i].beat, 0.0)),
+                TempoHit::Empty(_) => None,
+            };
+            if d.tempo_ui.drag.is_some() {
+                d.push_undo();
+            }
+        }
+    }
+    if let (Some((h, b0, bpm0)), true) = (d.tempo_ui.drag, r.dragged()) {
+        if let (Some(o), Some(now)) = (ui.input(|i| i.pointer.press_origin()), ui.input(|i| i.pointer.interact_pos())) {
+            let (dx, dy) = (now.x - o.x, now.y - o.y);
+            let free = super::free(ui);
+            let m = &mut d.project.tempo_map;
+            match h {
+                TempoHit::Point(i) => {
+                    // between its neighbours, so the order stays
+                    let lo_b = if i > 0 { m.points[i - 1].beat + 1.0 / 16.0 } else { 1.0 / 16.0 };
+                    let hi_b = m.points.get(i + 1).map(|n| n.beat - 1.0 / 16.0).unwrap_or(f64::MAX);
+                    let b = b0 + (dx / ppb) as f64;
+                    m.points[i].beat = (if free { b } else { snap_beat(b, snap) }).clamp(lo_b, hi_b.max(lo_b));
+                    // up: faster (whole bpm, or tenths with Ctrl)
+                    let fine = ui.input(|i| i.modifiers.command);
+                    let v = bpm0 - (dy * if fine { 0.05 } else { 0.5 }) as f64;
+                    m.points[i].bpm = (if fine { (v * 10.0).round() / 10.0 } else { v.round() }).clamp(10.0, 999.0);
+                }
+                TempoHit::Sig(i) => {
+                    // on a bar line of what comes before
+                    let before = crate::daw::tempo::Tempo::new(d.project.bpm, d.project.beats_per_bar, &crate::daw::tempo::TempoMap { points: vec![], sigs: m.sigs[..i].to_vec() });
+                    let b = (b0 + (dx / ppb) as f64).max(before.bar_len(0.0));
+                    let (_, start) = before.bar_at(b + before.bar_len(b) / 2.0);
+                    let hi_b = m.sigs.get(i + 1).map(|n| n.beat - 1e-6).unwrap_or(f64::MAX);
+                    m.sigs[i].beat = start.min(hi_b).max(1e-6);
+                }
+                TempoHit::Empty(_) => {}
+            }
+            d.snap_dirty = true;
+        }
+    }
+    if r.drag_stopped() {
+        d.tempo_ui.drag = None;
+        d.project.tempo_map.normalise();
+        d.snap_dirty = true;
+    }
+    if r.double_clicked() {
+        if let Some(pos) = r.interact_pointer_pos() {
+            if let TempoHit::Empty(b) = hit(d, pos) {
+                d.push_undo();
+                let b = snap_beat(b, snap).max(snap);
+                let bpm = tempo.bpm(b).round();
+                d.project.tempo_map.points.push(TempoPoint { beat: b, bpm, ramp: false });
+                d.project.tempo_map.normalise();
+                d.snap_dirty = true;
+            }
+        }
+    }
+    if r.secondary_clicked() {
+        d.tempo_ui.menu = r.interact_pointer_pos().map(|p| hit(d, p));
+    }
+    r.on_hover_text("Tempo: double-click adds a change · drag a point: sideways to move, up / down for the tempo (Shift: no snap, Ctrl: fine) · right-click: tempo, glide, time signature, delete")
+        .context_menu(|ui| {
+            let Some(h) = d.tempo_ui.menu else { return };
+            let m = &mut d.project.tempo_map;
+            let mut changed = false;
+            match h {
+                TempoHit::Point(i) if i < m.points.len() => {
+                    let t = &mut m.points[i];
+                    ui.label(RichText::new(format!("Tempo change at {}", tempo.bar_beat_label(t.beat))).strong());
+                    ui.horizontal(|ui| {
+                        ui.label("BPM");
+                        changed |= ui.add(egui::DragValue::new(&mut t.bpm).range(10.0..=999.0).speed(0.2).max_decimals(2)).changed();
+                    });
+                    changed |= ui.checkbox(&mut t.ramp, "Glide from the previous tempo").on_hover_text("Speed up / slow down smoothly up to this point, instead of jumping here").changed();
+                    if ui.button("Delete").clicked() {
+                        m.points.remove(i);
+                        changed = true;
+                        ui.close();
+                    }
+                }
+                TempoHit::Sig(i) if i < m.sigs.len() => {
+                    let s = &mut m.sigs[i];
+                    ui.label(RichText::new(format!("Time signature at bar {}", tempo.bar_at(s.beat).0 + 1)).strong());
+                    changed |= sig_editor(ui, &mut s.num, &mut s.den);
+                    if ui.button("Delete").clicked() {
+                        m.sigs.remove(i);
+                        changed = true;
+                        ui.close();
+                    }
+                }
+                TempoHit::Empty(b) => {
+                    if ui.button("Add tempo change here").clicked() {
+                        let b = snap_beat(b, snap).max(snap);
+                        m.points.push(TempoPoint { beat: b, bpm: tempo.bpm(b).round(), ramp: false });
+                        changed = true;
+                        ui.close();
+                    }
+                    let (bar, start) = tempo.bar_at(b);
+                    let (bar, start) = if start < 1e-9 { (bar + 1, tempo.bar_start(bar + 1)) } else { (bar, start) };
+                    if ui.button(format!("Add time signature at bar {}", bar + 1)).clicked() {
+                        let (num, den) = tempo.sig(start);
+                        m.sigs.push(SigPoint { beat: start, num: if num == 4 && den == 4 { 3 } else { 4 }, den: 4 });
+                        changed = true;
+                        ui.close();
+                    }
+                    if !m.is_empty() && ui.button("Clear the tempo map").on_hover_text("Back to one tempo and signature for the whole song").clicked() {
+                        *m = Default::default();
+                        changed = true;
+                        ui.close();
+                    }
+                }
+                _ => {}
+            }
+            if changed {
+                m.normalise();
+                d.snap_dirty = true;
+            }
+        });
+}
+
+/// Numerator / denominator pickers. Returns true when changed.
+pub fn sig_editor(ui: &mut Ui, num: &mut u32, den: &mut u32) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        changed |= ui.add(egui::DragValue::new(num).range(1..=32)).changed();
+        ui.label("/");
+        egui::ComboBox::from_id_salt(ui.scope_id().with("den")).width(40.0).selected_text(den.to_string()).show_ui(ui, |ui| {
+            for v in [2u32, 4, 8, 16] {
+                changed |= ui.selectable_value(den, v, v.to_string()).changed();
+            }
+        });
+    });
+    changed
+}
+
+/// The scene lane under the ruler: each cue is a block until the next one, named after
+/// its scene. Drag a block's start to move the cue, click to edit the scene, double-click
+/// to add a cue, right-click for its scene / transition / delete.
+fn scene_lane(d: &mut crate::daw::DawState, ui: &mut Ui, rect: Rect, view_beat: f64, ppb: f32) {
+    use crate::video::model::{Cue, Transition};
+    let x_of = |b: f64| rect.left() + ((b - view_beat) as f32) * ppb;
+    let beat_of = |x: f32| view_beat + ((x - rect.left()) / ppb) as f64;
+    let snap = if d.snap > 0.0 { d.snap } else { 1.0 };
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 0.0, Color32::from_rgb(24, 25, 32));
+    let v = &d.project.video;
+    let name = |id: u64| v.scene(id).map(|s| s.name.clone()).unwrap_or("?".into());
+    let idx = |id: u64| v.scenes.iter().position(|s| s.id == id).unwrap_or(0);
+    let colour = |i: usize| track_color(i * 3 + 1);
+    // before the first cue the first scene shows
+    let first_end = v.cues.first().map(|c| c.beat).unwrap_or(f64::INFINITY);
+    let mut blocks: Vec<(Option<u64>, f64, f64, u64, Transition, f64)> = vec![(None, 0.0, first_end, v.scenes[0].id, Transition::Cut, 0.0)];
+    for (i, c) in v.cues.iter().enumerate() {
+        let end = v.cues.get(i + 1).map(|n| n.beat).unwrap_or(f64::INFINITY);
+        blocks.push((Some(c.id), c.beat, end, c.scene, c.transition, c.len));
+    }
+    for &(cue, a, b, scene, tr, len) in &blocks {
+        let (x0, x1) = (x_of(a).max(rect.left()), x_of(b.min(1e9)).min(rect.right()));
+        if x1 <= x0 {
+            continue;
+        }
+        let r = Rect::from_min_max(pos2(x0, rect.top() + 2.0), pos2(x1, rect.bottom() - 2.0));
+        let col = colour(idx(scene));
+        let sel = d.video.scene == Some(scene);
+        p.rect_filled(r, 3.0, col.gamma_multiply(if cue.is_some() { 0.35 } else { 0.15 }));
+        if sel {
+            p.rect_stroke(r, 3.0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
+        }
+        // the transition: a ramp over its length
+        if cue.is_some() && tr != Transition::Cut && len > 0.0 {
+            let xe = x_of(a + len).min(x1);
+            p.rect_filled(Rect::from_min_max(pos2(x_of(a), rect.bottom() - 5.0), pos2(xe, rect.bottom() - 2.0)), 0.0, col);
+        }
+        if cue.is_some() {
+            p.line_segment([pos2(x_of(a), rect.top()), pos2(x_of(a), rect.bottom())], Stroke::new(2.0, col));
+        }
+        let label = if cue.is_some() { name(scene) } else { format!("({})", name(scene)) };
+        p.text(pos2(x0 + 5.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(11.0), if cue.is_some() { Color32::WHITE } else { pal::text_dim() });
+    }
+    // interaction: hit-test at the press position
+    let resp = ui.interact(rect, ui.scope_id().with("scene_lane"), Sense::click_and_drag());
+    let block_at = |x: f32| blocks.iter().rev().find(|b| x >= x_of(b.1) && x < x_of(b.2.min(1e9)));
+    if resp.drag_started_by(egui::PointerButton::Primary) {
+        if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
+            // grab the cue whose start is nearest (within a few pixels), else the block's cue
+            let near = d.project.video.cues.iter().filter(|c| (x_of(c.beat) - o.x).abs() < 6.0).min_by(|a, b| (x_of(a.beat) - o.x).abs().total_cmp(&(x_of(b.beat) - o.x).abs())).map(|c| c.id);
+            let cue = near.or_else(|| block_at(o.x).and_then(|b| b.0));
+            if let Some(id) = cue {
+                let beat = d.project.video.cues.iter().find(|c| c.id == id).map(|c| c.beat).unwrap_or(0.0);
+                d.video.cue_drag = Some((id, beat - beat_of(o.x)));
+            }
+        }
+    }
+    if let (Some((id, off)), Some(pos)) = (d.video.cue_drag, resp.interact_pointer_pos()) {
+        if resp.dragged() {
+            let b = crate::ui::daw::snap_beat(beat_of(pos.x) + off, crate::ui::daw::drag_snap(ui, snap)).max(0.0);
+            if let Some(c) = d.project.video.cues.iter_mut().find(|c| c.id == id) {
+                c.beat = b;
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+    }
+    if resp.drag_stopped() && d.video.cue_drag.take().is_some() {
+        d.project.video.sort_cues();
+    }
+    if let Some(pos) = resp.hover_pos() {
+        if d.project.video.cues.iter().any(|c| (x_of(c.beat) - pos.x).abs() < 6.0) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+    }
+    if resp.double_clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let beat = crate::ui::daw::snap_beat(beat_of(pos.x), snap).max(0.0);
+            let v = &mut d.project.video;
+            let scene = d.video.scene.filter(|s| v.scene(*s).is_some()).unwrap_or(v.scenes[0].id);
+            let id = v.new_id();
+            v.cues.push(Cue { id, beat, scene, transition: Transition::Cut, len: 1.0 });
+            v.sort_cues();
+        }
+    } else if resp.clicked() {
+        if let Some(b) = resp.interact_pointer_pos().and_then(|p| block_at(p.x)) {
+            d.video.scene = Some(b.3);
+            d.video.layer = None;
+        }
+    }
+    if resp.secondary_clicked() {
+        d.video.cue_menu = resp.interact_pointer_pos().and_then(|p| block_at(p.x)).and_then(|b| b.0);
+    }
+    let scenes: Vec<(u64, String)> = d.project.video.scenes.iter().map(|s| (s.id, s.name.clone())).collect();
+    let menu_cue = d.video.cue_menu;
+    resp.context_menu(|ui| {
+        let Some(id) = menu_cue else {
+            ui.label(RichText::new("Double-click to add a cue").small().color(pal::text_dim()));
+            return;
+        };
+        let v = &mut d.project.video;
+        let Some(c) = v.cues.iter_mut().find(|c| c.id == id) else { return };
+        ui.menu_button("Scene", |ui| {
+            for (sid, n) in &scenes {
+                if ui.selectable_label(c.scene == *sid, n).clicked() {
+                    c.scene = *sid;
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button("Transition", |ui| {
+            for t in Transition::ALL {
+                if ui.selectable_label(c.transition == t, t.label()).clicked() {
+                    c.transition = t;
+                    ui.close();
+                }
+            }
+            ui.separator();
+            ui.add(egui::DragValue::new(&mut c.len).range(0.0..=64.0).speed(0.05).prefix("over ").suffix(" beats"));
+        });
+        ui.separator();
+        if ui.button("Delete cue").clicked() {
+            v.cues.retain(|c| c.id != id);
+            ui.close();
+        }
+    });
+    resp.on_hover_text("Scene cues. Drag a start to move it, click to edit that scene, double-click to add a cue, right-click to change or delete one.");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], content_bottom: f32, top: f32, tempo_h: f32, scene_h: f32) {
     let d = &mut app.daw;
     let p = ui.painter_at(headers);
-    p.rect_filled(headers, 0.0, BG);
-    let corner = Rect::from_min_max(pos2(headers.left(), headers.top() - RULER_H), pos2(headers.right(), headers.top()));
-    ui.painter().rect_filled(corner, 0.0, BG);
-    ui.painter().text(corner.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "TRACKS", FontId::proportional(11.0), ACCENT);
+    p.rect_filled(headers, 0.0, pal::bg());
+    let corner = Rect::from_min_max(pos2(headers.left(), top), pos2(headers.right(), top + RULER_H));
+    ui.painter().rect_filled(Rect::from_min_max(corner.min, pos2(corner.right(), headers.top())), 0.0, pal::bg());
+    ui.painter().text(corner.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "TRACKS", FontId::proportional(11.0), pal::accent());
+    if tempo_h > 0.0 {
+        ui.painter().text(pos2(corner.left() + 8.0, corner.bottom() + tempo_h * 0.5), Align2::LEFT_CENTER, "TEMPO", FontId::proportional(10.0), pal::wave());
+    }
+    if scene_h > 0.0 {
+        ui.painter().text(pos2(corner.left() + 8.0, corner.bottom() + tempo_h + scene_h * 0.5), Align2::LEFT_CENTER, "SCENES", FontId::proportional(10.0), pal::target());
+    }
     let mut remove: Option<u64> = None;
     // drag a header (or Move up / down) to reorder the tracks
     let mut reorder = crate::ui::widgets::Reorder::new(true);
@@ -585,7 +1154,7 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
         let Some(t) = d.project.tracks.iter_mut().find(|t| t.id == *id) else { continue };
         let selected = d.selected_track == Some(*id);
         let col = track_color(t.color);
-        p.rect_filled(r.shrink(1.0), 3.0, if selected { BG_RAISED } else { Color32::from_rgb(28, 29, 37) });
+        p.rect_filled(r.shrink(1.0), 3.0, if selected { pal::bg_raised() } else { Color32::from_rgb(28, 29, 37) });
         p.rect_filled(Rect::from_min_size(r.min + vec2(1.0, 1.0), vec2(4.0, r.height() - 2.0)), 2.0, col);
         let resp = child.interact(r, child.scope_id().with(("track_hdr", *id)), Sense::click_and_drag());
         if resp.clicked() || resp.drag_started() {
@@ -759,4 +1328,133 @@ pub fn edge_scroll(view_beat: &mut f64, px_per_beat: f32, x: f32, left: f32, rig
     let before = *view_beat;
     *view_beat = (*view_beat + (px_per_s * dt / px_per_beat) as f64).max(0.0);
     *view_beat != before
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daw::DawState;
+    use crate::video::model::{Cue, Scene, Transition};
+    use egui::{Event, PointerButton, RawInput};
+
+    fn frame(ctx: &egui::Context, d: &mut DawState, t: f64, events: Vec<Event>) -> Rect {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 100.0))), time: Some(t), events, ..Default::default() };
+        let r = Rect::from_min_size(pos2(0.0, 10.0), vec2(800.0, SCENE_H));
+        let _ = ctx.run_ui(input, |ui| scene_lane(d, ui, r, 0.0, 20.0));
+        r
+    }
+
+    /// Drag a cue's start to move it; double-click adds a cue; a click picks the scene.
+    #[test]
+    fn scene_lane_edits_cues() {
+        let mut d = DawState::new();
+        d.snap = 1.0;
+        let (a, b) = (d.project.video.new_id(), d.project.video.new_id());
+        d.project.video.scenes.push(Scene::auto(a, "A", &[]));
+        d.project.video.scenes.push(Scene::auto(b, "B", &[]));
+        d.project.video.cues.push(Cue { id: 99, beat: 8.0, scene: b, transition: Transition::Cut, len: 1.0 });
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        let mut step = |d: &mut DawState, evs: Vec<Event>| {
+            t += 1.0 / 60.0;
+            frame(&ctx, d, t, evs);
+        };
+        let y = 20.0;
+        let press = |x: f32, down: bool| Event::PointerButton { pos: pos2(x, y), button: PointerButton::Primary, pressed: down, modifiers: Default::default() };
+        step(&mut d, vec![]);
+        // 20 px per beat: the cue's start is at x = 160; drag it to beat 12 (x = 240)
+        step(&mut d, vec![Event::PointerMoved(pos2(161.0, y))]);
+        step(&mut d, vec![press(161.0, true)]);
+        for k in 1..=8 {
+            step(&mut d, vec![Event::PointerMoved(pos2(161.0 + 80.0 * k as f32 / 8.0, y))]);
+        }
+        step(&mut d, vec![press(241.0, false)]);
+        step(&mut d, vec![]);
+        assert_eq!(d.project.video.cues[0].beat, 12.0);
+        // a click on the block before it picks scene A
+        step(&mut d, vec![Event::PointerMoved(pos2(50.0, y)), press(50.0, true)]);
+        step(&mut d, vec![press(50.0, false)]);
+        assert_eq!(d.video.scene, Some(a));
+        // (a pause, so the next two clicks are a double-click, not a triple)
+        for _ in 0..60 {
+            step(&mut d, vec![]);
+        }
+        // double-click at beat 4 adds a cue showing the picked scene
+        for _ in 0..2 {
+            step(&mut d, vec![Event::PointerMoved(pos2(81.0, y)), press(81.0, true)]);
+            step(&mut d, vec![press(81.0, false)]);
+        }
+        step(&mut d, vec![]);
+        let cues: Vec<(f64, u64)> = d.project.video.cues.iter().map(|c| (c.beat, c.scene)).collect();
+        assert_eq!(cues, vec![(4.0, a), (12.0, b)]);
+    }
+}
+
+/// Shade the faded parts of an audio clip and draw the fade curves and their handles.
+#[allow(clippy::too_many_arguments)]
+fn draw_fades(p: &egui::Painter, r: Rect, inner: Rect, start: f64, len: f64, a: &crate::daw::project::AudioClip, x_of: &impl Fn(f64) -> f32, col: Color32) {
+    let shade = Color32::from_rgba_unmultiplied(0, 0, 0, 110);
+    let line = Color32::from_rgba_unmultiplied(255, 255, 255, 170);
+    for (fade, is_in) in [(a.fade_in, true), (a.fade_out, false)] {
+        let fl = fade.len.min(len);
+        let (b0, b1) = if is_in { (start, start + fl) } else { (start + len - fl, start + len) };
+        if fl > 0.0 {
+            let (x0, x1) = (x_of(b0), x_of(b1));
+            let steps = ((x1 - x0) / 3.0).clamp(2.0, 64.0) as usize;
+            let mut curve = Vec::with_capacity(steps + 1);
+            for s in 0..=steps {
+                let t = s as f32 / steps as f32;
+                let g = fade.gain(if is_in { t } else { 1.0 - t });
+                curve.push(pos2(x0 + (x1 - x0) * t, inner.bottom() - g * inner.height()));
+            }
+            // the silent part above the curve
+            for w in curve.windows(2) {
+                let poly = vec![pos2(w[0].x, inner.top()), pos2(w[1].x, inner.top()), w[1], w[0]];
+                p.add(egui::Shape::convex_polygon(poly, shade, Stroke::NONE));
+            }
+            p.add(egui::Shape::line(curve, Stroke::new(1.2, line)));
+        }
+        // the handle
+        let hx = if is_in { x_of(start + fl) } else { x_of(start + len - fl) };
+        let hx = hx.clamp(r.left() + 4.0, r.right() - 4.0);
+        let h = Rect::from_center_size(pos2(hx, r.top() + 7.0), vec2(7.0, 7.0));
+        p.rect_filled(h, 1.5, if fl > 0.0 { Color32::WHITE } else { col.gamma_multiply(0.9) });
+        p.rect_stroke(h, 1.5, Stroke::new(1.0, Color32::BLACK), egui::StrokeKind::Inside);
+    }
+}
+
+/// Fade lengths and curves of an audio clip, in its context menu.
+fn fade_menu(d: &mut crate::daw::DawState, ui: &mut Ui, cid: u64) {
+    let Some((_, c)) = d.project.clip(cid) else { return };
+    let ClipData::Audio(a) = &c.data else { return };
+    let (mut fi, mut fo, len) = (a.fade_in, a.fade_out, c.len);
+    let mut changed = false;
+    ui.menu_button("Fades", |ui| {
+        for (label, f) in [("Fade in", &mut fi), ("Fade out", &mut fo)] {
+            ui.horizontal(|ui| {
+                ui.add_sized([56.0, 18.0], egui::Label::new(label));
+                changed |= ui.add(egui::DragValue::new(&mut f.len).range(0.0..=len).speed(0.01).max_decimals(3).suffix(" beats")).changed();
+                ui.label("curve");
+                changed |= ui.add(egui::Slider::new(&mut f.curve, -1.0..=1.0).show_value(false)).on_hover_text("Left: fast start (logarithmic) · middle: straight · right: slow start (exponential)").changed();
+            });
+        }
+        if ui.button("No fades").clicked() {
+            fi = Default::default();
+            fo = Default::default();
+            changed = true;
+        }
+        ui.label(RichText::new("Clips that start or end inside their audio get a 4 ms fade anyway, against clicks").small().color(pal::text_dim()));
+    });
+    if changed {
+        if fi.len + fo.len > len {
+            fo.len = (len - fi.len).max(0.0);
+        }
+        if let Some((t, i)) = d.project.find_clip_mut(cid) {
+            if let ClipData::Audio(a) = &mut t.clips[i].data {
+                a.fade_in = fi;
+                a.fade_out = fo;
+            }
+        }
+        d.snap_dirty = true;
+    }
 }

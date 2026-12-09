@@ -11,7 +11,7 @@ use egui::{pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, U
 /// Notes of a pattern drawn small.
 fn preview(ui: &Ui, r: Rect, p: &PatternInfo, col: Color32) {
     let painter = ui.painter_at(r);
-    painter.rect_filled(r, 3.0, BG_DEEP);
+    painter.rect_filled(r, 3.0, pal::bg_deep());
     if p.notes.is_empty() || p.len <= 0.0 {
         return;
     }
@@ -73,7 +73,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     ui.add(egui::TextEdit::singleline(&mut d.pattern_filter).hint_text("filter…").desired_width(f32::INFINITY));
     ui.separator();
     if pats.is_empty() {
-        ui.label(RichText::new("No patterns yet. Double-click an instrument track in the arrangement to make one.").color(TEXT_DIM));
+        ui.label(RichText::new("No patterns yet. Double-click an instrument track in the arrangement to make one.").color(pal::text_dim()));
         return;
     }
     let f = d.pattern_filter.to_lowercase();
@@ -92,7 +92,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 .dnd_drag_source(id, PatternDrag(p.id), |ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
                     let painter = ui.painter_at(r);
-                    painter.rect_filled(r, 4.0, if selected { BG_RAISED } else { Color32::from_rgb(28, 29, 37) });
+                    painter.rect_filled(r, 4.0, if selected { pal::bg_raised() } else { Color32::from_rgb(28, 29, 37) });
                     if selected {
                         painter.rect_stroke(r, 4.0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
                     }
@@ -105,7 +105,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                         painter.text(pos2(tx, r.top() + 5.0), Align2::LEFT_TOP, &p.name, FontId::proportional(13.0), Color32::WHITE);
                     }
                     let copies = if p.count == 1 { "1 copy".to_string() } else { format!("{} copies", p.count) };
-                    painter.text(pos2(tx, r.bottom() - 5.0), Align2::LEFT_BOTTOM, format!("{track_name} · {copies} · {:.0} beats", p.len), FontId::proportional(10.5), TEXT_DIM);
+                    painter.text(pos2(tx, r.bottom() - 5.0), Align2::LEFT_BOTTOM, format!("{track_name} · {copies} · {:.0} beats", p.len), FontId::proportional(10.5), pal::text_dim());
                 })
                 .response;
             if let Some((rid, name)) = d.pattern_rename.as_mut().filter(|(rid, _)| *rid == p.id) {
@@ -203,8 +203,8 @@ mod tests {
         assert_eq!(d.patterns().len(), 3);
         // paste in the arrangement keeps the link
         d.selected_clip = Some(c);
-        d.copy_clip();
-        d.paste_clip();
+        d.copy_clips();
+        d.paste_clips(None);
         let pasted = d.selected_clip.unwrap();
         assert_ne!(pasted, c);
         assert_eq!(d.project.clip(pasted).unwrap().1.pattern, d.project.clip(c).unwrap().1.pattern);

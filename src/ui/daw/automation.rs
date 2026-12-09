@@ -71,10 +71,20 @@ pub fn target_label(p: &Project, t: Target) -> String {
                 None => format!("{owner} · ? · #{index}"),
             }
         }
+        Target::VideoFx { track, fx, param } => match video_param(p, track, fx, param) {
+            Some((k, d)) => format!("{} · video {} · {}", tn(track), k.name(), d.name),
+            None => format!("{} · video ? · #{param}", tn(track)),
+        },
     }
 }
 
-fn value_text(t: Target, v: f32) -> String {
+/// A video effect parameter's kind and description.
+fn video_param(p: &Project, track: u64, fx: u64, param: u32) -> Option<(crate::video::fx::VideoFxType, crate::dsp::effects::ParamDesc)> {
+    let f = p.track(track)?.video.fx.iter().find(|f| f.id == fx)?;
+    Some((f.kind, *f.kind.params().get(param as usize)?))
+}
+
+fn value_text(p: &Project, t: Target, v: f32) -> String {
     match t {
         Target::MasterVolume | Target::TrackVolume(_) | Target::SlotVolume(..) => {
             let g = norm_to_vol(v);
@@ -85,11 +95,15 @@ fn value_text(t: Target, v: f32) -> String {
             if p.abs() < 0.01 { "C".into() } else if p < 0.0 { format!("L{:.0}", -p * 100.0) } else { format!("R{:.0}", p * 100.0) }
         }
         Target::Param { .. } => format!("{:.0}%", v * 100.0),
+        Target::VideoFx { track, fx, param } => match video_param(p, track, fx, param) {
+            Some((_, d)) => crate::plugins::builtin::value_text(&d, crate::plugins::builtin::from_norm(&d, v as f64)),
+            None => format!("{:.0}%", v * 100.0),
+        },
     }
 }
 
 fn track_col(p: &Project, t: Target) -> Color32 {
-    t.track().and_then(|id| p.track(id)).map(|t| track_color(t.color)).unwrap_or(ACCENT)
+    t.track().and_then(|id| p.track(id)).map(|t| track_color(t.color)).unwrap_or(pal::accent())
 }
 
 /// Parameters of one plugin as menu entries (filtered).
@@ -145,6 +159,20 @@ fn target_menu(ui: &mut Ui, p: &Project, filter: &mut String) -> Option<Target> 
                             ui.add(egui::TextEdit::singleline(filter).hint_text("filter…"));
                             if let Some(x) = param_entries(ui, &pl.plugin, filter, |i| Target::Param { track: Some(t.id), plugin: s.id, index: i }) {
                                 out = Some(x);
+                            }
+                        });
+                    }
+                });
+            }
+            if !t.video.fx.is_empty() {
+                ui.menu_button("Video effects", |ui| {
+                    for f in &t.video.fx {
+                        ui.menu_button(f.kind.name(), |ui| {
+                            for (i, d) in f.kind.params().iter().enumerate() {
+                                if ui.button(d.name).clicked() {
+                                    out = Some(Target::VideoFx { track: t.id, fx: f.id, param: i as u32 });
+                                    ui.close();
+                                }
                             }
                         });
                     }
@@ -253,7 +281,7 @@ pub fn add_lane(d: &mut DawState, t: Target) {
 
 fn lanes(d: &mut DawState, ui: &mut Ui) {
     if d.project.automation.lanes.is_empty() {
-        ui.label(RichText::new("No automation yet. Add a lane for a volume, a pan or any plugin parameter.").color(TEXT_DIM));
+        ui.label(RichText::new("No automation yet. Add a lane for a volume, a pan or any plugin parameter.").color(pal::text_dim()));
         return;
     }
     let ids: Vec<u64> = d.project.automation.lanes.iter().map(|l| l.id).collect();
@@ -285,14 +313,14 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, rect: Rect) -> bool {
     let mut delete = false;
     {
         let p = ui.painter_at(header);
-        p.rect_filled(header, 4.0, BG_RAISED);
+        p.rect_filled(header, 4.0, pal::bg_raised());
         p.rect_filled(Rect::from_min_size(header.min, vec2(4.0, header.height())), 2.0, col);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(header.shrink2(vec2(10.0, 4.0))).layout(egui::Layout::top_down(egui::Align::Min)));
         child.add(egui::Label::new(RichText::new(&label).strong().color(col)).truncate());
         let snapv = d.engine.shared.is_playing().then(|| d.project.automation.lanes[li].points.as_slice()).and_then(|pts| envelope(pts, pos));
+        let now = snapv.or_else(|| envelope(&d.project.automation.lanes[li].points, pos)).unwrap_or(0.0);
+        child.label(RichText::new(value_text(&d.project, target, now)).monospace().color(pal::text_dim()));
         let lane = &mut d.project.automation.lanes[li];
-        let now = snapv.or_else(|| envelope(&lane.points, pos)).unwrap_or(0.0);
-        child.label(RichText::new(value_text(target, now)).monospace().color(TEXT_DIM));
         child.horizontal(|ui| {
             if ui.checkbox(&mut lane.enabled, "On").changed() {
                 d.snap_dirty = true;
@@ -320,7 +348,7 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, rect: Rect) -> bool {
             d.auto_ui.view_beat = (d.auto_ui.view_beat - (scroll.y / ppb) as f64).max(0.0);
         }
     }
-    let alt = ui.input(|i| i.modifiers.alt);
+    let alt = super::free(ui);
     let ctrl = ui.input(|i| i.modifiers.command);
     let snap = if alt { 0.0 } else { d.auto_ui.snap };
     let lane = &mut d.project.automation.lanes[li];
@@ -388,17 +416,20 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, rect: Rect) -> bool {
     }
     // draw
     let p = ui.painter_at(env);
-    p.rect_filled(env, 4.0, BG_DEEP);
-    let bpb = d.project.beats_per_bar.max(1) as f64;
+    p.rect_filled(env, 4.0, pal::bg_deep());
+    let tempo = d.project.tempo();
     let first = vb.floor() as i64;
     let last = beat_of(env.right()).ceil() as i64;
-    if ppb >= 4.0 || (last - first) < 2000 {
+    if ppb > 10.0 {
         for b in first..=last {
             let x = x_of(b as f64);
-            let bar = b as f64 % bpb == 0.0;
-            if bar || ppb > 10.0 {
-                p.line_segment([pos2(x, env.top()), pos2(x, env.bottom())], Stroke::new(1.0, if bar { Color32::from_rgb(60, 62, 78) } else { Color32::from_rgb(36, 38, 48) }));
-            }
+            p.line_segment([pos2(x, env.top()), pos2(x, env.bottom())], Stroke::new(1.0, Color32::from_rgb(36, 38, 48)));
+        }
+    }
+    if ppb * tempo.bar_len(vb) as f32 >= 3.0 {
+        for (_, b) in tempo.bar_lines(vb, beat_of(env.right())) {
+            let x = x_of(b);
+            p.line_segment([pos2(x, env.top()), pos2(x, env.bottom())], Stroke::new(1.0, Color32::from_rgb(60, 62, 78)));
         }
     }
     let lane = &d.project.automation.lanes[li];
@@ -414,7 +445,7 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, rect: Rect) -> bool {
         }
         x += 2.0;
     }
-    let lc = if lane.enabled { col } else { TEXT_DIM };
+    let lc = if lane.enabled { col } else { pal::text_dim() };
     if line.len() > 1 {
         let mut fill = line.clone();
         fill.push(pos2(env.right(), env.bottom()));
@@ -426,11 +457,11 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, rect: Rect) -> bool {
     }
     for q in &lane.points {
         let c = pos2(x_of(q.beat), y_of(q.value));
-        p.circle(c, 4.5, BG_DEEP, Stroke::new(2.0, lc));
+        p.circle(c, 4.5, pal::bg_deep(), Stroke::new(2.0, lc));
     }
     let px = x_of(pos);
     if px >= env.left() && px <= env.right() {
-        p.line_segment([pos2(px, env.top()), pos2(px, env.bottom())], Stroke::new(1.5, PLAYHEAD));
+        p.line_segment([pos2(px, env.top()), pos2(px, env.bottom())], Stroke::new(1.5, pal::playhead()));
     }
     if resp.hovered() {
         resp.on_hover_text("Click: add a point · drag: move (Alt: free) · Ctrl+drag a segment: bend · right-click: delete · Ctrl+wheel: zoom");
@@ -458,7 +489,7 @@ fn lfo_display(ui: &mut Ui, l: &Lfo, now: (f64, f32)) {
     if bip {
         p.line_segment([pos2(inner.left(), y_of(0.5)), pos2(inner.right(), y_of(0.5))], Stroke::new(1.0, Color32::from_rgb(40, 42, 54)));
     }
-    let col = if l.enabled { ACCENT } else { TEXT_DIM };
+    let col = if l.enabled { pal::accent() } else { pal::text_dim() };
     let base = if bip { y_of(0.5) } else { inner.bottom() };
     let n = inner.width().max(2.0) as usize;
     let fill = |pts: &[egui::Pos2]| {
@@ -515,7 +546,7 @@ fn lfo_display(ui: &mut Ui, l: &Lfo, now: (f64, f32)) {
         (Kind::Lfo | Kind::Steps, Trigger::Single) => "1×",
         _ => "",
     };
-    p.text(r.right_top() + vec2(-6.0, 4.0), Align2::RIGHT_TOP, tag, FontId::proportional(11.0), TEXT_DIM);
+    p.text(r.right_top() + vec2(-6.0, 4.0), Align2::RIGHT_TOP, tag, FontId::proportional(11.0), pal::text_dim());
 }
 
 /// Step editor: drag across the bars to draw values.
@@ -532,12 +563,12 @@ fn steps_editor(ui: &mut Ui, steps: &mut [f32], bipolar: bool) -> bool {
         }
     }
     let p = ui.painter_at(r);
-    p.rect_filled(r, 4.0, BG_DEEP);
+    p.rect_filled(r, 4.0, pal::bg_deep());
     let mid = if bipolar { r.center().y } else { r.bottom() };
     for (k, v) in steps.iter().enumerate() {
         let x0 = r.left() + k as f32 * w + 1.0;
         let y = r.bottom() - v * r.height();
-        p.rect_filled(Rect::from_x_y_ranges(x0..=x0 + w - 2.0, y.min(mid)..=y.max(mid).max(y + 2.0)), 2.0, if k % 4 == 0 { ACCENT } else { ACCENT.gamma_multiply(0.7) });
+        p.rect_filled(Rect::from_x_y_ranges(x0..=x0 + w - 2.0, y.min(mid)..=y.max(mid).max(y + 2.0)), 2.0, if k % 4 == 0 { pal::accent() } else { pal::accent().gamma_multiply(0.7) });
     }
     resp.on_hover_text("Drag to draw the steps");
     changed
@@ -572,12 +603,12 @@ fn amount_bar(ui: &mut Ui, v: &mut f32) -> bool {
         changed = true;
     }
     let p = ui.painter_at(r);
-    p.rect_filled(r, 3.0, BG_DEEP);
+    p.rect_filled(r, 3.0, pal::bg_deep());
     let cx = r.center().x;
     let x = cx + *v * r.width() * 0.5;
     let fill = Rect::from_x_y_ranges(cx.min(x)..=cx.max(x), r.top() + 2.0..=r.bottom() - 2.0);
-    p.rect_filled(fill, 2.0, if *v >= 0.0 { WAVE } else { TARGET });
-    p.line_segment([pos2(cx, r.top()), pos2(cx, r.bottom())], Stroke::new(1.0, TEXT_DIM));
+    p.rect_filled(fill, 2.0, if *v >= 0.0 { pal::wave() } else { pal::target() });
+    p.line_segment([pos2(cx, r.top()), pos2(cx, r.bottom())], Stroke::new(1.0, pal::text_dim()));
     p.text(r.center(), Align2::CENTER_CENTER, format!("{:+.0}%", *v * 100.0), FontId::proportional(10.0), Color32::WHITE);
     resp.on_hover_text("Amount: drag (double-click resets)");
     changed
@@ -586,7 +617,7 @@ fn amount_bar(ui: &mut Ui, v: &mut f32) -> bool {
 fn lfos(d: &mut DawState, ui: &mut Ui) {
     widgets::section(ui, "Modulators");
     if d.project.automation.lfos.is_empty() {
-        ui.label(RichText::new("Add a modulator (LFO, note LFO, ADSR, steps, velocity…), then route it to a volume, a pan or a plugin parameter.").small().color(TEXT_DIM));
+        ui.label(RichText::new("Add a modulator (LFO, note LFO, ADSR, steps, velocity…), then route it to a volume, a pan or a plugin parameter.").small().color(pal::text_dim()));
         return;
     }
     let tracks: Vec<(u64, String)> = d.project.tracks.iter().map(|t| (t.id, t.name.clone())).collect();
@@ -632,7 +663,7 @@ fn lfos(d: &mut DawState, ui: &mut Ui) {
                     changed |= modulator_controls(ui, l, &tracks);
                 }
                 // routes
-                ui.label(RichText::new("Modulates").small().strong().color(ACCENT));
+                ui.label(RichText::new("Modulates").small().strong().color(pal::accent()));
                 let routes = d.project.automation.lfos[li].routes.clone();
                 let mut del = None;
                 for (ri, r) in routes.iter().enumerate() {
@@ -649,7 +680,7 @@ fn lfos(d: &mut DawState, ui: &mut Ui) {
                     });
                     if matches!(route.target, Target::Param { .. }) && !has_lane {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Centre").small().color(TEXT_DIM));
+                            ui.label(RichText::new("Centre").small().color(pal::text_dim()));
                             changed |= ui.add(egui::Slider::new(&mut route.base, 0.0..=1.0).show_value(false)).on_hover_text("The parameter's value the LFO swings around").changed();
                         });
                     }
@@ -712,7 +743,7 @@ fn modulator_controls(ui: &mut Ui, l: &mut Lfo, tracks: &[(u64, String)]) -> boo
     }
     if l.kind == Kind::Steps {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{} steps", l.steps.len())).small().color(TEXT_DIM));
+            ui.label(RichText::new(format!("{} steps", l.steps.len())).small().color(pal::text_dim()));
             if ui.small_button("-").clicked() && l.steps.len() > 1 {
                 l.steps.pop();
                 changed = true;
@@ -756,7 +787,7 @@ fn modulator_controls(ui: &mut Ui, l: &mut Lfo, tracks: &[(u64, String)]) -> boo
             if l.sync {
                 let cur = SYNC_RATES.iter().min_by(|a, b| (a.0 - l.beats).abs().total_cmp(&(b.0 - l.beats).abs())).map(|r| r.1).unwrap_or("?");
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(what).small().color(TEXT_DIM));
+                    ui.label(RichText::new(what).small().color(pal::text_dim()));
                     egui::ComboBox::from_id_salt("rate").width(70.0).selected_text(cur).show_ui(ui, |ui| {
                         for (b, n) in SYNC_RATES {
                             if ui.selectable_label((l.beats - b).abs() < 1e-9, n).clicked() {
@@ -793,7 +824,7 @@ fn modulator_controls(ui: &mut Ui, l: &mut Lfo, tracks: &[(u64, String)]) -> boo
     }
     if l.kind.uses_notes(l.trigger) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Notes from").small().color(TEXT_DIM));
+            ui.label(RichText::new("Notes from").small().color(pal::text_dim()));
             let cur = match l.source {
                 None => "Its targets' tracks".to_string(),
                 Some(id) => tracks.iter().find(|t| t.0 == id).map(|t| t.1.clone()).unwrap_or_else(|| "?".into()),

@@ -100,7 +100,12 @@ impl Dsp for Comp {
         let mut max_gr = 0.0f32;
         for i in 0..ol.len() {
             let (l, r) = (input[0][i], input[1][i]);
-            let (dl, dr) = if hpf_on { (self.hp[0].next(l), self.hp[1].next(r)) } else { (l, r) };
+            // the detector hears the sidechain when one is routed
+            let (kl, kr) = match cx.key {
+                Some(k) => (k[0][i], k[1][i]),
+                None => (l, r),
+            };
+            let (dl, dr) = if hpf_on { (self.hp[0].next(kl), self.hp[1].next(kr)) } else { (kl, kr) };
             let lvl = dl.abs().max(dr.abs());
             let det = if rms {
                 self.ms = lvl * lvl + (self.ms - lvl * lvl) * rms_c;

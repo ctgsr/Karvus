@@ -83,6 +83,8 @@ pub trait Dsp: Send {
 pub struct Cx<'a> {
     pub sr: f32,
     pub p: &'a [f32],
+    /// The sidechain (key) signal of this block, when one is routed.
+    pub key: Option<[&'a [f32]; 2]>,
     pub transport: &'a Transport,
     pub shared: &'a Shared,
 }
@@ -248,6 +250,14 @@ pub struct BuiltinPlugin {
     active: bool,
     params: Vec<f32>,
     transport: Transport,
+    key: [Vec<f32>; 2],
+    has_key: bool,
+}
+
+/// Devices with a sidechain input: the key drives their detector (Compressor, Gate) or
+/// replaces the carrier (Vocoder).
+pub fn takes_sidechain(id: &str) -> bool {
+    matches!(id, "karvus.compressor" | "karvus.gate" | "karvus.vocoder")
 }
 
 impl BuiltinPlugin {
@@ -256,7 +266,7 @@ impl BuiltinPlugin {
         dsp.reset(sample_rate as f32);
         let shared = Arc::new(Shared::new(desc));
         store_f32(&shared.sr, sample_rate as f32);
-        Self { desc, shared, dsp, sr: sample_rate, active: false, params: vec![0.0; desc.params.len()], transport: Transport::default() }
+        Self { desc, shared, dsp, sr: sample_rate, active: false, params: vec![0.0; desc.params.len()], transport: Transport::default(), key: [vec![0.0; super::BLOCK], vec![0.0; super::BLOCK]], has_key: false }
     }
 }
 
@@ -313,6 +323,19 @@ impl Plugin for BuiltinPlugin {
     fn is_active(&self) -> bool {
         self.active
     }
+    fn takes_sidechain(&self) -> bool {
+        takes_sidechain(self.desc.id)
+    }
+    fn set_sidechain(&mut self, key: Option<[&[f32]; 2]>) {
+        self.has_key = key.is_some();
+        if let Some(k) = key {
+            for c in 0..2 {
+                let m = k[c].len().min(super::BLOCK);
+                self.key[c][..m].copy_from_slice(&k[c][..m]);
+                self.key[c][m..].fill(0.0);
+            }
+        }
+    }
     fn process_block(&mut self, input: [&[f32]; 2], output: [&mut [f32]; 2], events: &[MidiEvent]) {
         let n = output[0].len();
         for (i, v) in self.params.iter_mut().enumerate() {
@@ -329,7 +352,8 @@ impl Plugin for BuiltinPlugin {
             }
             [&pad[0][..n.min(super::BLOCK)], &pad[1][..n.min(super::BLOCK)]]
         };
-        let cx = Cx { sr: self.sr as f32, p: &self.params, transport: &self.transport, shared: &self.shared };
+        let key = self.has_key.then(|| [&self.key[0][..n.min(super::BLOCK)], &self.key[1][..n.min(super::BLOCK)]]);
+        let cx = Cx { sr: self.sr as f32, p: &self.params, key, transport: &self.transport, shared: &self.shared };
         self.dsp.process(&cx, inp, output, events);
     }
     fn latency(&mut self) -> usize {

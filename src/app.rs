@@ -164,6 +164,8 @@ pub struct App {
     pub dirty: bool,
     /// Waiting for Save / Don't save / Cancel before doing this.
     pub confirm: Option<Pending>,
+    /// Autosaves left by a crash, offered at start.
+    pub recover: Vec<crate::daw::file::AutosaveInfo>,
     /// Whether the project had changes when the question opened (computed once).
     pub confirm_project: Option<bool>,
     /// The window may close (nothing to save, or the user chose).
@@ -217,11 +219,34 @@ pub struct App {
     pub held_keys: Vec<i32>,
     pub status: String,
     pub job: Option<Job>,
+    /// The settings as edited in the Settings window (saved when they change).
+    pub prefs: crate::settings::Settings,
+    pub settings_open: bool,
+    /// A models folder picked in Settings, waiting for "move / use".
+    pub models_change: Option<PathBuf>,
+    /// Models being moved to a folder: the result when done.
+    #[allow(clippy::type_complexity)]
+    pub models_moving: Option<(PathBuf, Arc<parking_lot::Mutex<Option<Result<usize, String>>>>)>,
+    /// The Find sounds window.
+    pub finder: ui::finder::FinderUi,
 }
 
 impl App {
+    /// Apply the current settings to the running app.
+    pub fn apply_settings(&mut self, ctx: &egui::Context) {
+        let s = crate::settings::get();
+        ui::theme::set(ctx, s.palette);
+        if (ctx.zoom_factor() - s.ui_scale).abs() > 1e-4 {
+            ctx.set_zoom_factor(s.ui_scale);
+        }
+        self.convention = s.note_names;
+        self.keyboard_enabled = s.computer_keyboard;
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>) -> Self {
-        ui::theme::apply(&cc.egui_ctx);
+        let prefs = crate::settings::load();
+        ui::theme::set(&cc.egui_ctx, prefs.palette);
+        cc.egui_ctx.set_zoom_factor(prefs.ui_scale);
         let (player, player_error) = match Player::new() {
             Ok(p) => (Some(p), None),
             Err(e) => (None, Some(format!("Audio output unavailable: {e}"))),
@@ -236,6 +261,7 @@ impl App {
             path: None,
             dirty: false,
             confirm: None,
+            recover: Vec::new(),
             confirm_project: None,
             allow_close: false,
             quit_requested: false,
@@ -316,7 +342,24 @@ impl App {
             held_keys: Vec::new(),
             status: "Open a sample (Ctrl+O) or drop a file onto the window.".into(),
             job: None,
+            prefs: prefs.clone(),
+            settings_open: false,
+            models_change: None,
+            models_moving: None,
+            finder: Default::default(),
         };
+        app.convention = prefs.note_names;
+        app.keyboard_enabled = prefs.computer_keyboard;
+        app.daw.follow = prefs.follow;
+        // GUI checks: KARVUS_WINDOWS with "Settings" opens the Settings window
+        app.settings_open = std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("settings")).unwrap_or(false);
+        // ... with "Finder", the Find sounds window (scanning KARVUS_FINDER, a file, if set)
+        if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("finder")).unwrap_or(false) {
+            app.finder.open = true;
+            if let Some(p) = std::env::var_os("KARVUS_FINDER") {
+                ui::finder::open_file(&mut app, PathBuf::from(p));
+            }
+        }
         if let Some(f) = file {
             if ui::daw::is_project(&f) {
                 app.mode = Mode::Daw;
@@ -324,12 +367,28 @@ impl App {
                 // GUI checks: with the piano roll open, show the first pattern in it
                 if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("pianoroll")).unwrap_or(false) {
                     app.daw.selected_clip = app.daw.patterns().first().map(|p| p.first_clip);
+                    // ... with "NoteTool" too, the strum tool open on it
+                    if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("notetool")).unwrap_or(false) {
+                        if let Some(c) = app.daw.selected_clip {
+                            ui::daw::pianoroll::open_tool(&mut app.daw, c, crate::daw::notefn::NoteFn::Chop);
+                        }
+                    }
                 }
                 // ... with "Scenes", the video editor's scene page and the top layer of the first scene
                 if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("scenes")).unwrap_or(false) {
                     app.daw.video.page = 1;
                     app.daw.video.scene = app.daw.project.video.scenes.first().map(|s| s.id);
                     app.daw.video.layer = app.daw.project.video.scenes.first().and_then(|s| s.layers.len().checked_sub(1));
+                    app.daw.video.cell_open = Some(0);
+                }
+                // ... "Transcribe": Convert to MIDI on the first audio clip, MuScriptor picked
+                if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("transcribe")).unwrap_or(false) {
+                    let clip = app.daw.project.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| !c.is_midi()).map(|c| c.id);
+                    if let Some(c) = clip {
+                        ui::daw::transcribe::open_clip(&mut app, c);
+                        app.daw.transcribe.muscriptor = true;
+                        app.daw.transcribe.size = crate::models::ModelSize::Small;
+                    }
                 }
                 // ... and with the mixer open, the first effect's panel
                 if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("mixer")).unwrap_or(false) {
@@ -340,10 +399,34 @@ impl App {
                 app.open(f);
             }
         }
+        if std::env::var_os("KARVUS_NO_AUTOSAVE").is_none() {
+            let dir = crate::daw::file::autosave_dir();
+            app.recover = crate::daw::file::find_recoverable(&dir);
+            app.daw.autosave = Some(crate::daw::file::Autosave::new(&dir));
+        }
         app
     }
 
     // ------------------------------------------------------------------ DAW <-> editor
+
+    /// Open a sound cut out of a file (Find sounds) in the sample editor: `video` and `map`
+    /// say where it is in its video.
+    pub fn editor_open_cut(&mut self, buf: AudioBuf, video: Option<PathBuf>, map: TimeMap, root: Option<(u8, f32)>) {
+        self.stop();
+        self.video_map = if map.len() == buf.len() { map } else { TimeMap::identity(buf.len(), buf.sample_rate) };
+        self.video_src = video;
+        self.buf = Arc::new(buf);
+        self.meta = SampleMeta { root_note: root.map(|r| r.0), fine_cents: root.map(|r| r.1).unwrap_or(0.0), loop_points: None };
+        self.generation += 1;
+        self.undo.clear();
+        self.redo.clear();
+        self.selection = None;
+        self.path = None;
+        self.editor_link = None;
+        self.dirty = true;
+        self.zoom_to_fit_next = true;
+        self.tune.analysis = None;
+    }
 
     /// Open a buffer from the DAW in the sample editor.
     pub fn editor_open_buffer(&mut self, buf: AudioBuf, name: &str, link: EditorLink, video: Option<PathBuf>) {
@@ -387,13 +470,14 @@ impl App {
                     buf
                 };
                 self.daw.push_undo();
-                let bpm = self.daw.project.bpm;
+                let tempo = self.daw.project.tempo();
                 if let Some((t, i)) = self.daw.project.find_clip_mut(cid) {
                     if let crate::daw::project::ClipData::Audio(a) = &mut t.clips[i].data {
                         a.buf = b.clone();
                         a.offset = 0;
                     }
-                    t.clips[i].len = b.duration_secs() * bpm / 60.0;
+                    let start = t.clips[i].start;
+                    t.clips[i].len = tempo.add_secs(start, b.duration_secs()) - start;
                 }
             }
             EditorLink::Sampler(tid, sid) => {
@@ -1021,12 +1105,32 @@ impl eframe::App for App {
                 self.confirm.get_or_insert(Pending::Quit);
             }
         }
+        if self.allow_close && ctx.input(|i| i.viewport().close_requested()) {
+            // closing on purpose: nothing to recover next time
+            if let Some(a) = &mut self.daw.autosave {
+                a.remove();
+            }
+        }
         if self.allow_close && self.confirm.is_none() && !ctx.input(|i| i.viewport().close_requested()) && self.quit_requested {
             self.quit_requested = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         // DAW: editors, sampler rebuilds, snapshot, meters
         let pointer_down = ctx.input(|i| i.pointer.any_down());
+        // undo history: after a finished gesture (button released, key pressed, files
+        // dropped), record a step if the project changed. Typing into a field
+        // counts as one step, taken when the field loses focus.
+        // (not while a note tool is being tried: Apply or Cancel makes it one step)
+        if self.mode == Mode::Daw && self.daw.commit_pending && !pointer_down && !ctx.egui_wants_keyboard_input() && self.confirm.is_none() && self.daw.pr.tool.is_none() {
+            self.daw.commit_pending = false;
+            self.daw.checkpoint();
+        }
+        let finished = ctx.input(|i| {
+            !i.raw.dropped_files.is_empty()
+                || i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. } | egui::Event::Key { pressed: true, .. }))
+        });
+        self.daw.commit_pending |= finished || ctx.egui_wants_keyboard_input();
+        self.daw.tick_autosave(!pointer_down);
         if self.daw.update(pointer_down) {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
@@ -1087,5 +1191,6 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         ui::layout::draw(self, ui);
         ui::daw::confirm_dialog(self, ui);
+        ui::daw::recover_dialog(self, ui);
     }
 }

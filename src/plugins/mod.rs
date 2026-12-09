@@ -172,6 +172,13 @@ pub trait Plugin: Send {
     }
     /// Audio thread, before `process_block`: tempo and song position.
     fn set_transport(&mut self, _t: &Transport) {}
+    /// Whether the plugin listens to a sidechain (key) input.
+    fn takes_sidechain(&self) -> bool {
+        false
+    }
+    /// Audio thread, before `process_block`: this block's sidechain signal (None: no key
+    /// is routed, the plugin uses its own input).
+    fn set_sidechain(&mut self, _key: Option<[&[f32]; 2]>) {}
     /// Built-in devices: their lock-free parameter / meter state, read by the UI without
     /// taking the plugin's mutex.
     fn builtin_shared(&self) -> Option<std::sync::Arc<builtin::Shared>> {

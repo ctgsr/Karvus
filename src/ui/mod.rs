@@ -4,6 +4,7 @@ pub mod effects;
 pub mod keyboard;
 pub mod layout;
 pub mod plugins;
+pub mod finder;
 pub mod settings;
 pub mod stretch;
 pub mod theme;

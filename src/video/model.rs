@@ -173,11 +173,84 @@ pub struct TrackVideo {
     pub end: NoteEnd,
     pub fit: Fit,
     pub fx: Vec<VideoFx>,
+    /// Step through held notes (for a track played through an arpeggiator plugin).
+    pub arp: Arp,
+    /// Beats per arpeggio step.
+    pub arp_rate: f64,
+}
+
+/// How the picture steps through held notes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Arp {
+    #[default]
+    Off,
+    Up,
+    Down,
+    UpDown,
+    Random,
+}
+
+impl Arp {
+    pub const ALL: [Arp; 5] = [Self::Off, Self::Up, Self::Down, Self::UpDown, Self::Random];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off (notes as written)",
+            Self::Up => "Up",
+            Self::Down => "Down",
+            Self::UpDown => "Up and down",
+            Self::Random => "Random",
+        }
+    }
+
+    /// Which of `n` held notes (sorted low to high) step `k` shows.
+    pub fn pick(self, k: u64, n: usize) -> usize {
+        let n64 = n.max(1) as u64;
+        match self {
+            Self::Off | Self::Up => (k % n64) as usize,
+            Self::Down => n - 1 - (k % n64) as usize,
+            Self::UpDown => {
+                if n < 2 {
+                    return 0;
+                }
+                let period = 2 * n64 - 2;
+                let i = k % period;
+                (if i < n64 { i } else { period - i }) as usize
+            }
+            Self::Random => {
+                let mut x = k.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                x ^= x >> 29;
+                (x % n64) as usize
+            }
+        }
+    }
+}
+
+impl TrackVideo {
+    /// Add an effect at the end of the chain, with a fresh id. Returns the id.
+    pub fn add_fx(&mut self, mut fx: super::fx::VideoFx) -> u64 {
+        fx.id = self.fx.iter().map(|f| f.id).max().unwrap_or(0) + 1;
+        let id = fx.id;
+        self.fx.push(fx);
+        id
+    }
+
+    /// Give effects from older files (id 0) or duplicated ids ids of their own.
+    pub fn fix_ids(&mut self) {
+        let mut next = self.fx.iter().map(|f| f.id).max().unwrap_or(0);
+        let mut seen = std::collections::HashSet::new();
+        for f in self.fx.iter_mut() {
+            if f.id == 0 || !seen.insert(f.id) {
+                next += 1;
+                f.id = next;
+                seen.insert(next);
+            }
+        }
+    }
 }
 
 impl Default for TrackVideo {
     fn default() -> Self {
-        Self { legacy_source: None, enabled: true, sync_sampler: true, offset: 0.0, speed: Speed::Auto, flip: FlipMode::AlternateH, end: NoteEnd::Smart, fit: Fit::Cover, fx: Vec::new() }
+        Self { legacy_source: None, enabled: true, sync_sampler: true, offset: 0.0, speed: Speed::Auto, flip: FlipMode::AlternateH, end: NoteEnd::Smart, fit: Fit::Cover, fx: Vec::new(), arp: Arp::Off, arp_rate: 0.25 }
     }
 }
 
@@ -198,6 +271,12 @@ pub struct Slot {
     pub delay: f64,
     #[serde(default = "one")]
     pub opacity: f32,
+    /// The picture inside the cell: zoom, move, turn, mirror.
+    #[serde(default, skip_serializing_if = "Lens::is_default")]
+    pub lens: Lens,
+    /// The cell itself: move, scale, turn, crop the source, drift around.
+    #[serde(default, skip_serializing_if = "Roam::is_default")]
+    pub roam: Roam,
 }
 
 fn one() -> f32 {
@@ -206,7 +285,80 @@ fn one() -> f32 {
 
 impl Slot {
     pub fn new(track: u64, col: u32, row: u32, w: u32, h: u32) -> Self {
-        Self { track, col, row, w, h, voice: 0, delay: 0.0, opacity: 1.0 }
+        Self { track, col, row, w, h, voice: 0, delay: 0.0, opacity: 1.0, lens: Lens::default(), roam: Roam::default() }
+    }
+}
+
+/// How a cell frames its picture; the cell stays where it is.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Lens {
+    /// 1 = the track's fit.
+    pub zoom: f32,
+    /// Moves the picture, in cell widths / heights.
+    pub x: f32,
+    pub y: f32,
+    /// Degrees.
+    pub rotate: f32,
+    pub flip_h: bool,
+    pub flip_v: bool,
+}
+
+impl Default for Lens {
+    fn default() -> Self {
+        Self { zoom: 1.0, x: 0.0, y: 0.0, rotate: 0.0, flip_h: false, flip_v: false }
+    }
+}
+
+impl Lens {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Moves the cell itself (its picture goes along).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Roam {
+    /// Offset in cell widths / heights.
+    pub x: f32,
+    pub y: f32,
+    pub scale: f32,
+    /// Degrees (the cell turns, not only its picture).
+    pub rotate: f32,
+    /// Cut from the source's left, top, right, bottom (fractions).
+    pub crop: [f32; 4],
+    /// Wander around its place, in cell sizes…
+    pub drift: f32,
+    /// …once per this many beats.
+    pub drift_beats: f32,
+}
+
+impl Default for Roam {
+    fn default() -> Self {
+        Self { x: 0.0, y: 0.0, scale: 1.0, rotate: 0.0, crop: [0.0; 4], drift: 0.0, drift_beats: 8.0 }
+    }
+}
+
+impl Roam {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The cell rectangle moved and scaled (rotation and drift are applied when drawing).
+    pub fn apply(&self, r: [f32; 4]) -> [f32; 4] {
+        let (w, h) = (r[2] - r[0], r[3] - r[1]);
+        let (cx, cy) = ((r[0] + r[2]) * 0.5 + self.x * w, (r[1] + r[3]) * 0.5 + self.y * h);
+        let s = self.scale.max(0.01) * 0.5;
+        [cx - w * s, cy - h * s, cx + w * s, cy + h * s]
+    }
+
+    /// Source rectangle left after the crop, as fractions (u0, v0, u1, v1).
+    pub fn crop_rect(&self) -> [f32; 4] {
+        let c = self.crop.map(|v| v.clamp(0.0, 0.95));
+        let (u0, v0) = (c[0], c[1]);
+        let (u1, v1) = ((1.0 - c[2]).max(u0 + 0.05), (1.0 - c[3]).max(v0 + 0.05));
+        [u0, v0, u1.min(1.0), v1.min(1.0)]
     }
 }
 
@@ -363,7 +515,7 @@ impl Scene {
 
     /// Everything to draw on a `w`×`h` canvas, bottom to top (the background not included).
     pub fn cells(&self, w: f32, h: f32) -> Vec<Cell> {
-        let mut out: Vec<Cell> = self.grid.slots.iter().map(|s| Cell { slot: Some(*s), fill: [0; 3], rect: self.grid.slot_rect(s, w, h), alpha: s.opacity, layer: 0 }).collect();
+        let mut out: Vec<Cell> = self.grid.slots.iter().map(|s| Cell { slot: Some(*s), fill: [0; 3], rect: s.roam.apply(self.grid.slot_rect(s, w, h)), alpha: s.opacity, layer: 0 }).collect();
         for (li, l) in self.layers.iter().enumerate().filter(|(_, l)| l.visible && l.opacity > 0.0) {
             let a = l.area;
             let area = [a[0].min(a[2]) * w, a[1].min(a[3]) * h, a[0].max(a[2]) * w, a[1].max(a[3]) * h];
@@ -371,7 +523,7 @@ impl Scene {
                 out.push(Cell { slot: None, fill: bg, rect: area, alpha: l.opacity, layer: li + 1 });
             }
             for s in &l.grid.slots {
-                out.push(Cell { slot: Some(*s), fill: [0; 3], rect: l.grid.slot_rect_in(s, area), alpha: s.opacity * l.opacity, layer: li + 1 });
+                out.push(Cell { slot: Some(*s), fill: [0; 3], rect: s.roam.apply(l.grid.slot_rect_in(s, area)), alpha: s.opacity * l.opacity, layer: li + 1 });
             }
         }
         out
@@ -462,11 +614,15 @@ pub struct VideoSettings {
     /// Sorted by beat. Before the first cue, the first scene shows.
     pub cues: Vec<Cue>,
     pub next_id: u64,
+    /// Motion blur: frames averaged per output frame (0 or 1: off).
+    pub motion_blur: u32,
+    /// How much of a frame's time the blur spans (0..1, like a camera shutter).
+    pub shutter: f32,
 }
 
 impl Default for VideoSettings {
     fn default() -> Self {
-        Self { width: 1280, height: 720, fps: 30, scenes: Vec::new(), cues: Vec::new(), next_id: 1 }
+        Self { width: 1280, height: 720, fps: 30, scenes: Vec::new(), cues: Vec::new(), next_id: 1, motion_blur: 0, shutter: 0.5 }
     }
 }
 

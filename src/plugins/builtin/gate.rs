@@ -59,7 +59,10 @@ impl Dsp for Gate {
         let [ol, or] = output;
         for i in 0..ol.len() {
             let (l, r) = (input[0][i], input[1][i]);
-            let lvl = gain_to_db(l.abs().max(r.abs()));
+            let lvl = match cx.key {
+                Some(k) => gain_to_db(k[0][i].abs().max(k[1][i].abs())),
+                None => gain_to_db(l.abs().max(r.abs())),
+            };
             if lvl >= open_db {
                 self.open = true;
                 self.hold_left = hold;

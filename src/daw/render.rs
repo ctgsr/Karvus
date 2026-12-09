@@ -192,17 +192,18 @@ pub fn write_audio(buf: &AudioBuf, fmt: AudioFormat, kbps: u32, out: &Path) -> R
         AudioFormat::Ogg => "libvorbis",
         AudioFormat::Opus => "libopus",
     };
-    let tmp = std::env::temp_dir().join(format!("karvus_render_{}.wav", std::process::id()));
-    save_wav(&tmp, buf, WavFormat::Float32, &SampleMeta::default())?;
+    let output = crate::video::local_output(out)?;
+    let tmp = crate::video::TempFile::new("karvus_render", "wav")?;
+    save_wav(&tmp.0, buf, WavFormat::Float32, &SampleMeta::default())?;
     let mut cmd = Command::new(crate::video::tool("ffmpeg"));
-    cmd.args(["-v", "error", "-y", "-nostdin", "-i"]).arg(&tmp).args(["-c:a", codec]);
+    cmd.args(["-v", "error", "-y", "-nostdin", "-protocol_whitelist", "file", "-i"]).arg(format!("file:{}", tmp.0.display())).args(["-c:a", codec]);
     if fmt == AudioFormat::Opus {
         cmd.args(["-b:a", &format!("{}k", kbps.min(256)), "-ar", "48000"]);
     } else if fmt.lossy() {
         cmd.args(["-b:a", &format!("{kbps}k")]);
     }
-    let r = cmd.arg(out).stdout(Stdio::null()).stderr(Stdio::piped()).output().context("running ffmpeg (is ffmpeg installed?)");
-    let _ = std::fs::remove_file(&tmp);
+    let r = cmd.args(["-protocol_whitelist", "file"]).arg(output).stdout(Stdio::null()).stderr(Stdio::piped()).output().context("running ffmpeg (is ffmpeg installed?)");
+    drop(tmp);
     let r = r?;
     if !r.status.success() {
         return Err(anyhow!("ffmpeg failed: {}", String::from_utf8_lossy(&r.stderr).trim()));
@@ -273,6 +274,29 @@ pub fn start<A: FnOnce(&dyn Fn(f32)) -> AudioBuf + Send + 'static>(s: &RenderSet
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A project can't send a render to a URL: the output must be a file in an existing
+    /// local folder, and temporary files are new private files.
+    #[test]
+    fn output_is_local() {
+        use crate::video::{local_output, TempFile};
+        for bad in ["rtmp://example.com/live/x.flac", "http://example.com/x.mp4", "/no/such/folder/x.wav"] {
+            assert!(local_output(std::path::Path::new(bad)).is_err(), "{bad}");
+        }
+        let dir = std::env::temp_dir();
+        let ok = local_output(&dir.join("x:y.mp3")).unwrap();
+        assert!(ok.starts_with("file:/") && ok.ends_with("x:y.mp3"), "{ok}");
+        let buf = AudioBuf::from_channels(vec![vec![0.0; 4800]; 2], 48000);
+        let s = RenderSettings { folder: Some("rtmp://example.com/live".into()), ..Default::default() };
+        assert!(write_audio(&buf, AudioFormat::Flac, 320, &s.out_path("x", None)).is_err());
+        let (a, b) = (TempFile::new("karvus_t", "wav").unwrap(), TempFile::new("karvus_t", "wav").unwrap());
+        assert_ne!(a.0, b.0);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&a.0).unwrap().permissions().mode() & 0o777, 0o600);
+        let p = a.0.clone();
+        drop(a);
+        assert!(!p.exists());
+    }
 
     #[test]
     fn output_names() {
