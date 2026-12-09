@@ -135,7 +135,10 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             lane_painter.rect_filled(head, 4.0, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), if c.muted { 70 } else { 150 }));
             lane_painter.rect_stroke(r, 4.0, Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { Color32::WHITE } else { col }), egui::StrokeKind::Inside);
             let text_x = r.left().max(lanes.left()) + 4.0;
-            lane_painter.text(pos2(text_x, r.top() + 1.0), Align2::LEFT_TOP, &c.name, FontId::proportional(11.0), Color32::BLACK);
+            let label_clip = head.shrink2(vec2(2.0, 0.0)).intersect(lane_painter.clip_rect());
+            if label_clip.width() > 4.0 {
+                lane_painter.with_clip_rect(label_clip).text(pos2(text_x, r.top() + 1.0), Align2::LEFT_TOP, &c.name, FontId::proportional(11.0), Color32::BLACK);
+            }
             let inner = Rect::from_min_max(pos2(r.left(), r.top() + 15.0), pos2(r.right(), r.bottom() - 2.0));
             match &c.data {
                 ClipData::Midi(notes) => {
