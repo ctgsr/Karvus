@@ -1,5 +1,5 @@
 //! Plugin hosting: VST2, VST3 and CLAP, plus Karvus's own built-in devices (`builtin`),
-//! which implement the same `Plugin` trait. Native plugin editors are embedded in X11
+//! which implement the same `Plugin` trait. Native plugin editors are embedded in X11 / Win32
 //! windows (works under XWayland too).
 
 pub mod builtin;
@@ -7,6 +7,10 @@ pub mod clap;
 pub mod db;
 pub mod vst2;
 pub mod vst3;
+pub mod editor;
+#[cfg(windows)]
+pub mod win32win;
+#[cfg(all(unix, not(target_os = "macos")))]
 pub mod x11win;
 
 use crate::audio::AudioBuf;
@@ -271,10 +275,11 @@ pub fn share(p: Box<dyn Plugin>) -> SharedPlugin {
 }
 
 pub(crate) fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+    crate::platform::home()
 }
 
-/// Standard search paths for a plugin format on Linux (incl. NixOS profile paths).
+/// Standard search paths for a plugin format: `VST_PATH` / `VST3_PATH` / `CLAP_PATH`, then
+/// the system's usual folders (on Linux incl. NixOS profile paths).
 pub fn search_paths(fmt: Format) -> Vec<PathBuf> {
     let (dir, env) = match fmt {
         Format::Vst2 => ("vst", "VST_PATH"),
@@ -285,6 +290,26 @@ pub fn search_paths(fmt: Format) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = Vec::new();
     if let Some(p) = std::env::var_os(env) {
         v.extend(std::env::split_paths(&p));
+    }
+    if cfg!(windows) {
+        let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
+        let common = var("CommonProgramFiles").unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Common Files"));
+        let local = var("LOCALAPPDATA").map(|l| l.join("Programs").join("Common"));
+        match fmt {
+            Format::Vst3 => v.extend([Some(common.join("VST3")), local.map(|l| l.join("VST3"))].into_iter().flatten()),
+            Format::Clap => v.extend([Some(common.join("CLAP")), local.map(|l| l.join("CLAP"))].into_iter().flatten()),
+            _ => {
+                let pf = var("ProgramFiles").unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+                v.extend([pf.join("VSTPlugins"), pf.join("Steinberg").join("VSTPlugins"), common.join("VST2"), common.join("Steinberg").join("VST2")]);
+            }
+        }
+        return v;
+    }
+    if cfg!(target_os = "macos") {
+        let sub = match fmt { Format::Vst2 => "VST", Format::Vst3 => "VST3", _ => "CLAP" };
+        v.push(home().join("Library/Audio/Plug-Ins").join(sub));
+        v.push(PathBuf::from("/Library/Audio/Plug-Ins").join(sub));
+        return v;
     }
     v.push(home().join(format!(".{dir}")));
     v.push(home().join(format!(".local/lib/{dir}")));
@@ -299,6 +324,9 @@ pub fn search_paths(fmt: Format) -> Vec<PathBuf> {
     v.push(PathBuf::from(format!("/opt/{dir}")));
     v
 }
+
+/// The file extension of VST2 plugins here.
+const VST2_EXT: &str = if cfg!(windows) { "dll" } else if cfg!(target_os = "macos") { "vst" } else { "so" };
 
 /// Find plugin files (does not load anything).
 pub fn scan(extra_dirs: &[PathBuf]) -> Vec<PluginRef> {
@@ -329,7 +357,7 @@ fn walk(dir: &Path, fmt: Format, depth: usize, out: &mut Vec<PluginRef>, seen: &
         let found = match fmt {
             Format::Clap => ext == "clap" && !is_dir,
             Format::Vst3 => ext == "vst3",
-            Format::Vst2 => ext == "so" && !is_dir,
+            Format::Vst2 => ext == VST2_EXT && !is_dir,
             Format::Builtin => false,
         };
         if found {
@@ -366,7 +394,26 @@ pub fn load(r: &PluginRef, sample_rate: f64) -> Result<Box<dyn Plugin>> {
 /// Helper for formats: deinterleave/route a buffer into exactly `n` channels.
 pub const BLOCK: usize = 512;
 
+#[cfg(unix)]
+pub(crate) use libc::{POLLERR, POLLHUP, POLLIN, POLLOUT};
+#[cfg(not(unix))]
+pub(crate) const POLLIN: i16 = 0x1;
+#[cfg(not(unix))]
+pub(crate) const POLLOUT: i16 = 0x4;
+#[cfg(not(unix))]
+pub(crate) const POLLERR: i16 = 0x8;
+#[cfg(not(unix))]
+pub(crate) const POLLHUP: i16 = 0x10;
+
 /// Poll a set of fds with zero timeout. Returns those that are readable/writable/errored.
+/// (Plugins only register fds on Linux: the CLAP posix-fd and VST3 run loop interfaces.)
+#[cfg(not(unix))]
+pub(crate) fn poll_fds(_fds: &[(i32, i16)]) -> Vec<(i32, i16)> {
+    Vec::new()
+}
+
+/// Poll a set of fds with zero timeout. Returns those that are readable/writable/errored.
+#[cfg(unix)]
 pub(crate) fn poll_fds(fds: &[(i32, i16)]) -> Vec<(i32, i16)> {
     if fds.is_empty() {
         return Vec::new();

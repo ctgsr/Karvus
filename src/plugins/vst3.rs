@@ -1,6 +1,6 @@
 //! VST3 host built on the `vst3` crate's raw COM bindings.
 
-use super::x11win::EditorWindow;
+use super::editor::EditorWindow;
 use super::{poll_fds, Format, MidiEvent, ParamInfo, Plugin, PluginRef, Transport};
 use anyhow::{anyhow, Result};
 use std::cell::{Cell, RefCell};
@@ -394,20 +394,28 @@ impl IRunLoopTrait for Frame {
 // Module loading
 // ---------------------------------------------------------------------------
 
+/// The library inside a bundle: `Contents/x86_64-linux/NAME.so` on Linux,
+/// `Contents/x86_64-win/NAME.vst3` on Windows (or the bundle itself when it is a file).
 fn binary_path(bundle: &Path) -> PathBuf {
     if bundle.is_file() {
         return bundle.to_path_buf();
     }
     let stem = bundle.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let dir = bundle.join("Contents").join(format!("{}-linux", std::env::consts::ARCH));
-    let p = dir.join(format!("{stem}.so"));
+    let (os, ext) = if cfg!(windows) { ("win", "vst3") } else { ("linux", "so") };
+    let arch = match std::env::consts::ARCH {
+        "x86" if cfg!(windows) => "x86",
+        "aarch64" if cfg!(windows) => "arm64",
+        a => a,
+    };
+    let dir = bundle.join("Contents").join(format!("{arch}-{os}"));
+    let p = dir.join(format!("{stem}.{ext}"));
     if p.exists() {
         return p;
     }
-    // fall back to any .so inside
+    // fall back to any library inside
     std::fs::read_dir(&dir)
         .ok()
-        .and_then(|rd| rd.flatten().map(|e| e.path()).find(|p| p.extension().map(|e| e == "so").unwrap_or(false)))
+        .and_then(|rd| rd.flatten().map(|e| e.path()).find(|p| p.is_file() && p.extension().map(|e| e.eq_ignore_ascii_case(ext)).unwrap_or(false)))
         .unwrap_or(p)
 }
 
@@ -419,14 +427,28 @@ struct Module {
 fn open_module(bundle: &Path) -> Result<Module> {
     let bin = binary_path(bundle);
     unsafe {
-        let ul = libloading::os::unix::Library::new(&bin).map_err(|e| anyhow!("loading {}: {e}", bin.display()))?;
-        let raw = ul.into_raw();
-        let lib: libloading::Library = libloading::os::unix::Library::from_raw(raw).into();
-        if let Ok(entry) = lib.get::<unsafe extern "C" fn(*mut c_void) -> bool>(b"ModuleEntry\0") {
-            if !entry(raw) {
-                return Err(anyhow!("ModuleEntry failed"));
+        #[cfg(unix)]
+        let lib: libloading::Library = {
+            let ul = libloading::os::unix::Library::new(&bin).map_err(|e| anyhow!("loading {}: {e}", bin.display()))?;
+            let raw = ul.into_raw();
+            let lib: libloading::Library = libloading::os::unix::Library::from_raw(raw).into();
+            if let Ok(entry) = lib.get::<unsafe extern "C" fn(*mut c_void) -> bool>(b"ModuleEntry\0") {
+                if !entry(raw) {
+                    return Err(anyhow!("ModuleEntry failed"));
+                }
             }
-        }
+            lib
+        };
+        #[cfg(windows)]
+        let lib: libloading::Library = {
+            let lib = libloading::Library::new(&bin).map_err(|e| anyhow!("loading {}: {e}", bin.display()))?;
+            if let Ok(entry) = lib.get::<unsafe extern "system" fn() -> bool>(b"InitDll\0") {
+                if !entry() {
+                    return Err(anyhow!("InitDll failed"));
+                }
+            }
+            lib
+        };
         let gpf = lib
             .get::<unsafe extern "C" fn() -> *mut IPluginFactory>(b"GetPluginFactory\0")
             .map_err(|_| anyhow!("not a VST3 module (no GetPluginFactory)"))?;
@@ -979,14 +1001,14 @@ impl Plugin for Vst3Plugin {
         unsafe {
             let v = c.createView(b"editor\0".as_ptr() as *const c_char);
             let view = ComPtr::from_raw(v).ok_or_else(|| anyhow!("plugin has no editor view"))?;
-            if view.isPlatformTypeSupported(kPlatformTypeX11EmbedWindowID) != kResultOk {
-                return Err(anyhow!("editor does not support X11"));
+            if view.isPlatformTypeSupported(super::editor::VST3_PLATFORM) != kResultOk {
+                return Err(anyhow!("editor does not support this system's windows"));
             }
             view.setFrame(self.frame.as_com_ref::<IPlugFrame>().unwrap().as_ptr());
             let mut r = ViewRect { left: 0, top: 0, right: 640, bottom: 480 };
             view.getSize(&mut r);
             let win = EditorWindow::new(&self.name, (r.right - r.left).max(100) as u32, (r.bottom - r.top).max(100) as u32)?;
-            if view.attached(win.window as usize as *mut c_void, kPlatformTypeX11EmbedWindowID) != kResultOk {
+            if view.attached(win.handle(), super::editor::VST3_PLATFORM) != kResultOk {
                 view.setFrame(std::ptr::null_mut());
                 return Err(anyhow!("editor failed to attach"));
             }
@@ -1015,7 +1037,7 @@ impl Plugin for Vst3Plugin {
             return;
         }
         // fds
-        let fds: Vec<(i32, i16)> = self.frame.fds.borrow().iter().map(|(_, fd)| (*fd, libc::POLLIN)).collect();
+        let fds: Vec<(i32, i16)> = self.frame.fds.borrow().iter().map(|(_, fd)| (*fd, super::POLLIN)).collect();
         for (fd, _) in poll_fds(&fds) {
             let h: Vec<ComPtr<IEventHandler>> = self.frame.fds.borrow().iter().filter(|(_, f)| *f == fd).map(|(h, _)| h.clone()).collect();
             for h in h {

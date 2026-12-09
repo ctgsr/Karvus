@@ -170,10 +170,7 @@ impl TimeMap {
 
 /// Folder for videos cut from the sample editor (kept: projects point at them).
 pub fn edits_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| {
-        std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join(".local/share")
-    });
-    base.join("karvus/edited-video")
+    crate::platform::data_base().join("karvus").join("edited-video")
 }
 
 /// The file a bake of `src` with `map` goes to (the same edit reuses it).

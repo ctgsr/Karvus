@@ -547,8 +547,9 @@ fn browser(app: &mut App, ui: &mut Ui) {
             }
         }
         if ui.small_button("Home").clicked() {
-            if let Some(h) = std::env::var_os("HOME") {
-                d.browser_dir = PathBuf::from(h);
+            let h = crate::platform::home();
+            if h.is_dir() {
+                d.browser_dir = h;
             }
         }
         if ui.small_button("Pick…").clicked() {
@@ -566,7 +567,7 @@ fn browser(app: &mut App, ui: &mut Ui) {
                     .filter_map(|e| {
                         let p = e.path();
                         let name = e.file_name().to_string_lossy().to_string();
-                        if name.starts_with('.') {
+                        if name.starts_with('.') || crate::platform::is_hidden(&e) {
                             return None;
                         }
                         let dir = p.is_dir();

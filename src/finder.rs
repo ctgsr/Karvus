@@ -906,7 +906,7 @@ fn cache_file(path: &Path, d: &Detect) -> Option<PathBuf> {
     let key = format!("{VERSION}|{}|{mtime}|{}|{}", canon.display(), meta.len(), serde_json::to_string(d).ok()?);
     let h = Sha256::digest(key.as_bytes());
     let hex: String = h.iter().take(16).map(|b| format!("{b:02x}")).collect();
-    let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    let base = crate::platform::cache_base();
     Some(base.join("karvus").join("finder").join(format!("{hex}.json")))
 }
 

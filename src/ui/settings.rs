@@ -230,7 +230,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
             app.tune.octave = app.convention.midi_octave(midi);
             app.prefs.note_names = app.convention;
         }
-        ui.label(RichText::new("YTPMV tip: FL Studio's sampler root is \"C5\" = middle C (261.63 Hz). In scientific naming that same note is C4.").small().color(pal::text_dim()));
+        ui.label(RichText::new("Tip: FL Studio's sampler root is \"C5\" = middle C (261.63 Hz). In scientific naming that same note is C4.").small().color(pal::text_dim()));
     });
     section(ui, "Sample editor: export");
     card(ui, |ui| {

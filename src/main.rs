@@ -6,6 +6,7 @@ mod dsp;
 mod playback;
 mod plugins;
 mod models;
+mod platform;
 mod presets;
 mod finder;
 mod settings;
@@ -17,6 +18,8 @@ use std::path::PathBuf;
 /// Hosted plugins (built with their own RUNPATH) dlopen() X11 helpers like libXrandr by
 /// name; on NixOS nothing is on the default search path and our RPATH doesn't apply to
 /// them, so JUCE editors crash without screens. Re-exec once with LD_LIBRARY_PATH set.
+/// (Only builds from the nix shell have directories to add.)
+#[cfg(target_os = "linux")]
 fn ensure_plugin_lib_path() {
     const DIRS: &str = env!("KARVUS_LIB_DIRS");
     if DIRS.is_empty() || std::env::var_os("KARVUS_LIBPATH_SET").is_some() {
@@ -37,8 +40,12 @@ fn ensure_plugin_lib_path() {
     eprintln!("note: could not re-exec with plugin library path: {err}");
 }
 
+#[cfg(not(target_os = "linux"))]
+fn ensure_plugin_lib_path() {}
+
 fn main() {
     ensure_plugin_lib_path();
+    platform::init_thread();
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 3 && args[1] == "--describe-plugin" {
         std::process::exit(plugins::db::describe_main(&args[2], std::path::Path::new(&args[3])));
@@ -68,14 +75,7 @@ fn main() {
     quick_exit(0);
 }
 
-/// Exit without running library destructors: some plugins (e.g. Cardinal) crash in their
-/// static destructors at process exit. Everything of ours is already saved/flushed here.
-fn quick_exit(code: i32) -> ! {
-    use std::io::Write;
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-    unsafe { libc::_exit(code) }
-}
+use platform::quick_exit;
 
 /// Headless commands, handy for batch work and testing.
 fn cli(args: &[String]) -> anyhow::Result<()> {
@@ -572,6 +572,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             println!("editor open for '{}'", p.name());
             let t0 = std::time::Instant::now();
             while t0.elapsed().as_secs_f64() < secs && p.editor_open() {
+                plugins::editor::pump_messages();
                 p.idle();
                 std::thread::sleep(std::time::Duration::from_millis(16));
             }

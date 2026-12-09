@@ -388,6 +388,9 @@ pub fn stretch_algo_ui(ui: &mut Ui, p: &mut crate::dsp::stretch::StretchParams, 
 /// Every Rubber Band option.
 pub fn rb_ui(ui: &mut Ui, o: &mut crate::dsp::rubberband::RbOptions, id: &str) {
     use crate::dsp::rubberband::*;
+    if !available() {
+        ui.label(egui::RichText::new("The Rubber Band library isn't installed: Karvus's own phase vocoder is used instead, and these options do nothing.").small().color(pal::text_dim()));
+    }
     ui.horizontal(|ui| {
         ui.label("Engine");
         ui.selectable_value(&mut o.finer, true, "R3 finer").on_hover_text("Best quality, slower");

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Karvus · sample editor and DAW for YTPMV</title>
-<meta name="description" content="Karvus is a Rust sample editor and DAW for YTPMV: tune samples, pitch every key with any algorithm, and host VST2, VST3 and CLAP plugins.">
+<meta name="description" content="Karvus is a Rust sample editor and DAW for YTPMV: tune samples, pitch every key with any algorithm, arrange with a tempo map and built-in devices, and host VST2, VST3 and CLAP plugins.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@300;500;800&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
@@ -163,7 +163,9 @@
   <nav aria-label="Sections">
     <a href="#modes">What it does</a>
     <a href="#pitch">Pitch</a>
+    <a href="#devices">Devices</a>
     <a href="#video">Video</a>
+    <a href="#tools">Tools</a>
     <a href="#plugins">Plugins</a>
     <a href="#run">Run it</a>
     <a href="https://github.com/ctgsr/Karvus">Source</a>
@@ -175,7 +177,7 @@
     <div>
       <h1>Karvus</h1>
       <p class="lede">A sample editor and DAW for YTPMV, written in Rust.</p>
-      <p class="sub">Tune a clip to C5, then play it on every key with whichever pitch algorithm fits it, from tape-style resampling to Rubber Band. Every note shows the clip's video, and the song renders straight to MP4, inside a DAW that hosts your VST2, VST3 and CLAP plugins.</p>
+      <p class="sub">Tune a clip to C5, then play it on every key with whichever pitch algorithm fits it, from tape-style resampling to Rubber Band. Every note shows the clip's video, the song renders straight to MP4, and a tempo map, automation and a rack of built-in devices carry the mix inside a DAW that hosts your VST2, VST3 and CLAP plugins.</p>
       <div class="actions">
         <a class="btn primary" href="#run">Build Karvus</a>
         <a class="btn" href="#modes">See what it does</a>
@@ -203,13 +205,15 @@
           <p style="color:var(--dim);margin:0">Arrange sampler, plugin and audio tracks, write notes, mix, automate, render.</p>
           <ul>
             <li><strong>Instrument racks.</strong> Layer samplers and plugins on one track, each with its own key range, transpose, volume and pan.</li>
-            <li><strong>Piano roll.</strong> Draw, stretch, duplicate and box-select notes, quantize, legato, slide notes, a velocity lane, and zoom with Ctrl+wheel or a pinch.</li>
+            <li><strong>Piano roll.</strong> Draw, stretch, duplicate and box-select notes, quantize, legato, slide notes, a velocity lane, and zoom with Ctrl+wheel or a pinch. Tools handle quantize, humanize, strum, flam, arpeggiate, chop, velocity ramps and mirroring, with a live preview before you apply. Pick a key and scale and the roll lights it up and snaps to it.</li>
             <li><strong>Patterns.</strong> Clips are linked patterns, as in FL Studio: edit one copy and every copy follows. Browse them all, drag them onto tracks, copy, paste and clone.</li>
-            <li><strong>Mixer.</strong> Volume, pan, mute, solo and a plugin FX chain on every track, plus a master chain.</li>
-            <li><strong>Automation and LFOs.</strong> Curved automation lanes on volume, pan or any plugin parameter, and Bitwig-style LFOs with seven shapes, tempo sync and per-target amounts.</li>
+            <li><strong>Tempo map.</strong> Tempo and time signature changes on a lane under the ruler, with smooth accelerandos and a metronome that follows them. Notes, clips, automation, plugins and the picture all play through the map.</li>
+            <li><strong>Arrangement.</strong> Move and trim clips, box-select, then copy, cut, paste and duplicate several at once. Drag the fade handles for a length and curve, and Shift (or Alt) ignores the grid in every drag. Clips paste where the pointer is, and copied notes go on the system clipboard for another clip or project.</li>
+            <li><strong>Mixer.</strong> Volume, pan, mute, solo and an FX chain of built-in devices and plugins on every track, plus a master chain. Drag tracks to reorder, and copy a whole chain or a single effect to another track.</li>
+            <li><strong>Automation and modulators.</strong> Curved automation lanes on volume, pan or any plugin parameter, and Bitwig-style modulators: LFOs with seven shapes, ADSR envelopes, step sequences and note expressions, free or retriggered by notes, each routed to any number of targets.</li>
             <li><strong>Floating windows.</strong> Instrument, piano roll, patterns, mixer, automation, video and preview each open in their own window (F6 to F12).</li>
-            <li><strong>Render.</strong> One window for every render: MP4, WebM or ProRes video, or WAV, FLAC, MP3, Ogg and Opus audio, for the whole song or the loop.</li>
-            <li><strong>Projects.</strong> Plugin state is saved with the project, so every plugin reopens as you left it.</li>
+            <li><strong>Render.</strong> One window for every render: MP4 (H.264 or H.265), WebM or ProRes video, or WAV, FLAC, MP3, Ogg and Opus audio, for the whole song or the loop, written safely to a local file.</li>
+            <li><strong>Projects.</strong> Plugin state is saved with the project, so every plugin reopens as you left it. Closing or opening another project asks before dropping unsaved changes, autosave recovers work after a crash, and one undo step per gesture covers notes, clips, tracks, devices, automation and video.</li>
             <li><strong>FL Studio import.</strong> Open an .flp and get its channels as sampler and plugin tracks, its playlist as linked patterns, and its samples found next to the project.</li>
           </ul>
         </div>
@@ -244,6 +248,21 @@
     </div>
   </section>
 
+  <section id="devices">
+    <div class="wrap">
+      <h2>Its own little studio</h2>
+      <p class="intro">Karvus's devices sit next to your plugins with a KARVUS badge and work the same way: in any FX chain, automated and saved with the project, with factory presets and your own. The compressor, gate and vocoder can listen to another track.</p>
+      <div class="algos">
+        <div class="algo"><h3><i style="background:var(--cyan)"></i>EQ and dynamics</h3><p>An 8-band EQ over the live spectrum, a compressor with a drawn curve and a sidechain, a 3 ms lookahead limiter and a gate with hysteresis.</p></div>
+        <div class="algo"><h3><i style="background:var(--pink)"></i>Space</h3><p>An 8-line feedback reverb whose decay is the real RT60, and a tempo-synced or tape-style delay with saturation, diffusion and ducking.</p></div>
+        <div class="algo"><h3><i style="background:var(--lime)"></i>Modulation</h3><p>Chorus, flanger, phaser, tremolo and auto-pan, each with a tempo-syncable LFO. Square at 1/16 turns tremolo into a trance gate.</p></div>
+        <div class="algo"><h3><i style="background:var(--orange)"></i>Glitch</h3><p>Beat repeat that can fire on the grid by chance, tape stop, bitcrusher, distortion, ring mod and a frequency shifter with feedback.</p></div>
+        <div class="algo"><h3><i style="background:var(--pink)"></i>Voice</h3><p>A realtime pitch shifter, robotize to flatten a voice onto one note, and a vocoder with its own carrier or another track on the sidechain.</p></div>
+        <div class="algo"><h3><i style="background:var(--cyan)"></i>Analysis</h3><p>Spectrum, oscilloscope and tuner pass the sound through untouched and show it: peaks, a steady trace and a cents needle.</p></div>
+      </div>
+    </div>
+  </section>
+
   <section id="video">
     <div class="wrap hosting">
       <div>
@@ -258,11 +277,32 @@
         </div>
       </div>
       <ul class="facts">
-        <li><span class="k">Any instrument</span><span class="v">The sampler sends the video its sample came from. A plugin sampler can get a video by hand, and layered instruments each send their own for their key range.</span></li>
-        <li><span class="k">Per note</span><span class="v">Flip left and right, up and down or by pitch, follow the sample region and reverse, freeze or keep playing after the note, and 14 effects from note pulse to chroma key.</span></li>
-        <li><span class="k">Scenes and cues</span><span class="v">Paint tracks onto a grid, then switch scenes on the beat with a cut, crossfade, morph, push, wipe or flash.</span></li>
+        <li><span class="k">Any instrument</span><span class="v">The sampler sends the video its sample came from. A plugin sampler can get a video by hand, and layered instruments each send their own for their key range. Pictures and solid colours work too.</span></li>
+        <li><span class="k">Per note</span><span class="v">Flip left and right, up and down, by pitch or every other beat or bar, follow the sample region and reverse, and choose what shows after a note: freeze, keep playing, hide or smart hold through short rests. Hit zoom punches or swells on each note.</span></li>
+        <li><span class="k">Layers</span><span class="v">Stack grids over the whole frame or part of it: a full-frame video at the bottom, a 3×3 above it and a 4×4 above that, each with its own opacity and fill. Drag layers to change what draws on top.</span></li>
+        <li><span class="k">Cells and voices</span><span class="v">A cell can show all notes, one voice of a chord, or a trail delayed in beats for echo patterns, with a lens that zooms, turns and mirrors the picture and a roam that drifts the cell around. An arpeggio steps the picture through held notes.</span></li>
+        <li><span class="k">Scenes and cues</span><span class="v">Paint tracks onto a grid up to 16×16, then switch scenes on the beat with a cut, crossfade, morph, land, push, wipe or flash. Drag scenes to reorder them, copy a scene or a layer even into another project, and move cues on the scene lane.</span></li>
+        <li><span class="k">Effects, automated</span><span class="v">Zoom, pulse, spin, shake, mirror, pixelate, colour, tint, scanlines, VHS, chroma key and more, in a chain per track, with ready-made presets like Worn VHS and Arcade screen. Automate any effect parameter with a lane or a modulator.</span></li>
         <li><span class="k">Edit, then send</span><span class="v">Cut, crop, reverse or stretch a video's sound in the sample editor, and a matching video is cut for you when you send it back.</span></li>
-        <li><span class="k">Render</span><span class="v">Preview live, then render the song with its picture at up to 1440p and 60 fps, square or vertical.</span></li>
+        <li><span class="k">Render</span><span class="v">Preview live, then render the song with its picture at up to 1440p and 60 fps, square or vertical, with 2 to 16 samples of motion blur per frame.</span></li>
+      </ul>
+    </div>
+  </section>
+
+  <section id="tools">
+    <div class="wrap hosting">
+      <div>
+        <h2>Find the sound, keep the notes</h2>
+        <p class="intro" style="margin-bottom:0">Point Karvus at a film or a recording and it hunts down the kicks, snares, hats, impacts, plucks and held notes inside, with a thumbnail and a filter for each. Or turn audio into notes, and read and write MIDI files.</p>
+      </div>
+      <ul class="facts">
+        <li><span class="k">Find sounds</span><span class="v">A long video or recording is read in pieces, so a whole film works. Every hit is sorted into kick, snare, clap, hat, cymbal, tom, impact, noise, long note, bass, mid, high, pluck or held note.</span></li>
+        <li><span class="k">Strictness and filters</span><span class="v">Each category has a strictness slider, and filters for cleanliness, length, how voiced and steady a sound is, its note range and the spacing between picks apply at once, without a new scan.</span></li>
+        <li><span class="k">To the DAW</span><span class="v">Each result has a thumbnail, Play, Sampler, Clip and Editor. Drag it onto a track and its video comes along, cut to the sound. Export the shown sounds as WAVs with their root notes. Scans are cached.</span></li>
+        <li><span class="k">Convert to MIDI</span><span class="v">The built-in Melody engine turns a sung line, lead or bass into notes. MuScriptor finds a whole mix, instrument by instrument and drums too, on the GPU or CPU.</span></li>
+        <li><span class="k">Models</span><span class="v">Small, Medium and Large models download inside the window with progress, resume and a checksum, and run in a separate helper process. They are free for non-commercial use (CC BY-NC).</span></li>
+        <li><span class="k">MIDI files</span><span class="v">Import a .mid as a track per MIDI track and channel, named after them and their instrument; into an empty project it also brings its tempo map. Drop one onto a track to fill a clip, or export any MIDI clip.</span></li>
+        <li><span class="k">Settings</span><span class="v">Seven themes with every colour editable, the interface size, autosave, note naming, the computer keyboard, the audio device and the models folder all live in Settings (Ctrl+,).</span></li>
       </ul>
     </div>
   </section>
@@ -283,6 +323,7 @@
         <li><span class="k">One entry per plugin</span><span class="v">A plugin installed in several formats appears once, and the best format is used unless you pick another.</span></li>
         <li><span class="k">Native editors</span><span class="v">Every plugin opens its own window. Plugins without one, like Airwindows, get sliders for every parameter.</span></li>
         <li><span class="k">Anywhere in the chain</span><span class="v">Instruments in racks, effects on tracks, on the master, or inside the sample editor’s effect chain.</span></li>
+        <li><span class="k">In time</span><span class="v">Plugins get the song position and tempo from the tempo map, so tempo-synced delays and arpeggiators follow every change.</span></li>
       </ul>
     </div>
   </section>
@@ -291,14 +332,15 @@
     <div class="wrap run">
       <div>
         <h2>Build it</h2>
-        <p class="intro">Karvus runs on Linux. The Nix shell provides ALSA, X11 and Wayland, GL, Rubber Band and ffmpeg, and bakes their paths into the binary.</p>
+        <p class="intro">Karvus runs on Linux and Windows and builds with plain <code>cargo</code> and Rust 1.96 or newer. Install ffmpeg for video and, for the best stretching, Rubber Band. On NixOS the Nix shell provides everything, bakes the paths into the binary and builds the MuScriptor helper for audio to MIDI. <a href="https://github.com/ctgsr/Karvus/blob/main/BUILDING.md">BUILDING.md</a> has the steps for each distribution and for Windows.</p>
         <div class="limits">
           <h3>Supported systems</h3>
           <ul>
-            <li><strong>Linux, x86-64:</strong> supported. Developed and tested on NixOS; other distributions work with ALSA, Rubber Band and ffmpeg installed.</li>
-            <li><strong>Desktops:</strong> X11 and Wayland. Plugin editor windows open through X11 (XWayland on Wayland).</li>
-            <li><strong>Plugins:</strong> Linux builds of VST2, VST3 and CLAP plugins.</li>
-            <li><strong>Windows and macOS:</strong> not supported yet.</li>
+            <li><strong>Linux, x86-64:</strong> supported. Developed and tested on NixOS; other distributions work with ALSA, ffmpeg and (optionally) Rubber Band installed.</li>
+            <li><strong>Windows 10 / 11, x86-64:</strong> supported, with ffmpeg on the PATH. Audio goes through WASAPI.</li>
+            <li><strong>Desktops (Linux):</strong> X11 and Wayland. Plugin editor windows open through X11 (XWayland on Wayland).</li>
+            <li><strong>Plugins:</strong> VST2, VST3 and CLAP plugins built for your system.</li>
+            <li><strong>macOS:</strong> not supported yet.</li>
           </ul>
         </div>
       </div>
@@ -306,21 +348,30 @@
 <pre><code><span class="c"># get the source</span>
 <span class="p">$ </span>git clone https://github.com/ctgsr/Karvus && cd Karvus
 
-<span class="c"># build inside the shell</span>
+<span class="c"># build (Linux or Windows, Rust 1.96+)</span>
+<span class="p">$ </span>cargo build --release
+
+<span class="c"># or on NixOS, inside the shell</span>
 <span class="p">$ </span>nix-shell --run 'cargo build --release'
 
 <span class="c"># open a sample, a project, or nothing</span>
 <span class="p">$ </span>./target/release/karvus [sample.wav | song.karvus]
 
 <span class="c"># tune a sample to middle C from the terminal</span>
-<span class="p">$ </span>karvus --tune in.wav out.wav C5 rubberband</code></pre>
+<span class="p">$ </span>karvus --tune in.wav out.wav C5 rubberband
+
+<span class="c"># find sounds in a film, or turn audio into notes</span>
+<span class="p">$ </span>karvus --find-sounds film.mkv 20 strict
+<span class="p">$ </span>karvus --transcribe song.wav small notes.mid</code></pre>
         <div class="limits">
           <h3>Not there yet</h3>
           <ul>
-            <li>No plugin delay compensation, tempo automation or audio recording.</li>
-            <li>DAW undo covers clips and notes, not track, plugin, mixer, automation or video changes.</li>
+            <li>No plugin delay compensation and no audio recording yet. Audio clips aren't stretched by tempo changes: they play at their own speed from where they start.</li>
+            <li>Sidechain inputs work with Karvus's own devices; VST3 / CLAP sidechain buses aren't connected yet.</li>
+            <li>Undo doesn't cover a plugin's internal state, changed in its own window.</li>
+            <li>FL Studio import leaves out FL's own synths, effects and automation clips.</li>
             <li>Video is drawn on the CPU, so big grids at 1440p render slowly.</li>
-            <li>FL Studio import leaves out FL's own synths and effects and automation clips.</li>
+            <li>Rendering non-resample sampler keys takes a moment the first time each key is used: played live before that, the key is silent (or resampled, if you chose the preview).</li>
           </ul>
         </div>
       </div>

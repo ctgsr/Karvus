@@ -73,10 +73,9 @@ pub fn set(s: Settings) {
     *CURRENT.write() = Some(s);
 }
 
-/// `$XDG_CONFIG_HOME/karvus` (`~/.config/karvus`).
+/// `$XDG_CONFIG_HOME/karvus` (`~/.config/karvus`, `%APPDATA%\karvus` on Windows).
 pub fn config_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))).unwrap_or_else(std::env::temp_dir);
-    base.join("karvus")
+    crate::platform::config_base().join("karvus")
 }
 
 pub fn path() -> PathBuf {

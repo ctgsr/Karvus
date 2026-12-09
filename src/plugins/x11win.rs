@@ -86,6 +86,11 @@ impl EditorWindow {
         Ok(Self { conn, window, wm_delete, closed: false })
     }
 
+    /// The native handle plugins embed their editor in (the X11 window id).
+    pub fn handle(&self) -> *mut std::ffi::c_void {
+        self.window as usize as *mut std::ffi::c_void
+    }
+
     pub fn resize(&self, w: u32, h: u32) {
         set_size_hints(&self.conn, self.window, w.max(50), h.max(50));
         let _ = self.conn.configure_window(self.window, &ConfigureWindowAux::new().width(w.max(50)).height(h.max(50)));

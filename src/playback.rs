@@ -48,7 +48,7 @@ impl Player {
     pub fn new() -> Result<Self> {
         let host = cpal::default_host();
         let device = host.default_output_device().ok_or_else(|| anyhow!("no audio output device"))?;
-        let device_name = device.id().map(|d| d.to_string()).unwrap_or_else(|_| "default".into());
+        let device_name = device.description().map(|d| d.name().to_string()).or_else(|_| device.id().map(|d| d.to_string())).unwrap_or_else(|_| "default".into());
         let config = device.default_output_config()?;
         let state = Arc::new(Mutex::new(PlayState::default()));
         let fmt = config.sample_format();

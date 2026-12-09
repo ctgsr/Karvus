@@ -48,7 +48,7 @@ fn parse_rate(s: &str) -> f64 {
 /// regular files are accepted, and they are passed with the `file:` protocol (used together
 /// with `-protocol_whitelist file`) so they can't be read as a URL or an option.
 pub fn local_input(path: &Path) -> Result<String> {
-    let p = std::fs::canonicalize(path).with_context(|| format!("{} not found", path.display()))?;
+    let p = crate::platform::canonicalize(path).with_context(|| format!("{} not found", path.display()))?;
     if !p.is_file() {
         return Err(anyhow!("{} is not a file", p.display()));
     }
@@ -506,7 +506,7 @@ mod tests {
         std::fs::write(&f, b"x").unwrap();
         let i = local_input(&f).unwrap();
         let _ = std::fs::remove_file(&f);
-        assert!(i.starts_with("file:/"), "{i}");
+        assert!(i.starts_with("file:") && std::path::Path::new(&i[5..]).is_absolute(), "{i}");
     }
 
     #[test]

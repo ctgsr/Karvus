@@ -410,7 +410,7 @@ pub enum ScenePaste {
 impl DawState {
     pub fn new() -> Self {
         let (sampler_tx, sampler_rx) = channel();
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+        let home = Some(crate::platform::home()).filter(|h| h.is_dir()).unwrap_or_else(|| PathBuf::from("/"));
         let mut d = DawState {
             project: Project::default(),
             saved: 0,

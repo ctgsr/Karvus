@@ -134,23 +134,37 @@ Made for YTPMV: the picture follows the notes.
 - **Cues:** switch to a scene at a beat, with a cut, crossfade, morph (cells glide from their old place to the new one), land (like morph, but new cells fly in from the nearest edge and leaving ones fly out), push left / up, wipe or flash, over a length in beats.
 - **Preview window:** the composited picture at the playhead, live while playing.
 - **Video window:** three tabs. Track (pick the track, its instruments' videos, speed / flip / fit options and the effect chain, each effect folding open to its settings), Scenes (scene list beside the layer bar, grid and cell list) and Cues. Rendering is in the Render window.
-- Video files stay where they are (projects store their paths). Decoding and encoding use `ffmpeg` / `ffprobe`: the nix shell provides them; otherwise they are taken from `PATH` (or `KARVUS_FFMPEG_DIR`).
+- Video files stay where they are (projects store their paths). Decoding and encoding use `ffmpeg` / `ffprobe`: the nix shell provides them; otherwise they are taken from `KARVUS_FFMPEG_DIR` or `PATH`.
 
 ## Supported systems
 
-- **Linux, x86-64:** supported. Developed and tested on NixOS; other distributions work with ALSA, Rubber Band and ffmpeg installed.
-- **Desktops:** X11 and Wayland. Plugin editor windows open through X11 (XWayland on Wayland).
-- **Plugins:** Linux builds of VST2, VST3 and CLAP plugins.
-- **Windows and macOS:** not supported yet.
+- **Linux, x86-64:** supported. Developed and tested on NixOS; other distributions work too (see Run).
+- **Windows 10 / 11, x86-64:** supported. Audio through WASAPI; plugin editors open in their own windows.
+- **Desktops (Linux):** X11 and Wayland. Plugin editor windows open through X11 (XWayland on Wayland).
+- **Plugins:** builds of VST2, VST3 and CLAP plugins for your system (`.so` / `.dll` VST2s, `.vst3` bundles or files, `.clap`).
+- **macOS:** not supported yet.
 
 ## Run
 
+Karvus builds with plain `cargo` and **Rust 1.96 or newer** (install it with [rustup](https://rustup.rs); distribution packages are often older). **[BUILDING.md](BUILDING.md)** has the steps for Debian / Ubuntu, Fedora, Arch, openSUSE, NixOS, other distributions and Windows.
+
+**NixOS / nix:**
+
 ```sh
-nix-shell                 # provides ALSA, X11/Wayland, GL, Rubber Band libs
-cargo run --release -- [file.wav]
+nix-shell --run 'cargo build --release'   # provides ALSA, X11/Wayland, GL, Rubber Band, ffmpeg
+./target/release/karvus [file.wav]
 ```
 
-When you build inside `nix-shell`, the library paths are baked into the binary, so afterwards `./target/release/karvus` runs on its own. The nix shell also builds the MuScriptor helper (`tools/muscriptor/default.nix`, from pinned sources of [muscriptor.cpp](https://github.com/DamRsn/muscriptor.cpp), MIT) and bakes in its path. Elsewhere, build it with CMake from `tools/muscriptor/` (`-DMUSCRIPTOR_SOURCE_DIR=…`) and put `karvus-muscriptor` next to `karvus`, on the PATH, or in `KARVUS_MUSCRIPTOR`.
+**Other Linux distributions:** install a C compiler, `pkg-config` and the ALSA headers to build, plus ffmpeg and (optionally) Rubber Band to run. **Windows:** install Rust with rustup (it sets up the Visual Studio C++ build tools) and ffmpeg (`winget install Gyan.FFmpeg`). Then:
+
+```sh
+cargo build --release
+./target/release/karvus [file.wav]
+```
+
+Rubber Band is loaded when Karvus starts and ffmpeg is run as a program, so neither is needed to build. Without the Rubber Band library, the Rubber Band choices use Karvus's own phase vocoder (stretching) and spectral shifter (pitch) instead, and say so in their panel. `KARVUS_RUBBERBAND=/path/to/library` picks a specific file. On Windows, settings and data go to `%APPDATA%\karvus` and caches to `%LOCALAPPDATA%\karvus` (the `~/.config`, `~/.local/share` and `~/.cache` folders mentioned in this README).
+
+When you build inside `nix-shell`, the library paths are baked into the binary, so afterwards `./target/release/karvus` runs on its own. The nix shell also builds the MuScriptor helper (`tools/muscriptor/default.nix`, from pinned sources of [muscriptor.cpp](https://github.com/DamRsn/muscriptor.cpp), MIT) and bakes in its path. Elsewhere, see [BUILDING.md](BUILDING.md#audio-to-midi-helper-optional).
 
 ## Sample editor
 

@@ -70,7 +70,7 @@ pub fn local_output(path: &Path) -> anyhow::Result<String> {
     use anyhow::{anyhow, Context};
     let name = path.file_name().ok_or_else(|| anyhow!("{} has no file name", path.display()))?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let dir = std::fs::canonicalize(parent).with_context(|| format!("the folder {} doesn't exist", parent.display()))?;
+    let dir = crate::platform::canonicalize(parent).with_context(|| format!("the folder {} doesn't exist", parent.display()))?;
     if !dir.is_dir() {
         return Err(anyhow!("{} is not a folder", dir.display()));
     }
@@ -84,14 +84,13 @@ pub struct TempFile(pub PathBuf);
 
 impl TempFile {
     pub fn new(prefix: &str, ext: &str) -> std::io::Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
         use std::sync::atomic::{AtomicU64, Ordering};
         static N: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir()).unwrap_or_else(std::env::temp_dir);
+        let dir = crate::platform::runtime_dir();
         loop {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.subsec_nanos()).unwrap_or(0);
             let p = dir.join(format!("{prefix}_{}_{}_{nanos:x}.{ext}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-            match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p) {
+            match crate::platform::create_private(&p) {
                 Ok(_) => return Ok(Self(p)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
@@ -109,7 +108,7 @@ impl Drop for TempFile {
 pub fn tool(name: &str) -> PathBuf {
     let dir = std::env::var("KARVUS_FFMPEG_DIR").ok().or_else(|| option_env!("KARVUS_FFMPEG_DIR").map(String::from)).filter(|d| !d.is_empty());
     if let Some(d) = dir {
-        let p = Path::new(&d).join(name);
+        let p = Path::new(&d).join(crate::platform::exe_name(name));
         if p.exists() {
             return p;
         }

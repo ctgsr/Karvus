@@ -58,7 +58,7 @@ pub struct PluginDb {
 }
 
 fn cache_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|| super::home().join(".cache"));
+    let base = crate::platform::cache_base();
     base.join("karvus").join("plugins.json")
 }
 
@@ -263,7 +263,7 @@ pub fn describe_main(format: &str, path: &Path) -> i32 {
     use std::io::Write;
     let _ = std::io::stdout().flush();
     // skip plugin library destructors (some crash on unload)
-    unsafe { libc::_exit(0) }
+    crate::platform::quick_exit(0)
 }
 
 /// Fuzzy score of `query` against an entry (None = no match). Every word of the query must

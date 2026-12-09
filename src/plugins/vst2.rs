@@ -1,6 +1,6 @@
 //! VST 2.4 host via the raw C ABI.
 
-use super::x11win::EditorWindow;
+use super::editor::EditorWindow;
 use super::{Format, MidiEvent, ParamInfo, Plugin, Transport, BLOCK};
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
@@ -419,7 +419,7 @@ impl Plugin for Vst2Plugin {
             ((r.right - r.left).max(100) as u32, (r.bottom - r.top).max(100) as u32)
         };
         let win = EditorWindow::new(&self.name, w, h)?;
-        self.dispatch(EFF_EDIT_OPEN, 0, 0, win.window as usize as *mut c_void, 0.0);
+        self.dispatch(EFF_EDIT_OPEN, 0, 0, win.handle(), 0.0);
         let mut rect: *mut ERect = std::ptr::null_mut();
         self.dispatch(EFF_EDIT_GET_RECT, 0, 0, &mut rect as *mut _ as *mut c_void, 0.0);
         if !rect.is_null() {

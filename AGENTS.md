@@ -3,6 +3,7 @@
 Guide for coding agents working on **Karvus**, a Rust sample editor + DAW for YTPMV work
 (tuning samples, every kind of pitch shifting / stretching, a sampler, VST2 / VST3 / CLAP
 hosting, automation and LFOs, and note-driven video with MP4 / WebM / MOV and audio renders). See `README.md` for the user-facing feature list.
+It runs on **Linux and Windows**: keep both building (see "Platforms" below).
 
 ## Build, run, test
 
@@ -15,10 +16,20 @@ nix-shell --run 'cargo test --release'
 ./target/release/karvus [FILE.wav | PROJECT.karvus]   # runs without the shell (see "Runtime library path")
 ```
 
+- Rust 1.96+ (`rust-version` in `Cargo.toml`; eframe's font provider needs it). Outside nix, plain `cargo build --release` works on any Linux (with a C compiler, `pkg-config` and the ALSA headers: the only system library linked at build time) and on Windows (MSVC build tools). Rubber Band is loaded at run time and ffmpeg run as a program. `BUILDING.md` has the per-distribution steps: keep it in step when build or runtime dependencies change.
 - Use release builds. The DSP is far too slow in debug for the tests and CLIs.
 - Keep the build at **zero warnings**.
 - `egui::Id::new` and `Ui::id` are deprecated in egui 0.38. Use `ui.scope_id().with(..)` or `Id::NULL.with(..)`.
-- Add a new runtime library to `runtimeLibs` in `shell.nix`. `build.rs` bakes those directories into the binary's RPATH and into `KARVUS_LIB_DIRS`.
+- Add a new runtime library to `runtimeLibs` in `shell.nix`. `build.rs` bakes those directories into the binary's RPATH and into `KARVUS_LIB_DIRS` (only on Linux, only for `/nix/store` paths: elsewhere both stay empty).
+
+### Platforms
+
+- OS differences live in `src/platform.rs` (config / data / cache folders, `quick_exit`, file locks, "is this pid a Karvus", private temp files, `canonicalize` without Windows' `\\?\` prefix, hidden files, COM setup in `init_thread`). Use it instead of `HOME`, `/proc`, `libc` or `std::os::unix` in shared code. The XDG variables are honoured on every OS (so tests can point at scratch folders); otherwise Windows uses `%APPDATA%` / `%LOCALAPPDATA%`.
+- `libc` and `x11rb` are Unix-only dependencies and `windows-sys` is Windows-only, so a stray use breaks the other build: put such code behind `#[cfg(...)]`.
+- Plugin editors: `plugins/editor.rs` picks `x11win.rs` (Linux) or `win32win.rs` (Windows) and the matching CLAP window API / VST3 platform type. On Windows the editor window's messages are dispatched by winit's loop; loops without a GUI call `editor::pump_messages`. Plugins only register fds (CLAP posix-fd, VST3 run loop) on Linux; `poll_fds` is a no-op elsewhere.
+- VST3 bundles: `Contents/x86_64-linux/NAME.so` (`ModuleEntry`) or `Contents/x86_64-win/NAME.vst3` (`InitDll`). VST2 files are `.so` / `.dll`. Search paths per OS are in `plugins::search_paths`.
+- Rubber Band is loaded at run time (`dsp/rubberband.rs`, `available()`); without it the Rubber Band algorithms fall back to the built-in PV / spectral shifter, so tests pass either way.
+- On Windows, scratch dirs for the CLIs: set `XDG_CONFIG_HOME` / `XDG_DATA_HOME` / `XDG_CACHE_HOME` as on Linux. The app scans plugins on start; for screenshots without a scan, point `CommonProgramFiles`, `ProgramFiles` and `LOCALAPPDATA` at an empty folder for that process.
 
 ### Tests
 
@@ -75,14 +86,15 @@ Put scratch output (WAVs, screenshots, test projects) in a temp or scratch direc
 ## Layout
 
 ```
-src/main.rs            CLI dispatch, runtime-library re-exec, _exit on quit
+src/main.rs            CLI dispatch, runtime-library re-exec (Linux), quick exit on quit
+src/platform.rs        OS differences: folders, exit, locks, process check, temp files
 src/app.rs             App state (editor + DAW), mode switch, editor<->DAW links, per-frame logic
 src/audio.rs           AudioBuf, file loading (symphonia), WAV writing incl. smpl root note
 src/playback.rs        sample-editor playback
 src/chain.rs           sample-editor effect chain (built-in effects + plugins)
 src/dsp/               pitch detect, pitch shift (PitchAlgo), stretch (StretchAlgo), tune,
                        resample, effects (EffectType param tables), rubberband FFI, notes
-src/plugins/           Plugin trait + VST2 / VST3 / CLAP hosts, x11win (editor windows),
+src/plugins/           Plugin trait + VST2 / VST3 / CLAP hosts, editor (x11win / win32win editor windows),
                        db.rs (plugin database: scan, describe, cache, fuzzy search),
                        builtin/ (Karvus's own devices, Format::Builtin: registry, BuiltinPlugin, one file per device)
 src/daw/project.rs     Project model (UI-owned) and the immutable Snap the engine plays
@@ -130,9 +142,9 @@ src/ui/                egui UI. ui/daw/{arrange,pianoroll,instrument,mixer,patte
   - Each plugin file is described in a child process (`karvus --describe-plugin FORMAT PATH`, 20 s timeout), so a crashing plugin can't take Karvus down.
   - Results are cached in `~/.cache/karvus/plugins.json`, keyed by mtime, together with favorites and recents.
   - Don't clear `DISPLAY` for the child: JUCE plugins fail to load without it.
-- **Runtime library path:** NixOS-built plugins have their own RUNPATH and ignore our RPATH when they dlopen `libXrandr`, `libXinerama` and the like. JUCE then sees no screens and segfaults in `createEditor`.
+- **Runtime library path (Linux / nix):** NixOS-built plugins have their own RUNPATH and ignore our RPATH when they dlopen `libXrandr`, `libXinerama` and the like. JUCE then sees no screens and segfaults in `createEditor`.
   - `main()` re-execs once with `LD_LIBRARY_PATH` set from `KARVUS_LIB_DIRS` (guarded by `KARVUS_LIBPATH_SET`).
-  - The process ends with `libc::_exit` because some plugins (Cardinal) crash in their static destructors.
+  - The process ends with `platform::quick_exit` (`_exit`, or `TerminateProcess` on Windows) because some plugins (Cardinal) crash in their static destructors.
 - **Built-in devices** (`plugins/builtin/`): a device is a `Desc` (id, param table of `effects::ParamDesc`, meters) plus a `Dsp`; add it to `builtin::ALL`. They implement `Plugin`, so chains, racks, automation and saving need nothing extra. Params live in the lock-free `Shared` (`PluginSlot::builtin`): the UI (`ui/daw/builtin.rs`) reads and writes it and never locks the plugin. State is saved by parameter *name*, so keep names stable. The `Dsp` must not allocate in `process`. Every plugin gets `set_transport` (tempo, beat, playing) before each block.
 - **Sidechain:** `PluginSlot::sidechain` names a source track (saved by track index). The snapshot carries `Snap::order` (`track_order`: sources before the tracks they key; loops hear the previous block) and the engine copies each source's post-fader output (`TrackRt::ol/or`) into `Rt::keys` before calling `set_sidechain` on the effect. Built-ins read it as `Cx::key`; list them in `builtin::takes_sidechain`.
 - **Presets** (`src/presets.rs`): device presets by parameter name (factory table + user JSON in `data_dir()/presets/<id>/`), and video effect chains (`presets/video/`). `factory_presets_are_valid` checks the factory names.
@@ -168,5 +180,5 @@ src/ui/                egui UI. ui/daw/{arrange,pianoroll,instrument,mixer,patte
 
 - **Git:** commit only when asked. Never commit `target/` or scratch output (WAVs, screenshots, test projects).
 - **Verify before claiming:** build, run the tests and the relevant CLI, and take a screenshot for UI work. Report failures honestly.
-- **Docs:** update `README.md` when user-facing behaviour changes.
+- **Docs:** update `README.md` when user-facing behaviour changes, and `BUILDING.md` when dependencies or build steps do.
 - **Privacy:** never put the user's Linux username, hostname or home directory path (`/home/<user>/…`) in the codebase, docs, tests, comments or commit messages. Use `~`, `$HOME`, `dirs`-style lookups or placeholders like `/path/to/file` instead.

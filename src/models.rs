@@ -227,9 +227,7 @@ struct FileLock(#[allow(dead_code)] std::fs::File);
 
 impl FileLock {
     fn try_new(path: &std::path::Path) -> Option<Self> {
-        use std::os::fd::AsRawFd;
-        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok()?;
-        (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(Self(f))
+        crate::platform::try_lock_file(path).map(Self)
     }
 }
 
@@ -377,14 +375,14 @@ pub fn helper() -> Option<PathBuf> {
         crate::settings::get().helper,
         std::env::var_os("KARVUS_MUSCRIPTOR").map(PathBuf::from),
         option_env!("KARVUS_MUSCRIPTOR").filter(|s| !s.is_empty()).map(PathBuf::from),
-        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("karvus-muscriptor"))),
+        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(crate::platform::exe_name("karvus-muscriptor")))),
     ];
     for c in candidates.into_iter().flatten() {
         if c.is_file() {
             return Some(c);
         }
     }
-    std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("karvus-muscriptor")).find(|p| p.is_file()))
+    std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(crate::platform::exe_name("karvus-muscriptor"))).find(|p| p.is_file()))
 }
 
 #[cfg(test)]

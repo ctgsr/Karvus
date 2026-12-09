@@ -1,6 +1,6 @@
 //! CLAP host.
 
-use super::x11win::EditorWindow;
+use super::editor::EditorWindow;
 use clap_sys::ext::state::{clap_plugin_state, CLAP_EXT_STATE};
 use clap_sys::stream::{clap_istream, clap_ostream};
 use super::{poll_fds, Format, MidiEvent, ParamInfo, Plugin, PluginRef, Transport};
@@ -64,7 +64,7 @@ unsafe extern "C" fn get_extension(_h: *const clap_host, id: *const c_char) -> *
         &HOST_GUI as *const _ as *const c_void
     } else if id == CLAP_EXT_TIMER_SUPPORT {
         &HOST_TIMER as *const _ as *const c_void
-    } else if id == CLAP_EXT_POSIX_FD_SUPPORT {
+    } else if id == CLAP_EXT_POSIX_FD_SUPPORT && cfg!(unix) {
         &HOST_FD as *const _ as *const c_void
     } else if id == CLAP_EXT_PARAMS {
         &HOST_PARAMS as *const _ as *const c_void
@@ -753,7 +753,7 @@ impl Plugin for ClapPlugin {
 
     fn has_editor(&mut self) -> bool {
         match self.gui {
-            Some(g) => unsafe { (*g).is_api_supported.map(|f| f(self.plugin, CLAP_WINDOW_API_X11.as_ptr(), false)).unwrap_or(false) },
+            Some(g) => unsafe { (*g).is_api_supported.map(|f| f(self.plugin, super::editor::CLAP_API.as_ptr(), false)).unwrap_or(false) },
             None => false,
         }
     }
@@ -765,16 +765,16 @@ impl Plugin for ClapPlugin {
         let g = self.gui.ok_or_else(|| anyhow!("plugin has no GUI"))?;
         unsafe {
             let p = self.plugin;
-            if !(*g).create.map(|c| c(p, CLAP_WINDOW_API_X11.as_ptr(), false)).unwrap_or(false) {
+            if !(*g).create.map(|c| c(p, super::editor::CLAP_API.as_ptr(), false)).unwrap_or(false) {
                 return Err(anyhow!("plugin GUI create failed"));
             }
             let (mut w, mut h) = (640u32, 480u32);
             (*g).get_size.map(|f| f(p, &mut w, &mut h));
             let win = EditorWindow::new(&self.name, w, h)?;
-            let cw = clap_window { api: CLAP_WINDOW_API_X11.as_ptr(), specific: clap_window_handle { x11: win.window as _ } };
+            let cw = super::editor::clap_window(&win);
             if !(*g).set_parent.map(|f| f(p, &cw)).unwrap_or(false) {
                 (*g).destroy.map(|d| d(p));
-                return Err(anyhow!("plugin refused X11 parent window"));
+                return Err(anyhow!("plugin refused the parent window"));
             }
             (*g).show.map(|s| s(p));
             self.host.state.borrow_mut().gui_closed = false;
@@ -828,15 +828,15 @@ impl Plugin for ClapPlugin {
         if let Some(fe) = self.fd_ext {
             let fds: Vec<(i32, i16)> = self.host.state.borrow().fds.iter().map(|(fd, fl)| {
                 let mut ev = 0i16;
-                if fl & CLAP_POSIX_FD_READ != 0 { ev |= libc::POLLIN; }
-                if fl & CLAP_POSIX_FD_WRITE != 0 { ev |= libc::POLLOUT; }
+                if fl & CLAP_POSIX_FD_READ != 0 { ev |= super::POLLIN; }
+                if fl & CLAP_POSIX_FD_WRITE != 0 { ev |= super::POLLOUT; }
                 (*fd, ev)
             }).collect();
             for (fd, rev) in poll_fds(&fds) {
                 let mut fl = 0;
-                if rev & libc::POLLIN != 0 { fl |= CLAP_POSIX_FD_READ; }
-                if rev & libc::POLLOUT != 0 { fl |= CLAP_POSIX_FD_WRITE; }
-                if rev & (libc::POLLERR | libc::POLLHUP) != 0 { fl |= CLAP_POSIX_FD_ERROR; }
+                if rev & super::POLLIN != 0 { fl |= CLAP_POSIX_FD_READ; }
+                if rev & super::POLLOUT != 0 { fl |= CLAP_POSIX_FD_WRITE; }
+                if rev & (super::POLLERR | super::POLLHUP) != 0 { fl |= CLAP_POSIX_FD_ERROR; }
                 unsafe { (*fe).on_fd.map(|f| f(p, fd, fl)) };
             }
         }

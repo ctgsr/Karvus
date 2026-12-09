@@ -573,10 +573,9 @@ pub fn autosave_dir() -> PathBuf {
     data_dir().join("autosave")
 }
 
-/// Karvus's own data: `$XDG_DATA_HOME/karvus` (`~/.local/share/karvus`).
+/// Karvus's own data: `$XDG_DATA_HOME/karvus` (`~/.local/share/karvus`, `%APPDATA%\karvus`).
 pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share"))).unwrap_or_else(std::env::temp_dir);
-    base.join("karvus")
+    crate::platform::data_base().join("karvus")
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -706,7 +705,7 @@ pub fn find_recoverable(dir: &Path) -> Vec<AutosaveInfo> {
 
 /// Is a Karvus process with this id running?
 fn process_alive(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|c| c.trim() == "karvus").unwrap_or(false)
+    crate::platform::karvus_running(pid)
 }
 
 /// Open an autosave as the current project: it keeps the project's own path (so Save

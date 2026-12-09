@@ -588,6 +588,7 @@ fn pitch_module(ui: &mut Ui, s: &mut Sampler, sid: u64) {
         for (a, name, desc) in algos {
             let sel = st.pitch.algo == a;
             let r = ui.add(egui::Button::new(RichText::new(name).strong().color(if sel { Color32::WHITE } else { pal::text_dim() })).selected(sel).min_size(vec2(284.0, 20.0)));
+            let desc = if a == PitchAlgo::RubberBand && !crate::dsp::rubberband::available() { "the Rubber Band library isn't installed: uses the spectral shifter" } else { desc };
             if r.on_hover_text(desc).clicked() {
                 st.pitch.algo = a;
             }

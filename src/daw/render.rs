@@ -169,13 +169,15 @@ impl RenderSettings {
         project_path
             .and_then(|p| p.parent())
             .map(Path::to_path_buf)
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .or_else(|| Some(crate::platform::home()).filter(|h| !h.as_os_str().is_empty()))
             .unwrap_or_else(|| PathBuf::from("."))
     }
     pub fn out_path(&self, project_name: &str, project_path: Option<&Path>) -> PathBuf {
         let folder = self.folder.clone().unwrap_or_else(|| Self::default_folder(project_path));
         let name = if self.name.trim().is_empty() { project_name } else { self.name.trim() };
-        let name: String = name.chars().map(|c| if c == '/' || c == '\0' { '_' } else { c }).collect();
+        // (Windows also refuses \ : * ? " < > | and control characters in file names)
+        let bad = |c: char| c == '/' || c == '\0' || (cfg!(windows) && (c.is_control() || r#"\:*?"<>|"#.contains(c)));
+        let name: String = name.chars().map(|c| if bad(c) { '_' } else { c }).collect();
         folder.join(format!("{name}.{}", self.ext()))
     }
 }
@@ -284,15 +286,20 @@ mod tests {
             assert!(local_output(std::path::Path::new(bad)).is_err(), "{bad}");
         }
         let dir = std::env::temp_dir();
-        let ok = local_output(&dir.join("x:y.mp3")).unwrap();
-        assert!(ok.starts_with("file:/") && ok.ends_with("x:y.mp3"), "{ok}");
+        // (a colon can't be in a Windows file name)
+        let odd = if cfg!(windows) { "x;y.mp3" } else { "x:y.mp3" };
+        let ok = local_output(&dir.join(odd)).unwrap();
+        assert!(ok.starts_with("file:") && std::path::Path::new(&ok[5..]).is_absolute() && ok.ends_with(odd), "{ok}");
         let buf = AudioBuf::from_channels(vec![vec![0.0; 4800]; 2], 48000);
         let s = RenderSettings { folder: Some("rtmp://example.com/live".into()), ..Default::default() };
         assert!(write_audio(&buf, AudioFormat::Flac, 320, &s.out_path("x", None)).is_err());
         let (a, b) = (TempFile::new("karvus_t", "wav").unwrap(), TempFile::new("karvus_t", "wav").unwrap());
         assert_ne!(a.0, b.0);
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&a.0).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&a.0).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         let p = a.0.clone();
         drop(a);
         assert!(!p.exists());
