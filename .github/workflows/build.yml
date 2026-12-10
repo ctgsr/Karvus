@@ -1,0 +1,109 @@
+# Builds Karvus for Linux and Windows on GitHub's machines, runs the tests, and keeps the
+# programs as downloads on the run's page (Actions tab). A pushed tag like v0.2.0 also
+# makes a GitHub Release with them attached.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch: # the "Run workflow" button
+
+# read-only by default; only the release job may write (to create the release)
+permissions:
+  contents: read
+
+# third-party actions are pinned to commits (Dependabot keeps them current)
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # fail instead of quietly building without audio to MIDI
+  KARVUS_REQUIRE_MUSCRIPTOR: "1"
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          # ALSA for the build; CMake, Ninja, Vulkan and glslc for MuScriptor (llvm: its CPU
+          # variants); ffmpeg for the video tests
+          sudo apt-get install -y libasound2-dev pkg-config cmake ninja-build \
+            libvulkan-dev glslc llvm ffmpeg
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build
+        run: cargo build --release
+      - name: Test
+        run: cargo test --release
+      - name: Package
+        run: |
+          mkdir -p dist/karvus
+          cp target/release/karvus LICENSE README.md dist/karvus/
+          tar -C dist -czf dist/karvus-linux-x86_64.tar.gz karvus
+      - uses: actions/upload-artifact@v4
+        with:
+          name: karvus-linux-x86_64
+          path: dist/karvus-linux-x86_64.tar.gz
+      - name: MuScriptor build log
+        if: failure()
+        run: find target -name muscriptor.log -exec tail -n 80 {} \;
+
+  windows:
+    runs-on: windows-latest
+    env:
+      # short: MSBuild still trips over long paths inside the MuScriptor build
+      CARGO_TARGET_DIR: C:\t
+    steps:
+      - run: git config --global core.longpaths true
+      - uses: actions/checkout@v4
+      # cl.exe on the PATH: MuScriptor's Vulkan shader generator builds with it
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      # Vulkan headers and glslc, for MuScriptor's GPU backend (vulkan-1.dll is delay-loaded,
+      # so the program still starts on PCs without Vulkan)
+      - uses: jakoch/install-vulkan-sdk-action@7fe84289ddbf750f7eff9f8e4588e600e1dd06c8 # v1.8.1
+        with:
+          vulkan_version: latest
+          install_runtime: false
+          cache: true
+          stripdown: true
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build
+        run: cargo build --release
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/karvus | Out-Null
+          Copy-Item C:\t\release\karvus.exe, LICENSE, README.md dist/karvus/
+          Compress-Archive -Path dist/karvus -DestinationPath dist/karvus-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: karvus-windows-x86_64
+          path: dist/karvus-windows-x86_64.zip
+      - name: MuScriptor build log
+        if: failure()
+        shell: pwsh
+        run: Get-ChildItem -Recurse C:\t -Filter muscriptor.log | ForEach-Object { Get-Content $_ -Tail 80 }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          files: dist/*
+          generate_release_notes: true

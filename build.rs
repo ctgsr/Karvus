@@ -38,14 +38,21 @@ fn muscriptor() {
     use std::process::Command;
     println!("cargo:rustc-check-cfg=cfg(muscriptor)");
     println!("cargo:rerun-if-changed=tools/muscriptor");
-    for v in ["KARVUS_NO_MUSCRIPTOR", "KARVUS_MUSCRIPTOR_SRC", "KARVUS_GGML_SRC", "CC_x86_64_pc_windows_gnu", "CXX_x86_64_pc_windows_gnu"] {
+    for v in ["KARVUS_NO_MUSCRIPTOR", "KARVUS_REQUIRE_MUSCRIPTOR", "KARVUS_MUSCRIPTOR_SRC", "KARVUS_GGML_SRC", "CC_x86_64_pc_windows_gnu", "CXX_x86_64_pc_windows_gnu"] {
         println!("cargo:rerun-if-env-changed={v}");
     }
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     if var("KARVUS_NO_MUSCRIPTOR").is_some_and(|v| v != "0") {
         return;
     }
-    let warn = |msg: &str| println!("cargo:warning=MuScriptor (Convert to MIDI) is not built in: {msg}");
+    // CI sets KARVUS_REQUIRE_MUSCRIPTOR=1 so a build without it fails instead of shipping
+    let require = var("KARVUS_REQUIRE_MUSCRIPTOR").is_some_and(|v| v != "0");
+    let warn = |msg: &str| {
+        if require {
+            panic!("MuScriptor (Convert to MIDI) could not be built in: {msg}");
+        }
+        println!("cargo:warning=MuScriptor (Convert to MIDI) is not built in: {msg}");
+    };
     let ok = |c: &str| Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success());
     let (target, host) = (var("TARGET").unwrap_or_default(), var("HOST").unwrap_or_default());
     let windows = var("CARGO_CFG_TARGET_OS").as_deref() == Some("windows");
@@ -109,8 +116,12 @@ fn muscriptor() {
     let Some(libs) = link_line(&build, "karvus-muscriptor") else {
         return warn("CMake's file API gave no link line for karvus-muscriptor");
     };
-    // a fragment can hold several options ("-lkernel32 -luser32 …"); paths never start with '-'
-    let libs = libs.into_iter().flat_map(|l| if l.starts_with('-') { l.split_whitespace().map(String::from).collect() } else { vec![l] });
+    // a fragment can hold several items ("-lkernel32 -luser32 …", "kernel32.lib user32.lib …"):
+    // split it unless it's a file
+    let libs = libs.into_iter().flat_map(|l| {
+        let file = Path::new(&l).is_absolute() && Path::new(&l).is_file() || build.join(&l).is_file();
+        if file { vec![l] } else { l.split_whitespace().map(String::from).collect() }
+    });
     // as libraries (not link args), so rustc puts them before the C runtime they use
     let mut dirs = std::collections::BTreeSet::new();
     for l in libs {
