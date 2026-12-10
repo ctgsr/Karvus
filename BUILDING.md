@@ -25,6 +25,7 @@ far too slow in a debug build.
 - [NixOS / nix](#nixos--nix)
 - [Other Linux distributions](#other-linux-distributions)
 - [Windows](#windows)
+- [Windows build from Linux](#windows-build-from-linux)
 - [After building](#after-building)
 - [Audio to MIDI helper (optional)](#audio-to-midi-helper-optional)
 - [Troubleshooting](#troubleshooting)
@@ -151,6 +152,55 @@ Settings and data go to `%APPDATA%\karvus`, caches to `%LOCALAPPDATA%\karvus`. T
 found in `C:\Program Files\Common Files\VST3` and `\CLAP`, `C:\Program Files\VSTPlugins`,
 `C:\Program Files\Steinberg\VSTPlugins` and `C:\Program Files\Common Files\VST2`, plus
 `VST_PATH`, `VST3_PATH` and `CLAP_PATH`.
+
+## Windows build from Linux
+
+You can cross-compile a Windows `karvus.exe` on Linux with the MinGW toolchain
+(the `x86_64-pc-windows-gnu` target). The result needs no extra DLLs: copy the `.exe` to
+a Windows PC with ffmpeg installed (see [Windows](#windows), step 2).
+
+1. Add the Rust target:
+
+   ```sh
+   rustup target add x86_64-pc-windows-gnu
+   ```
+
+2. Install the MinGW-w64 cross compiler:
+
+   | system | package |
+   |---|---|
+   | Debian, Ubuntu | `sudo apt install gcc-mingw-w64-x86-64` |
+   | Fedora | `sudo dnf install mingw64-gcc mingw64-winpthreads-static` |
+   | Arch | `sudo pacman -S mingw-w64-gcc` |
+   | NixOS / nix | provided by the shell in step 3 |
+
+3. Build, telling cargo and the C build scripts to use MinGW:
+
+   ```sh
+   export CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc
+   export CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++
+   export AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar
+   export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+   cargo build --release --target x86_64-pc-windows-gnu
+   ```
+
+   On NixOS, run it in a shell with the cross compiler instead of the project's
+   `shell.nix` (that one bakes Linux ffmpeg and library paths into the binary):
+
+   ```sh
+   nix-shell -p pkgsCross.mingw-msvcrt-x86_64.stdenv.cc pkgsCross.mingw-msvcrt-x86_64.windows.pthreads --run '
+     export CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++
+     export AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+     cargo build --release --target x86_64-pc-windows-gnu'
+   ```
+
+   The `CC_…` variables matter: without them, C dependencies (`aws-lc-sys`) are compiled
+   with the Linux `gcc` and the build fails.
+
+4. The program is `target/x86_64-pc-windows-gnu/release/karvus.exe`. For a quick check
+   without Windows, [Wine](https://www.winehq.org) runs the command-line tools:
+   `wine target/x86_64-pc-windows-gnu/release/karvus.exe --info some.wav`. Check the GUI,
+   audio and plugins on real Windows.
 
 ## After building
 
