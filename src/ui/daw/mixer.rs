@@ -1,4 +1,5 @@
-//! Mixer: one strip per track + master, each with volume, pan, meter and a plugin FX chain.
+//! Mixer: the master, then one strip per track (in group order), each with volume, pan,
+//! meter, its output (the master or a group) and a plugin FX chain.
 
 use super::{meter, track_color};
 use crate::app::App;
@@ -18,6 +19,8 @@ enum Action {
     Paste(Option<u64>, bool),
     /// Copy effects straight onto another track: (from track, effect or chain, to track).
     CopyTo(Option<u64>, Option<u64>, Option<u64>),
+    /// Send a track into a group (None: the master).
+    Output(u64, Option<u64>),
 }
 
 const PANEL_W: f32 = 460.0;
@@ -43,12 +46,12 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     sui.set_clip_rect(strips_rect);
     egui::ScrollArea::horizontal().id_salt("mixer_strips").auto_shrink([false, false]).show(&mut sui, |ui| {
         ui.horizontal_top(|ui| {
-            let ids: Vec<u64> = app.daw.project.tracks.iter().map(|t| t.id).collect();
-            for id in ids {
+            strip(app, ui, None, &mut action, &mut select);
+            ui.separator();
+            // group order; a folded group hides its tracks here too
+            for (id, _) in app.daw.project.tree(true) {
                 strip(app, ui, Some(id), &mut action, &mut select);
             }
-            ui.separator();
-            strip(app, ui, None, &mut action, &mut select);
         });
     });
     if has_panel {
@@ -78,6 +81,11 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             app.daw.snap_dirty = true;
         }
         Some(Action::Select(t, id)) => app.daw.fx_sel = Some((t, id)),
+        Some(Action::Output(t, g)) => {
+            if !app.daw.set_track_group(t, g) {
+                app.daw.status = Some("A group can't go inside itself".into());
+            }
+        }
         Some(Action::Copy(t, id)) => {
             app.daw.fx_clipboard = app.daw.copy_fx(t, id);
             let n = app.daw.fx_clipboard.len();
@@ -133,8 +141,19 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
         dests.push((None, "Master".into()));
     }
     let clip_names: Vec<String> = app.daw.fx_clipboard.iter().map(|c| c.r.name.clone()).collect();
+    // where the track plays into, and the groups it could go to (not itself or one inside it)
+    let p = &app.daw.project;
+    let is_group = track.and_then(|id| p.track(id)).is_some_and(|t| t.kind == crate::daw::project::TrackKind::Group);
+    let output = track.map(|id| p.parent_of(id).and_then(|g| p.track(g)).map(|g| g.name.clone()).unwrap_or("Master".into()));
+    let outputs: Vec<(Option<u64>, String)> = match track {
+        Some(id) => std::iter::once((None, "Master".to_string()))
+            .chain(p.tree(false).into_iter().filter_map(|(g, depth)| p.track(g).filter(|t| t.kind == crate::daw::project::TrackKind::Group && !p.contains(id, g)).map(|t| (Some(g), format!("{}{}", "   ".repeat(depth), t.name)))))
+            .collect(),
+        None => Vec::new(),
+    };
+    let members = track.filter(|_| is_group).map(|g| p.tracks.iter().filter(|t| p.parent_of(t.id) == Some(g)).count());
     egui::Frame::new()
-        .fill(if selected { pal::bg_raised() } else { egui::Color32::from_rgb(28, 29, 37) })
+        .fill(if selected { pal::bg_raised() } else if is_group { egui::Color32::from_rgb(33, 34, 45) } else { egui::Color32::from_rgb(28, 29, 37) })
         .corner_radius(6.0)
         .inner_margin(egui::Margin::same(6))
         .show(ui, |ui| {
@@ -143,6 +162,24 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                 let r = ui.add(egui::Label::new(RichText::new(&name).strong().color(col)).sense(egui::Sense::click()).truncate());
                 if r.clicked() {
                     *select = track;
+                }
+                if let (Some(id), Some(out)) = (track, &output) {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(match members {
+                            Some(n) => format!("GROUP · {n} in it · to"),
+                            None => "to".into(),
+                        }).small().color(pal::text_dim()));
+                        ui.menu_button(RichText::new(out).small(), |ui| {
+                            for (g, name) in &outputs {
+                                if ui.selectable_label(output.as_deref() == Some(name.trim_start()), name).clicked() {
+                                    *action = Some(Action::Output(id, *g));
+                                    ui.close();
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Where this track's sound goes: the master, or a group track");
+                    });
                 }
                 let d = &mut app.daw;
                 let mut changed = false;

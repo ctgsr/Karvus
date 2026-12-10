@@ -110,6 +110,18 @@ struct TrackFile {
     clips: Vec<ClipFile>,
     #[serde(default)]
     video: crate::video::model::TrackVideo,
+    /// The group track it plays into, by index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<usize>,
+    /// View state (not part of the fingerprints).
+    #[serde(default, skip_serializing_if = "is_false")]
+    folded: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    show_auto: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Serialize, Deserialize)]
@@ -265,7 +277,15 @@ pub fn edit_fingerprint(d: &DawState) -> u64 {
 }
 
 fn fingerprint_with(d: &DawState, light: bool) -> u64 {
-    match build(d, &mut Writer::new(None, light)).ok().and_then(|f| serde_json::to_vec(&f).ok()) {
+    // folding a group or showing lanes is not an edit
+    let view_free = |mut f: ProjectFile| {
+        for t in f.tracks.iter_mut() {
+            t.folded = false;
+            t.show_auto = false;
+        }
+        f
+    };
+    match build(d, &mut Writer::new(None, light)).ok().map(view_free).and_then(|f| serde_json::to_vec(&f).ok()) {
         Some(j) => hash(&j),
         None => 0,
     }
@@ -301,7 +321,7 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
             };
             clips.push(ClipFile { pattern: c.pattern, name: c.name.clone(), start: c.start, len: c.len, muted: c.muted, kind });
         }
-        tracks.push(TrackFile { name: t.name.clone(), kind: t.kind, volume: t.volume, pan: t.pan, mute: t.mute, solo: t.solo, color: t.color, instrument: None, instruments, fx, clips, video: t.video.clone() });
+        tracks.push(TrackFile { name: t.name.clone(), kind: t.kind, volume: t.volume, pan: t.pan, mute: t.mute, solo: t.solo, color: t.color, instrument: None, instruments, fx, clips, video: t.video.clone(), parent: p.parent_of(t.id).and_then(|g| w.tracks.get(&g).copied()), folded: t.folded, show_auto: t.show_auto });
     }
     let master_fx = p.master_fx.iter().map(|s| w.plugin(s)).collect::<Result<Vec<_>>>()?;
     let mut video = p.video.clone();
@@ -520,6 +540,16 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
     let mfx: Vec<PluginSlot> = mfx.into_iter().flatten().collect();
     d.project.master_fx = mfx;
     let ids: Vec<u64> = d.project.tracks.iter().map(|t| t.id).collect();
+    // groups (after every track exists; set_parent refuses loops and non-groups)
+    for (tf, &id) in f.tracks.iter().zip(&ids) {
+        if let Some(t) = d.project.track_mut(id) {
+            t.folded = tf.folded;
+            t.show_auto = tf.show_auto;
+        }
+        if let Some(&g) = tf.parent.and_then(|i| ids.get(i)) {
+            d.project.set_parent(id, Some(g));
+        }
+    }
     for t in d.project.tracks.iter_mut() {
         for f in t.fx.iter_mut() {
             f.sidechain = f.sidechain.and_then(|i| ids.get(i as usize).copied());

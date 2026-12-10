@@ -675,8 +675,7 @@ fn results(app: &mut App, ui: &mut Ui) {
             0 => preview(app, &s),
             1 => to_sampler(app, &s, None),
             2 => {
-                let beat = crate::ui::daw::snap_beat(app.daw.position_beats(), 1.0);
-                let track = app.daw.selected_track.filter(|t| app.daw.project.track(*t).is_some_and(|t| t.kind == TrackKind::Audio));
+                let (track, beat) = app.daw.clip_drop_spot();
                 to_clip(app, &s, track, beat)
             }
             _ => to_editor(app, &s),

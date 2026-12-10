@@ -13,6 +13,11 @@ const RULER_H: f32 = 26.0;
 const SCENE_H: f32 = 20.0;
 const TEMPO_H: f32 = 28.0;
 const EDGE: f32 = 9.0;
+/// Height of an automation lane under its track, and of the "+ Lane" row.
+const AUTO_H: f32 = 72.0;
+const ADD_LANE_H: f32 = 24.0;
+/// How far a track inside a group is indented in the headers.
+const INDENT: f32 = 12.0;
 
 pub fn view(app: &mut App, ui: &mut Ui) {
     let full = ui.available_rect_before_wrap();
@@ -65,12 +70,24 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     painter.rect_filled(full, 0.0, pal::bg_deep());
 
     // ---------------------------------------------------------------- track rows
+    // tracks in group order (a folded group hides its tracks), each followed by its
+    // automation lanes when they are shown
     let mut rows: Vec<(u64, Rect)> = Vec::new();
+    let mut auto_rows: Vec<AutoRow> = Vec::new();
     let mut y = lanes.top() - d.scroll_y;
-    for t in &d.project.tracks {
+    for (id, depth) in d.project.tree(true) {
+        let Some(t) = d.project.track(id) else { continue };
         let r = Rect::from_min_size(pos2(lane_x0, y), vec2(lanes.width(), t.height));
         rows.push((t.id, r));
         y += t.height;
+        if t.show_auto {
+            for l in d.project.automation.lanes.iter().filter(|l| l.target.track() == Some(id)) {
+                auto_rows.push(AutoRow { track: id, lane: Some(l.id), depth, rect: Rect::from_min_size(pos2(lane_x0, y), vec2(lanes.width(), AUTO_H)) });
+                y += AUTO_H;
+            }
+            auto_rows.push(AutoRow { track: id, lane: None, depth, rect: Rect::from_min_size(pos2(lane_x0, y), vec2(lanes.width(), ADD_LANE_H)) });
+            y += ADD_LANE_H;
+        }
     }
     let content_bottom = y;
     let max_scroll = (content_bottom + d.scroll_y - lanes.top() - lanes.height() * 0.5).max(0.0);
@@ -116,12 +133,29 @@ pub fn view(app: &mut App, ui: &mut Ui) {
 
     // ---------------------------------------------------------------- clips
     let sel_clip = d.selected_clip;
-    for (ti, t) in d.project.tracks.iter().enumerate() {
-        let row = rows[ti].1;
+    for t in d.project.tracks.iter() {
+        // (tracks in a folded group have no row)
+        let Some(row) = rows.iter().find(|(id, _)| *id == t.id).map(|(_, r)| *r) else { continue };
         if row.bottom() < lanes.top() || row.top() > lanes.bottom() {
             continue;
         }
         let col = track_color(t.color);
+        if t.kind == TrackKind::Group {
+            // a group shows where the tracks inside it play
+            let mut lines: Vec<(f64, f64)> = Vec::new();
+            for o in d.project.tracks.iter().filter(|o| o.id != t.id && d.project.contains(t.id, o.id)) {
+                lines.extend(o.clips.iter().filter(|c| !c.muted).map(|c| (c.start, c.end())));
+            }
+            let band = Rect::from_min_max(pos2(lanes.left(), row.top() + 3.0), pos2(lanes.right(), row.bottom() - 3.0));
+            lane_painter.rect_filled(band, 3.0, col.gamma_multiply(0.06));
+            for (a, b) in lines {
+                let r = Rect::from_min_max(pos2(x_of(a), row.top() + 3.0), pos2(x_of(b).max(x_of(a) + 2.0), row.bottom() - 3.0));
+                if r.right() >= lanes.left() && r.left() <= lanes.right() {
+                    lane_painter.rect_filled(r, 2.0, col.gamma_multiply(0.22));
+                }
+            }
+            continue;
+        }
         for c in &t.clips {
             let r = Rect::from_min_max(pos2(x_of(c.start), row.top() + 2.0), pos2(x_of(c.end()), row.bottom() - 2.0));
             if r.right() < lanes.left() || r.left() > lanes.right() {
@@ -770,6 +804,70 @@ pub fn view(app: &mut App, ui: &mut Ui) {
 
     // ---------------------------------------------------------------- headers
     headers_ui(app, ui, headers, &rows, content_bottom, full.top(), tempo_h, scene_h);
+
+    // ---------------------------------------------------------------- automation lanes
+    // (after the headers: they draw over the header column, and their envelopes take the
+    // clicks before the arrangement below them)
+    if !auto_rows.is_empty() {
+        let below = Rect::from_min_max(pos2(full.left(), lanes.top()), full.max);
+        let view = super::automation::LaneView { view_beat, px_per_beat: ppb, snap: app.daw.snap, own_wheel: false };
+        automation_rows(&mut app.daw, ui, &auto_rows, below, lane_x0, view);
+    }
+}
+
+/// The automation rows under the tracks: each lane's header in the header column (from
+/// `area.left()` to `lane_x0`) and its envelope right of it, clipped to `area`.
+fn automation_rows(d: &mut crate::daw::DawState, ui: &mut Ui, auto_rows: &[AutoRow], area: Rect, lane_x0: f32, view: super::automation::LaneView) {
+    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(area));
+    c.set_clip_rect(area.intersect(ui.clip_rect()));
+    let mut delete = None;
+    for row in auto_rows {
+        if row.rect.bottom() < area.top() || row.rect.top() > area.bottom() {
+            continue;
+        }
+        let indent = row.depth as f32 * INDENT;
+        let header = Rect::from_min_max(pos2(area.left() + indent + 14.0, row.rect.top() + 1.0), pos2(lane_x0 - 2.0, row.rect.bottom() - 1.0));
+        // a thin line in the track's colour ties the lanes to their track
+        let col = d.project.track(row.track).map(|t| track_color(t.color)).unwrap_or(pal::accent());
+        c.painter().rect_filled(Rect::from_min_size(pos2(area.left() + indent + 6.0, row.rect.top()), vec2(3.0, row.rect.height())), 1.0, col.gamma_multiply(0.6));
+        match row.lane {
+            Some(lid) => {
+                let env = Rect::from_min_max(pos2(lane_x0, row.rect.top() + 1.0), pos2(row.rect.right(), row.rect.bottom() - 1.0));
+                if super::automation::lane(d, &mut c, lid, header, env, view) {
+                    delete = Some(lid);
+                }
+            }
+            None => {
+                let mut h = c.new_child(egui::UiBuilder::new().max_rect(header).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                let mut filter = std::mem::take(&mut d.auto_ui.filter);
+                let mut add = None;
+                h.menu_button(RichText::new("+ Lane").small(), |ui| {
+                    if let Some(t) = d.project.track(row.track) {
+                        add = super::automation::track_targets(ui, t, &mut filter);
+                    }
+                })
+                .response
+                .on_hover_text("Automate a volume, a pan or a parameter of this track");
+                d.auto_ui.filter = filter;
+                if let Some(t) = add {
+                    super::automation::add_lane(d, t);
+                }
+            }
+        }
+    }
+    if let Some(id) = delete {
+        d.project.automation.lanes.retain(|l| l.id != id);
+        d.snap_dirty = true;
+    }
+}
+
+/// A row under a track in the arrangement: one of its automation lanes, or (None) the row
+/// with "+ Lane".
+struct AutoRow {
+    track: u64,
+    lane: Option<u64>,
+    depth: usize,
+    rect: Rect,
 }
 
 /// What the tempo lane is dragging or has a menu open on.
@@ -1149,15 +1247,29 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
     let mut nudge: Option<(u64, bool)> = None;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(headers));
     child.set_clip_rect(headers);
+    // groups for the menus, with their depth
+    let groups: Vec<(u64, String, usize)> = d.project.tree(false).into_iter().filter_map(|(id, depth)| d.project.track(id).filter(|t| t.kind == TrackKind::Group).map(|t| (id, t.name.clone(), depth))).collect();
+    let mut regroup: Option<(u64, Option<u64>)> = None;
+    let mut new_group: Option<u64> = None;
+    let mut ungroup: Option<u64> = None;
+    let mut automate: Option<crate::daw::automation::Target> = None;
+    let mut filter = std::mem::take(&mut d.auto_ui.filter);
     for (id, row) in rows {
         let r = Rect::from_min_max(pos2(headers.left(), row.top()), pos2(headers.right(), row.bottom()));
         if r.bottom() < headers.top() || r.top() > headers.bottom() {
             continue;
         }
+        let depth = d.project.depth(*id);
+        let parent = d.project.parent_of(*id);
+        let n_lanes = d.project.automation.lanes.iter().filter(|l| l.target.track() == Some(*id)).count();
+        // groups it can't go into: itself and the ones inside it
+        let own: Vec<u64> = groups.iter().map(|g| g.0).filter(|g| d.project.contains(*id, *g)).collect();
         let Some(t) = d.project.tracks.iter_mut().find(|t| t.id == *id) else { continue };
         let selected = d.selected_track == Some(*id);
         let col = track_color(t.color);
-        p.rect_filled(r.shrink(1.0), 3.0, if selected { pal::bg_raised() } else { Color32::from_rgb(28, 29, 37) });
+        let indent = depth as f32 * INDENT;
+        let r = Rect::from_min_max(pos2(r.left() + indent, r.top()), r.max);
+        p.rect_filled(r.shrink(1.0), 3.0, if selected { pal::bg_raised() } else if t.kind == TrackKind::Group { Color32::from_rgb(32, 33, 43) } else { Color32::from_rgb(28, 29, 37) });
         p.rect_filled(Rect::from_min_size(r.min + vec2(1.0, 1.0), vec2(4.0, r.height() - 2.0)), 2.0, col);
         let resp = child.interact(r, child.scope_id().with(("track_hdr", *id)), Sense::click_and_drag());
         if resp.clicked() || resp.drag_started() {
@@ -1167,7 +1279,18 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
         shown.push(*id);
         let mut inner = child.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(10.0, 4.0))).layout(egui::Layout::top_down(egui::Align::Min)));
         inner.horizontal(|ui| {
+            if t.kind == TrackKind::Group {
+                // fold arrow: a painted triangle (the font has no arrow glyphs)
+                let (ar, aresp) = ui.allocate_exact_size(vec2(12.0, 14.0), Sense::click());
+                let c = ar.center();
+                let pts = if t.folded { vec![c + vec2(-3.0, -5.0), c + vec2(4.0, 0.0), c + vec2(-3.0, 5.0)] } else { vec![c + vec2(-5.0, -3.0), c + vec2(5.0, -3.0), c + vec2(0.0, 4.0)] };
+                ui.painter().add(egui::Shape::convex_polygon(pts, if aresp.hovered() { pal::accent() } else { pal::text_dim() }, Stroke::NONE));
+                if aresp.on_hover_text(if t.folded { "Show the tracks in this group" } else { "Hide the tracks in this group" }).clicked() {
+                    t.folded = !t.folded;
+                }
+            }
             let kind = match (&t.kind, t.instruments.len(), t.instruments.first().map(|s| s.sampler().is_some())) {
+                (TrackKind::Group, _, _) => "GRP",
                 (TrackKind::Audio, _, _) => "AUD",
                 (_, n, _) if n > 1 => "RCK",
                 (_, _, Some(false)) => "VST",
@@ -1208,12 +1331,17 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
                 t.solo = !t.solo;
                 d.snap_dirty = true;
             }
-            ui.spacing_mut().slider_width = 70.0;
+            let tip = if n_lanes == 0 { "Automation: show a row under the track to add lanes".to_string() } else { format!("Automation: show this track's {n_lanes} lane(s) under it") };
+            let label = if n_lanes == 0 { RichText::new("A").small() } else { RichText::new("A").small().color(pal::accent()) };
+            if ui.add(egui::Button::new(label).selected(t.show_auto).min_size(vec2(20.0, 16.0))).on_hover_text(tip).clicked() {
+                t.show_auto = !t.show_auto;
+            }
+            ui.spacing_mut().slider_width = (52.0 - indent).max(24.0);
             if ui.add(egui::Slider::new(&mut t.volume, 0.0..=1.5).show_value(false)).on_hover_text("Volume").changed() {
                 d.snap_dirty = true;
             }
             let m = d.meters.get(id).copied().unwrap_or([0.0; 2]);
-            super::meter(ui, m, 36.0);
+            super::meter(ui, m, 30.0);
         });
         resp.context_menu(|ui| {
             if ui.button("Rename").clicked() {
@@ -1232,6 +1360,36 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
                 ui.label("Height");
                 ui.add(egui::Slider::new(&mut t.height, 40.0..=200.0));
             });
+            ui.menu_button("Automate", |ui| {
+                if let Some(x) = super::automation::track_targets(ui, t, &mut filter) {
+                    automate = Some(x);
+                }
+            });
+            ui.separator();
+            ui.menu_button("Group", |ui| {
+                if ui.button("New group with this track").on_hover_text("A group track (a bus with its own effects and fader) with this track inside").clicked() {
+                    new_group = Some(*id);
+                    ui.close();
+                }
+                for (gid, name, gdepth) in &groups {
+                    // not into itself or a group inside it
+                    if own.contains(gid) || parent == Some(*gid) {
+                        continue;
+                    }
+                    if ui.button(format!("{}Move into {name}", "   ".repeat(*gdepth))).clicked() {
+                        regroup = Some((*id, Some(*gid)));
+                        ui.close();
+                    }
+                }
+                if parent.is_some() && ui.button("Out of the group").clicked() {
+                    regroup = Some((*id, None));
+                    ui.close();
+                }
+                if t.kind == TrackKind::Group && ui.button("Ungroup").on_hover_text("Delete the group track; its tracks stay, outside it").clicked() {
+                    ungroup = Some(*id);
+                    ui.close();
+                }
+            });
             ui.separator();
             if ui.button("Move up").clicked() {
                 nudge = Some((*id, false));
@@ -1248,32 +1406,71 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
             }
         });
     }
+    d.auto_ui.filter = filter;
+    if let Some(t) = automate {
+        super::automation::add_lane(d, t);
+        if let Some(tr) = t.track().and_then(|id| d.project.track_mut(id)) {
+            tr.show_auto = true;
+        }
+    }
+    if let Some(id) = new_group {
+        d.group_tracks(&[id]);
+    }
+    if let Some((id, g)) = regroup {
+        d.set_track_group(id, g);
+    }
+    if let Some(g) = ungroup {
+        d.ungroup(g);
+    }
     // add buttons below the last track
     let y = content_bottom.max(headers.top()) + 6.0;
     if y < headers.bottom() - 24.0 {
-        let r = Rect::from_min_size(pos2(headers.left() + 8.0, y), vec2(headers.width() - 16.0, 24.0));
-        let mut c = child.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        // (wraps onto a second line in a narrow header column)
+        let r = Rect::from_min_size(pos2(headers.left() + 8.0, y), vec2(headers.width() - 16.0, 52.0));
+        let mut c = child.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true)));
         if c.button("+ Instrument").on_hover_text("Sampler or VST/CLAP instrument track").clicked() {
             d.add_track(TrackKind::Instrument);
         }
         if c.button("+ Audio").clicked() {
             d.add_track(TrackKind::Audio);
         }
+        if c.button("+ Group").on_hover_text("A group track: put tracks in it (right-click a track > Group) to mix them together through its effects and fader").clicked() {
+            match d.selected_track {
+                // the selected track goes in it
+                Some(sel) if d.project.track(sel).is_some() => {
+                    d.group_tracks(&[sel]);
+                }
+                _ => {
+                    d.add_track(TrackKind::Group);
+                }
+            }
+        }
     }
     if let Some((from, to)) = reorder.finish(ui) {
+        // dropped before a track: next to it, in its group; after the last one: at the end,
+        // outside any group
         let id = shown[from];
         let others: Vec<u64> = shown.iter().copied().filter(|x| *x != id).collect();
         match others.get(to) {
-            Some(&anchor) => d.move_track(id, anchor, false),
+            // (a group can't go inside itself)
+            Some(&anchor) if !d.project.contains(id, anchor) => {
+                let g = d.project.parent_of(anchor);
+                d.move_track(id, anchor, false);
+                d.project.set_parent(id, g);
+            }
+            Some(_) => {}
             None => {
-                if let Some(&anchor) = others.last() {
-                    d.move_track(id, anchor, true)
+                if let Some(&anchor) = d.project.tracks.iter().map(|t| t.id).filter(|x| *x != id).collect::<Vec<_>>().last() {
+                    d.move_track(id, anchor, true);
+                    d.project.set_parent(id, None);
                 }
             }
         }
     }
     if let Some((id, down)) = nudge {
-        let ids: Vec<u64> = d.project.tracks.iter().map(|t| t.id).collect();
+        // past the next track in the same group
+        let g = d.project.parent_of(id);
+        let ids: Vec<u64> = d.project.tracks.iter().map(|t| t.id).filter(|x| d.project.parent_of(*x) == g).collect();
         if let Some(i) = ids.iter().position(|x| *x == id) {
             let j = if down { i + 1 } else { i.wrapping_sub(1) };
             if let Some(&anchor) = ids.get(j) {
@@ -1345,6 +1542,46 @@ mod tests {
         let r = Rect::from_min_size(pos2(0.0, 10.0), vec2(800.0, SCENE_H));
         let _ = ctx.run_ui(input, |ui| scene_lane(d, ui, r, 0.0, 20.0));
         r
+    }
+
+    /// A lane under a track: a click on its envelope adds a point, and the arrangement
+    /// under it (here a click area drawn first, like the real one) doesn't get the click.
+    #[test]
+    fn lane_under_track_takes_clicks() {
+        use crate::daw::automation::Target;
+        let mut d = DawState::new();
+        d.snap = 1.0;
+        let tid = d.project.tracks[0].id;
+        crate::ui::daw::automation::add_lane(&mut d, Target::TrackVolume(tid));
+        let lid = d.project.automation.lanes[0].id;
+        let rows = [AutoRow { track: tid, lane: Some(lid), depth: 0, rect: Rect::from_min_size(pos2(HEADER_W, 40.0), vec2(600.0, AUTO_H)) }];
+        let view = crate::ui::daw::automation::LaneView { view_beat: 0.0, px_per_beat: 20.0, snap: 1.0, own_wheel: false };
+        let ctx = egui::Context::default();
+        let mut arrangement_clicked = false;
+        let mut t = 0.0;
+        let mut step = |d: &mut DawState, evs: Vec<Event>, hit: &mut bool| {
+            t += 1.0 / 60.0;
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(820.0, 200.0))), time: Some(t), events: evs, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                let area = Rect::from_min_max(pos2(0.0, 30.0), pos2(820.0, 200.0));
+                let under = ui.interact(area, ui.scope_id().with("lanes"), Sense::click_and_drag());
+                automation_rows(d, ui, &rows, area, HEADER_W, view);
+                *hit |= under.clicked() || under.drag_started();
+            });
+        };
+        // beat 8 (x = HEADER_W + 160), near the bottom of the envelope
+        let p = pos2(HEADER_W + 160.0, 40.0 + AUTO_H - 10.0);
+        let press = |down: bool| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: down, modifiers: Default::default() };
+        step(&mut d, vec![], &mut arrangement_clicked);
+        step(&mut d, vec![Event::PointerMoved(p)], &mut arrangement_clicked);
+        step(&mut d, vec![press(true)], &mut arrangement_clicked);
+        step(&mut d, vec![press(false)], &mut arrangement_clicked);
+        step(&mut d, vec![], &mut arrangement_clicked);
+        let pts = &d.project.automation.lanes[0].points;
+        assert_eq!(pts.len(), 2, "{pts:?}");
+        assert_eq!(pts[1].beat, 8.0);
+        assert!(pts[1].value < 0.3, "{}", pts[1].value);
+        assert!(!arrangement_clicked, "the arrangement under the lane got the click");
     }
 
     /// Drag a cue's start to move it; double-click adds a cue; a click picks the scene.

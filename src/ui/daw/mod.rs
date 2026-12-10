@@ -122,7 +122,7 @@ fn windows(app: &mut App, ui: &mut Ui) {
                     Win::PianoRoll => pianoroll::view(app, ui),
                     Win::Patterns => patterns::view(app, ui),
                     Win::Mixer => mixer::view(app, ui),
-                    Win::Automation => automation::view(app, ui),
+                    Win::Automation => automation::view(&mut app.daw, ui),
                     Win::Video => video::editor(app, ui),
                     Win::Preview => video::preview(app, ui),
                     Win::Render => render::view(app, ui),
@@ -163,6 +163,40 @@ fn window_buttons(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// Project > Recent projects: the last opened / saved projects, newest first.
+fn recent_menu(app: &mut App, ui: &mut Ui) {
+    let list = crate::recent::list();
+    ui.add_enabled_ui(!list.is_empty(), |ui| {
+        ui.menu_button("Recent projects", |ui| {
+            let mut open = None;
+            for p in &list {
+                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let dir = p.parent().map(|d| crate::ui::home_short(d)).unwrap_or_default();
+                let exists = p.exists();
+                let text = if exists { RichText::new(&name) } else { RichText::new(format!("{name} (missing)")).color(pal::text_dim()) };
+                let r = ui.add_enabled(exists, egui::Button::new(text).right_text(RichText::new(dir).small().color(pal::text_dim()))).on_hover_text(p.display().to_string());
+                if r.clicked() {
+                    open = Some(p.clone());
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if list.iter().any(|p| !p.exists()) && ui.button("Remove missing").clicked() {
+                for p in list.iter().filter(|p| !p.exists()) {
+                    crate::recent::remove(p);
+                }
+            }
+            if ui.button("Clear list").clicked() {
+                crate::recent::clear();
+                ui.close();
+            }
+            if let Some(p) = open {
+                replace_project(app, Pending::Open(p));
+            }
+        });
+    });
+}
+
 pub fn menus(app: &mut App, ui: &mut Ui) {
     ui.menu_button("Project", |ui| {
         if ui.button("New project").clicked() {
@@ -171,6 +205,7 @@ pub fn menus(app: &mut App, ui: &mut Ui) {
         if ui.button("Open project…  (Ctrl+O)").clicked() {
             replace_project(app, Pending::OpenDialog);
         }
+        recent_menu(app, ui);
         if ui.button("Save project  (Ctrl+S)").clicked() {
             let _ = save_project(app, false);
         }
@@ -178,9 +213,6 @@ pub fn menus(app: &mut App, ui: &mut Ui) {
             let _ = save_project(app, true);
         }
         ui.separator();
-        if ui.button("Import FL Studio project (.flp)…").on_hover_text("Open an FL Studio project as a new Karvus project: channels, patterns, playlist and samples").clicked() {
-            replace_project(app, Pending::ImportFlpDialog);
-        }
         if ui.button("Import MIDI file (.mid)…").on_hover_text("Add the file's parts as new instrument tracks at the playhead (an empty project also takes its tempo and time signature). Or drop a .mid on an instrument track for one clip.").clicked() {
             if let Some(f) = rfd::FileDialog::new().add_filter("MIDI file", &["mid", "midi", "smf", "rmi"]).pick_file() {
                 let beat = snap_beat(app.daw.position_beats(), 1.0);
@@ -672,7 +704,6 @@ fn run_pending(app: &mut App, p: Pending) {
         }
         Pending::Open(path) => open_project_path(app, &path),
         Pending::OpenDialog => open_project_dialog(app),
-        Pending::ImportFlpDialog => import_flp_dialog(app),
     }
 }
 
@@ -839,6 +870,7 @@ pub fn save_project(app: &mut App, save_as: bool) -> bool {
             app.daw.project.path = Some(path.clone());
             app.daw.status = Some(format!("Saved {}", path.display()));
             app.daw.mark_saved();
+            crate::recent::add(&path);
             true
         }
         Err(e) => {
@@ -854,12 +886,6 @@ fn open_project_dialog(app: &mut App) {
     }
 }
 
-fn import_flp_dialog(app: &mut App) {
-    if let Some(p) = rfd::FileDialog::new().add_filter("FL Studio project", &["flp"]).pick_file() {
-        open_project_path(app, &p);
-    }
-}
-
 /// Open a .karvus project, or import an FL Studio .flp as a new project.
 pub fn open_project_path(app: &mut App, p: &std::path::Path) {
     if crate::daw::flp::is_flp(p) {
@@ -871,19 +897,23 @@ pub fn open_project_path(app: &mut App, p: &std::path::Path) {
         match crate::daw::flp::import(&mut app.daw, p, Some(&mut app.browser.db)) {
             Ok(w) if w.is_empty() => {
                 app.daw.saved = 0; // an import is not a saved project yet
-                app.daw.status = Some(format!("Imported {}", p.display()))
+                app.daw.status = Some(format!("Imported {}", p.display()));
+                crate::recent::add(p);
             }
             Ok(w) => {
                 app.daw.saved = 0;
-                app.daw.status = Some(format!("Imported {}. {}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), w.join(". ")))
+                app.daw.status = Some(format!("Imported {}. {}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), w.join(". ")));
+                crate::recent::add(p);
             }
             Err(e) => app.daw.status = Some(format!("Import failed: {e:#}")),
         }
         return;
     }
     match crate::daw::file::load(&mut app.daw, p) {
-        Ok(w) if w.is_empty() => app.daw.status = Some(format!("Opened {}", p.display())),
-        Ok(w) => app.daw.status = Some(format!("Opened with problems: {}", w.join("; "))),
+        Ok(w) => {
+            app.daw.status = Some(if w.is_empty() { format!("Opened {}", p.display()) } else { format!("Opened with problems: {}", w.join("; ")) });
+            crate::recent::add(p);
+        }
         Err(e) => app.daw.status = Some(format!("Open failed: {e:#}")),
     }
 }

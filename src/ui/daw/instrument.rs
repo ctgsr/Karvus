@@ -37,6 +37,10 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         ui.label(RichText::new("Audio track: drop audio files on it (from the browser or your file manager). Effects live in the Mixer tab.").color(pal::text_dim()));
         return;
     }
+    if t.kind == TrackKind::Group {
+        ui.label(RichText::new("Group track: the tracks inside it play through its effects and fader (Mixer). Right-click a track > Group to put it in.").color(pal::text_dim()));
+        return;
+    }
     // keep the selected slot valid
     if !t.instruments.iter().any(|s| Some(s.id) == t.sel_inst) {
         let first = t.instruments.first().map(|s| s.id);
@@ -338,6 +342,7 @@ struct Deferred {
     from_editor: bool,
     to_editor: bool,
     to_midi: bool,
+    to_clip: bool,
     detect: bool,
     audition: Option<u8>,
 }
@@ -395,7 +400,8 @@ fn sampler_panel(app: &mut App, ui: &mut Ui, tid: u64, sid: u64) {
 }
 
 fn header(ui: &mut Ui, s: &mut Sampler, col: Color32, df: &mut Deferred) {
-    ui.horizontal(|ui| {
+    // wraps: a narrow window keeps every button reachable
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("KARVUS SAMPLER").strong().color(col));
         if ui.button("Load…").clicked() {
             if let Some(p) = rfd::FileDialog::new().add_filter("Audio or video", &super::MEDIA_EXT).pick_file() {
@@ -410,6 +416,9 @@ fn header(ui: &mut Ui, s: &mut Sampler, col: Color32, df: &mut Deferred) {
         }
         if s.sample.is_some() && ui.button("To MIDI…").on_hover_text("Write the sample's notes out as MIDI (a melody, or a whole mix with MuScriptor)").clicked() {
             df.to_midi = true;
+        }
+        if s.sample.is_some() && ui.button("Send as clip").on_hover_text("Put the sample (with its video) on an audio track at the playhead: the selected audio track, else a new one").clicked() {
+            df.to_clip = true;
         }
         if let Some(b) = &s.sample {
             ui.label(RichText::new(&s.sample_name).strong());
@@ -818,6 +827,18 @@ fn apply_deferred(app: &mut App, ui: &mut Ui, tid: u64, sid: u64, df: Deferred) 
         let found = app.daw.project.track(tid).and_then(|t| t.instruments.iter().find(|s| s.id == sid)).and_then(|s| s.sampler()).and_then(|s| s.sample.clone().map(|b| (b, s.sample_name.clone())));
         if let Some((b, name)) = found {
             super::transcribe::open_buffer(app, &name, b);
+        }
+    }
+    if df.to_clip {
+        let slot = app.daw.project.track(tid).and_then(|t| t.instruments.iter().find(|s| s.id == sid));
+        let video = slot.and_then(|s| s.video.clone());
+        let found = slot.and_then(|s| s.sampler()).and_then(|s| s.sample.clone().map(|b| (b, s.sample_name.clone())));
+        if let Some((b, name)) = found {
+            let b = app.daw.at_engine_rate(b);
+            let (track, beat) = app.daw.clip_drop_spot();
+            let cid = app.daw.add_audio_clip(track, beat, b, &name, None);
+            app.daw.set_target_video(crate::daw::VideoTarget::Clip(cid), video);
+            app.daw.status = Some(format!("Added {name} as a clip"));
         }
     }
     if df.to_editor {

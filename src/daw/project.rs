@@ -219,6 +219,8 @@ impl InstSlot {
 pub enum TrackKind {
     Audio,
     Instrument,
+    /// A bus: the tracks inside it (`Track::parent`) play through its FX, volume and pan.
+    Group,
 }
 
 #[derive(Clone)]
@@ -240,6 +242,12 @@ pub struct Track {
     pub color: usize,
     pub height: f32,
     pub video: crate::video::model::TrackVideo,
+    /// The group track this one plays into (None: the master).
+    pub parent: Option<u64>,
+    /// A group with its tracks hidden in the arrangement.
+    pub folded: bool,
+    /// The track's automation lanes show under it in the arrangement.
+    pub show_auto: bool,
 }
 
 #[derive(Clone)]
@@ -362,8 +370,81 @@ impl Project {
             color,
             height: 64.0,
             video: Default::default(),
+            parent: None,
+            folded: false,
+            show_auto: false,
         });
         id
+    }
+
+    /// The group `id` plays into, if that is a group track that exists.
+    pub fn parent_of(&self, id: u64) -> Option<u64> {
+        let p = self.track(id)?.parent?;
+        self.track(p).filter(|t| t.kind == TrackKind::Group).map(|t| t.id)
+    }
+
+    /// `a` is `b` or one of the groups `b` sits in.
+    pub fn contains(&self, a: u64, b: u64) -> bool {
+        let mut cur = Some(b);
+        for _ in 0..=self.tracks.len() {
+            match cur {
+                Some(c) if c == a => return true,
+                Some(c) => cur = self.parent_of(c),
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// How many groups `id` sits in.
+    pub fn depth(&self, id: u64) -> usize {
+        let mut n = 0;
+        let mut cur = self.parent_of(id);
+        while let Some(c) = cur {
+            n += 1;
+            if n > self.tracks.len() {
+                break;
+            }
+            cur = self.parent_of(c);
+        }
+        n
+    }
+
+    /// Put `id` into group `parent` (None: on the master). Refused (false) when `parent`
+    /// isn't a group, or is `id` itself or inside it.
+    pub fn set_parent(&mut self, id: u64, parent: Option<u64>) -> bool {
+        if let Some(g) = parent {
+            if self.track(g).is_none_or(|t| t.kind != TrackKind::Group) || self.contains(id, g) {
+                return false;
+            }
+        }
+        match self.track_mut(id) {
+            Some(t) => {
+                t.parent = parent;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The tracks as the arrangement and mixer list them: each group followed by the tracks
+    /// inside it (in project order), with their depth. `folded` leaves out the tracks of
+    /// folded groups.
+    pub fn tree(&self, folded: bool) -> Vec<(u64, usize)> {
+        fn walk(p: &Project, parent: Option<u64>, depth: usize, folded: bool, out: &mut Vec<(u64, usize)>) {
+            for t in p.tracks.iter().filter(|t| p.parent_of(t.id) == parent) {
+                if out.iter().any(|(id, _)| *id == t.id) {
+                    continue;
+                }
+                out.push((t.id, depth));
+                if t.kind == TrackKind::Group && !(folded && t.folded) && depth < 64 {
+                    walk(p, Some(t.id), depth + 1, folded, out);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(self.tracks.len());
+        walk(self, None, 0, folded, &mut out);
+        out
     }
 
     pub fn track(&self, id: u64) -> Option<&Track> {
@@ -421,6 +502,9 @@ impl Project {
 
     pub fn snapshot(&self) -> Snap {
         let any_solo = self.tracks.iter().any(|t| t.solo);
+        // solo reaches the tracks inside a soloed group, and the groups a soloed track plays
+        // through
+        let soloed = |id: u64| self.tracks.iter().any(|o| o.solo && (self.contains(o.id, id) || self.contains(id, o.id)));
         let mut s = Snap {
             auto: super::automation::AutoSnap::build(&self.automation, self.automation.out.0.clone(), |t| self.target_base(t), |_| true),
             beats_per_bar: self.beats_per_bar,
@@ -436,7 +520,8 @@ impl Project {
                     id: t.id,
                     volume: t.volume,
                     pan: t.pan,
-                    audible: !t.mute && (!any_solo || t.solo),
+                    audible: !t.mute && (!any_solo || soloed(t.id)),
+                    parent: self.parent_of(t.id),
                     clips: t
                         .clips
                         .iter()
@@ -493,11 +578,19 @@ impl From<&PluginSlot> for FxSnap {
 }
 
 /// The order the engine runs tracks in: a track that feeds a sidechain runs before the
-/// tracks it keys, so they hear this block. (In a loop, a key hears the previous block.)
+/// tracks it keys, so they hear this block (in a loop, a key hears the previous block), and
+/// the tracks in a group run before the group.
 pub fn track_order(tracks: &[TrackSnap]) -> Vec<usize> {
     let n = tracks.len();
     let idx = |id: u64| tracks.iter().position(|t| t.id == id);
-    let deps: Vec<Vec<usize>> = tracks.iter().map(|t| t.fx.iter().filter_map(|f| f.sidechain.and_then(idx)).filter(|&j| tracks[j].id != t.id).collect()).collect();
+    let deps: Vec<Vec<usize>> = tracks
+        .iter()
+        .map(|t| {
+            let keys = t.fx.iter().filter_map(|f| f.sidechain.and_then(idx));
+            let members = tracks.iter().enumerate().filter(|(_, c)| c.parent == Some(t.id)).map(|(j, _)| j);
+            keys.chain(members).filter(|&j| tracks[j].id != t.id).collect()
+        })
+        .collect();
     let mut done = vec![false; n];
     let mut order = Vec::with_capacity(n);
     while order.len() < n {
@@ -548,6 +641,8 @@ pub struct InstSlotSnap {
 
 pub struct TrackSnap {
     pub id: u64,
+    /// The group track this one's output goes to (None: the master).
+    pub parent: Option<u64>,
     pub volume: f32,
     pub pan: f32,
     pub audible: bool,

@@ -792,6 +792,7 @@ impl DawState {
         let name = match kind {
             TrackKind::Audio => format!("Audio {n}"),
             TrackKind::Instrument => format!("Sampler {n}"),
+            TrackKind::Group => format!("Group {n}"),
         };
         let id = self.project.add_track(kind, &name);
         self.selected_track = Some(id);
@@ -812,8 +813,54 @@ impl DawState {
         self.snap_dirty = true;
     }
 
+    /// Put `ids` in a new group track, placed where the first of them was (in the group they
+    /// shared, if any). Returns the group.
+    pub fn group_tracks(&mut self, ids: &[u64]) -> Option<u64> {
+        let first = self.project.tracks.iter().position(|t| ids.contains(&t.id))?;
+        let first_id = self.project.tracks[first].id;
+        let outer = self.project.parent_of(first_id);
+        self.push_undo();
+        let g = self.add_track(TrackKind::Group);
+        self.move_track(g, first_id, false);
+        self.project.set_parent(g, outer);
+        for &id in ids {
+            if id != g {
+                self.project.set_parent(id, Some(g));
+            }
+        }
+        self.selected_track = Some(g);
+        self.snap_dirty = true;
+        Some(g)
+    }
+
+    /// Move `id` into `group` (None: out to the master). False when that would put a group
+    /// inside itself.
+    pub fn set_track_group(&mut self, id: u64, group: Option<u64>) -> bool {
+        if self.project.parent_of(id) == group {
+            return true;
+        }
+        self.push_undo();
+        let ok = self.project.set_parent(id, group);
+        self.snap_dirty = true;
+        ok
+    }
+
+    /// Take the tracks out of group `g` (into the group around it) and delete it.
+    pub fn ungroup(&mut self, g: u64) {
+        if self.project.track(g).is_none_or(|t| t.kind != TrackKind::Group) {
+            return;
+        }
+        self.push_undo();
+        self.remove_track(g);
+    }
+
     pub fn remove_track(&mut self, id: u64) {
         if let Some(i) = self.project.tracks.iter().position(|t| t.id == id) {
+            // the tracks in a deleted group go to the group around it
+            let outer = self.project.parent_of(id);
+            for t in self.project.tracks.iter_mut().filter(|t| t.parent == Some(id)) {
+                t.parent = outer;
+            }
             let t = self.project.tracks.remove(i);
             self.project.video.forget_track(id);
             self.project.automation.forget(|t| t.track() == Some(id));
@@ -842,6 +889,23 @@ impl DawState {
             buf
         };
         Ok((Arc::new(buf), meta))
+    }
+
+    /// `buf` at the engine's sample rate (clips play their samples as they are).
+    pub fn at_engine_rate(&self, buf: Arc<AudioBuf>) -> Arc<AudioBuf> {
+        let sr = self.engine.sample_rate();
+        if buf.sample_rate == sr || sr == 0 || buf.sample_rate == 0 {
+            return buf;
+        }
+        let n = (buf.len() as f64 * sr as f64 / buf.sample_rate as f64).round() as usize;
+        Arc::new(AudioBuf::from_channels(buf.channels.iter().map(|c| crate::dsp::resample::resample_to_len(c, n, crate::dsp::resample::Interp::Sinc)).collect(), sr))
+    }
+
+    /// Where "send as clip" puts a sound: the playhead (to the nearest beat) on the selected audio track
+    /// (`None`: a new audio track).
+    pub fn clip_drop_spot(&self) -> (Option<u64>, f64) {
+        let track = self.selected_track.filter(|t| self.project.track(*t).is_some_and(|t| t.kind == TrackKind::Audio));
+        (track, self.position_beats().round().max(0.0))
     }
 
     /// Place an audio buffer as a clip on `track` (or a new audio track) at `beat`.
@@ -2390,6 +2454,81 @@ mod tests {
     }
 
     #[test]
+    fn group_tracks_mix_through_the_group() {
+        let sr = 48_000u32;
+        let mut d = DawState::new();
+        d.project.bpm = 120.0;
+        let a = d.project.add_track(TrackKind::Audio, "A");
+        let b = d.project.add_track(TrackKind::Audio, "B");
+        let tone: Vec<f32> = (0..sr as usize).map(|i| 0.3 * (i as f32 * 0.05).sin()).collect();
+        for t in [a, b] {
+            d.add_audio_clip(Some(t), 0.0, Arc::new(AudioBuf::from_channels(vec![tone.clone(), tone.clone()], sr)), "tone", None);
+            d.project.track_mut(t).unwrap().volume = 1.0;
+        }
+        // only the two tones sound
+        for t in d.project.tracks.iter_mut().filter(|t| t.id != a && t.id != b) {
+            t.mute = true;
+        }
+        d.project.master_volume = 1.0;
+        let level = |d: &DawState| {
+            let out = engine::Shared::offline(sr).render_offline(&d.project.snapshot(), sr as u64 / 2, &|_| {});
+            let x = &out.channels[0][4800..20000];
+            (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
+        };
+        let both = level(&d);
+        assert!(both > 0.2, "{both}");
+        let g = d.group_tracks(&[a, b]).unwrap();
+        assert_eq!(d.project.parent_of(a), Some(g));
+        // the group sits where its first track was, its tracks follow it
+        let tree: Vec<u64> = d.project.tree(false).into_iter().map(|(id, _)| id).collect();
+        let gi = tree.iter().position(|x| *x == g).unwrap();
+        assert_eq!(&tree[gi..gi + 3], &[g, a, b]);
+        d.project.track_mut(g).unwrap().volume = 1.0;
+        assert!((level(&d) - both).abs() < both * 0.01, "unity group: same mix");
+        // the group's fader scales its tracks
+        d.project.track_mut(g).unwrap().volume = 0.5;
+        assert!((level(&d) - both * 0.5).abs() < both * 0.02, "group at half");
+        // a muted group silences them; a soloed track in it still plays through it
+        d.project.track_mut(g).unwrap().volume = 1.0;
+        d.project.track_mut(g).unwrap().mute = true;
+        assert!(level(&d) < 1e-4);
+        d.project.track_mut(g).unwrap().mute = false;
+        d.project.track_mut(a).unwrap().solo = true;
+        assert!((level(&d) - both * 0.5).abs() < both * 0.02, "solo one of two");
+        d.project.track_mut(a).unwrap().solo = false;
+        // nested groups, and no group inside itself
+        let outer = d.group_tracks(&[g]).unwrap();
+        assert_eq!(d.project.depth(a), 2);
+        assert!(!d.project.set_parent(outer, Some(g)), "a group can't go inside its own group");
+        d.project.track_mut(outer).unwrap().volume = 1.0;
+        assert!((level(&d) - both).abs() < both * 0.01, "through two groups");
+        // save / load keeps the groups
+        let dir = std::env::temp_dir().join(format!("karvus_grp_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("grp.karvus");
+        d.project.track_mut(outer).unwrap().folded = true;
+        file::save(&d, &f).unwrap();
+        let mut e = DawState::new();
+        file::load(&mut e, &f).unwrap();
+        let id = |n: &str| e.project.tracks.iter().find(|t| t.name == n).unwrap().id;
+        let (g2, a2) = (e.project.tracks.iter().find(|t| t.kind == TrackKind::Group && e.project.parent_of(t.id).is_some()).unwrap().id, id("A"));
+        assert_eq!(e.project.parent_of(a2), Some(g2));
+        assert_eq!(e.project.depth(a2), 2);
+        assert!(e.project.tree(true).iter().all(|(t, _)| *t != a2), "folded on load");
+        // folding is a view change, not an edit
+        let fp = file::fingerprint(&e);
+        for t in e.project.tracks.iter_mut() {
+            t.folded = !t.folded;
+            t.show_auto = !t.show_auto;
+        }
+        assert_eq!(file::fingerprint(&e), fp);
+        // deleting a group keeps its tracks, in the group around it
+        e.ungroup(g2);
+        assert_eq!(e.project.parent_of(a2), e.project.tracks.iter().find(|t| t.kind == TrackKind::Group).map(|t| t.id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn sidechain_ducks() {
         let sr = 48_000u32;
         let mut d = DawState::new();
@@ -2446,7 +2585,7 @@ mod tests {
     fn track_order_runs_keys_first() {
         use project::{track_order, FxSnap, TrackSnap};
         let pl = crate::plugins::share(crate::plugins::builtin::create("karvus.gate", 48000.0).unwrap());
-        let t = |id: u64, key: Option<u64>| TrackSnap { id, volume: 1.0, pan: 0.0, audible: true, clips: vec![], insts: vec![], fx: key.map(|k| FxSnap { id: 100 + id, plugin: pl.clone(), enabled: true, mix: 1.0, sidechain: Some(k) }).into_iter().collect() };
+        let t = |id: u64, key: Option<u64>| TrackSnap { id, parent: None, volume: 1.0, pan: 0.0, audible: true, clips: vec![], insts: vec![], fx: key.map(|k| FxSnap { id: 100 + id, plugin: pl.clone(), enabled: true, mix: 1.0, sidechain: Some(k) }).into_iter().collect() };
         assert_eq!(track_order(&[t(1, Some(3)), t(2, None), t(3, Some(2))]), vec![1, 2, 0]);
         // a loop still runs every track once
         let o = track_order(&[t(1, Some(2)), t(2, Some(1)), t(3, None)]);

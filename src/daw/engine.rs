@@ -61,6 +61,9 @@ struct TrackRt {
     /// The track's output after its effects and fader (mute aside): sidechain keys.
     ol: Vec<f32>,
     or: Vec<f32>,
+    /// Groups: the sum of the tracks inside, this block.
+    gl: Vec<f32>,
+    gr: Vec<f32>,
     peak: [f32; 2],
 }
 
@@ -239,7 +242,11 @@ impl Rt {
                 trt.ir = vec![0.0; BLOCK];
                 trt.ol = vec![0.0; BLOCK];
                 trt.or = vec![0.0; BLOCK];
+                trt.gl = vec![0.0; BLOCK];
+                trt.gr = vec![0.0; BLOCK];
             }
+            trt.gl[..n].fill(0.0);
+            trt.gr[..n].fill(0.0);
             trt.events.clear();
             if trt.flush {
                 for k in trt.held.drain(..) {
@@ -355,8 +362,9 @@ impl Rt {
                 }
             }
             let trt = self.tracks.get_mut(&t.id).expect("added above");
-            trt.l[..n].fill(0.0);
-            trt.r[..n].fill(0.0);
+            // a group starts from the tracks inside it (they ran first)
+            trt.l[..n].copy_from_slice(&trt.gl[..n]);
+            trt.r[..n].copy_from_slice(&trt.gr[..n]);
             // instrument rack: every slot gets the notes in its key range (transposed)
             {
                 let TrackRt { voices, events, ev2, il, ir, l, r, bend_sent, .. } = &mut *trt;
@@ -468,15 +476,25 @@ impl Rt {
             }
             if t.audible {
                 for i in 0..n {
-                    let a = trt.ol[i];
-                    let b = trt.or[i];
-                    pk[0] = pk[0].max(a.abs());
-                    pk[1] = pk[1].max(b.abs());
-                    self.ml[i] += a;
-                    self.mr[i] += b;
+                    pk[0] = pk[0].max(trt.ol[i].abs());
+                    pk[1] = pk[1].max(trt.or[i].abs());
                 }
             }
             trt.peak = [trt.peak[0].max(pk[0]), trt.peak[1].max(pk[1])];
+            if t.audible {
+                // into its group, else the master
+                let (ol, or) = (std::mem::take(&mut trt.ol), std::mem::take(&mut trt.or));
+                let (dl, dr) = match t.parent.and_then(|g| self.tracks.get_mut(&g)).filter(|g| g.gl.len() >= n) {
+                    Some(g) => (&mut g.gl, &mut g.gr),
+                    None => (&mut self.ml, &mut self.mr),
+                };
+                for i in 0..n {
+                    dl[i] += ol[i];
+                    dr[i] += or[i];
+                }
+                let trt = self.tracks.get_mut(&t.id).expect("added above");
+                (trt.ol, trt.or) = (ol, or);
+            }
         }
         // metronome
         if playing && snap.metronome {

@@ -6,7 +6,6 @@
 //! bipolar amount; LFOs and steps can restart on the notes of their source tracks.
 
 use super::track_color;
-use crate::app::App;
 use crate::daw::automation::*;
 use crate::daw::project::{InstKind, Project};
 use crate::daw::DawState;
@@ -136,55 +135,8 @@ fn target_menu(ui: &mut Ui, p: &Project, filter: &mut String) -> Option<Target> 
     }
     for t in &p.tracks {
         ui.menu_button(RichText::new(&t.name).color(track_color(t.color)), |ui| {
-            if ui.button("Volume").clicked() {
-                out = Some(Target::TrackVolume(t.id));
-                ui.close();
-            }
-            if ui.button("Pan").clicked() {
-                out = Some(Target::TrackPan(t.id));
-                ui.close();
-            }
-            for s in &t.instruments {
-                ui.menu_button(s.name(), |ui| {
-                    if ui.button("Volume").clicked() {
-                        out = Some(Target::SlotVolume(t.id, s.id));
-                        ui.close();
-                    }
-                    if ui.button("Pan").clicked() {
-                        out = Some(Target::SlotPan(t.id, s.id));
-                        ui.close();
-                    }
-                    if let InstKind::Plugin(pl) = &s.kind {
-                        ui.menu_button("Parameters", |ui| {
-                            ui.add(egui::TextEdit::singleline(filter).hint_text("filter…"));
-                            if let Some(x) = param_entries(ui, &pl.plugin, filter, |i| Target::Param { track: Some(t.id), plugin: s.id, index: i }) {
-                                out = Some(x);
-                            }
-                        });
-                    }
-                });
-            }
-            if !t.video.fx.is_empty() {
-                ui.menu_button("Video effects", |ui| {
-                    for f in &t.video.fx {
-                        ui.menu_button(f.kind.name(), |ui| {
-                            for (i, d) in f.kind.params().iter().enumerate() {
-                                if ui.button(d.name).clicked() {
-                                    out = Some(Target::VideoFx { track: t.id, fx: f.id, param: i as u32 });
-                                    ui.close();
-                                }
-                            }
-                        });
-                    }
-                });
-            }
-            for fx in &t.fx {
-                ui.menu_button(format!("FX: {}", fx.name), |ui| {
-                    ui.add(egui::TextEdit::singleline(filter).hint_text("filter…"));
-                    if let Some(x) = param_entries(ui, &fx.plugin, filter, |i| Target::Param { track: Some(t.id), plugin: fx.id, index: i }) {
-                        out = Some(x);
-                    }
-                });
+            if let Some(x) = track_targets(ui, t, filter) {
+                out = Some(x);
             }
         });
     }
@@ -203,10 +155,65 @@ fn target_menu(ui: &mut Ui, p: &Project, filter: &mut String) -> Option<Target> 
     out
 }
 
+/// The targets of one track, as menu entries (in "+ Automation lane" and a track's menu).
+pub fn track_targets(ui: &mut Ui, t: &crate::daw::project::Track, filter: &mut String) -> Option<Target> {
+    let mut out = None;
+    if ui.button("Volume").clicked() {
+        out = Some(Target::TrackVolume(t.id));
+        ui.close();
+    }
+    if ui.button("Pan").clicked() {
+        out = Some(Target::TrackPan(t.id));
+        ui.close();
+    }
+    for s in &t.instruments {
+        ui.menu_button(s.name(), |ui| {
+            if ui.button("Volume").clicked() {
+                out = Some(Target::SlotVolume(t.id, s.id));
+                ui.close();
+            }
+            if ui.button("Pan").clicked() {
+                out = Some(Target::SlotPan(t.id, s.id));
+                ui.close();
+            }
+            if let InstKind::Plugin(pl) = &s.kind {
+                ui.menu_button("Parameters", |ui| {
+                    ui.add(egui::TextEdit::singleline(filter).hint_text("filter…"));
+                    if let Some(x) = param_entries(ui, &pl.plugin, filter, |i| Target::Param { track: Some(t.id), plugin: s.id, index: i }) {
+                        out = Some(x);
+                    }
+                });
+            }
+        });
+    }
+    if !t.video.fx.is_empty() {
+        ui.menu_button("Video effects", |ui| {
+            for f in &t.video.fx {
+                ui.menu_button(f.kind.name(), |ui| {
+                    for (i, d) in f.kind.params().iter().enumerate() {
+                        if ui.button(d.name).clicked() {
+                            out = Some(Target::VideoFx { track: t.id, fx: f.id, param: i as u32 });
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        });
+    }
+    for fx in &t.fx {
+        ui.menu_button(format!("FX: {}", fx.name), |ui| {
+            ui.add(egui::TextEdit::singleline(filter).hint_text("filter…"));
+            if let Some(x) = param_entries(ui, &fx.plugin, filter, |i| Target::Param { track: Some(t.id), plugin: fx.id, index: i }) {
+                out = Some(x);
+            }
+        });
+    }
+    out
+}
+
 // ---------------------------------------------------------------- window
 
-pub fn view(app: &mut App, ui: &mut Ui) {
-    let d = &mut app.daw;
+pub fn view(d: &mut DawState, ui: &mut Ui) {
     ui.horizontal(|ui| {
         let mut filter = std::mem::take(&mut d.auto_ui.filter);
         ui.menu_button("+ Automation lane", |ui| {
@@ -246,22 +253,23 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         }
     });
     ui.separator();
-    let avail = ui.available_size();
-    if avail.x > 760.0 {
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(avail.x - LFO_W - 12.0);
-                egui::ScrollArea::vertical().id_salt("auto_lanes").auto_shrink([false, false]).show(ui, |ui| lanes(d, ui));
-            });
-            ui.separator();
-            ui.vertical(|ui| {
-                ui.set_width(LFO_W);
-                egui::ScrollArea::vertical().id_salt("auto_lfos").auto_shrink([false, false]).show(ui, |ui| lfos(d, ui));
-            });
-        });
+    // exact rects: sizes taken from what's left would add up to more than the window and
+    // grow it every frame
+    let area = ui.available_rect_before_wrap();
+    ui.allocate_rect(area, Sense::hover());
+    if area.width() > 760.0 {
+        let split = area.right() - LFO_W;
+        let left = Rect::from_min_max(area.min, pos2(split - 8.0, area.bottom()));
+        let right = Rect::from_min_max(pos2(split, area.top()), area.max);
+        ui.painter().vline(split - 4.0, area.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
+        let mut l = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::top_down(egui::Align::Min)));
+        egui::ScrollArea::vertical().id_salt("auto_lanes").auto_shrink([false, false]).show(&mut l, |ui| lanes(d, ui));
+        let mut r = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::top_down(egui::Align::Min)));
+        egui::ScrollArea::vertical().id_salt("auto_lfos").auto_shrink([false, false]).show(&mut r, |ui| lfos(d, ui));
     } else {
-        // narrow: LFOs below the lanes
-        egui::ScrollArea::vertical().id_salt("auto_all").auto_shrink([false, false]).show(ui, |ui| {
+        // narrow: modulators below the lanes
+        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::top_down(egui::Align::Min)));
+        egui::ScrollArea::vertical().id_salt("auto_all").auto_shrink([false, false]).show(&mut c, |ui| {
             lanes(d, ui);
             lfos(d, ui);
         });
@@ -289,7 +297,10 @@ fn lanes(d: &mut DawState, ui: &mut Ui) {
     for id in ids {
         let w = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(vec2(w, LANE_H), Sense::hover());
-        if lane(d, ui, id, rect) {
+        let header = Rect::from_min_size(rect.min, vec2(HEADER_W, rect.height()));
+        let env = Rect::from_min_max(pos2(rect.left() + HEADER_W + 4.0, rect.top()), rect.max);
+        let view = LaneView { view_beat: d.auto_ui.view_beat, px_per_beat: d.auto_ui.px_per_beat, snap: d.auto_ui.snap, own_wheel: true };
+        if lane(d, ui, id, header, env, view) {
             remove = Some(id);
         }
         ui.add_space(4.0);
@@ -300,14 +311,23 @@ fn lanes(d: &mut DawState, ui: &mut Ui) {
     }
 }
 
-/// One lane (header + envelope) in `rect`. Returns true when it should be deleted.
-pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, rect: Rect) -> bool {
+/// How a lane is shown: the window's own view, or the arrangement's.
+#[derive(Clone, Copy)]
+pub struct LaneView {
+    pub view_beat: f64,
+    pub px_per_beat: f32,
+    pub snap: f64,
+    /// The lane zooms / scrolls the window's view with the wheel (the arrangement does its own).
+    pub own_wheel: bool,
+}
+
+/// One lane: its header in `header`, the envelope in `env`. Returns true when it should be
+/// deleted.
+pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, header: Rect, env: Rect, view: LaneView) -> bool {
     let Some(li) = d.project.automation.lanes.iter().position(|l| l.id == id) else { return false };
     let target = d.project.automation.lanes[li].target;
     let col = track_col(&d.project, target);
     let label = target_label(&d.project, target);
-    let header = Rect::from_min_size(rect.min, vec2(HEADER_W, rect.height()));
-    let env = Rect::from_min_max(pos2(rect.left() + HEADER_W + 4.0, rect.top()), rect.max);
     let pos = d.position_beats();
     // header
     let mut delete = false;
@@ -332,14 +352,14 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, rect: Rect) -> bool {
     }
     // envelope
     let resp = ui.interact(env, ui.scope_id().with(("auto_env", id)), Sense::click_and_drag());
-    let ppb = d.auto_ui.px_per_beat;
-    let vb = d.auto_ui.view_beat;
+    let ppb = view.px_per_beat;
+    let vb = view.view_beat;
     let x_of = |b: f64| env.left() + ((b - vb) as f32) * ppb;
     let beat_of = |x: f32| vb + ((x - env.left()) / ppb) as f64;
     let y_of = |v: f32| env.bottom() - 4.0 - v.clamp(0.0, 1.0) * (env.height() - 8.0);
     let val_of = |y: f32| ((env.bottom() - 4.0 - y) / (env.height() - 8.0)).clamp(0.0, 1.0);
     // wheel: Ctrl zooms, otherwise scrolls time when hovered with Shift
-    if resp.hovered() {
+    if resp.hovered() && view.own_wheel {
         let (zoom, scroll, shift, hp) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta, i.modifiers.shift, i.pointer.hover_pos()));
         if zoom != 1.0 {
             let ax = hp.map(|p| p.x - env.left()).unwrap_or(0.0);
@@ -350,7 +370,7 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, rect: Rect) -> bool {
     }
     let alt = super::free(ui);
     let ctrl = ui.input(|i| i.modifiers.command);
-    let snap = if alt { 0.0 } else { d.auto_ui.snap };
+    let snap = if alt { 0.0 } else { view.snap };
     let lane = &mut d.project.automation.lanes[li];
     let hit = |pts: &[Point], p: egui::Pos2| pts.iter().position(|q| (pos2(x_of(q.beat), y_of(q.value)) - p).length() < 7.0);
     // press: hit-test at the press position
@@ -854,10 +874,37 @@ mod tests {
     fn frame(ctx: &egui::Context, d: &mut DawState, id: u64, t: f64, events: Vec<Event>) -> Rect {
         let input = RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 200.0))), time: Some(t), events, ..Default::default() };
         let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(700.0, LANE_H));
+        let header = Rect::from_min_size(r.min, vec2(HEADER_W, r.height()));
+        let env = Rect::from_min_max(pos2(r.left() + HEADER_W + 4.0, r.top()), r.max);
+        let view = LaneView { view_beat: d.auto_ui.view_beat, px_per_beat: d.auto_ui.px_per_beat, snap: d.auto_ui.snap, own_wheel: true };
         let _ = ctx.run_ui(input, |ui| {
-            lane(d, ui, id, r);
+            lane(d, ui, id, header, env, view);
         });
-        Rect::from_min_max(pos2(r.left() + HEADER_W + 4.0, r.top()), r.max)
+        env
+    }
+
+    /// The window keeps its size: its contents never ask for more room than it has (wide
+    /// layout with modulators beside the lanes, and the narrow one).
+    #[test]
+    fn window_keeps_its_size() {
+        for w in [1100.0, 600.0] {
+            let mut d = DawState::new();
+            let tid = d.project.tracks[0].id;
+            add_lane(&mut d, Target::TrackVolume(tid));
+            let ctx = egui::Context::default();
+            let mut sizes = Vec::new();
+            for f in 0..40 {
+                let input = RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 900.0))), time: Some(f as f64 / 60.0), ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| {
+                    let r = egui::Window::new("Automation").default_rect(Rect::from_min_size(pos2(10.0, 10.0), vec2(w, 400.0))).resizable(true).show(ui.ctx(), |ui| {
+                        ui.set_min_size(vec2(260.0, 120.0));
+                        view(&mut d, ui)
+                    });
+                    sizes.push(r.unwrap().response.rect.size());
+                });
+            }
+            assert!((sizes[2].x - sizes[39].x).abs() < 0.5 && (sizes[2].y - sizes[39].y).abs() < 0.5, "width {w}: {:?} -> {:?}", sizes[2], sizes[39]);
+        }
     }
 
     fn gesture(ctx: &egui::Context, d: &mut DawState, id: u64, t: &mut f64, from: egui::Pos2, to: egui::Pos2, button: PointerButton, mods: egui::Modifiers) {

@@ -11,3 +11,12 @@ pub mod theme;
 pub mod tune;
 pub mod waveform;
 pub mod widgets;
+
+/// A folder for display: the home folder shown as `~`.
+pub fn home_short(p: &std::path::Path) -> String {
+    match p.strip_prefix(crate::platform::home()) {
+        Ok(r) if r.as_os_str().is_empty() => "~".into(),
+        Ok(r) => format!("~{}{}", std::path::MAIN_SEPARATOR, r.display()),
+        Err(_) => p.display().to_string(),
+    }
+}

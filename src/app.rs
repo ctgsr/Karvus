@@ -22,7 +22,6 @@ pub enum Pending {
     New,
     Open(PathBuf),
     OpenDialog,
-    ImportFlpDialog,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -508,12 +507,25 @@ impl App {
         self.status = if with_video { "Sent back to the DAW with the video".into() } else { "Sent back to the DAW".into() };
     }
 
-    /// Put the editor's sample into the DAW: as a new sampler track or as an audio clip.
+    /// The part of the sample that goes to the DAW: the selection, else all of it (with its video map).
+    fn send_range(&self) -> (Arc<AudioBuf>, TimeMap, bool) {
+        match self.selection.filter(|(s, e)| e > s && *e <= self.buf.len()) {
+            Some((s, e)) if e - s < self.buf.len() => (Arc::new(self.buf.slice(s, e)), self.video_map.slice(s, e), true),
+            _ => (self.buf.clone(), self.video_map.clone(), false),
+        }
+    }
+
+    /// Put the editor's sample (the selection if there is one) into the DAW: as a new sampler
+    /// track, or as an audio clip at the playhead (on the selected audio track, else a new one).
     pub fn send_to_daw(&mut self, as_sampler: bool) {
         if self.buf.is_empty() {
             return;
         }
-        let name = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or("sample".into());
+        let (buf, map, part) = self.send_range();
+        let mut name = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or("sample".into());
+        if part {
+            name += " (cut)";
+        }
         if as_sampler {
             let root = self.meta.root_note.map(|n| (n, self.meta.fine_cents)).or_else(|| {
                 self.tune.analysis.as_ref().and_then(|a| a.source_hz).map(|h| {
@@ -522,30 +534,27 @@ impl App {
                 })
             });
             let tid = self.daw.add_track(crate::daw::project::TrackKind::Instrument);
-            if let Some(sid) = self.daw.load_sample_into(tid, None, self.buf.clone(), &name, self.path.clone(), root) {
-                self.send_video_to(crate::daw::VideoTarget::Slot(tid, sid));
+            if let Some(sid) = self.daw.load_sample_into(tid, None, buf, &name, (!part).then(|| self.path.clone()).flatten(), root) {
+                self.send_video_to(crate::daw::VideoTarget::Slot(tid, sid), map);
             }
             self.daw.show(crate::daw::Win::Instrument);
+            self.daw.status = Some(format!("Loaded {name} into a sampler"));
         } else {
-            let sr = self.daw.engine.sample_rate();
-            let b = if self.buf.sample_rate != sr {
-                let n = (self.buf.len() as f64 * sr as f64 / self.buf.sample_rate as f64).round() as usize;
-                Arc::new(AudioBuf::from_channels(self.buf.channels.iter().map(|c| crate::dsp::resample::resample_to_len(c, n, crate::dsp::resample::Interp::Sinc)).collect(), sr))
-            } else {
-                self.buf.clone()
-            };
-            let beat = self.daw.position_beats();
-            let track = self.daw.selected_track;
-            let cid = self.daw.add_audio_clip(track, beat, b, &name, self.path.clone());
-            self.send_video_to(crate::daw::VideoTarget::Clip(cid));
+            let b = self.daw.at_engine_rate(buf);
+            let (track, beat) = self.daw.clip_drop_spot();
+            // a cut or edited sample isn't the file on disk any more
+            let path = (!part && !self.dirty).then(|| self.path.clone()).flatten();
+            let cid = self.daw.add_audio_clip(track, beat, b, &name, path);
+            self.send_video_to(crate::daw::VideoTarget::Clip(cid), map);
+            self.daw.status = Some(format!("Added {name} as a clip"));
         }
         self.mode = Mode::Daw;
     }
 
     /// The editor's (edited) video for a new sampler or clip, or none for "audio only".
-    fn send_video_to(&mut self, target: crate::daw::VideoTarget) {
+    fn send_video_to(&mut self, target: crate::daw::VideoTarget, map: TimeMap) {
         match (self.send_video, self.video_src.clone()) {
-            (true, Some(src)) => self.daw.set_edited_video(target, src, self.video_map.clone(), self.buf.sample_rate),
+            (true, Some(src)) => self.daw.set_edited_video(target, src, map, self.buf.sample_rate),
             _ => self.daw.set_target_video(target, None),
         }
     }

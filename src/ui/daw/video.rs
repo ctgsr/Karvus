@@ -213,7 +213,7 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
                     });
                 }
             }
-            TrackKind::Audio => {
+            TrackKind::Audio | TrackKind::Group => {
                 let n = t.clips.iter().filter(|c| matches!(&c.data, ClipData::Audio(a) if a.video.is_some())).count();
                 ui.label(dim(format!("{n} clip(s) with video. A clip imported from a video file shows its picture.")).small());
             }
@@ -410,7 +410,7 @@ fn video_tracks(d: &DawState) -> Vec<(u64, String, usize)> {
         .iter()
         .filter(|t| match t.kind {
             TrackKind::Instrument => t.instruments.iter().any(|s| s.video.is_some()),
-            TrackKind::Audio => t.clips.iter().any(|c| matches!(&c.data, ClipData::Audio(a) if a.video.is_some())),
+            TrackKind::Audio | TrackKind::Group => t.clips.iter().any(|c| matches!(&c.data, ClipData::Audio(a) if a.video.is_some())),
         })
         .map(|t| (t.id, t.name.clone(), t.color))
         .collect()

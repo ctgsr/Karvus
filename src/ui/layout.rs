@@ -140,10 +140,10 @@ fn menus(app: &mut App, ui: &mut Ui) {
                 app.send_back_to_daw();
             }
         }
-        if ui.add_enabled(!app.buf.is_empty(), egui::Button::new("Send to DAW as new sampler track")).clicked() {
+        if ui.add_enabled(!app.buf.is_empty(), egui::Button::new(if app.selection.is_some_and(|(a, b)| b > a) { "Send selection to DAW as new sampler track" } else { "Send to DAW as new sampler track" })).clicked() {
             app.send_to_daw(true);
         }
-        if ui.add_enabled(!app.buf.is_empty(), egui::Button::new("Send to DAW as audio clip at playhead")).clicked() {
+        if ui.add_enabled(!app.buf.is_empty(), egui::Button::new(if app.selection.is_some_and(|(a, b)| b > a) { "Send selection to DAW as audio clip at playhead" } else { "Send to DAW as audio clip at playhead" })).clicked() {
             app.send_to_daw(false);
         }
         ui.separator();
@@ -290,19 +290,27 @@ fn transport(app: &mut App, ui: &mut Ui) {
                 app.send_back_to_daw();
             }
         } else if !app.buf.is_empty() {
-            if ui.button("To DAW sampler").on_hover_text("Create a sampler track with this sample (root note included)").clicked() {
+            let sel = app.selection.is_some_and(|(a, b)| b > a);
+            let part = if sel { "the selection" } else { "this sample" };
+            // like the Find sounds rows: where the sound goes, as small buttons
+            ui.label(RichText::new(if sel { "Selection to DAW:" } else { "To DAW:" }).small().color(pal::text_dim()));
+            if ui.small_button("Sampler").on_hover_text(format!("A new instrument track with a sampler playing {part} (tuned to its note)")).clicked() {
                 app.send_to_daw(true);
             }
-            if let Some(p) = app.path.clone().filter(|_| !app.dirty) {
-                if ui.button("Find sounds…").on_hover_text("Look through this file for drums, notes and noises to sample").clicked() {
-                    super::finder::open_file(app, p);
-                }
+            if ui.small_button("Clip").on_hover_text(format!("Put {part} on an audio track at the playhead (the selected audio track, else a new one)")).clicked() {
+                app.send_to_daw(false);
             }
-            if ui.button("To DAW as MIDI…").on_hover_text("Write this sample's notes out as MIDI in the DAW (a melody, or a whole mix with MuScriptor)").clicked() {
+            if ui.small_button("MIDI…").on_hover_text("Write this sample's notes out as MIDI in the DAW (a melody, or a whole mix with MuScriptor)").clicked() {
                 let name = app.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or("sample".into());
                 let buf = app.buf.clone();
                 app.mode = crate::app::Mode::Daw;
                 crate::ui::daw::transcribe::open_buffer(app, &name, buf);
+            }
+            if let Some(p) = app.path.clone().filter(|_| !app.dirty) {
+                ui.separator();
+                if ui.button("Find sounds…").on_hover_text("Look through this file for drums, notes and noises to sample").clicked() {
+                    super::finder::open_file(app, p);
+                }
             }
         }
         if app.preview.is_some() {

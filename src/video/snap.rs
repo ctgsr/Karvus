@@ -334,7 +334,7 @@ impl VideoSnap {
                         }
                     }
                 }
-                TrackKind::Audio => {
+                TrackKind::Audio | TrackKind::Group => {
                     for c in t.clips.iter().filter(|c| !c.muted) {
                         let ClipData::Audio(a) = &c.data else { continue };
                         let Some(path) = &a.video else { continue };

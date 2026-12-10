@@ -9,6 +9,7 @@ mod models;
 mod platform;
 mod presets;
 mod finder;
+mod recent;
 mod settings;
 mod ui;
 mod video;
