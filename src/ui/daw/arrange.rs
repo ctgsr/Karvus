@@ -1584,6 +1584,22 @@ mod tests {
         assert!(!arrangement_clicked, "the arrangement under the lane got the click");
     }
 
+    /// Zoomed far out, an audio clip can be narrower than its two fade handles' margins:
+    /// drawing it must not panic (it used to clamp with min > max).
+    #[test]
+    fn narrow_audio_clip_fades_draw() {
+        let a = crate::daw::project::AudioClip { buf: Default::default(), offset: 0, gain: 1.0, path: None, video: None, fade_in: Default::default(), fade_out: Default::default() };
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(RawInput::default(), |ui| {
+            let p = ui.painter().clone();
+            for w in [0.0, 3.0, 7.8, 8.0, 40.0] {
+                let r = Rect::from_min_size(pos2(426.0, 40.0), vec2(w, 30.0));
+                let x_of = |b: f64| 426.0 + b as f32 * 2.0;
+                draw_fades(&p, r, r.shrink(1.0), 0.0, w as f64 / 2.0, &a, &x_of, Color32::WHITE);
+            }
+        });
+    }
+
     /// Drag a cue's start to move it; double-click adds a cue; a click picks the scene.
     #[test]
     fn scene_lane_edits_cues() {
@@ -1656,7 +1672,9 @@ fn draw_fades(p: &egui::Painter, r: Rect, inner: Rect, start: f64, len: f64, a: 
         }
         // the handle
         let hx = if is_in { x_of(start + fl) } else { x_of(start + len - fl) };
-        let hx = hx.clamp(r.left() + 4.0, r.right() - 4.0);
+        // 4 px inside the clip; a clip narrower than that (zoomed out) gets it in the middle
+        let (lo, hi) = (r.left() + 4.0, r.right() - 4.0);
+        let hx = if lo <= hi { hx.clamp(lo, hi) } else { r.center().x };
         let h = Rect::from_center_size(pos2(hx, r.top() + 7.0), vec2(7.0, 7.0));
         p.rect_filled(h, 1.5, if fl > 0.0 { Color32::WHITE } else { col.gamma_multiply(0.9) });
         p.rect_stroke(h, 1.5, Stroke::new(1.0, Color32::BLACK), egui::StrokeKind::Inside);
