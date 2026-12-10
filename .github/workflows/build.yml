@@ -30,7 +30,7 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -63,7 +63,7 @@ jobs:
       CARGO_TARGET_DIR: C:\t
     steps:
       - run: git config --global core.longpaths true
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # cl.exe on the PATH: MuScriptor's Vulkan shader generator builds with it
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
       # Vulkan headers and glslc, for MuScriptor's GPU backend (vulkan-1.dll is delay-loaded,
