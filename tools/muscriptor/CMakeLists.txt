@@ -54,6 +54,19 @@ if(WIN32 AND NOT DEFINED MUSCRIPTOR_VULKAN AND NOT (DEFINED ENV{CC} AND DEFINED 
     endif()
 endif()
 
+# ggml's Vulkan backend also needs the SPIR-V headers (a package of their own on most
+# distributions): without them, build for the CPU instead of failing. The same search as ggml's.
+if(NOT DEFINED MUSCRIPTOR_VULKAN)
+    if(DEFINED ENV{VULKAN_SDK})
+        list(APPEND CMAKE_PREFIX_PATH "$ENV{VULKAN_SDK}")
+    endif()
+    find_package(SPIRV-Headers CONFIG QUIET)
+    if(NOT SPIRV-Headers_FOUND)
+        message(WARNING "SPIR-V headers not found: MuScriptor is built without its Vulkan (GPU) backend")
+        set(MUSCRIPTOR_VULKAN OFF CACHE BOOL "")
+    endif()
+endif()
+
 set(MUSCRIPTOR_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(MUSCRIPTOR_BUILD_BENCH OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(muscriptor)

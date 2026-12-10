@@ -269,7 +269,8 @@ It needs, at build time:
 - **CMake 3.24+** and a **C++23 compiler** (GCC 13+, Clang 17+ or Visual Studio 2022)
 - **git** and the network on the first build: CMake fetches muscriptor.cpp and ggml at pinned
   commits (the nix shell passes them in instead)
-- optional, for the GPU (Vulkan) backend: the Vulkan headers and `glslc` (shaderc).
+- optional, for the GPU (Vulkan) backend: the Vulkan headers, `glslc` (shaderc) and the
+  SPIR-V headers.
   Without them it runs on the CPU. On Windows, Vulkan also needs a Visual Studio developer
   prompt (or `CC` / `CXX` set)
 - optional, faster CPU code: `llvm-objcopy` and the other LLVM tools, which let it build
@@ -277,10 +278,10 @@ It needs, at build time:
 
 | system | packages |
 |---|---|
-| Debian, Ubuntu | `sudo apt install cmake g++ libvulkan-dev glslc` |
-| Fedora | `sudo dnf install cmake gcc-c++ vulkan-headers glslc` |
-| Arch | `sudo pacman -S cmake vulkan-headers shaderc` |
-| openSUSE | `sudo zypper install cmake gcc-c++ vulkan-devel shaderc` |
+| Debian, Ubuntu | `sudo apt install cmake g++ libvulkan-dev glslc spirv-headers` |
+| Fedora | `sudo dnf install cmake gcc-c++ vulkan-headers glslc spirv-headers-devel` |
+| Arch | `sudo pacman -S cmake vulkan-headers shaderc spirv-headers` |
+| openSUSE | `sudo zypper install cmake gcc-c++ vulkan-devel shaderc spirv-headers` |
 | Windows | CMake comes with the Visual Studio C++ build tools; the [Vulkan SDK](https://vulkan.lunarg.com) for the GPU |
 
 The first build takes a few minutes longer; later ones reuse it. If something is missing,

@@ -30,17 +30,19 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          # ALSA for the build; CMake, Ninja, Vulkan and glslc for MuScriptor (llvm: its CPU
+          # ALSA for the build; CMake, Ninja, Vulkan, glslc and SPIR-V headers for MuScriptor (llvm: its CPU
           # variants); ffmpeg for the video tests
           sudo apt-get install -y libasound2-dev pkg-config cmake ninja-build \
-            libvulkan-dev glslc llvm ffmpeg
+            libvulkan-dev glslc spirv-headers llvm ffmpeg
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build
         run: cargo build --release
+      - name: Check the GPU backend is built
+        run: grep -rq "MUSCRIPTOR_VULKAN:BOOL=ON" --include=CMakeCache.txt target/release/build
       - name: Test
         run: cargo test --release
       - name: Package
@@ -48,7 +50,7 @@ jobs:
           mkdir -p dist/karvus
           cp target/release/karvus LICENSE README.md dist/karvus/
           tar -C dist -czf dist/karvus-linux-x86_64.tar.gz karvus
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: karvus-linux-x86_64
           path: dist/karvus-linux-x86_64.tar.gz
@@ -63,7 +65,7 @@ jobs:
       CARGO_TARGET_DIR: C:\t
     steps:
       - run: git config --global core.longpaths true
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # cl.exe on the PATH: MuScriptor's Vulkan shader generator builds with it
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
       # Vulkan headers and glslc, for MuScriptor's GPU backend (vulkan-1.dll is delay-loaded,
@@ -77,13 +79,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build
         run: cargo build --release
+      - name: Check the GPU backend is built
+        shell: pwsh
+        run: |
+          $hit = Get-ChildItem -Recurse C:\t\release\build -Filter CMakeCache.txt | Select-String -SimpleMatch "MUSCRIPTOR_VULKAN:BOOL=ON"
+          if (-not $hit) { throw "MuScriptor was built without Vulkan" }
       - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist/karvus | Out-Null
           Copy-Item C:\t\release\karvus.exe, LICENSE, README.md dist/karvus/
           Compress-Archive -Path dist/karvus -DestinationPath dist/karvus-windows-x86_64.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: karvus-windows-x86_64
           path: dist/karvus-windows-x86_64.zip
@@ -99,7 +106,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
