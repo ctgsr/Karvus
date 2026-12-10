@@ -221,6 +221,8 @@ pub struct App {
     /// The settings as edited in the Settings window (saved when they change).
     pub prefs: crate::settings::Settings,
     pub settings_open: bool,
+    /// The About window (click KARVUS in the top-left corner).
+    pub about_open: bool,
     /// A models folder picked in Settings, waiting for "move / use".
     pub models_change: Option<PathBuf>,
     /// Models being moved to a folder: the result when done.
@@ -343,6 +345,7 @@ impl App {
             job: None,
             prefs: prefs.clone(),
             settings_open: false,
+            about_open: false,
             models_change: None,
             models_moving: None,
             finder: Default::default(),
@@ -352,6 +355,8 @@ impl App {
         app.daw.follow = prefs.follow;
         // GUI checks: KARVUS_WINDOWS with "Settings" opens the Settings window
         app.settings_open = std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("settings")).unwrap_or(false);
+        // ... with "About", the About window
+        app.about_open = std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("about")).unwrap_or(false);
         // ... with "Finder", the Find sounds window (scanning KARVUS_FINDER, a file, if set)
         if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("finder")).unwrap_or(false) {
             app.finder.open = true;

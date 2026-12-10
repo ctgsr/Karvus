@@ -9,6 +9,7 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - File browser with preview on click, drag and drop onto tracks and the sampler, and drops from the system file manager.
 - Settings window (Ctrl+,): themes (Karvus, Ocean, Forest, Sunset, Violet, Mono, High contrast), every colour editable, interface size, model folder and downloads, GPU / CPU default, MuScriptor helper path, autosave on / off and interval, Follow at start, note naming, computer keyboard, audio device, sample-editor export options.
 - Recent projects: the last 20 `.karvus` and `.flp` files, with missing ones greyed out and removable.
+- About window (click KARVUS in the top-left corner): version, the commit it was built from, a "Copy build info" button for bug reports, and the licence.
 - Metronome, with bar accents and clicks on the time signature's beat unit.
 - The computer keyboard plays the selected track (Z–M and Q–I rows).
 

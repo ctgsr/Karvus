@@ -1,0 +1,122 @@
+//! The About window (click KARVUS in the top-left corner): version, the commit it was built
+//! from, and the licence.
+
+use super::theme::*;
+use crate::app::App;
+use egui::{RichText, Ui};
+
+const LICENCE: &str = include_str!("../../LICENSE");
+const REPO: &str = "https://github.com/ctgsr/Karvus";
+
+/// The commit this binary was built from (from build.rs), with "(modified)" when the
+/// working tree had changes, or "unknown" outside a git checkout.
+pub fn commit() -> String {
+    let c = env!("KARVUS_COMMIT");
+    if c.is_empty() {
+        return "unknown".into();
+    }
+    let date = env!("KARVUS_COMMIT_DATE");
+    let mut s = c.to_string();
+    if !date.is_empty() {
+        s += &format!(" ({date})");
+    }
+    if !env!("KARVUS_DIRTY").is_empty() {
+        s += ", modified";
+    }
+    s
+}
+
+/// One line for bug reports: version, commit, target and build profile.
+pub fn build_line() -> String {
+    format!("Karvus {} · commit {} · {} · {}", env!("CARGO_PKG_VERSION"), commit(), env!("KARVUS_TARGET"), env!("KARVUS_PROFILE"))
+}
+
+pub fn window(app: &mut App, ui: &mut Ui) {
+    let mut open = app.about_open;
+    if !open {
+        return;
+    }
+    egui::Window::new("About Karvus")
+        .id(egui::Id::NULL.with("karvus_about"))
+        .open(&mut open)
+        .collapsible(false)
+        .default_size([560.0, 520.0])
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ui.ctx().content_rect().center())
+        .show(ui.ctx(), |ui| body(app, ui));
+    app.about_open = open;
+}
+
+fn body(app: &mut App, ui: &mut Ui) {
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new("KARVUS").size(28.0).strong().color(pal::accent()));
+        ui.label("A DAW and sample editor for YTPMV work.");
+        ui.hyperlink_to(REPO, REPO);
+    });
+    ui.add_space(8.0);
+    egui::Grid::new(ui.scope_id().with("build")).num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+        for (k, v) in [
+            ("Version", env!("CARGO_PKG_VERSION").to_string()),
+            ("Commit", commit()),
+            ("Target", env!("KARVUS_TARGET").to_string()),
+            ("Build", env!("KARVUS_PROFILE").to_string()),
+        ] {
+            ui.label(RichText::new(k).color(pal::text_dim()));
+            ui.label(v);
+            ui.end_row();
+        }
+    });
+    if ui.button("Copy build info").on_hover_text("For bug reports").clicked() {
+        ui.ctx().copy_text(build_line());
+        app.status = "Build info copied.".into();
+    }
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Karvus - Copyright (C) 2026 - CTG").strong());
+        ui.hyperlink_to("spartaremix.net", "https://spartaremix.net");
+    });
+    ui.add_space(4.0);
+    ui.label(
+        "This program is free software: you can redistribute it and/or modify it under the terms of the \
+         GNU General Public License as published by the Free Software Foundation, either version 3 of the \
+         License, or (at your option) any later version.",
+    );
+    ui.add_space(4.0);
+    ui.label(
+        "This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without \
+         even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU \
+         General Public License for more details.",
+    );
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.label("You should have received a copy of the GNU General Public License along with this program. If not, see ");
+        ui.hyperlink("https://www.gnu.org/licenses/");
+        ui.label(".");
+    });
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(
+            "The FL Studio project reader is ported from DawVert (GPL-3.0-or-later). MuScriptor models, \
+             downloaded separately, are CC BY-NC 4.0 (Kyutai and Mirelo).",
+        )
+        .color(pal::text_dim()),
+    );
+    ui.add_space(6.0);
+    egui::CollapsingHeader::new("GNU General Public License, version 3").id_salt(ui.scope_id().with("licence")).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+            ui.label(RichText::new(LICENCE).monospace().size(11.0));
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn build_info_is_filled_in() {
+        let l = super::build_line();
+        assert!(l.starts_with(&format!("Karvus {}", env!("CARGO_PKG_VERSION"))), "{l}");
+        assert!(!env!("KARVUS_TARGET").is_empty());
+        assert!(super::LICENCE.contains("GNU GENERAL PUBLIC LICENSE"));
+    }
+}

@@ -11,7 +11,7 @@ Open an issue with:
 
 - what you did, what you expected and what happened;
 - your OS (Linux distribution or Windows version), how you built Karvus (nix or plain
-  cargo) and the commit;
+  cargo) and the commit (click KARVUS in the top-left corner, then "Copy build info");
 - for crashes, the terminal output (run `karvus` from a terminal) and, if you can, a small
   project or file that shows it;
 - for plugin problems, the plugin's name, format (VST2 / VST3 / CLAP) and version.

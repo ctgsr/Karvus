@@ -8,7 +8,10 @@ use egui::{Key, KeyboardShortcut, Modifiers, RichText, Ui};
 pub fn draw(app: &mut App, ui: &mut Ui) {
     egui::Panel::top("menubar").frame(egui::Frame::new().fill(pal::bg_deep()).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.label(RichText::new("KARVUS").strong().color(pal::accent()));
+            let logo = ui.add(egui::Label::new(RichText::new("KARVUS").strong().color(pal::accent())).sense(egui::Sense::click()));
+            if logo.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("About Karvus").clicked() {
+                app.about_open = !app.about_open;
+            }
             ui.add_space(6.0);
             for (m, l) in [(Mode::Daw, "DAW"), (Mode::Editor, "Sample editor")] {
                 if ui.selectable_label(app.mode == m, RichText::new(l).strong()).clicked() {
@@ -32,6 +35,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         app.settings_open = !app.settings_open;
     }
     super::settings::window(app, ui);
+    super::about::window(app, ui);
     super::finder::window(app, ui);
     if app.mode == Mode::Daw {
         super::daw::draw(app, ui);

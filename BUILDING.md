@@ -164,6 +164,10 @@ cargo test --release                                       # optional: run the t
 `target/release/karvus` (`karvus.exe` on Windows) is the whole program. You can copy it
 anywhere, for example to `~/.local/bin`.
 
+The About window (click KARVUS in the top-left corner) shows the commit the binary was built
+from, read with `git` at build time. Building from a source archive without `.git`, set
+`KARVUS_COMMIT` (and optionally `KARVUS_COMMIT_DATE`) to fill it in; otherwise it says "unknown".
+
 To update:
 
 ```sh

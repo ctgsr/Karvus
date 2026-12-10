@@ -81,7 +81,7 @@ Put scratch output (WAVs, screenshots, test projects) in a temp or scratch direc
 - The compositor is **niri**. Screenshot a window with `niri msg action screenshot-window --id <ID> --path <ABS_PATH>`, getting the id from `niri msg -j windows` (`app_id == "karvus"`).
 - **Always pass `--id`** to niri window actions, so they never touch the user's focused window.
 - Kill test instances by PID (`pgrep -x karvus`), never with `pkill -f`.
-- `KARVUS_WINDOWS=Video,Preview` (any window titles or names, comma separated) opens exactly those windows at start (`none` opens none); with `PianoRoll` in the list, the first pattern of the opened project is selected (add `NoteTool` for a note tool open on it). `Transcribe` opens Convert to MIDI on the first audio clip, `Settings` the Settings window, `Finder` the Find sounds window (scanning `KARVUS_FINDER=FILE` if set). Point `XDG_CONFIG_HOME` at a scratch folder so the real settings aren't touched. With `Mixer`, the first effect's panel is open. With `Video,Scenes`, the video editor opens on its Scenes page with the first scene's top layer selected.
+- `KARVUS_WINDOWS=Video,Preview` (any window titles or names, comma separated) opens exactly those windows at start (`none` opens none); with `PianoRoll` in the list, the first pattern of the opened project is selected (add `NoteTool` for a note tool open on it). `Transcribe` opens Convert to MIDI on the first audio clip, `Settings` the Settings window, `About` the About window, `Finder` the Find sounds window (scanning `KARVUS_FINDER=FILE` if set). Point `XDG_CONFIG_HOME` at a scratch folder so the real settings aren't touched. With `Mixer`, the first effect's panel is open. With `Video,Scenes`, the video editor opens on its Scenes page with the first scene's top layer selected.
 - No input-injection tool is installed, and you must not move the user's mouse. For interaction, write a headless egui test like the piano-roll harness.
 
 ## Layout
@@ -113,6 +113,7 @@ src/daw/midi_import.rs .mid read / write, import as tracks or a clip
 src/daw/transcribe.rs  audio -> notes: built-in melody tracker, MuScriptor via the helper process
 src/models.rs          MuScriptor model manifest + resumable, verified downloader; finds the helper
 src/finder.rs          source finder: chunked ffmpeg scan (onsets, features, held notes), categories, select
+src/ui/about.rs        About window (click KARVUS): version, commit (baked in by build.rs), licence
 src/settings.rs        app settings (theme, UI scale, models folder, helper, autosave…), saved in ~/.config/karvus
 tools/muscriptor/      karvus-muscriptor (C++ helper over muscriptor.cpp) and its pinned nix build
 src/daw/automation.rs  automation lanes, LFOs, targets; AutoSnap (evaluated by the engine per block)

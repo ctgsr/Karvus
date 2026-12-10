@@ -24,4 +24,39 @@ fn main() {
     if !dirs.is_empty() {
         println!("cargo:rustc-link-arg-bins=-Wl,--disable-new-dtags,-rpath,{}", dirs.join(":"));
     }
+    build_info();
+}
+
+/// The commit Karvus is built from, for the About window (src/ui/about.rs). Builds outside
+/// a git checkout (a source tarball) can set KARVUS_COMMIT / KARVUS_COMMIT_DATE instead.
+fn build_info() {
+    println!("cargo:rerun-if-env-changed=KARVUS_COMMIT");
+    println!("cargo:rerun-if-env-changed=KARVUS_COMMIT_DATE");
+    let git = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git").args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let (commit, date, dirty) = match std::env::var("KARVUS_COMMIT").ok().filter(|c| !c.is_empty()) {
+        Some(c) => (c, std::env::var("KARVUS_COMMIT_DATE").unwrap_or_default(), false),
+        None => (
+            git(&["rev-parse", "--short=10", "HEAD"]).unwrap_or_default(),
+            git(&["log", "-1", "--format=%cs"]).unwrap_or_default(),
+            // changes to tracked files: the binary isn't exactly that commit
+            git(&["status", "--porcelain", "--untracked-files=no"]).map(|s| !s.is_empty()).unwrap_or(false),
+        ),
+    };
+    // rebuild the info when the commit or the working tree changes
+    if let Some(dir) = git(&["rev-parse", "--git-dir"]) {
+        for f in ["HEAD", "index", "packed-refs", "refs/heads"] {
+            println!("cargo:rerun-if-changed={dir}/{f}");
+        }
+        for f in ["src", "build.rs", "Cargo.toml", "Cargo.lock"] {
+            println!("cargo:rerun-if-changed={f}");
+        }
+    }
+    println!("cargo:rustc-env=KARVUS_COMMIT={commit}");
+    println!("cargo:rustc-env=KARVUS_COMMIT_DATE={date}");
+    println!("cargo:rustc-env=KARVUS_DIRTY={}", if dirty { "1" } else { "" });
+    println!("cargo:rustc-env=KARVUS_TARGET={}", std::env::var("TARGET").unwrap_or_default());
+    println!("cargo:rustc-env=KARVUS_PROFILE={}", std::env::var("PROFILE").unwrap_or_default());
 }

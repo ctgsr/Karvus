@@ -1,3 +1,4 @@
+pub mod about;
 pub mod daw;
 pub mod drums;
 pub mod effects;
