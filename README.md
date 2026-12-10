@@ -1,4 +1,17 @@
-<h1 align="center"><img src="assets/karvus-logo.svg" alt="Karvus" width="480"></h1>
+<h1 align="center">
+  <img src="assets/karvus-logo.svg" alt="Karvus" width="480">
+</h1>
+
+<p align="center">
+  <a href="https://matrix.to/#/#karvus:matrix.org">
+    <img alt="Join Karvus on Matrix" src="https://img.shields.io/matrix/karvus%3Amatrix.org?link=https%3A%2F%2Fmatrix.to%2F%23%2F%23karvus%3Amatrix.org">
+  </a>
+  <a href="https://spartaremix.net/">
+    <img alt="Sparta Remix!" src="https://img.shields.io/badge/spartaremix-.net-blue">
+  </a>
+</p>
+
+
 
 A DAW and sample editor for YTPMV work, written in Rust.
 
