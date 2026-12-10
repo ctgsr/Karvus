@@ -195,7 +195,10 @@ a Windows PC with ffmpeg installed (see [Windows](#windows), step 2).
    ```
 
    The `CC_…` variables matter: without them, C dependencies (`aws-lc-sys`) are compiled
-   with the Linux `gcc` and the build fails.
+   with the Linux `gcc` and the build fails. The icon is embedded with MinGW's
+   `x86_64-w64-mingw32-windres`, which comes with the cross compiler. In the nix shell, a
+   `rust-lld: … libpthread.a … is neither ET_REL nor LLVM bitcode` warning while linking
+   the build script is harmless: the Linux side sees the Windows pthreads library and skips it.
 
 4. The program is `target/x86_64-pc-windows-gnu/release/karvus.exe`. For a quick check
    without Windows, [Wine](https://www.winehq.org) runs the command-line tools:
@@ -213,6 +216,12 @@ cargo test --release                                       # optional: run the t
 
 `target/release/karvus` (`karvus.exe` on Windows) is the whole program. You can copy it
 anywhere, for example to `~/.local/bin`.
+
+On Linux, `karvus --install-desktop` adds Karvus to the app menu: it writes
+`~/.local/share/applications/karvus.desktop` (launching the program you ran it from) and
+the icon. Wayland desktops take a window's icon from that entry, so this also gives the
+window its icon there. Run it again after moving the program; `--uninstall-desktop`
+removes the files. On Windows the icon is built into `karvus.exe`.
 
 The About window (click KARVUS in the top-left corner) shows the commit the binary was built
 from, read with `git` at build time. Building from a source archive without `.git`, set

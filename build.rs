@@ -25,6 +25,20 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=-Wl,--disable-new-dtags,-rpath,{}", dirs.join(":"));
     }
     build_info();
+    windows_icon();
+}
+
+/// The icon Explorer shows for karvus.exe (assets/karvus.ico, made from karvus-icon.svg).
+/// Uses rc.exe from the Windows SDK, or MinGW's windres when cross-compiling.
+fn windows_icon() {
+    println!("cargo:rerun-if-changed=assets/karvus.rc");
+    println!("cargo:rerun-if-changed=assets/karvus.ico");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    if let Err(e) = embed_resource::compile("assets/karvus.rc", embed_resource::NONE).manifest_optional() {
+        println!("cargo:warning=karvus.exe gets no icon: {e}");
+    }
 }
 
 /// The commit Karvus is built from, for the About window (src/ui/about.rs). Builds outside

@@ -1,4 +1,4 @@
-# Karvus
+<h1 align="center"><img src="assets/karvus-logo.svg" alt="Karvus" width="480"></h1>
 
 A DAW and sample editor for YTPMV work, written in Rust.
 
@@ -44,6 +44,7 @@ When you build inside `nix-shell`, the library paths are baked into the binary, 
 karvus --info FILE
 karvus [project.karvus | sample.wav]
 karvus --tune IN.wav OUT.wav C5 [resample|stretch|psola|spectral|freqshift|rubberband]
+karvus --install-desktop                         # Linux: add Karvus and its icon to the app menu (--uninstall-desktop removes them)
 karvus --list-plugins
 karvus --plugin-test PATH [ID]
 karvus --plugin-gui PATH [SECONDS]

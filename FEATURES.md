@@ -197,3 +197,4 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 
 - Linux x86-64 (X11 and Wayland) and Windows 10 / 11 x86-64 (WASAPI).
 - Builds with plain cargo. Rubber Band is optional, with built-in fallbacks.
+- Program icon: on Windows built into `karvus.exe`; on Linux `karvus --install-desktop` adds the app-menu entry and icon.

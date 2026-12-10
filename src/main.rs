@@ -2,6 +2,7 @@ mod app;
 mod audio;
 mod chain;
 mod daw;
+mod desktop;
 mod dsp;
 mod playback;
 mod plugins;
@@ -62,14 +63,16 @@ fn main() {
         quick_exit(code);
     }
     let file = args.get(1).map(PathBuf::from);
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Karvus")
-            .with_app_id("karvus")
-            .with_inner_size([1400.0, 860.0])
-            .with_min_inner_size([900.0, 560.0]),
-        ..Default::default()
-    };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Karvus")
+        .with_app_id("karvus")
+        .with_inner_size([1400.0, 860.0])
+        .with_min_inner_size([900.0, 560.0]);
+    // the window / taskbar icon (assets/karvus-icon.svg, rendered to PNG)
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(ui::about::ICON_PNG) {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     if let Err(e) = eframe::run_native("Karvus", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, file))))) {
         eprintln!("failed to start UI: {e}");
     }
@@ -91,6 +94,8 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             println!("karvus --list-plugins                  list plugin files found");
             println!("karvus --plugin-test PATH [ID]         load a plugin, run a test tone through it");
             println!("karvus --scan-plugins                  describe every plugin (vendor, instrument/effect) and cache it");
+            println!("karvus --install-desktop               Linux: add Karvus and its icon to the app menu (~/.local/share)");
+            println!("karvus --uninstall-desktop             Linux: remove them again");
             println!("see README for --synth-test, --daw-test, --make-demo, --play-test");
             Ok(())
         }
@@ -579,6 +584,25 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             }
             p.close_editor();
             println!("editor closed cleanly");
+            Ok(())
+        }
+        "--install-desktop" | "--uninstall-desktop" => {
+            if !cfg!(target_os = "linux") {
+                return Err(anyhow!("desktop entries are for Linux; on Windows the icon is in karvus.exe"));
+            }
+            let base = platform::data_base();
+            if args[0] == "--install-desktop" {
+                let exe = platform::canonicalize(&std::env::current_exe()?)?;
+                for f in desktop::install(&base, &exe)? {
+                    println!("wrote {}", f.display());
+                }
+                println!("launches {}; run this again if you move the program", exe.display());
+            } else {
+                for f in desktop::uninstall(&base)? {
+                    println!("removed {}", f.display());
+                }
+            }
+            desktop::refresh(&base);
             Ok(())
         }
         other => Err(anyhow!("unknown option {other} (try --help)")),

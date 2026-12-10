@@ -1,0 +1,2 @@
+// Windows resources for karvus.exe (embedded by build.rs): the icon Explorer shows.
+1 ICON "karvus.ico"

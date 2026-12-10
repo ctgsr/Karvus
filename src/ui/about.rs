@@ -3,9 +3,11 @@
 
 use super::theme::*;
 use crate::app::App;
-use egui::{RichText, Ui};
+use egui::{vec2, RichText, Ui};
 
 const LICENCE: &str = include_str!("../../LICENSE");
+/// The program icon: assets/karvus-icon.svg rendered at 256 px (window icon and About).
+pub const ICON_PNG: &[u8] = include_bytes!("../../assets/karvus-icon-256.png");
 const REPO: &str = "https://github.com/ctgsr/Karvus";
 
 /// The commit this binary was built from (from build.rs), with "(modified)" when the
@@ -31,6 +33,19 @@ pub fn build_line() -> String {
     format!("Karvus {} · commit {} · {} · {}", env!("CARGO_PKG_VERSION"), commit(), env!("KARVUS_TARGET"), env!("KARVUS_PROFILE"))
 }
 
+/// The icon as a texture, decoded once.
+fn icon(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let id = egui::Id::NULL.with("karvus_icon");
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(t);
+    }
+    let icon = eframe::icon_data::from_png_bytes(ICON_PNG).ok()?;
+    let img = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
+    let tex = ctx.load_texture("karvus_icon", img, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    Some(tex)
+}
+
 pub fn window(app: &mut App, ui: &mut Ui) {
     let mut open = app.about_open;
     if !open {
@@ -49,6 +64,9 @@ pub fn window(app: &mut App, ui: &mut Ui) {
 
 fn body(app: &mut App, ui: &mut Ui) {
     ui.vertical_centered(|ui| {
+        if let Some(tex) = icon(ui.ctx()) {
+            ui.add(egui::Image::new((tex.id(), vec2(96.0, 96.0))));
+        }
         ui.label(RichText::new("KARVUS").size(28.0).strong().color(pal::accent()));
         ui.label("A DAW and sample editor for YTPMV work.");
         ui.hyperlink_to(REPO, REPO);
@@ -118,5 +136,7 @@ mod tests {
         assert!(l.starts_with(&format!("Karvus {}", env!("CARGO_PKG_VERSION"))), "{l}");
         assert!(!env!("KARVUS_TARGET").is_empty());
         assert!(super::LICENCE.contains("GNU GENERAL PUBLIC LICENSE"));
+        let icon = eframe::icon_data::from_png_bytes(super::ICON_PNG).expect("icon PNG");
+        assert_eq!((icon.width, icon.height), (256, 256));
     }
 }

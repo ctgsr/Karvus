@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Generated from karvus-logo.svg (the K mark): edit that file and copy the paths here. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="344.5 -54.5 860 860" width="512" height="512" role="img" aria-label="Karvus">
+  <title>Karvus</title>
+  <rect x="344.5" y="-54.5" width="860" height="860" rx="170" fill="#050d1c"/>
+  <!-- Audio bars -->
+  <g
+     fill="#b9f52e">
+    <rect
+       x="469"
+       y="294"
+       width="50"
+       height="172"
+       rx="9" />
+    <rect
+       x="542"
+       y="233"
+       width="50"
+       height="291"
+       rx="9" />
+    <rect
+       x="615"
+       y="173"
+       width="51"
+       height="408"
+       rx="9" />
+  </g>
+  <!-- Piano-key motif -->
+  <path
+     fill="#f5f2e8"
+     d="m 690,436.95221 h 48.11201 V 582 H 690 Z m 62.54561,0 h 48.11201 V 582 h -48.11201 z m 61.58338,0 H 862.241 V 582 h -48.11201 z m 61.58337,0 h 48.11201 V 582 h -48.11201 z"
+     style="stroke-width:0.955106" />
+  <path
+     fill="#050d1c"
+     d="m 724,427 h 31 v 85 q 0,10 -10,10 h -11 q -10,0 -10,-10 z m 65,0 h 30 v 85 q 0,10 -10,10 h -10 q -10,0 -10,-10 z m 64,0 h 30 v 85 q 0,10 -10,10 h -10 q -10,0 -10,-10 z" />
+  <!-- Play symbol -->
+  <path
+     fill="#28c4d7"
+     d="M958 315 Q958 301 971 309 L1058 360 Q1070 369 1058 378 L971 431 Q958 439 958 425 Z" />
+  <!-- Geometric K -->
+  <path
+     fill="#f5f2e8"
+     d="M690 353 L886 169 H1070 L852 369 L1080 582 H1002 L830 407 Q824 404 814 404 H690 Z" />
+</svg>

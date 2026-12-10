@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Generated from karvus-logo.svg (no background, cropped): edit that file and copy the paths here. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="174 149 1188 662" width="1188" height="662" role="img" aria-label="Karvus">
+  <title>Karvus</title>
+  <!-- Audio bars -->
+  <g
+     fill="#b9f52e">
+    <rect
+       x="469"
+       y="294"
+       width="50"
+       height="172"
+       rx="9" />
+    <rect
+       x="542"
+       y="233"
+       width="50"
+       height="291"
+       rx="9" />
+    <rect
+       x="615"
+       y="173"
+       width="51"
+       height="408"
+       rx="9" />
+  </g>
+  <!-- Piano-key motif -->
+  <path
+     fill="#f5f2e8"
+     d="m 690,436.95221 h 48.11201 V 582 H 690 Z m 62.54561,0 h 48.11201 V 582 h -48.11201 z m 61.58338,0 H 862.241 V 582 h -48.11201 z m 61.58337,0 h 48.11201 V 582 h -48.11201 z"
+     style="stroke-width:0.955106" />
+  <path
+     fill="#050d1c"
+     d="m 724,427 h 31 v 85 q 0,10 -10,10 h -11 q -10,0 -10,-10 z m 65,0 h 30 v 85 q 0,10 -10,10 h -10 q -10,0 -10,-10 z m 64,0 h 30 v 85 q 0,10 -10,10 h -10 q -10,0 -10,-10 z" />
+  <!-- Play symbol -->
+  <path
+     fill="#28c4d7"
+     d="M958 315 Q958 301 971 309 L1058 360 Q1070 369 1058 378 L971 431 Q958 439 958 425 Z" />
+  <!-- Geometric K -->
+  <path
+     fill="#f5f2e8"
+     d="M690 353 L886 169 H1070 L852 369 L1080 582 H1002 L830 407 Q824 404 814 404 H690 Z" />
+  <!-- Wordmark -->
+  <g
+     fill="#f5f2e8">
+    <path
+       d="M194 655 H234 V708 L313 655 H369 L286 722 L370 791 H312 L234 739 V791 H194 Z" />
+    <path
+       d="M464 655 H503 L587 791 H539 L523 763 H444 L427 791 H379 Z M483 694 L459 740 H509 Z" />
+    <path
+       d="M607 655 H745 Q783 655 783 692 V713 Q783 739 760 750 L790 791 H741 L715 755 H648 V791 H607 Z M648 688 V723 H733 Q743 723 743 713 V698 Q743 688 733 688 Z" />
+    <path
+       d="M789 655 H835 L889 752 L944 655 H989 L912 791 H866 Z" />
+    <path
+       d="M1001 655 H1041 V750 Q1041 759 1052 759 H1129 Q1140 759 1140 750 V655 H1180 V752 Q1180 791 1138 791 H1043 Q1001 791 1001 752 Z" />
+    <path
+       d="M1227 655 H1341 V688 H1237 Q1227 688 1227 698 V706 Q1227 716 1237 716 H1304 Q1342 716 1342 751 V754 Q1342 791 1304 791 H1189 V759 H1294 Q1304 759 1304 749 V747 Q1304 737 1294 737 H1227 Q1189 737 1189 702 V693 Q1189 655 1227 655 Z" />
+  </g>
+</svg>

@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Karvus · sample editor and DAW for YTPMV</title>
 <meta name="description" content="Karvus is a Rust sample editor and DAW for YTPMV: tune samples, pitch every key with any algorithm, arrange with a tempo map and built-in devices, and host VST2, VST3 and CLAP plugins.">
+<link rel="icon" type="image/svg+xml" href="karvus-icon.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@300;500;800&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
@@ -41,7 +42,7 @@
   /* ---------- top bar ---------- */
   .bar { display: flex; align-items: center; justify-content: space-between; padding: 22px 0; }
   .logo { display: flex; align-items: center; gap: 12px; font: 800 18px var(--display); letter-spacing: .02em; color: var(--text); text-decoration: none; }
-  .logo svg { width: 28px; height: 28px; }
+  .logo img { width: 32px; height: 32px; }
   .bar nav { display: flex; gap: 28px; font-size: 15px; }
   .bar nav a { color: var(--dim); text-decoration: none; }
   .bar nav a:hover { color: var(--text); }
@@ -54,6 +55,7 @@
     background: linear-gradient(100deg, var(--text) 30%, var(--cyan) 62%, var(--pink) 95%);
     -webkit-background-clip: text; background-clip: text; color: transparent;
   }
+  .hero h1 img { display: block; width: min(100%, 440px); height: auto; }
   .hero .lede { font-size: 21px; line-height: 1.5; max-width: 30ch; margin: 0 0 18px; }
   .hero .sub { color: var(--dim); max-width: 44ch; margin: 0 0 36px; }
   .actions { display: flex; flex-wrap: wrap; gap: 14px; }
@@ -154,10 +156,7 @@
 
 <header class="wrap bar">
   <a class="logo" href="#top" aria-label="Karvus home">
-    <svg viewBox="0 0 28 28" aria-hidden="true">
-      <path d="M2 14 Q5 3 8 14 T14 14 T20 14 T26 14" fill="none" stroke="#56d6ff" stroke-width="2.4" stroke-linecap="round"/>
-      <path d="M2 20 Q4 13 6 20 T10 20 T14 20 T18 20 T22 20 T26 20" fill="none" stroke="#ff4f9a" stroke-width="2.4" stroke-linecap="round"/>
-    </svg>
+    <img src="karvus-icon.svg" alt="" width="32" height="32">
     Karvus
   </a>
   <nav aria-label="Sections">
@@ -175,7 +174,7 @@
 <main id="top">
   <div class="wrap hero">
     <div>
-      <h1>Karvus</h1>
+      <h1><img src="karvus-logo.svg" alt="Karvus" width="1188" height="662"></h1>
       <p class="lede">A sample editor and DAW for YTPMV, written in Rust.</p>
       <p class="sub">Tune a clip to C5, then play it on every key with whichever pitch algorithm fits it, from tape-style resampling to Rubber Band. Every note shows the clip's video, the song renders straight to MP4, and a tempo map, automation and a rack of built-in devices carry the mix inside a DAW that hosts your VST2, VST3 and CLAP plugins.</p>
       <div class="actions">

@@ -115,6 +115,14 @@ src/models.rs          MuScriptor model manifest + resumable, verified downloade
 src/finder.rs          source finder: chunked ffmpeg scan (onsets, features, held notes), categories, select
 src/ui/about.rs        About window (click KARVUS): version, commit (baked in by build.rs), licence
 src/settings.rs        app settings (theme, UI scale, models folder, helper, autosave…), saved in ~/.config/karvus
+assets/                the logo: karvus-logo.svg is the source. karvus-icon.svg (the K mark on a square) and
+                       karvus-logo-clear.svg (no background, for docs/) copy its paths; the window icon is
+                       karvus-icon-256.png (`magick -background none assets/karvus-icon.svg -resize 256x256
+                       -depth 8 PNG32:assets/karvus-icon-256.png`). docs/ has copies of both SVGs.
+                       karvus.ico + karvus.rc: the .exe icon, embedded by build.rs (embed-resource; `magick
+                       -background none assets/karvus-icon.svg -define icon:auto-resize=256,64,48,32,24,16
+                       assets/karvus.ico`)
+src/desktop.rs         Linux `--install-desktop` / `--uninstall-desktop`: desktop entry + icons in data_base()
 tools/muscriptor/      karvus-muscriptor (C++ helper over muscriptor.cpp) and its pinned nix build
 src/daw/automation.rs  automation lanes, LFOs, targets; AutoSnap (evaluated by the engine per block)
 src/video/             media (ffmpeg I/O, JPEG frame cache), model (track video, scenes, cues),
