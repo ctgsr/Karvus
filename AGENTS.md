@@ -2,7 +2,7 @@
 
 Guide for coding agents working on **Karvus**, a Rust sample editor + DAW for YTPMV work
 (tuning samples, every kind of pitch shifting / stretching, a sampler, VST2 / VST3 / CLAP
-hosting, automation and LFOs, and note-driven video with MP4 / WebM / MOV and audio renders). See `README.md` for the user-facing feature list.
+hosting, automation and LFOs, and note-driven video with MP4 / WebM / MOV and audio renders). See `FEATURES.md` for the user-facing feature list.
 It runs on **Linux and Windows**: keep both building (see "Platforms" below).
 
 ## Build, run, test
@@ -182,5 +182,5 @@ src/ui/                egui UI. ui/daw/{arrange,pianoroll,instrument,mixer,patte
 
 - **Git:** commit only when asked. Never commit `target/` or scratch output (WAVs, screenshots, test projects).
 - **Verify before claiming:** build, run the tests and the relevant CLI, and take a screenshot for UI work. Report failures honestly.
-- **Docs:** update `README.md` when user-facing behaviour changes, and `BUILDING.md` when dependencies or build steps do.
+- **Docs:** update `FEATURES.md` when user-facing behaviour changes (`README.md` for supported systems, running and the CLI), and `BUILDING.md` when dependencies or build steps do.
 - **Privacy:** never put the user's Linux username, hostname or home directory path (`/home/<user>/…`) in the codebase, docs, tests, comments or commit messages. Use `~`, `$HOME`, `dirs`-style lookups or placeholders like `/path/to/file` instead.
