@@ -48,7 +48,7 @@ jobs:
           mkdir -p dist/karvus
           cp target/release/karvus LICENSE README.md dist/karvus/
           tar -C dist -czf dist/karvus-linux-x86_64.tar.gz karvus
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: karvus-linux-x86_64
           path: dist/karvus-linux-x86_64.tar.gz
@@ -83,7 +83,7 @@ jobs:
           New-Item -ItemType Directory -Force dist/karvus | Out-Null
           Copy-Item C:\t\release\karvus.exe, LICENSE, README.md dist/karvus/
           Compress-Archive -Path dist/karvus -DestinationPath dist/karvus-windows-x86_64.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: karvus-windows-x86_64
           path: dist/karvus-windows-x86_64.zip
