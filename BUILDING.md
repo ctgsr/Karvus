@@ -46,6 +46,9 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 rustc --version        # 1.96 or newer; `rustup update` if not
 ```
 
+`rust-toolchain.toml` asks rustup for the stable toolchain, which it installs by itself
+the first time if it's missing.
+
 ## Debian, Ubuntu, Linux Mint, Pop!_OS
 
 ```sh
@@ -104,7 +107,8 @@ git clone https://github.com/ctgsr/Karvus && cd Karvus
 nix-shell --run 'cargo build --release'
 ```
 
-The shell provides Rust, ALSA, X11 / Wayland, GL, Rubber Band and ffmpeg. Their paths
+The shell provides Rust (through rustup, which downloads the stable toolchain into
+`~/.rustup` on the first build), ALSA, X11 / Wayland, GL, Rubber Band and ffmpeg. Their paths
 are baked into the binary, so afterwards `./target/release/karvus` runs without the shell.
 It also provides CMake, the Vulkan headers and the pinned sources that MuScriptor (audio to
 MIDI) is built from, so it's built into Karvus without a download.

@@ -12,7 +12,8 @@ let
 in pkgs.mkShell {
   # ffmpeg / ffprobe decode and encode video (baked into the binary by build.rs)
   # cmake ... llvm build the MuScriptor helper (CPU and Vulkan backends; libvulkan is loaded at run time)
-  nativeBuildInputs = with pkgs; [ pkg-config ffmpeg cmake ninja shaderc python3 llvm ];
+  # rustup installs the toolchain in rust-toolchain.toml (and build.sh the Windows target)
+  nativeBuildInputs = with pkgs; [ rustup pkg-config ffmpeg cmake ninja shaderc python3 llvm ];
   buildInputs = runtimeLibs ++ [ pkgs.vulkan-headers ];
   LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibs;
   KARVUS_RPATH = pkgs.lib.makeLibraryPath runtimeLibs;

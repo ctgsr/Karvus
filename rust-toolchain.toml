@@ -1,0 +1,4 @@
+# rustup installs this when it's missing (on a fresh machine or in the nix shells, which
+# provide rustup); build.sh adds the Windows target when it cross-compiles.
+[toolchain]
+channel = "stable"

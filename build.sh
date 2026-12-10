@@ -15,6 +15,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 
 WIN_TARGET=x86_64-pc-windows-gnu
 MINGW=x86_64-w64-mingw32
+TARGET_DIR=${CARGO_TARGET_DIR:-target}
 
 say()  { printf '\033[1m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[33mwarning:\033[0m %s\n' "$*" >&2; }
@@ -73,7 +74,7 @@ build_linux() {
         have cmake || warn "CMake isn't installed: building without MuScriptor (audio to MIDI)"
         env "${CLEAN_ENV[@]}" cargo build --release || return 1
     fi
-    linux_out=target/release/karvus
+    linux_out=$TARGET_DIR/release/karvus
 }
 
 # ---- Windows ------------------------------------------------------------------
@@ -81,17 +82,18 @@ build_windows_native() {
     say "Windows build (native)"
     need_cargo
     cargo build --release || return 1
-    windows_out=target/release/karvus.exe
+    windows_out=$TARGET_DIR/release/karvus.exe
 }
 
 build_windows_cross() {
     say "Windows build (cross-compiled, $WIN_TARGET)$([ "$nix" = 1 ] && echo ' (nix shell)')"
-    if have rustup; then
-        rustup target list --installed | grep -qx "$WIN_TARGET" || { say "adding the Rust target $WIN_TARGET"; rustup target add "$WIN_TARGET"; }
-    else
-        warn "no rustup: make sure your Rust has the $WIN_TARGET standard library"
-    fi
+    # run where the build runs (the nix shell has its own rustup)
     local cross="
+        if command -v rustup >/dev/null; then
+            rustup target list --installed | grep -qx $WIN_TARGET || rustup target add $WIN_TARGET
+        else
+            echo 'warning: no rustup: make sure your Rust has the $WIN_TARGET standard library' >&2
+        fi
         export CC_x86_64_pc_windows_gnu=$MINGW-gcc CXX_x86_64_pc_windows_gnu=$MINGW-g++
         export AR_x86_64_pc_windows_gnu=$MINGW-ar CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$MINGW-gcc
         cargo build --release --target $WIN_TARGET"
@@ -103,7 +105,7 @@ build_windows_cross() {
         # the MinGW cross compiler, not the project's shell (it bakes Linux paths in)
         env "${CLEAN_ENV[@]}" KARVUS_MUSCRIPTOR_SRC="$src" KARVUS_GGML_SRC="$ggml" nix-shell \
             -p pkgsCross.mingw-msvcrt-x86_64.stdenv.cc pkgsCross.mingw-msvcrt-x86_64.windows.pthreads \
-            pkgsCross.mingw-msvcrt-x86_64.windows.mcfgthreads cmake ninja \
+            pkgsCross.mingw-msvcrt-x86_64.windows.mcfgthreads rustup cmake ninja \
             --run "$cross" || return 1
     else
         need_cargo
@@ -114,7 +116,7 @@ build_windows_cross() {
         have cmake || warn "CMake isn't installed: building without MuScriptor (audio to MIDI)"
         env "${CLEAN_ENV[@]}" bash -c "set -e; $cross" || return 1
     fi
-    windows_out=target/$WIN_TARGET/release/karvus.exe
+    windows_out=$TARGET_DIR/$WIN_TARGET/release/karvus.exe
 }
 
 # ---- run (the builds are called with ||, where set -e is off: they return 1 themselves) ------------------------------------------------------------------------
