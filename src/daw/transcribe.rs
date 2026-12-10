@@ -195,7 +195,7 @@ fn velocities(notes: &mut [TNote], x: &[f32], sr: u32) {
 }
 
 fn muscriptor(x: &[f32], sr: u32, size: ModelSize, o: &Options, progress: &AtomicU32, phase: &Mutex<String>, cancel: &AtomicBool) -> Result<Transcript> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let helper = crate::models::helper().ok_or_else(|| anyhow!("the MuScriptor helper (karvus-muscriptor) isn't installed"))?;
     if !size.installed() {
         return Err(anyhow!("the {} model isn't downloaded", size.label()));
@@ -207,7 +207,7 @@ fn muscriptor(x: &[f32], sr: u32, size: ModelSize, o: &Options, progress: &Atomi
     let tmp = crate::video::TempFile::new("karvus_transcribe", "f32")?;
     let bytes: Vec<u8> = y.iter().flat_map(|s| s.to_le_bytes()).collect();
     std::fs::write(&tmp.0, bytes)?;
-    let mut cmd = Command::new(helper);
+    let mut cmd = helper.command();
     cmd.arg("--model").arg(size.path()).arg("--audio").arg(&tmp.0).arg("--device").arg(match o.device {
         Device::Auto => "auto",
         Device::Cpu => "cpu",

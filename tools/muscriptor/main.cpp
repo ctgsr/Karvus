@@ -1,4 +1,7 @@
-// karvus-muscriptor: transcribe audio to notes with MuScriptor.
+// The MuScriptor helper: transcribe audio to notes with MuScriptor. It is linked into
+// karvus, which runs it in a child process (`karvus --muscriptor-helper ARGS`, see
+// src/models.rs), so a crash or a GPU driver failure can't take Karvus down; exe.cpp makes
+// a standalone karvus-muscriptor from it.
 //
 //   karvus-muscriptor --model FILE.gguf --audio FILE.f32 [--device auto|cpu|N]
 //                     [--instruments ID,ID,...] [--threads N]
@@ -18,7 +21,13 @@
 #include <fstream>
 #include <string>
 #include <thread>
+#ifdef _WIN32
+#include <io.h>
+#define KARVUS_READ _read
+#else
 #include <unistd.h>
+#define KARVUS_READ ::read
+#endif
 #include <vector>
 
 namespace
@@ -49,7 +58,7 @@ std::string jsonString(std::string_view inText)
 }
 } // namespace
 
-int main(int argc, char** argv)
+extern "C" int karvus_muscriptor_main(int argc, char** argv)
 {
     std::string model;
     std::string audio;
@@ -91,6 +100,8 @@ int main(int argc, char** argv)
             first = false;
         }
         std::printf("%s]}\n", out.c_str());
+        // karvus ends the process with _exit, which doesn't flush stdio
+        std::fflush(stdout);
         return 0;
     }
 
@@ -112,7 +123,7 @@ int main(int argc, char** argv)
     // holds stdin's lock, and exit() would wait for it forever while flushing.)
     std::thread([] {
         char buf[64];
-        while (::read(0, buf, sizeof buf) > 0) {
+        while (KARVUS_READ(0, buf, sizeof buf) > 0) {
         }
         gCancel = true;
     }).detach();

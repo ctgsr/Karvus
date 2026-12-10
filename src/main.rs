@@ -46,6 +46,11 @@ fn ensure_plugin_lib_path() {
 fn ensure_plugin_lib_path() {}
 
 fn main() {
+    // the MuScriptor helper (a child process of the Convert to MIDI window)
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if raw.get(1).is_some_and(|a| a == models::HELPER_ARG) {
+        quick_exit(models::helper_main(&raw[1..]));
+    }
     ensure_plugin_lib_path();
     platform::init_thread();
     let args: Vec<String> = std::env::args().collect();

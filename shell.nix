@@ -7,14 +7,16 @@ let
     # dlopen()ed by hosted plugins (JUCE, DPF, ...) for their editor windows
     libxext libxinerama libxrender libxfixes freetype fontconfig curl
   ];
-  # MuScriptor transcription helper ("Convert to MIDI"), pinned sources; see tools/muscriptor
-  muscriptor = import ./tools/muscriptor { inherit pkgs; };
+  # sources of the MuScriptor helper ("Convert to MIDI"), which build.rs builds with CMake
+  muscriptorSources = import ./tools/muscriptor/sources.nix { inherit pkgs; };
 in pkgs.mkShell {
   # ffmpeg / ffprobe decode and encode video (baked into the binary by build.rs)
-  nativeBuildInputs = [ pkgs.pkg-config pkgs.ffmpeg ];
-  buildInputs = runtimeLibs;
+  # cmake ... llvm build the MuScriptor helper (CPU and Vulkan backends; libvulkan is loaded at run time)
+  nativeBuildInputs = with pkgs; [ pkg-config ffmpeg cmake ninja shaderc python3 llvm ];
+  buildInputs = runtimeLibs ++ [ pkgs.vulkan-headers ];
   LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibs;
   KARVUS_RPATH = pkgs.lib.makeLibraryPath runtimeLibs;
   KARVUS_FFMPEG_DIR = "${pkgs.ffmpeg}/bin";
-  KARVUS_MUSCRIPTOR = "${muscriptor}/bin/karvus-muscriptor";
+  KARVUS_MUSCRIPTOR_SRC = "${muscriptorSources.muscriptor}";
+  KARVUS_GGML_SRC = "${muscriptorSources.ggml}";
 }

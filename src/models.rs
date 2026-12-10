@@ -368,21 +368,80 @@ fn attempt(j: &Download, agent: &ureq::Agent, mut offset: u64) -> std::result::R
     Ok(())
 }
 
-/// The `karvus-muscriptor` helper: `$KARVUS_MUSCRIPTOR`, the one built with the nix shell,
-/// next to the karvus binary, or on the PATH.
-pub fn helper() -> Option<PathBuf> {
-    let candidates = [
-        crate::settings::get().helper,
-        std::env::var_os("KARVUS_MUSCRIPTOR").map(PathBuf::from),
-        option_env!("KARVUS_MUSCRIPTOR").filter(|s| !s.is_empty()).map(PathBuf::from),
-        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(crate::platform::exe_name("karvus-muscriptor")))),
-    ];
-    for c in candidates.into_iter().flatten() {
-        if c.is_file() {
-            return Some(c);
+/// Where the MuScriptor helper comes from.
+pub enum Helper {
+    /// Linked into karvus (built by build.rs): run as `karvus --muscriptor-helper`.
+    BuiltIn(PathBuf),
+    /// A separate karvus-muscriptor program.
+    Program(PathBuf),
+}
+
+impl Helper {
+    /// The command that runs it; add the helper's own arguments.
+    pub fn command(&self) -> std::process::Command {
+        match self {
+            Self::BuiltIn(exe) => {
+                let mut c = std::process::Command::new(exe);
+                c.arg(HELPER_ARG);
+                c
+            }
+            Self::Program(p) => std::process::Command::new(p),
         }
     }
-    std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(crate::platform::exe_name("karvus-muscriptor"))).find(|p| p.is_file()))
+    pub fn describe(&self) -> String {
+        match self {
+            Self::BuiltIn(_) => "built in".into(),
+            Self::Program(p) => p.display().to_string(),
+        }
+    }
+}
+
+/// The argument that makes karvus run the built-in helper (main.rs).
+pub const HELPER_ARG: &str = "--muscriptor-helper";
+
+/// The MuScriptor helper: the program set in Settings or in `$KARVUS_MUSCRIPTOR`, the one
+/// built into karvus, or a `karvus-muscriptor` next to the karvus binary or on the PATH.
+pub fn helper() -> Option<Helper> {
+    let set = [crate::settings::get().helper, std::env::var_os("KARVUS_MUSCRIPTOR").map(PathBuf::from)];
+    if let Some(p) = set.into_iter().flatten().find(|p| p.is_file()) {
+        return Some(Helper::Program(p));
+    }
+    if cfg!(muscriptor) {
+        if let Ok(exe) = std::env::current_exe() {
+            return Some(Helper::BuiltIn(exe));
+        }
+    }
+    let name = crate::platform::exe_name("karvus-muscriptor");
+    let next_to = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(&name)));
+    let on_path = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(&name)).find(|p| p.is_file()));
+    next_to.filter(|p| p.is_file()).or(on_path).map(Helper::Program)
+}
+
+/// Runs the built-in helper with `args` (the first one stands for the program name) and
+/// returns its exit code. Without it (built without CMake), says so.
+pub fn helper_main(args: &[std::ffi::OsString]) -> i32 {
+    #[cfg(muscriptor)]
+    {
+        use std::ffi::{CString, c_char, c_int};
+        unsafe extern "C" {
+            fn karvus_muscriptor_main(argc: c_int, argv: *mut *mut c_char) -> c_int;
+        }
+        #[cfg(unix)]
+        let bytes = |a: &std::ffi::OsString| std::os::unix::ffi::OsStrExt::as_bytes(a.as_os_str()).to_vec();
+        #[cfg(not(unix))]
+        let bytes = |a: &std::ffi::OsString| a.to_string_lossy().into_owned().into_bytes();
+        let owned: Vec<CString> = args.iter().map(|a| CString::new(bytes(a)).unwrap_or_default()).collect();
+        let mut argv: Vec<*mut c_char> = owned.iter().map(|a| a.as_ptr() as *mut c_char).collect();
+        argv.push(std::ptr::null_mut());
+        // SAFETY: argv holds argc NUL-terminated strings (kept alive by `owned`) and a final null
+        unsafe { karvus_muscriptor_main(owned.len() as c_int, argv.as_mut_ptr()) }
+    }
+    #[cfg(not(muscriptor))]
+    {
+        let _ = args;
+        eprintln!("error this karvus was built without MuScriptor (see BUILDING.md)");
+        1
+    }
 }
 
 #[cfg(test)]

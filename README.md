@@ -47,9 +47,11 @@ cargo build --release
 ./target/release/karvus [file.wav]
 ```
 
+`./build.sh` builds Linux and a cross-compiled Windows `karvus.exe` in one go, with or without nix (see [BUILDING.md](BUILDING.md)).
+
 Rubber Band is loaded when Karvus starts and ffmpeg is run as a program, so neither is needed to build. Without the Rubber Band library, the Rubber Band choices use Karvus's own phase vocoder (stretching) and spectral shifter (pitch) instead, and say so in their panel. `KARVUS_RUBBERBAND=/path/to/library` picks a specific file. Karvus keeps its settings in `~/.config/karvus/`, its data (presets, autosaves, MuScriptor models, edited videos) in `~/.local/share/karvus/` and its caches (plugin database, sound scans) in `~/.cache/karvus/`. On Windows these are `%APPDATA%\karvus` for settings and data and `%LOCALAPPDATA%\karvus` for caches.
 
-When you build inside `nix-shell`, the library paths are baked into the binary, so afterwards `./target/release/karvus` runs on its own. The nix shell also builds the MuScriptor helper (`tools/muscriptor/default.nix`, from pinned sources of [muscriptor.cpp](https://github.com/DamRsn/muscriptor.cpp), MIT) and bakes in its path. Elsewhere, see [BUILDING.md](BUILDING.md#audio-to-midi-helper-optional).
+When you build inside `nix-shell`, the library paths are baked into the binary, so afterwards `./target/release/karvus` runs on its own. MuScriptor for audio to MIDI ([muscriptor.cpp](https://github.com/DamRsn/muscriptor.cpp), MIT, from pinned sources) is built into `karvus` by `cargo build` when CMake and a C++23 compiler are installed (the nix shell has them); see [BUILDING.md](BUILDING.md#audio-to-midi-muscriptor).
 
 ## CLI
 

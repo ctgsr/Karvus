@@ -184,17 +184,17 @@ fn transcription(app: &mut App, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.label("Helper");
             match crate::models::helper() {
-                Some(h) => ui.label(RichText::new(h.display().to_string()).monospace().small().color(pal::good())),
-                None => ui.label(RichText::new("karvus-muscriptor not found").small().color(pal::warn())),
+                Some(h) => ui.label(RichText::new(h.describe()).monospace().small().color(pal::good())),
+                None => ui.label(RichText::new("not built in, karvus-muscriptor not found").small().color(pal::warn())),
             };
         });
         ui.horizontal(|ui| {
-            if ui.button("Choose helper…").on_hover_text("Use your own build of karvus-muscriptor").clicked() {
+            if ui.button("Choose helper…").on_hover_text("Use a separate karvus-muscriptor program instead of the built-in one").clicked() {
                 if let Some(f) = rfd::FileDialog::new().pick_file() {
                     app.prefs.helper = Some(f);
                 }
             }
-            if app.prefs.helper.is_some() && ui.button("Find it by itself").on_hover_text("Next to karvus, the nix shell's, or on the PATH").clicked() {
+            if app.prefs.helper.is_some() && ui.button("Use the built-in one").on_hover_text("The helper built into karvus (or a karvus-muscriptor next to it or on the PATH)").clicked() {
                 app.prefs.helper = None;
             }
         });

@@ -18,6 +18,12 @@ To **run** it, you can also install:
 The build takes a few minutes the first time. Always build with `--release`: the DSP is
 far too slow in a debug build.
 
+**`./build.sh`** does it all in one go once the tools below are installed: the Linux build
+and a Windows build cross-compiled with MinGW (`./build.sh linux` or `./build.sh windows`
+for one). It uses the nix shells on NixOS (or inside a nix shell) and the system's tools
+elsewhere (`--nix` / `--no-nix` to choose), checks for what's missing and says what to
+install. In Git Bash on Windows it makes the native Windows build.
+
 - [Debian, Ubuntu, Linux Mint, Pop!_OS](#debian-ubuntu-linux-mint-pop_os)
 - [Fedora](#fedora)
 - [Arch, Manjaro, EndeavourOS](#arch-manjaro-endeavouros)
@@ -27,7 +33,7 @@ far too slow in a debug build.
 - [Windows](#windows)
 - [Windows build from Linux](#windows-build-from-linux)
 - [After building](#after-building)
-- [Audio to MIDI helper (optional)](#audio-to-midi-helper-optional)
+- [Audio to MIDI (MuScriptor)](#audio-to-midi-muscriptor)
 - [Troubleshooting](#troubleshooting)
 
 ## Rust
@@ -98,9 +104,10 @@ git clone https://github.com/ctgsr/Karvus && cd Karvus
 nix-shell --run 'cargo build --release'
 ```
 
-The shell provides Rust, ALSA, X11 / Wayland, GL, Rubber Band and ffmpeg. It also builds the
-MuScriptor helper for audio to MIDI. Their paths are baked into the binary, so afterwards
-`./target/release/karvus` runs without the shell.
+The shell provides Rust, ALSA, X11 / Wayland, GL, Rubber Band and ffmpeg. Their paths
+are baked into the binary, so afterwards `./target/release/karvus` runs without the shell.
+It also provides CMake, the Vulkan headers and the pinned sources that MuScriptor (audio to
+MIDI) is built from, so it's built into Karvus without a download.
 
 ## Other Linux distributions
 
@@ -108,6 +115,7 @@ Install the equivalents of:
 
 - **Build:** a C compiler (gcc or clang), `pkg-config` (or `pkgconf`), the ALSA development files (`alsa-lib-devel`, `alsa-devel`, `libasound2-dev`…) and git.
 - **Run:** ffmpeg, and optionally Rubber Band 3.0+.
+- **Optional, for audio to MIDI:** CMake and a C++23 compiler, see [below](#audio-to-midi-muscriptor).
 
 Then [get Rust](#rust) and [build](#after-building).
 
@@ -146,7 +154,8 @@ Plugin editors open as X11 windows, under XWayland on Wayland.
    .\target\release\karvus.exe
    ```
 
-4. Optional, **Rubber Band**: put `rubberband.dll` next to `karvus.exe` or on the `PATH`, or point `KARVUS_RUBBERBAND` at it. You can build it with [vcpkg](https://vcpkg.io): `vcpkg install rubberband:x64-windows`.
+4. Optional, **audio to MIDI**: see [below](#audio-to-midi-muscriptor) (the build tools from step 1 include CMake).
+5. Optional, **Rubber Band**: put `rubberband.dll` next to `karvus.exe` or on the `PATH`, or point `KARVUS_RUBBERBAND` at it. You can build it with [vcpkg](https://vcpkg.io): `vcpkg install rubberband:x64-windows`.
 
 Settings and data go to `%APPDATA%\karvus`, caches to `%LOCALAPPDATA%\karvus`. The README calls these `~/.config/karvus`, `~/.local/share/karvus` and `~/.cache/karvus`. Plugins are
 found in `C:\Program Files\Common Files\VST3` and `\CLAP`, `C:\Program Files\VSTPlugins`,
@@ -157,7 +166,12 @@ found in `C:\Program Files\Common Files\VST3` and `\CLAP`, `C:\Program Files\VST
 
 You can cross-compile a Windows `karvus.exe` on Linux with the MinGW toolchain
 (the `x86_64-pc-windows-gnu` target). The result needs no extra DLLs: copy the `.exe` to
-a Windows PC with ffmpeg installed (see [Windows](#windows), step 2).
+a Windows PC with ffmpeg installed (see [Windows](#windows), step 2). With CMake installed,
+MuScriptor (audio to MIDI) is built in too, for the CPU: MinGW can't delay-load Vulkan, so
+the GPU backend is only in native Windows builds.
+
+`./build.sh windows` does the steps below (the rust target, the MinGW variables, the nix
+shell). By hand:
 
 1. Add the Rust target:
 
@@ -169,8 +183,8 @@ a Windows PC with ffmpeg installed (see [Windows](#windows), step 2).
 
    | system | package |
    |---|---|
-   | Debian, Ubuntu | `sudo apt install gcc-mingw-w64-x86-64` |
-   | Fedora | `sudo dnf install mingw64-gcc mingw64-winpthreads-static` |
+   | Debian, Ubuntu | `sudo apt install gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64` |
+   | Fedora | `sudo dnf install mingw64-gcc mingw64-gcc-c++ mingw64-winpthreads-static` |
    | Arch | `sudo pacman -S mingw-w64-gcc` |
    | NixOS / nix | provided by the shell in step 3 |
 
@@ -188,14 +202,18 @@ a Windows PC with ffmpeg installed (see [Windows](#windows), step 2).
    `shell.nix` (that one bakes Linux ffmpeg and library paths into the binary):
 
    ```sh
-   nix-shell -p pkgsCross.mingw-msvcrt-x86_64.stdenv.cc pkgsCross.mingw-msvcrt-x86_64.windows.pthreads --run '
+   nix-shell -p pkgsCross.mingw-msvcrt-x86_64.stdenv.cc pkgsCross.mingw-msvcrt-x86_64.windows.pthreads \
+     pkgsCross.mingw-msvcrt-x86_64.windows.mcfgthreads cmake ninja --run '
+     export KARVUS_MUSCRIPTOR_SRC=$(nix-build tools/muscriptor/sources.nix -A muscriptor --no-out-link)
+     export KARVUS_GGML_SRC=$(nix-build tools/muscriptor/sources.nix -A ggml --no-out-link)
      export CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++
      export AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
      cargo build --release --target x86_64-pc-windows-gnu'
    ```
 
    The `CC_…` variables matter: without them, C dependencies (`aws-lc-sys`) are compiled
-   with the Linux `gcc` and the build fails. The icon is embedded with MinGW's
+   with the Linux `gcc` and the build fails. MuScriptor is compiled with `CXX_…` and its
+   C++ runtime and thread library are linked in statically. The icon is embedded with MinGW's
    `x86_64-w64-mingw32-windres`, which comes with the cross compiler. In the nix shell, a
    `rust-lld: … libpthread.a … is neither ET_REL nor LLVM bitcode` warning while linking
    the build script is harmless: the Linux side sees the Windows pthreads library and skips it.
@@ -234,28 +252,41 @@ git pull
 cargo build --release
 ```
 
-## Audio to MIDI helper (optional)
+## Audio to MIDI (MuScriptor)
 
-**Convert to MIDI** with the MuScriptor models runs a separate helper, `karvus-muscriptor`.
-The built-in Melody engine works without it. The nix shell builds the helper. Elsewhere,
-build it with CMake (3.24+), Ninja and a C++23 compiler. For the GPU backend, you also need
-the Vulkan headers and `glslc` (shaderc).
+**Convert to MIDI** with the MuScriptor models needs
+[muscriptor.cpp](https://github.com/DamRsn/muscriptor.cpp) (MIT), which `cargo build` compiles
+into `karvus` (`tools/muscriptor`, through `build.rs`). Karvus runs it in a child process
+of itself (`karvus --muscriptor-helper`), so a crash or a GPU driver problem can't take the
+app down. The built-in Melody engine works without it.
 
-```sh
-git clone https://github.com/DamRsn/muscriptor.cpp ../muscriptor.cpp
-cmake -S tools/muscriptor -B build-muscriptor -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DMUSCRIPTOR_SOURCE_DIR=$PWD/../muscriptor.cpp
-cmake --build build-muscriptor
-cp build-muscriptor/karvus-muscriptor target/release/
-```
+It needs, at build time:
 
-`tools/muscriptor/default.nix` pins the muscriptor.cpp and ggml commits that are known to
-work; check those out for the same results. Karvus looks for the helper:
+- **CMake 3.24+** and a **C++23 compiler** (GCC 13+, Clang 17+ or Visual Studio 2022)
+- **git** and the network on the first build: CMake fetches muscriptor.cpp and ggml at pinned
+  commits (the nix shell passes them in instead)
+- optional, for the GPU (Vulkan) backend: the Vulkan headers and `glslc` (shaderc).
+  Without them it runs on the CPU. On Windows, Vulkan also needs a Visual Studio developer
+  prompt (or `CC` / `CXX` set)
+- optional, faster CPU code: `llvm-objcopy` and the other LLVM tools, which let it build
+  for several CPU generations and pick the best one when it runs
 
-- in Settings
-- in `KARVUS_MUSCRIPTOR`
-- next to the `karvus` binary
-- on the `PATH`
+| system | packages |
+|---|---|
+| Debian, Ubuntu | `sudo apt install cmake g++ libvulkan-dev glslc` |
+| Fedora | `sudo dnf install cmake gcc-c++ vulkan-headers glslc` |
+| Arch | `sudo pacman -S cmake vulkan-headers shaderc` |
+| openSUSE | `sudo zypper install cmake gcc-c++ vulkan-devel shaderc` |
+| Windows | CMake comes with the Visual Studio C++ build tools; the [Vulkan SDK](https://vulkan.lunarg.com) for the GPU |
+
+The first build takes a few minutes longer; later ones reuse it. If something is missing,
+Karvus still builds, with a cargo warning that names the log, and the Convert to MIDI
+window says MuScriptor isn't there. `KARVUS_NO_MUSCRIPTOR=1 cargo build --release` leaves it
+out on purpose. A Windows build cross-compiled from Linux has it for the CPU only ([above](#windows-build-from-linux)).
+
+A standalone `karvus-muscriptor` program can still be built from `tools/muscriptor`
+(`cmake -S tools/muscriptor -B build-muscriptor && cmake --build build-muscriptor`) and
+chosen in Settings, or set in `KARVUS_MUSCRIPTOR`. Then Karvus uses it instead of its own.
 
 The models download from inside the app.
 
@@ -269,6 +300,7 @@ The models download from inside the app.
 | Windows: `link.exe not found` | Install the Visual Studio C++ build tools (step 1). |
 | "ffmpeg not found", or video doesn't load | Install ffmpeg, or set `KARVUS_FFMPEG_DIR` to the folder with `ffmpeg` and `ffprobe`. |
 | MP4 render fails, WebM works | Your ffmpeg has no H.264 / H.265 encoder: see Fedora / openSUSE above. |
+| cargo warning: `MuScriptor (Convert to MIDI) is not built in` | Install CMake and a C++23 compiler ([above](#audio-to-midi-muscriptor)); the warning names a log with CMake's output. |
 | Rubber Band panel says the library isn't installed | Install Rubber Band 3.0+, or set `KARVUS_RUBBERBAND` to the library file. |
 | Open / Save dialogs don't appear (Linux) | Install `xdg-desktop-portal` and a backend (see [above](#what-the-desktop-has-to-provide)). |
 | No sound | Karvus plays through the system's default output device: ALSA (through PipeWire or PulseAudio) on Linux, WASAPI on Windows. Change the default in your system's sound settings, then press **Reconnect audio device** in Settings (Ctrl+,). |

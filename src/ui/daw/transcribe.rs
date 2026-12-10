@@ -163,7 +163,7 @@ fn body(app: &mut App, ui: &mut Ui) {
 
 fn muscriptor_options(t: &mut TranscribeUi, ui: &mut Ui) {
     let Some(_) = crate::models::helper() else {
-        ui.label(RichText::new("MuScriptor needs its helper program, karvus-muscriptor. The nix shell builds it; elsewhere build tools/muscriptor (see the README) and put it next to karvus or on the PATH.").small().color(pal::warn()));
+        ui.label(RichText::new("This Karvus was built without MuScriptor: install CMake and a C++23 compiler and build it again (see BUILDING.md), or choose a karvus-muscriptor program in Settings.").small().color(pal::warn()));
         return;
     };
     ui.label(RichText::new("Model").small().color(pal::text_dim()));
@@ -234,7 +234,7 @@ fn instrument_picker(t: &mut TranscribeUi, ui: &mut Ui) {
         t.listing = true;
         let slot = t.instruments.clone();
         std::thread::spawn(move || {
-            let list = crate::models::helper().and_then(|h| std::process::Command::new(h).arg("--devices").stdin(std::process::Stdio::null()).output().ok()).and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok()).and_then(|v| {
+            let list = crate::models::helper().and_then(|h| h.command().arg("--devices").stdin(std::process::Stdio::null()).output().ok()).and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok()).and_then(|v| {
                 v.get("instruments")?.as_array().map(|a| a.iter().filter_map(|x| Some((x.get(0)?.as_i64()? as i32, x.get(1)?.as_str()?.to_string()))).collect::<Vec<_>>())
             });
             *slot.lock().unwrap() = Some(list.unwrap_or_default());
