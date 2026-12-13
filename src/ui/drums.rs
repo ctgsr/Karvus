@@ -8,7 +8,8 @@ use egui::{RichText, Ui};
 
 pub fn panel(app: &mut App, ui: &mut Ui) {
     if app.buf.is_empty() {
-        ui.label("Open a drum sample or loop.");
+        ui.label("Open a drum sample or loop, or build a kit from files.");
+        super::kit_ui::panel(app, ui);
         return;
     }
     section(ui, "One-click drum fixes");
@@ -77,6 +78,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
             }
         }
     });
+    super::kit_ui::panel(app, ui);
 }
 
 fn export_slices(app: &mut App) {

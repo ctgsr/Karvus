@@ -24,13 +24,16 @@ pub enum StretchAlgo {
     Granular,
     /// Rubber Band Library (R3 finer / R2 faster engines). Pro quality.
     RubberBand,
+    /// Pitch-synchronous OLA: two-period grains at the sound's own period, so pitched sounds
+    /// keep their pitch and timbre exactly.
+    Psola,
 }
 
 impl StretchAlgo {
-    pub const ALL: [StretchAlgo; 9] = [
+    pub const ALL: [StretchAlgo; 10] = [
         StretchAlgo::Resample, StretchAlgo::Ola, StretchAlgo::Wsola, StretchAlgo::PhaseVocoder,
         StretchAlgo::PhaseLocked, StretchAlgo::PvTransient, StretchAlgo::PaulStretch, StretchAlgo::Granular,
-        StretchAlgo::RubberBand,
+        StretchAlgo::RubberBand, StretchAlgo::Psola,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -43,6 +46,7 @@ impl StretchAlgo {
             StretchAlgo::PaulStretch => "PaulStretch (extreme / ambient)",
             StretchAlgo::Granular => "Granular",
             StretchAlgo::RubberBand => "Rubber Band (studio quality)",
+            StretchAlgo::Psola => "TD-PSOLA (pitched sounds, exact timbre)",
         }
     }
     pub fn from_index(i: usize) -> Self {
@@ -119,9 +123,47 @@ pub fn stretch(buf: &AudioBuf, factor: f64, p: &StretchParams) -> AudioBuf {
             granular(buf, factor, g, p.overlap.max(2), p.jitter, out_len, p.seed)
         }
         StretchAlgo::RubberBand => crate::dsp::rubberband::process(buf, factor, 1.0, &p.rb),
+        StretchAlgo::Psola => {
+            let st = super::pitch_detect::DetectSettings { min_hz: 40.0, max_hz: 2000.0, ..Default::default() };
+            let hz = super::pitch_detect::analyze(&buf.mono(), buf.sample_rate, &st).summary(super::pitch_detect::Summary::Median);
+            let period = hz.map(|h| sr / h).unwrap_or(sr * 0.01).max(16.0);
+            buf.map_channels(|_, c| td_psola(c, factor, period, out_len))
+        }
     };
     out.resize(out_len);
     out
+}
+
+/// Time-domain PSOLA stretch: Hann grains two periods long, taken every `period / factor`
+/// input samples and laid down every `period` output samples.
+fn td_psola(x: &[f32], factor: f64, period: f32, out_len: usize) -> Vec<f32> {
+    let p = period as f64;
+    let half = p.round() as isize;
+    let glen = (2 * half) as usize;
+    let win = hann(glen);
+    let mut out = vec![0.0f32; out_len + glen];
+    let mut norm = vec![0.0f32; out_len + glen];
+    let mut k = 0usize;
+    loop {
+        let t_out = k as f64 * p;
+        if t_out as usize >= out_len + half as usize {
+            break;
+        }
+        let t_in = (t_out / factor).round() as isize;
+        for (g, w) in win.iter().enumerate() {
+            let src = t_in - half + g as isize;
+            let dst = t_out.round() as isize - half + g as isize;
+            if dst < 0 || dst as usize >= out.len() {
+                continue;
+            }
+            let v = if src >= 0 && (src as usize) < x.len() { x[src as usize] } else { 0.0 };
+            out[dst as usize] += v * w;
+            norm[dst as usize] += w;
+        }
+        k += 1;
+    }
+    out.truncate(out_len);
+    out.iter().zip(&norm).map(|(o, n)| if *n > 1e-3 { o / n } else { *o }).collect()
 }
 
 pub struct Rng(pub u64);

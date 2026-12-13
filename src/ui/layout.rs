@@ -119,6 +119,28 @@ fn shortcuts(app: &mut App, ui: &mut Ui) {
         app.cursor = 0;
         app.view_start = 0.0;
     }
+    if app.preview.is_some() && !(app.tab == crate::app::Tab::Drums && !app.drums.kit.pads.is_empty()) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::A)) {
+        app.ab_compare();
+    }
+    if app.tab == crate::app::Tab::Tune {
+        if ui.input_mut(|i| i.consume_shortcut(&cmd_shift(Key::E))) {
+            super::tune_export::quick_export_now(app);
+        }
+        if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::E))) {
+            app.save(true);
+        }
+        if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::M))) {
+            super::tune_export::start_multisample(app);
+        }
+        for (key, dir) in [(Key::ArrowUp, 1), (Key::ArrowDown, -1)] {
+            if ui.input_mut(|i| i.consume_shortcut(&cmd_shift(key))) {
+                app.shift_tune_target(12 * dir);
+            }
+            if ui.input_mut(|i| i.consume_shortcut(&cmd(key))) {
+                app.shift_tune_target(dir);
+            }
+        }
+    }
 }
 
 fn menus(app: &mut App, ui: &mut Ui) {
@@ -321,6 +343,9 @@ fn transport(app: &mut App, ui: &mut Ui) {
             ui.separator();
             if ui.button("Preview").on_hover_text(format!("Play last preview: {}", app.preview_label)).clicked() {
                 app.play_preview();
+            }
+            if ui.button(if app.preview_playing { "A/B: hearing B" } else { "A/B: hearing A" }).on_hover_text("Switch between the original (A) and the last preview (B)  (A key)").clicked() {
+                app.ab_compare();
             }
         }
         ui.separator();

@@ -30,12 +30,45 @@ pub struct Event {
     pub flip: (bool, bool),
     /// Voice among overlapping notes (1 = the lowest of a chord), for voice cells.
     pub voice: u32,
+    /// The sampler's vibrato and scratch, when this note plays through them.
+    pub mods: Option<Arc<VoiceMods>>,
+}
+
+/// A sampler's per-voice shaping, as the video sees it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VoiceMods {
+    pub vibrato: crate::daw::voicemod::Vibrato,
+    pub scratch: crate::daw::voicemod::Scratch,
+    /// Seconds per beat at the note (synced vibrato, scratch curves in beats).
+    pub spb: f64,
+    /// Seconds per scratch-curve unit for this note.
+    pub unit: f64,
 }
 
 impl Event {
-    /// File position at song time `t`.
+    /// File position at song time `t`: a scratch moves it back and forth.
     pub fn src_time(&self, t: f64) -> f64 {
-        (self.src_start + (t - self.start) * self.rate).clamp(self.src_lo, self.src_hi)
+        let dt = t - self.start;
+        match &self.mods {
+            Some(m) if m.scratch.active() => {
+                let pos = self.src_start + m.scratch.offset(dt, m.unit) * self.rate;
+                let (lo, hi) = (self.src_lo, self.src_hi.min(self.src_lo + 1e7));
+                // a scratch past the part's edge wraps or bounces like the sound; else it holds
+                let p = crate::daw::voicemod::fold(pos * 1000.0, lo * 1000.0, hi * 1000.0, m.scratch.edge).map(|p| p / 1000.0);
+                p.unwrap_or(pos).clamp(self.src_lo, self.src_hi)
+            }
+            _ => (self.src_start + dt * self.rate).clamp(self.src_lo, self.src_hi),
+        }
+    }
+    /// The vibrato's LFO (-1..1) at song time `t`, 0 without one.
+    pub fn vibrato(&self, t: f64) -> f64 {
+        self.mods.as_ref().map(|m| m.vibrato.lfo(t - self.start, m.spb)).unwrap_or(0.0)
+    }
+    /// The scratch's playback rate at song time `t` (1 = normal), and how far it has moved.
+    pub fn scratch(&self, t: f64) -> Option<(f64, f64)> {
+        let m = self.mods.as_ref().filter(|m| m.scratch.active())?;
+        let dt = t - self.start;
+        Some((m.scratch.rate(dt, m.unit), m.scratch.offset(dt, m.unit)))
     }
 }
 
@@ -306,7 +339,7 @@ impl VideoSnap {
                             for n in notes.iter().filter(|n| !n.slide && n.start < c.len && n.key >= slot.key_lo && n.key <= slot.key_hi) {
                                 let start = tm.secs(c.start + n.start);
                                 let end = tm.secs(c.start + (n.start + n.len).min(c.len));
-                                let mut e = Event { start, end, index: 0, key: n.key, vel: n.vel, source: si, src_start: v.offset, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1 };
+                                let mut e = Event { start, end, index: 0, key: n.key, vel: n.vel, source: si, src_start: v.offset, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1, mods: None };
                                 if follow {
                                     let semis = match sm {
                                         Some(sm) => n.key as f64 + slot.transpose as f64 + sm.settings.transpose as f64 + sm.settings.fine_cents / 100.0 - sm.settings.root,
@@ -317,17 +350,29 @@ impl VideoSnap {
                                 if let (true, Some(dur), Some(sm)) = (v.sync_sampler, dur, sm) {
                                     let st = &sm.settings;
                                     let (a, b) = (dur * st.start.min(st.end), dur * st.start.max(st.end));
-                                    e.src_lo = a + v.offset;
-                                    e.src_hi = b + v.offset;
+                                    // the note's syllable, as 0..1 of the played region (reversed with it)
+                                    let (fa, fb) = st.syllable_span(n.syl);
+                                    let f0 = fa + n.syl_off.clamp(0.0, 1.0) as f64 * (fb - fa);
+                                    let file = |x: f64| if st.reverse { b - x * (b - a) } else { a + x * (b - a) } + v.offset;
+                                    e.src_lo = file(fa).min(file(fb));
+                                    e.src_hi = file(fa).max(file(fb));
+                                    e.src_start = file(f0);
                                     if st.reverse {
-                                        e.src_start = e.src_hi;
                                         e.rate = -e.rate;
-                                    } else {
-                                        e.src_start = e.src_lo;
                                     }
-                                    if st.one_shot && e.rate != 0.0 {
-                                        e.end = end.max(start + (b - a) / e.rate.abs());
+                                    if st.one_shot && e.rate != 0.0 && !st.scratch.active() {
+                                        e.end = end.max(start + (fb - f0) * (b - a) / e.rate.abs());
                                     }
+                                }
+                                if let Some(sm) = sm.filter(|sm| sm.settings.vibrato.active() || sm.settings.scratch.active()) {
+                                    let spb = tm.dur(c.start + n.start, c.start + n.start + 1.0);
+                                    let st = &sm.settings;
+                                    let m = VoiceMods { vibrato: st.vibrato.clone(), scratch: st.scratch.clone(), spb, unit: st.scratch.unit(end - start, spb) };
+                                    // a scratch that starts backwards starts from the far end (as the sampler does)
+                                    if m.scratch.active() && m.scratch.rate(0.0, m.unit) < 0.0 && e.src_hi < 1e9 {
+                                        e.src_start = e.src_lo + e.src_hi - e.src_start;
+                                    }
+                                    e.mods = Some(Arc::new(m));
                                 }
                                 events.push(e);
                             }
@@ -346,7 +391,7 @@ impl VideoSnap {
                             }
                         };
                         let off = a.offset as f64 / a.buf.sample_rate.max(1) as f64 + v.offset;
-                        events.push(Event { start: tm.secs(c.start), end: tm.secs(c.end()), index: 0, key: 60, vel: 100, source: si, src_start: off, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1 });
+                        events.push(Event { start: tm.secs(c.start), end: tm.secs(c.end()), index: 0, key: 60, vel: 100, source: si, src_start: off, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1, mods: None });
                     }
                 }
             }
@@ -405,8 +450,8 @@ mod tests {
         sm.sample = Some(std::sync::Arc::new(crate::audio::AudioBuf { channels: vec![vec![0.0; 48_000]], sample_rate: 48_000 }));
         tr.video.flip = FlipMode::AlternateH;
         let notes = vec![
-            Note { start: 0.0, len: 1.0, key: 60, vel: 100, selected: false, slide: false },
-            Note { start: 2.0, len: 0.5, key: 72, vel: 100, selected: false, slide: false },
+            Note { start: 0.0, len: 1.0, key: 60, vel: 100, selected: false, slide: false, ..Default::default() },
+            Note { start: 2.0, len: 0.5, key: 72, vel: 100, selected: false, slide: false, ..Default::default() },
         ];
         tr.clips.push(Clip { id: 99, name: "c".into(), start: 4.0, len: 4.0, data: ClipData::Midi(notes), muted: false, pattern: 0 });
         (p, t)
@@ -432,6 +477,37 @@ mod tests {
         assert!(VideoSnap::build(&p).layer(t).is_none());
     }
 
+    /// A note's syllable picks the part of the video it shows (reversed with the sampler), and
+    /// a scratch reaches the video.
+    #[test]
+    fn syllables_and_scratch_in_video() {
+        let (mut p, t) = project();
+        let st = &mut p.track_mut(t).unwrap().instruments[0].sampler_mut().unwrap().settings;
+        st.syllables = crate::daw::voicemod::split_at(&[0.25, 0.5], &[]);
+        if let ClipData::Midi(ns) = &mut p.track_mut(t).unwrap().clips[0].data {
+            ns[0].syl = 2;
+            ns[1].syl = 3;
+            ns[1].syl_off = 0.5;
+        }
+        let s = VideoSnap::build(&p);
+        let e = &s.layer(t).unwrap().events;
+        // the sample is a second long: syllable 2 is 0.25..0.5 s, syllable 3 starts at 0.5
+        assert_eq!((e[0].src_start, e[0].src_lo, e[0].src_hi), (0.25, 0.25, 0.5));
+        assert_eq!((e[1].src_start, e[1].src_lo, e[1].src_hi), (0.75, 0.5, 1.0));
+        assert!(e[0].mods.is_none());
+        let st = &mut p.track_mut(t).unwrap().instruments[0].sampler_mut().unwrap().settings;
+        st.reverse = true;
+        st.scratch.on = true;
+        st.scratch.points = vec![(0.0, -1.0)];
+        let s = VideoSnap::build(&p);
+        let e = &s.layer(t).unwrap().events;
+        // reversed, syllable 2 is still 0.25..0.5 s of the file; reversed playback starts at its
+        // end, and the backwards scratch turns that round again: forwards from 0.25
+        assert_eq!((e[0].src_lo, e[0].src_hi), (0.25, 0.5));
+        assert_eq!(e[0].src_start, 0.25);
+        assert!((e[0].src_time(e[0].start + 0.1) - 0.35).abs() < 1e-9, "{}", e[0].src_time(e[0].start + 0.1));
+    }
+
     #[test]
     fn scenes_and_cues() {
         let (mut p, t) = project();
@@ -455,7 +531,7 @@ mod tests {
 
     #[test]
     fn src_time_clamps_to_region() {
-        let e = Event { start: 1.0, end: 2.0, index: 0, key: 60, vel: 100, source: 0, src_start: 3.0, rate: -2.0, src_lo: 2.0, src_hi: 3.0, flip: (false, false), voice: 1 };
+        let e = Event { start: 1.0, end: 2.0, index: 0, key: 60, vel: 100, source: 0, src_start: 3.0, rate: -2.0, src_lo: 2.0, src_hi: 3.0, flip: (false, false), voice: 1, mods: None };
         assert_eq!(e.src_time(1.25), 2.5);
         assert_eq!(e.src_time(1.9), 2.0);
     }
@@ -469,7 +545,7 @@ mod tests {
         let tr = p.track_mut(t).unwrap();
         tr.instruments[0].video = Some("v.mp4".into());
         tr.video.speed = Speed::FollowPitch;
-        let notes = vec![Note { start: 0.0, len: 1.0, key: 72, vel: 100, selected: false, slide: false }];
+        let notes = vec![Note { start: 0.0, len: 1.0, key: 72, vel: 100, selected: false, slide: false, ..Default::default() }];
         tr.clips.push(Clip { id: 7, name: "c".into(), start: 0.0, len: 4.0, data: ClipData::Midi(notes), muted: false, pattern: 0 });
         let s = VideoSnap::build(&p);
         let l = s.layer(t).expect("layer");
@@ -482,7 +558,7 @@ mod tests {
     /// A held chord turns into steps that walk its notes; a lone note retriggers each step.
     #[test]
     fn arpeggio_steps() {
-        let ev = |start: f64, end: f64, key: u8| Event { start, end, index: 0, key, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 9.0, flip: (false, false), voice: 1 };
+        let ev = |start: f64, end: f64, key: u8| Event { start, end, index: 0, key, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 9.0, flip: (false, false), voice: 1, mods: None };
         let chord = vec![ev(0.0, 1.0, 60), ev(0.0, 1.0, 64), ev(0.0, 1.0, 67)];
         let up = arpeggiate(&chord, Arp::Up, 0.25);
         assert_eq!(up.iter().map(|e| (e.start, e.key)).collect::<Vec<_>>(), vec![(0.0, 60), (0.25, 64), (0.5, 67), (0.75, 60)]);

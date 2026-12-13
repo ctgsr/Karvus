@@ -69,6 +69,9 @@ pub fn source_label(p: &Path) -> String {
 pub fn local_output(path: &Path) -> anyhow::Result<String> {
     use anyhow::{anyhow, Context};
     let name = path.file_name().ok_or_else(|| anyhow!("{} has no file name", path.display()))?;
+    if crate::platform::is_network_path(path) {
+        return Err(anyhow!("{} is a network path", path.display()));
+    }
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let dir = crate::platform::canonicalize(parent).with_context(|| format!("the folder {} doesn't exist", parent.display()))?;
     if !dir.is_dir() {

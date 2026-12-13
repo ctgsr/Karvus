@@ -38,7 +38,7 @@ pub fn keyboard(app: &mut App, ui: &mut Ui) {
         let typing = ui.memory(|m| m.focused().is_some());
         if app.keyboard_enabled && !typing {
             let pressed: Vec<i32> = ui.input(|i| {
-                KEYMAP.iter().filter(|(k, _)| i.key_pressed(*k) && !i.modifiers.command && !i.modifiers.alt).map(|(_, o)| kb_base + o).collect()
+                KEYMAP.iter().filter(|(k, _)| i.key_pressed(*k) && !i.modifiers.command && !i.modifiers.alt && !(i.modifiers.shift && *k == Key::R)).map(|(_, o)| kb_base + o).collect()
             });
             for m in pressed {
                 app.audition_note(m);
@@ -92,7 +92,7 @@ pub fn keyboard(app: &mut App, ui: &mut Ui) {
                     fill = pal::accent();
                 }
                 painter.rect_filled(r, 2.0, fill);
-                painter.rect_stroke(r, 2.0, Stroke::new(1.0, Color32::from_rgb(60, 60, 70)), egui::StrokeKind::Inside);
+                painter.rect_stroke(r, 2.0, Stroke::new(1.0, pal::dk(60, 60, 70)), egui::StrokeKind::Inside);
                 if m % 12 == 0 && pass == 0 {
                     painter.text(pos2(r.center().x, r.bottom() - 4.0), egui::Align2::CENTER_BOTTOM, app.convention.midi_to_name(m), egui::FontId::proportional(9.0), Color32::from_rgb(70, 70, 80));
                 }

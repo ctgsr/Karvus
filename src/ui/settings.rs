@@ -90,6 +90,31 @@ fn appearance(app: &mut App, ui: &mut Ui) {
             crate::ui::theme::set(ui.ctx(), p.palette);
         }
         ui.horizontal(|ui| {
+            if ui.button("Export theme…").on_hover_text("Save these colours to a .json file").clicked() {
+                let name = p.theme.clone();
+                if let Some(f) = rfd::FileDialog::new().add_filter("Karvus theme", &["json"]).set_file_name(format!("{name}.json")).save_file() {
+                    let t = crate::ui::theme::ThemeFile { name, palette: p.palette };
+                    app.status = match t.save(&f) {
+                        Ok(()) => format!("Theme saved to {}", f.display()),
+                        Err(e) => format!("Couldn't save the theme: {e}"),
+                    };
+                }
+            }
+            if ui.button("Import theme…").on_hover_text("Load colours from a theme file").clicked() {
+                if let Some(f) = rfd::FileDialog::new().add_filter("Karvus theme", &["json"]).pick_file() {
+                    match crate::ui::theme::ThemeFile::load(&f) {
+                        Ok(t) => {
+                            p.theme = t.name;
+                            p.palette = t.palette;
+                            crate::ui::theme::set(ui.ctx(), p.palette);
+                        }
+                        Err(e) => app.status = format!("Couldn't load the theme: {e}"),
+                    }
+                }
+            }
+        });
+        let p = &mut app.prefs;
+        ui.horizontal(|ui| {
             ui.label("Interface size");
             ui.add(egui::Slider::new(&mut p.ui_scale, 0.6..=2.0).step_by(0.05).custom_formatter(|v, _| format!("{:.0} %", v * 100.0))).on_hover_text("Scales the whole window (applied when you let go)");
             if (p.ui_scale - 1.0).abs() > 1e-3 && ui.small_button("100 %").clicked() {
@@ -214,10 +239,61 @@ fn projects(app: &mut App, ui: &mut Ui) {
     });
 }
 
+fn plugins(app: &mut App, ui: &mut Ui) {
+    use crate::plugins::Format;
+    section(ui, "Plugins");
+    card(ui, |ui| {
+        let mut changed = false;
+        for (fmt, label) in [(Format::Vst2, "VST2"), (Format::Vst3, "VST3"), (Format::Clap, "CLAP")] {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{label} folders")).strong());
+                if ui.small_button("Add folder…").clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        if let Some(v) = app.prefs.plugin_paths.get_mut(fmt) {
+                            if !v.contains(&dir) {
+                                v.push(dir);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            });
+            let mut remove = None;
+            for (i, d) in app.prefs.plugin_paths.get(fmt).iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(i);
+                    }
+                    ui.label(RichText::new(d.display().to_string()).monospace().small());
+                });
+            }
+            if let (Some(i), Some(v)) = (remove, app.prefs.plugin_paths.get_mut(fmt)) {
+                v.remove(i);
+                changed = true;
+            }
+            let defaults: Vec<String> = crate::plugins::default_search_paths(fmt).iter().map(|p| p.display().to_string()).collect();
+            ui.label(RichText::new("Also searched: standard folders").small().color(pal::text_dim())).on_hover_text(defaults.join("\n"));
+        }
+        if ui.button("Rescan plugins").clicked() || changed {
+            // the scan reads the folders from the saved settings
+            app.prefs.sanitize();
+            let _ = crate::settings::save(&app.prefs);
+            crate::ui::plugins::rescan(app, false);
+        }
+        ui.separator();
+        ui.checkbox(&mut app.prefs.load_any_plugin, "Projects may load any plugin file")
+            .on_hover_text("Off: a project only loads plugins in the folders above, the standard folders, scanned ones, or ones you loaded yourself. On: it loads whatever file it names.");
+        if app.prefs.load_any_plugin {
+            ui.label(RichText::new("Only open projects you trust: loading a plugin runs its code, and a project from someone else could name any program.").small().color(pal::warn()));
+        }
+    });
+}
+
 pub fn panel(app: &mut App, ui: &mut Ui) {
     appearance(app, ui);
     transcription(app, ui);
     projects(app, ui);
+    plugins(app, ui);
 
     section(ui, "Note naming");
     card(ui, |ui| {

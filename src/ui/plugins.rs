@@ -208,7 +208,7 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
                     }
                     let col = match g.instrument {
                         Some(true) => pal::accent(),
-                        Some(false) => Color32::WHITE,
+                        Some(false) => pal::text(),
                         None => pal::text_dim(),
                     };
                     ui.label(RichText::new(&g.name).strong().color(col));
@@ -278,7 +278,7 @@ fn star(ui: &mut Ui, filled: bool, col: Color32) -> egui::Response {
             c + egui::vec2(a.cos(), a.sin()) * rad
         })
         .collect();
-    let col = if resp.hovered() { Color32::WHITE } else { col };
+    let col = if resp.hovered() { pal::text() } else { col };
     if filled {
         // fill as triangles from the centre (the star isn't convex)
         for i in 0..10 {

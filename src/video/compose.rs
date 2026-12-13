@@ -49,6 +49,66 @@ enum Op {
     Posterize(f32),
     Scanlines(f32, f32),
     Key { cb: f32, cr: f32, tol: f32, soft: f32, spill: f32 },
+    /// Colour grade: exposure gain, contrast, white balance gains, saturation, vibrance,
+    /// lift, 1 / gamma, gain.
+    Grade { exp: f32, contrast: f32, wb: [f32; 3], sat: f32, vib: f32, lift: f32, inv_gamma: f32, gain: f32 },
+}
+
+/// Vibrato swirl: the picture turns by up to `angle` radians at its centre, less further out.
+#[derive(Clone, Copy)]
+struct Swirl {
+    angle: f32,
+    radius: f32,
+    /// Centre, relative to the picture's centre, in output pixels.
+    c: [f32; 2],
+}
+
+/// Scratch wave: a sideways ripple (in source pixels) and a smear along it.
+#[derive(Clone, Copy)]
+struct Wave {
+    amp: f32,
+    freq: f32,
+    phase: f32,
+    smear: f32,
+}
+
+/// Outline and drop shadow of what a cell draws, from a coarse mask of its alpha.
+struct Mask {
+    /// Screen position of mask pixel (0, 0) and screen pixels per mask pixel.
+    x0: f32,
+    y0: f32,
+    f: f32,
+    w: usize,
+    h: usize,
+    /// Distance from the drawn shape, in screen pixels (0 inside).
+    dist: Vec<f32>,
+    /// Blurred alpha (shadow).
+    soft: Vec<f32>,
+    outline: Option<([f32; 3], f32, f32, f32)>,
+    /// (colour, offset x, offset y, opacity)
+    shadow: Option<([f32; 3], f32, f32, f32)>,
+}
+
+impl Mask {
+    fn at(&self, v: &[f32], x: f32, y: f32, outside: f32) -> f32 {
+        let fx = (x - self.x0) / self.f - 0.5;
+        let fy = (y - self.y0) / self.f - 0.5;
+        if fx < -1.0 || fy < -1.0 || fx > self.w as f32 || fy > self.h as f32 {
+            return outside;
+        }
+        let (x0, y0) = (fx.floor(), fy.floor());
+        let (ax, ay) = (fx - x0, fy - y0);
+        let g = |x: f32, y: f32| -> f32 {
+            if x < 0.0 || y < 0.0 || x >= self.w as f32 || y >= self.h as f32 {
+                outside
+            } else {
+                v[y as usize * self.w + x as usize]
+            }
+        };
+        let top = g(x0, y0) + (g(x0 + 1.0, y0) - g(x0, y0)) * ax;
+        let bot = g(x0, y0 + 1.0) + (g(x0 + 1.0, y0 + 1.0) - g(x0, y0 + 1.0)) * ax;
+        top + (bot - top) * ay
+    }
 }
 
 struct Prepared {
@@ -71,6 +131,12 @@ struct Prepared {
     /// A turned cell: (cx, cy, cos, sin, half width, half height); pixels outside are skipped.
     cell: Option<[f32; 6]>,
     tv: Option<Tv>,
+    /// The cell's own rectangle (the picture stays inside it; `clip` may be larger for an
+    /// outline or shadow).
+    inner: [i32; 4],
+    swirl: Option<Swirl>,
+    wave: Option<Wave>,
+    mask: Option<Mask>,
 }
 
 /// The old TV effect, resolved for one frame.
@@ -214,6 +280,10 @@ fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
             src: [0.0, 0.0, 1.0, 1.0],
             cell: None,
             tv: None,
+            inner: clip,
+            swirl: None,
+            wave: None,
+            mask: None,
         });
     };
     // a trail cell shows the track as it was `delay` seconds ago
@@ -261,6 +331,9 @@ fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
     let mut alpha = p.alpha;
     let mut ops = Vec::new();
     let mut tv = None;
+    let mut swirl = None;
+    let mut wave = None;
+    let (mut outline, mut shadow) = (None, None);
     for fx in layer.fx.iter().filter(|f| f.enabled) {
         let v = |i: usize| VideoFx::p(fx, i);
         match fx.kind {
@@ -295,6 +368,51 @@ fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
                 ops.push(Op::Key { cb, cr, tol: v(1), soft: v(2), spill: v(3) });
             }
             VideoFxType::Opacity => alpha *= v(0),
+            VideoFxType::Grade => {
+                let (temp, tint) = (v(2), v(3));
+                ops.push(Op::Grade {
+                    exp: 2f32.powf(v(0)),
+                    contrast: v(1),
+                    wb: [1.0 + 0.3 * temp + 0.1 * tint, 1.0 - 0.2 * tint, 1.0 - 0.3 * temp + 0.1 * tint],
+                    sat: v(4),
+                    vib: v(5),
+                    lift: v(6),
+                    inv_gamma: 1.0 / v(7).max(0.05),
+                    gain: v(8),
+                });
+            }
+            VideoFxType::Swirl => {
+                let lfo = if v(0) < 0.5 { ev.vibrato(at) as f32 } else { (std::f64::consts::TAU * v(3) as f64 * (at - ev.start)).sin() as f32 };
+                let angle = (v(1) * 3.0 * lfo).clamp(-1.25, 1.25);
+                if angle.abs() > 1e-4 {
+                    swirl = Some(Swirl { angle, radius: v(2) * w.min(h) * 0.5 * (w.max(h) / w.min(h)).sqrt(), c: [(v(4) - 0.5) * w, (v(5) - 0.5) * h] });
+                }
+            }
+            VideoFxType::Wave => {
+                let (int, dir, phase) = if v(0) < 0.5 {
+                    match ev.scratch(at) {
+                        Some((rate, moved)) => (((rate - 1.0).abs() as f32).min(1.0), if rate < 0.0 { -1.0 } else { 1.0 }, (moved.abs().fract() * std::f64::consts::TAU) as f32),
+                        None => (0.0, 1.0, 0.0),
+                    }
+                } else {
+                    (1.0, 1.0, ((at - ev.start) * v(4) as f64 * std::f64::consts::TAU) as f32)
+                };
+                if int > 1e-3 {
+                    wave = Some(Wave { amp: (v(1) * 1.5 * int * dir).clamp(-0.35, 0.35) * sw, freq: v(2).clamp(0.25, 64.0), phase, smear: v(3) * int * dir });
+                }
+            }
+            VideoFxType::Outline => {
+                if v(0) > 0.0 && v(5) > 0.0 {
+                    outline = Some((hsv(v(1), v(2), v(3)), v(0) * k, v(4), v(5)));
+                }
+            }
+            VideoFxType::Shadow => {
+                if v(3) > 0.0 {
+                    let (s, c) = v(1).to_radians().sin_cos();
+                    shadow = Some((v(0) * k * c, v(0) * k * s, v(2) * k, v(3), v(4)));
+                }
+            }
+            VideoFxType::Echo => {}
             VideoFxType::NoteFade => {
                 let tf = t as f32;
                 let fin = v(0) / 1000.0;
@@ -314,7 +432,11 @@ fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
     sx *= zoom;
     sy *= zoom;
     let (sin, cos) = rot.to_radians().sin_cos();
-    Some(Prepared {
+    // an outline or shadow may reach past the cell
+    let reach = outline.map(|o| o.1 + 1.0).unwrap_or(0.0).max(shadow.map(|s| s.0.abs().max(s.1.abs()) + s.2 + 1.0).unwrap_or(0.0)).ceil() as i32;
+    let inner = clip;
+    let clip = if reach > 0 && cell.is_none() { [clip[0] - reach, clip[1] - reach, clip[2] + reach, clip[3] + reach].map(|v| v.max(0)) } else { clip };
+    let mut pr = Prepared {
         img,
         clip,
         cx,
@@ -332,7 +454,107 @@ fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
         src,
         cell,
         tv,
-    })
+        inner,
+        swirl,
+        wave,
+        mask: None,
+    };
+    if outline.is_some() || shadow.is_some() {
+        pr.mask = Some(build_mask(&pr, outline, shadow));
+    }
+    Some(pr)
+}
+
+fn hsv(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let c = hue_rgb(h);
+    c.map(|x| v * (1.0 - s + s * x))
+}
+
+/// The cell's drawn alpha on a coarse grid over its clip, turned into a distance field
+/// (outline) and a blurred copy (shadow).
+fn build_mask(p: &Prepared, outline: Option<([f32; 3], f32, f32, f32)>, shadow: Option<(f32, f32, f32, f32, f32)>) -> Mask {
+    let [x0, y0, x1, y1] = p.clip;
+    let (cw, ch) = ((x1 - x0).max(1) as f32, (y1 - y0).max(1) as f32);
+    let f = (cw.max(ch) / 360.0).max(1.0);
+    let (w, h) = ((cw / f).ceil() as usize + 1, (ch / f).ceil() as usize + 1);
+    let mut base = vec![0.0f32; w * h];
+    for j in 0..h {
+        for i in 0..w {
+            let (sx, sy) = (x0 as f32 + (i as f32 + 0.5) * f, y0 as f32 + (j as f32 + 0.5) * f);
+            base[j * w + i] = shade(p, sx as i32, sy as i32, sx, sy).map(|x| x.1).unwrap_or(0.0);
+        }
+    }
+    // chamfer distance to the shape, in mask pixels
+    let mut dist: Vec<f32> = base.iter().map(|a| if *a > 0.5 { 0.0 } else { 1e6 }).collect();
+    if outline.is_some() {
+        let d2 = std::f32::consts::SQRT_2;
+        for j in 0..h {
+            for i in 0..w {
+                let mut d = dist[j * w + i];
+                if i > 0 { d = d.min(dist[j * w + i - 1] + 1.0); }
+                if j > 0 {
+                    d = d.min(dist[(j - 1) * w + i] + 1.0);
+                    if i > 0 { d = d.min(dist[(j - 1) * w + i - 1] + d2); }
+                    if i + 1 < w { d = d.min(dist[(j - 1) * w + i + 1] + d2); }
+                }
+                dist[j * w + i] = d;
+            }
+        }
+        for j in (0..h).rev() {
+            for i in (0..w).rev() {
+                let mut d = dist[j * w + i];
+                if i + 1 < w { d = d.min(dist[j * w + i + 1] + 1.0); }
+                if j + 1 < h {
+                    d = d.min(dist[(j + 1) * w + i] + 1.0);
+                    if i + 1 < w { d = d.min(dist[(j + 1) * w + i + 1] + d2); }
+                    if i > 0 { d = d.min(dist[(j + 1) * w + i - 1] + d2); }
+                }
+                dist[j * w + i] = d;
+            }
+        }
+        dist.iter_mut().for_each(|d| *d *= f);
+    }
+    // box blur, three passes each way
+    let mut soft = Vec::new();
+    if let Some(s) = shadow {
+        soft = base.clone();
+        let r = (s.2 / f / 1.7).round() as usize;
+        if r > 0 {
+            let mut tmp = vec![0.0f32; w * h];
+            for _ in 0..3 {
+                for j in 0..h {
+                    let row = &soft[j * w..(j + 1) * w];
+                    let mut acc: f32 = row[..r.min(w)].iter().sum();
+                    for i in 0..w {
+                        if i + r < w { acc += row[i + r]; }
+                        if i > r { acc -= row[i - r - 1]; }
+                        let n = (i + r).min(w - 1) - i.saturating_sub(r) + 1;
+                        tmp[j * w + i] = acc / n as f32;
+                    }
+                }
+                for i in 0..w {
+                    let mut acc: f32 = (0..r.min(h)).map(|j| tmp[j * w + i]).sum();
+                    for j in 0..h {
+                        if j + r < h { acc += tmp[(j + r) * w + i]; }
+                        if j > r { acc -= tmp[(j - r - 1) * w + i]; }
+                        let n = (j + r).min(h - 1) - j.saturating_sub(r) + 1;
+                        soft[j * w + i] = acc / n as f32;
+                    }
+                }
+            }
+        }
+    }
+    Mask {
+        x0: x0 as f32,
+        y0: y0 as f32,
+        f,
+        w,
+        h,
+        dist,
+        soft,
+        outline: outline.map(|(c, th, soft, op)| (c, th, soft, op)),
+        shadow: shadow.map(|(dx, dy, _, op, br)| ([br; 3], dx, dy, op)),
+    }
 }
 
 #[inline]
@@ -359,149 +581,219 @@ fn sample(img: &Image, u: f32, v: f32) -> [f32; 3] {
     o
 }
 
+/// The colour and alpha the cell draws at screen point (`fx`, `fy`) (pixel `x`, `y`).
+fn shade(p: &Prepared, x: i32, y: i32, fx: f32, fy: f32) -> Option<([f32; 3], f32)> {
+    let [ia, ib, ic, id] = p.inner;
+    if p.cell.is_none() && (x < ia || y < ib || x >= ic || y >= id) {
+        return None;
+    }
+    let (sw, sh) = (p.src[2], p.src[3]);
+    if let Some([ccx, ccy, c, s, hw, hh]) = p.cell {
+        let (dx, dy) = (fx - ccx, fy - ccy);
+        if (c * dx + s * dy).abs() > hw || (-s * dx + c * dy).abs() > hh {
+            return None;
+        }
+    }
+    let mut lx = fx - p.cx;
+    let mut ly = fy - p.cy;
+    // (cell-centred position, for the vignette)
+    let (vx, vy) = (lx, ly);
+    if let Some(tv) = &p.tv {
+        if tv.jitter > 0.0 {
+            // each line wobbles; now and then a band tears further
+            let line = (y as u32) / 2;
+            let tear = if noise(tv.frame, line / 24) > 0.85 { 4.0 } else { 1.0 };
+            lx += tv.jitter * tear * noise(tv.frame.wrapping_mul(7919), line);
+        }
+    }
+    if let Some(sw) = &p.swirl {
+        let (dx, dy) = (lx - sw.c[0], ly - sw.c[1]);
+        let r = (dx * dx + dy * dy).sqrt();
+        if r < sw.radius {
+            let f = 1.0 - r / sw.radius;
+            let ang = sw.angle * f * f * (3.0 - 2.0 * f);
+            let (s, c) = ang.sin_cos();
+            lx = sw.c[0] + c * dx - s * dy;
+            ly = sw.c[1] + s * dx + c * dy;
+        }
+    }
+    if p.pix > 1.0 {
+        lx = ((lx / p.pix).floor() + 0.5) * p.pix;
+        ly = ((ly / p.pix).floor() + 0.5) * p.pix;
+    }
+    let rx = p.cos * lx + p.sin * ly;
+    let ry = -p.sin * lx + p.cos * ly;
+    let mut u = rx * p.inv_sx + sw * 0.5;
+    let mut v = ry * p.inv_sy + sh * 0.5;
+    let mut smear = 0.0;
+    if let Some(wv) = &p.wave {
+        u += (std::f32::consts::TAU * (v / sh.max(1.0)) * wv.freq + wv.phase).sin() * wv.amp;
+        smear = wv.smear * 0.25 * sw;
+    }
+    if p.flip_h {
+        u = sw - u;
+    }
+    if p.flip_v {
+        v = sh - v;
+    }
+    if let Some(m) = p.mirror {
+        if (m == 0 || m == 4) && u > sw * 0.5 {
+            u = sw - u;
+        }
+        if m == 1 && u < sw * 0.5 {
+            u = sw - u;
+        }
+        if (m == 2 || m == 4) && v > sh * 0.5 {
+            v = sh - v;
+        }
+        if m == 3 && v < sh * 0.5 {
+            v = sh - v;
+        }
+    }
+    if u < 0.0 || v < 0.0 || u >= sw || v >= sh {
+        return None;
+    }
+    let mut c = match &p.tv {
+        Some(tv) => {
+            let v = if tv.roll > 0.0 { (v + tv.roll * sh).rem_euclid(sh) } else { v };
+            let mut c = sample(&p.img, u + p.src[0], v + p.src[1]);
+            if tv.bleed > 0.0 {
+                // red and blue smear sideways
+                let b = tv.bleed * p.inv_sx;
+                c[0] = sample(&p.img, (u + b).clamp(0.0, sw - 0.01) + p.src[0], v + p.src[1])[0];
+                c[2] = sample(&p.img, (u - b).clamp(0.0, sw - 0.01) + p.src[0], v + p.src[1])[2];
+            }
+            if tv.noise > 0.0 {
+                let n = noise(tv.frame.wrapping_mul(31).wrapping_add(x as u32), y as u32) * 0.35 * tv.noise;
+                for ch in c.iter_mut() {
+                    *ch += n;
+                }
+            }
+            if tv.vignette > 0.0 {
+                let d = (vx / tv.half[0]).powi(2) + (vy / tv.half[1]).powi(2);
+                let g = (1.0 - tv.vignette * d * 0.6).max(0.0);
+                for ch in c.iter_mut() {
+                    *ch *= g;
+                }
+            }
+            c
+        }
+        None if smear != 0.0 => {
+            // average along the ripple
+            let mut acc = [0.0f32; 3];
+            for k in [-1.0f32, -0.5, 0.0, 0.5, 1.0] {
+                let c = sample(&p.img, (u + smear * k).clamp(0.0, sw - 0.01) + p.src[0], v + p.src[1]);
+                for i in 0..3 {
+                    acc[i] += c[i] * 0.2;
+                }
+            }
+            acc
+        }
+        None => sample(&p.img, u + p.src[0], v + p.src[1]),
+    };
+    let mut a = p.alpha;
+    for op in &p.ops {
+        match *op {
+            Op::Matrix(m, off) => {
+                c = [
+                    m[0] * c[0] + m[1] * c[1] + m[2] * c[2] + off[0],
+                    m[3] * c[0] + m[4] * c[1] + m[5] * c[2] + off[1],
+                    m[6] * c[0] + m[7] * c[1] + m[8] * c[2] + off[2],
+                ];
+            }
+            Op::Tint(t, amt) => {
+                let l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+                for i in 0..3 {
+                    c[i] += (l * t[i] - c[i]) * amt;
+                }
+            }
+            Op::Invert(amt) => {
+                for ch in c.iter_mut() {
+                    *ch += (1.0 - 2.0 * *ch) * amt;
+                }
+            }
+            Op::Posterize(l) => {
+                for ch in c.iter_mut() {
+                    *ch = (ch.clamp(0.0, 1.0) * (l - 1.0)).round() / (l - 1.0);
+                }
+            }
+            Op::Scanlines(amt, sp) => {
+                if (y as f32 % sp) < sp * 0.5 {
+                    for ch in c.iter_mut() {
+                        *ch *= 1.0 - amt;
+                    }
+                }
+            }
+            Op::Grade { exp, contrast, wb, sat, vib, lift, inv_gamma, gain } => {
+                for i in 0..3 {
+                    c[i] = ((c[i] * exp * wb[i] - 0.18) * contrast + 0.18).max(0.0);
+                }
+                let l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+                let mx = c[0].max(c[1]).max(c[2]);
+                let mn = c[0].min(c[1]).min(c[2]);
+                // vibrance pushes the dull colours more than the vivid ones
+                let s = sat * (1.0 + vib * (1.0 - (mx - mn).clamp(0.0, 1.0)));
+                for ch in c.iter_mut() {
+                    let x = (l + (*ch - l) * s).max(0.0);
+                    let x = (x * gain + lift * (1.0 - x)).clamp(0.0, 1.0);
+                    *ch = x.powf(inv_gamma);
+                }
+            }
+            Op::Key { cb, cr, tol, soft, spill } => {
+                let (pb, pr) = cbcr(c);
+                let d = (((pb - cb).powi(2) + (pr - cr).powi(2)).sqrt() / 0.7).min(1.0);
+                a *= smoothstep(tol, tol + soft, d);
+                let near = 1.0 - smoothstep(tol, tol + soft + 0.25, d);
+                if spill > 0.0 && near > 0.0 {
+                    let l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+                    for ch in c.iter_mut() {
+                        *ch += (l - *ch) * spill * near;
+                    }
+                }
+            }
+        }
+    }
+    if a <= 0.0 { None } else { Some((c, a)) }
+}
+
+fn blend(d: &mut [u8], c: [f32; 3], a: f32) {
+    for k in 0..3 {
+        let s = c[k].clamp(0.0, 1.0) * 255.0;
+        d[k] = (s * a + d[k] as f32 * (1.0 - a)).round() as u8;
+    }
+    d[3] = 255;
+}
+
 fn raster(p: &Prepared, band: &mut [u8], y_start: i32, width: i32) {
     let rows = (band.len() / (width as usize * 4)) as i32;
     let ya = p.clip[1].max(y_start);
     let yb = p.clip[3].min(y_start + rows);
     let xa = p.clip[0].max(0);
     let xb = p.clip[2].min(width);
-    let (sw, sh) = (p.src[2], p.src[3]);
     for y in ya..yb {
         let row = ((y - y_start) * width) as usize * 4;
         for x in xa..xb {
-            if let Some([ccx, ccy, c, s, hw, hh]) = p.cell {
-                let (dx, dy) = (x as f32 + 0.5 - ccx, y as f32 + 0.5 - ccy);
-                if (c * dx + s * dy).abs() > hw || (-s * dx + c * dy).abs() > hh {
-                    continue;
-                }
-            }
-            let mut lx = x as f32 + 0.5 - p.cx;
-            let mut ly = y as f32 + 0.5 - p.cy;
-            // (cell-centred position, for the vignette)
-            let (vx, vy) = (lx, ly);
-            if let Some(tv) = &p.tv {
-                if tv.jitter > 0.0 {
-                    // each line wobbles; now and then a band tears further
-                    let line = (y as u32) / 2;
-                    let tear = if noise(tv.frame, line / 24) > 0.85 { 4.0 } else { 1.0 };
-                    lx += tv.jitter * tear * noise(tv.frame.wrapping_mul(7919), line);
-                }
-            }
-            if p.pix > 1.0 {
-                lx = ((lx / p.pix).floor() + 0.5) * p.pix;
-                ly = ((ly / p.pix).floor() + 0.5) * p.pix;
-            }
-            let rx = p.cos * lx + p.sin * ly;
-            let ry = -p.sin * lx + p.cos * ly;
-            let mut u = rx * p.inv_sx + sw * 0.5;
-            let mut v = ry * p.inv_sy + sh * 0.5;
-            if p.flip_h {
-                u = sw - u;
-            }
-            if p.flip_v {
-                v = sh - v;
-            }
-            if let Some(m) = p.mirror {
-                if (m == 0 || m == 4) && u > sw * 0.5 {
-                    u = sw - u;
-                }
-                if m == 1 && u < sw * 0.5 {
-                    u = sw - u;
-                }
-                if (m == 2 || m == 4) && v > sh * 0.5 {
-                    v = sh - v;
-                }
-                if m == 3 && v < sh * 0.5 {
-                    v = sh - v;
-                }
-            }
-            if u < 0.0 || v < 0.0 || u >= sw || v >= sh {
-                continue;
-            }
-            let mut c = match &p.tv {
-                Some(tv) => {
-                    let v = if tv.roll > 0.0 { (v + tv.roll * sh).rem_euclid(sh) } else { v };
-                    let mut c = sample(&p.img, u + p.src[0], v + p.src[1]);
-                    if tv.bleed > 0.0 {
-                        // red and blue smear sideways
-                        let b = tv.bleed * p.inv_sx;
-                        c[0] = sample(&p.img, (u + b).clamp(0.0, sw - 0.01) + p.src[0], v + p.src[1])[0];
-                        c[2] = sample(&p.img, (u - b).clamp(0.0, sw - 0.01) + p.src[0], v + p.src[1])[2];
-                    }
-                    if tv.noise > 0.0 {
-                        let n = noise(tv.frame.wrapping_mul(31).wrapping_add(x as u32), y as u32) * 0.35 * tv.noise;
-                        for ch in c.iter_mut() {
-                            *ch += n;
-                        }
-                    }
-                    if tv.vignette > 0.0 {
-                        let d = (vx / tv.half[0]).powi(2) + (vy / tv.half[1]).powi(2);
-                        let g = (1.0 - tv.vignette * d * 0.6).max(0.0);
-                        for ch in c.iter_mut() {
-                            *ch *= g;
-                        }
-                    }
-                    c
-                }
-                None => sample(&p.img, u + p.src[0], v + p.src[1]),
-            };
-            let mut a = p.alpha;
-            for op in &p.ops {
-                match *op {
-                    Op::Matrix(m, off) => {
-                        c = [
-                            m[0] * c[0] + m[1] * c[1] + m[2] * c[2] + off[0],
-                            m[3] * c[0] + m[4] * c[1] + m[5] * c[2] + off[1],
-                            m[6] * c[0] + m[7] * c[1] + m[8] * c[2] + off[2],
-                        ];
-                    }
-                    Op::Tint(t, amt) => {
-                        let l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-                        for i in 0..3 {
-                            c[i] += (l * t[i] - c[i]) * amt;
-                        }
-                    }
-                    Op::Invert(amt) => {
-                        for ch in c.iter_mut() {
-                            *ch += (1.0 - 2.0 * *ch) * amt;
-                        }
-                    }
-                    Op::Posterize(l) => {
-                        for ch in c.iter_mut() {
-                            *ch = (ch.clamp(0.0, 1.0) * (l - 1.0)).round() / (l - 1.0);
-                        }
-                    }
-                    Op::Scanlines(amt, sp) => {
-                        if (y as f32 % sp) < sp * 0.5 {
-                            for ch in c.iter_mut() {
-                                *ch *= 1.0 - amt;
-                            }
-                        }
-                    }
-                    Op::Key { cb, cr, tol, soft, spill } => {
-                        let (pb, pr) = cbcr(c);
-                        let d = (((pb - cb).powi(2) + (pr - cr).powi(2)).sqrt() / 0.7).min(1.0);
-                        a *= smoothstep(tol, tol + soft, d);
-                        let near = 1.0 - smoothstep(tol, tol + soft + 0.25, d);
-                        if spill > 0.0 && near > 0.0 {
-                            let l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-                            for ch in c.iter_mut() {
-                                *ch += (l - *ch) * spill * near;
-                            }
-                        }
-                    }
-                }
-            }
-            if a <= 0.0 {
-                continue;
-            }
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
             let i = row + x as usize * 4;
             let d = &mut band[i..i + 4];
-            for k in 0..3 {
-                let s = c[k].clamp(0.0, 1.0) * 255.0;
-                d[k] = (s * a + d[k] as f32 * (1.0 - a)).round() as u8;
+            if let Some(m) = &p.mask {
+                if let Some((col, dx, dy, op)) = m.shadow {
+                    let a = m.at(&m.soft, fx - dx, fy - dy, 0.0) * op * p.alpha;
+                    if a > 0.002 {
+                        blend(d, col, a);
+                    }
+                }
+                if let Some((col, th, soft, op)) = m.outline {
+                    let dist = m.at(&m.dist, fx, fy, 1e6);
+                    let a = (1.0 - smoothstep(th * (1.0 - soft), th + 0.5, dist)) * op * p.alpha;
+                    if a > 0.002 {
+                        blend(d, col, a);
+                    }
+                }
             }
-            d[3] = 255;
+            if let Some((c, a)) = shade(p, x, y, fx, fy) {
+                blend(d, c, a);
+            }
         }
     }
 }
@@ -530,8 +822,29 @@ fn fill(out: &mut Image, bg: [u8; 3]) {
     }
 }
 
+/// `list` with each Echo effect's older copies put behind its cell, oldest first.
+fn with_echoes<'a>(list: &[Placement<'a>]) -> Vec<Placement<'a>> {
+    let mut out = Vec::with_capacity(list.len());
+    for p in list {
+        if let Some(fx) = p.layer.and_then(|l| l.fx.iter().find(|f| f.enabled && f.kind == VideoFxType::Echo)) {
+            let n = (fx.p(0).round() as usize).clamp(1, 8);
+            for i in (1..=n).rev() {
+                let mut e = *p;
+                e.delay += i as f64 * fx.p(1).max(0.01) as f64 * p.spb;
+                e.alpha *= fx.p(2).clamp(0.0, 1.0).powi(i as i32);
+                e.lens.zoom *= fx.p(3).max(0.05).powi(i as i32);
+                out.push(e);
+            }
+        }
+        out.push(*p);
+    }
+    out
+}
+
 /// Rasterise placements (in z order) on top of `out`.
 fn draw(out: &mut Image, list: &[Placement], t: f64, k: f32, frames: Frames) {
+    let echoed = with_echoes(list);
+    let list = &echoed[..];
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 12);
     // fetch (and JPEG-decode) the frames in parallel
     let mut prepared: Vec<Option<Prepared>> = Vec::new();
@@ -698,7 +1011,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn ev(start: f64, end: f64, key: u8) -> Event {
-        Event { start, end, index: 0, key, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 1.0, flip: (false, false), voice: 1 }
+        Event { start, end, index: 0, key, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 1.0, flip: (false, false), voice: 1, mods: None }
     }
 
     /// A layer showing the file `name` (a solid colour in the tests) during `events`.
@@ -917,5 +1230,97 @@ mod tests {
         assert!(a[0] > a[2] && b[2] > b[0], "{a:?} {b:?}");
         // the corners are darker than the middle (vignette)
         assert!(px(&out, 2, 2)[0] < px(&out, 30, 60)[0]);
+    }
+
+    fn with_fx(fx: &[(VideoFxType, &[(usize, f32)])], t: f64) -> Image {
+        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+        let mut l = layer(1, "halves", vec![ev(0.0, 10.0, 60)], NoteEnd::Hold);
+        for (kind, set) in fx {
+            let mut f = crate::video::fx::VideoFx::new(*kind);
+            for (i, v) in set.iter() {
+                f.params[*i] = *v;
+            }
+            l.fx.push(f);
+        }
+        let s = snap(sc, vec![l]);
+        let src = halves();
+        let mut out = Image::new(120, 120);
+        render(&s, t, &mut out, &move |_: &Path| Some(src.clone()));
+        out
+    }
+
+    #[test]
+    fn grade_outline_shadow() {
+        // darker exposure, lifted blacks
+        let g = with_fx(&[(VideoFxType::Grade, &[(0, -2.0)])], 1.0);
+        let r = px(&g, 20, 60)[0];
+        assert!(r > 30 && r < 110, "{r}");
+        let g = with_fx(&[(VideoFxType::Grade, &[(6, 0.4)])], 1.0);
+        assert!(px(&g, 20, 60)[1] > 60, "{:?}", px(&g, 20, 60));
+        // a half-size picture: a white line around it, black further out
+        let half = (VideoFxType::Transform, &[(0usize, 0.5f32)][..]);
+        let o = with_fx(&[half, (VideoFxType::Outline, &[(0, 6.0), (4, 0.0)])], 1.0);
+        assert!(near(px(&o, 27, 60), [255, 255, 255]), "{:?}", px(&o, 27, 60));
+        assert!(near(px(&o, 10, 60), [0, 0, 0]));
+        assert!(near(px(&o, 40, 60), [255, 0, 0]), "the picture stays on top");
+        // a white shadow down and to the right
+        let sh = with_fx(&[half, (VideoFxType::Shadow, &[(0, 12.0), (1, 45.0), (2, 0.0), (3, 1.0), (4, 1.0)])], 1.0);
+        assert!(px(&sh, 94, 94)[1] > 200, "{:?}", px(&sh, 94, 94));
+        assert!(near(px(&sh, 26, 26), [0, 0, 0]), "no shadow up-left");
+    }
+
+    #[test]
+    fn swirl_and_wave() {
+        let plain = with_fx(&[], 1.0);
+        let blue = |p: [u8; 3]| p[2] > 150 && p[0] < 100;
+        assert!(!blue(px(&plain, 59, 40)) && !blue(px(&plain, 59, 80)));
+        // its own wobble at its peak: one side of the middle turns into the other colour
+        let sw = with_fx(&[(VideoFxType::Swirl, &[(0, 1.0), (1, 1.0), (3, 0.25)])], 1.0);
+        assert!(blue(px(&sw, 59, 40)) != blue(px(&sw, 59, 80)), "{:?} {:?}", px(&sw, 59, 40), px(&sw, 59, 80));
+        assert!(!blue(px(&sw, 5, 5)), "outside the radius nothing moves");
+        // following the sampler without a vibrato: no change
+        let still = with_fx(&[(VideoFxType::Swirl, &[(1, 1.0)])], 1.0);
+        assert_eq!(still.px, plain.px);
+        // ripple sideways: right on one row, left on another
+        let wv = with_fx(&[(VideoFxType::Wave, &[(0, 1.0), (1, 0.3), (2, 1.0), (3, 0.0)])], 1.0);
+        assert!(blue(px(&wv, 50, 28)), "{:?}", px(&wv, 50, 28));
+        assert!(!blue(px(&wv, 70, 88)), "{:?}", px(&wv, 70, 88));
+    }
+
+    #[test]
+    fn echo_copies_trail_behind() {
+        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+        let mut l = layer(1, "halves", vec![ev(0.0, 10.0, 60)], NoteEnd::Hold);
+        let mut f = crate::video::fx::VideoFx::new(VideoFxType::Echo);
+        f.params = vec![3.0, 0.5, 0.5, 1.0];
+        l.fx.push(f);
+        let s = snap(sc, vec![l]);
+        let mut list = Vec::new();
+        scene_placements(&s, &s.scenes[0], 100.0, 100.0, 1.0, &mut list);
+        let e = with_echoes(&list);
+        assert_eq!(e.len(), 4);
+        // oldest and faintest first, the cell itself last
+        assert!(e[0].delay > e[1].delay && e[1].delay > e[2].delay && e[3].delay == 0.0);
+        assert!((e[2].delay - 0.5 * s.spb).abs() < 1e-9);
+        assert!((e[0].alpha - 0.125).abs() < 1e-6 && e[3].alpha == 1.0);
+    }
+
+    #[test]
+    fn scratch_moves_the_video() {
+        use crate::daw::voicemod::{Edge, Scratch, TimeMode, Vibrato};
+        use crate::video::snap::VoiceMods;
+        let mut e = ev(1.0, 4.0, 60);
+        e.src_start = 2.0;
+        e.src_lo = 0.0;
+        e.src_hi = 10.0;
+        let scratch = Scratch { on: true, time: TimeMode::Seconds, points: vec![(0.0, 1.0), (1.0, -1.0), (2.0, 1.0)], edge: Edge::Silence };
+        e.mods = Some(Arc::new(VoiceMods { vibrato: Vibrato::default(), scratch, spb: 0.5, unit: 1.0 }));
+        // forward while slowing, back to the start at the end of the backward stroke
+        assert!((e.src_time(1.5) - 2.25).abs() < 1e-9, "{}", e.src_time(1.5));
+        assert!((e.src_time(2.0) - 2.0).abs() < 1e-9);
+        assert!((e.src_time(2.5) - 1.75).abs() < 1e-9, "{}", e.src_time(2.5));
+        assert!((e.src_time(3.0) - 2.0).abs() < 1e-9);
+        let (rate, _) = e.scratch(2.0).unwrap();
+        assert!(rate < -0.9);
     }
 }

@@ -116,7 +116,8 @@ fn body(app: &mut App, ui: &mut Ui) {
     ui.label(
         RichText::new(
             "The FL Studio project reader is ported from DawVert (GPL-3.0-or-later). MuScriptor models, \
-             downloaded separately, are CC BY-NC 4.0 (Kyutai and Mirelo).",
+             downloaded separately, are CC BY-NC 4.0 (Kyutai and Mirelo). The vocoder uses WORLD \
+             (Masanori Morise, modified BSD licence) through rsworld-sys (MIT).",
         )
         .color(pal::text_dim()),
     );

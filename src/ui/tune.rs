@@ -157,7 +157,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     for (i, n) in NOTE_NAMES.iter().enumerate() {
                         let black = n.contains('#');
-                        let b = egui::Button::new(RichText::new(*n).monospace().color(if black { pal::text_dim() } else { egui::Color32::WHITE }))
+                        let b = egui::Button::new(RichText::new(*n).monospace().color(if black { pal::text_dim() } else { pal::text() }))
                             .selected(t.pitch_class == i)
                             .min_size(egui::vec2(28.0, 22.0));
                         if ui.add(b).clicked() {
@@ -241,6 +241,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut s.correction, Correction::Static, "Static shift").on_hover_text("One fixed transposition: keeps slides/vibrato, like a sampler's pitch knob");
             ui.selectable_value(&mut s.correction, Correction::Flatten, "Flatten (autotune)").on_hover_text("Correct every frame toward the target: robotic/T-Pain at fast retune");
+            ui.selectable_value(&mut s.correction, Correction::Vocoder, "Vocoder").on_hover_text("Analyse with the WORLD vocoder and resynthesise at the target pitch: very clean on voices and held notes");
             ui.selectable_value(&mut s.correction, Correction::RootNoteOnly, "Root note only").on_hover_text("Don't change audio, just store the detected root note in the WAV");
         });
         if s.correction == Correction::Flatten {
@@ -251,7 +252,9 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                 ui.label(RichText::new("This algorithm can't vary over time; the average correction is used. Use Spectral, PSOLA or Resample for real flattening.").small().color(pal::warn()));
             }
         }
-        if s.correction != Correction::RootNoteOnly {
+        if s.correction == Correction::Vocoder {
+            vocoder_ui(ui, s);
+        } else if s.correction != Correction::RootNoteOnly {
             pitch_algo_ui(ui, &mut s.pitch, "tune");
         }
     });
@@ -274,6 +277,55 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
     } else if let Some(t) = preview_apply(ui, app.job.is_some()) {
         app.run_tune(t);
     }
+    super::tune_clean::panel(app, ui);
+    super::tune_export::panel(app, ui);
+}
+
+fn vocoder_ui(ui: &mut Ui, s: &mut crate::dsp::tune::TuneSettings) {
+    use crate::dsp::world::{Engine, Voicing};
+    let v = &mut s.vocoder;
+    let mut ei = Engine::ALL.iter().position(|e| *e == v.engine).unwrap_or(0);
+    ui.horizontal(|ui| {
+        ui.label("Engine");
+        let labels: Vec<&str> = Engine::ALL.iter().map(|e| e.label()).collect();
+        if combo(ui, "voc_engine", &mut ei, &labels) {
+            v.engine = Engine::ALL[ei];
+        }
+    });
+    ui.label(RichText::new(match v.engine {
+        Engine::Hard => "Every voiced frame lands exactly on the target: perfectly flat.",
+        Engine::Soft => "Pulls the pitch toward the target by Strength, gliding at the retune speed; vibrato kept as set.",
+        Engine::VocalTract => "Soft retune where the low formants follow the pitch change a little (Warp), like a real voice.",
+        Engine::Hnm => "Vocal-tract retune resynthesised as harmonics plus shaped noise: airy, smooth.",
+    }).small().color(pal::text_dim()));
+    let default_voicing = v.engine.default_voicing();
+    let mut vi = match v.voicing { None => 0, Some(x) => 1 + Voicing::ALL.iter().position(|y| *y == x).unwrap_or(0) };
+    ui.horizontal(|ui| {
+        ui.label("Voicing");
+        let mut labels = vec![format!("Default ({})", default_voicing.label())];
+        labels.extend(Voicing::ALL.iter().map(|x| x.label().to_string()));
+        let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+        if combo(ui, "voc_voicing", &mut vi, &refs) {
+            v.voicing = if vi == 0 { None } else { Some(Voicing::ALL[vi - 1]) };
+        }
+    });
+    if v.engine != Engine::Hard {
+        ui.add(egui::Slider::new(&mut s.strength, 0.0..=1.0).text("Strength"));
+        ui.add(egui::Slider::new(&mut s.retune_ms, 0.0..=500.0).text("Retune speed").suffix(" ms").logarithmic(true).smallest_positive(1.0));
+        ui.add(egui::Slider::new(&mut s.keep_vibrato, 0.0..=1.0).text("Keep vibrato"));
+    }
+    let v = &mut s.vocoder;
+    match v.engine {
+        Engine::Hard | Engine::Soft => {
+            ui.add(egui::Slider::new(&mut v.formant_cents, -1200.0..=1200.0).text("Formant shift").suffix(" c")).on_hover_text("0 keeps the formants where they are (no chipmunk)");
+        }
+        Engine::VocalTract => {
+            ui.add(egui::Slider::new(&mut v.beta, 0.0..=1.0).text("Warp")).on_hover_text("How much the formants below 3 kHz follow the pitch change");
+        }
+        Engine::Hnm => {}
+    }
+    ui.add(egui::Slider::new(&mut v.breath, 0.0..=5.0).text("Breathiness")).on_hover_text("1 = unchanged, 0 = fully periodic (no air), above 1 more air");
+    ui.add(egui::Slider::new(&mut v.hf_bias, 0.0..=1.0).text("Breath: highs only")).on_hover_text("0 changes the air at every frequency, 1 only above about 1.5 kHz");
 }
 
 /// Shared pitch-algorithm editor (used by Tune and Stretch/Pitch tabs).
@@ -310,6 +362,9 @@ pub fn pitch_params_ui(ui: &mut Ui, p: &mut crate::dsp::pitch::PitchParams, id: 
             ui.checkbox(&mut p.preserve_formants, "Preserve formants");
             ui.add(egui::Slider::new(&mut p.formant_shift, -24.0..=24.0).text("Formant shift").suffix(" st"));
             rb_ui(ui, &mut p.stretch.rb, id);
+        }
+        PitchAlgo::Harmonic | PitchAlgo::ZeroPadded => {
+            ui.checkbox(&mut p.preserve_formants, "Preserve formants (no chipmunk)");
         }
         PitchAlgo::FrequencyShift => {
             ui.label(RichText::new("Moves every partial by the same Hz amount: the fundamental lands on target, harmonics go inharmonic (metallic).").small().color(pal::text_dim()));
@@ -374,6 +429,9 @@ pub fn stretch_algo_ui(ui: &mut Ui, p: &mut crate::dsp::stretch::StretchParams, 
             ui.label(RichText::new("Bigger FFT = smoother, more smeared. Use 8192+ for pads.").small().color(pal::text_dim()));
         }
         StretchAlgo::RubberBand => rb_ui(ui, &mut p.rb, id),
+        StretchAlgo::Psola => {
+            ui.label(RichText::new("Grains follow the sound's own pitch period: best on held, pitched notes.").small().color(pal::text_dim()));
+        }
         StretchAlgo::Granular => {
             ui.add(egui::Slider::new(&mut p.window_ms, 5.0..=500.0).text("Grain size").suffix(" ms").logarithmic(true));
             let mut ov = p.overlap as u32;

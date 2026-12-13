@@ -484,7 +484,7 @@ fn comp_graph(ui: &mut Ui, sh: &Shared) {
     let p = ui.painter_at(r);
     p.rect_filled(r, 4.0, pal::bg_deep());
     let at = |x_db: f32, y_db: f32| pos2(r.left() + r.width() * (x_db + 60.0) / 60.0, r.bottom() - r.height() * (y_db + 60.0) / 60.0);
-    p.line_segment([at(-60.0, -60.0), at(0.0, 0.0)], Stroke::new(1.0, Color32::from_gray(50)));
+    p.line_segment([at(-60.0, -60.0), at(0.0, 0.0)], Stroke::new(1.0, pal::dk(50, 50, 50)));
     let (thr, ratio, knee) = (sh.get(comp::THRESHOLD), sh.get(comp::RATIO), sh.get(comp::KNEE));
     let pts: Vec<Pos2> = (0..=60).map(|i| {
         let x = -60.0 + i as f32;
@@ -613,7 +613,7 @@ fn spectrum_panel(ui: &mut Ui, sh: &Shared) {
     // grid: decades, dB every 12, and every C (FL naming: C5 = middle C)
     for dec in [100.0f32, 1000.0, 10000.0] {
         let x = x_of_f(r, dec);
-        p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, Color32::from_gray(44)));
+        p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, pal::dk(44, 44, 44)));
     }
     for k in 0..9 {
         let db = -(k as f32) * 12.0;
@@ -624,7 +624,7 @@ fn spectrum_panel(ui: &mut Ui, sh: &Shared) {
     for oct in 1..=9 {
         let f = 261.626 * 2f32.powi(oct - 5);
         let x = x_of_f(r, f);
-        p.line_segment([pos2(x, r.bottom() - 10.0), pos2(x, r.bottom())], Stroke::new(1.0, Color32::from_gray(70)));
+        p.line_segment([pos2(x, r.bottom() - 10.0), pos2(x, r.bottom())], Stroke::new(1.0, pal::dk(70, 70, 70)));
         p.text(pos2(x + 2.0, r.bottom() - 1.0), egui::Align2::LEFT_BOTTOM, format!("C{oct}"), egui::FontId::proportional(9.0), pal::text_dim());
     }
     let vals = sh.values();
@@ -679,7 +679,7 @@ fn spectrum_panel(ui: &mut Ui, sh: &Shared) {
         let midi = 69.0 + 12.0 * (f / 440.0).log2();
         let note = crate::dsp::notes::OctaveConvention::FlStudio.midi_to_name(midi.round() as i32);
         let cents = (midi - midi.round()) * 100.0;
-        p.line_segment([pos2(m.x, r.top()), pos2(m.x, r.bottom())], Stroke::new(1.0, Color32::from_gray(110)));
+        p.line_segment([pos2(m.x, r.top()), pos2(m.x, r.bottom())], Stroke::new(1.0, pal::dk(110, 110, 110)));
         p.text(pos2(r.right() - 6.0, r.top() + 4.0), egui::Align2::RIGHT_TOP, format!("{f:.0} Hz  {note} {cents:+.0} ct  {:.1} dB", level(f)), egui::FontId::proportional(11.0), Color32::WHITE);
     }
 }
@@ -697,7 +697,7 @@ fn scope_panel(ui: &mut Ui, sh: &Shared) {
     }
     for k in 1..10 {
         let x = r.left() + r.width() * k as f32 / 10.0;
-        p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, Color32::from_gray(26)));
+        p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, pal::dk(26, 26, 26)));
     }
     let vals = sh.values();
     let sr = sh.sample_rate();
@@ -744,7 +744,7 @@ fn tuner_panel(ui: &mut Ui, sh: &Shared) {
     };
     ui.data_mut(|d| d.insert_temp(key, hz));
     let bar = Rect::from_min_max(pos2(r.left() + 14.0, r.bottom() - 30.0), pos2(r.right() - 14.0, r.bottom() - 22.0));
-    p.rect_filled(bar, 3.0, Color32::from_gray(36));
+    p.rect_filled(bar, 3.0, pal::dk(36, 36, 36));
     p.line_segment([pos2(bar.center().x, bar.top() - 6.0), pos2(bar.center().x, bar.bottom() + 6.0)], Stroke::new(1.0, pal::text_dim()));
     let Some(hz) = hz else {
         p.text(r.center() - vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, "–", egui::FontId::proportional(36.0), pal::text_dim());

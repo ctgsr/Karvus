@@ -322,6 +322,7 @@ pub fn import(d: &mut DawState, path: &Path, mut db: Option<&mut PluginDb>) -> R
                     vel: ((n.velocity as u32 * 127 + 64) / 128).clamp(1, 127) as u8,
                     selected: false,
                     slide: n.slide,
+                    ..Default::default()
                 };
                 for tid in targets(n.rack as u32) {
                     by_track.entry(tid).or_insert((n.rack as u32, Vec::new())).1.push(note);

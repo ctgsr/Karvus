@@ -40,7 +40,7 @@ nix-shell --run 'cargo build --release'   # provides ALSA, X11/Wayland, GL, Rubb
 ./target/release/karvus [file.wav]
 ```
 
-**Other Linux distributions:** install a C compiler, `pkg-config` and the ALSA headers to build, plus ffmpeg and (optionally) Rubber Band to run. **Windows:** install Rust with rustup (it sets up the Visual Studio C++ build tools) and ffmpeg (`winget install Gyan.FFmpeg`). Then:
+**Other Linux distributions:** install a C and C++ compiler, `pkg-config` and the ALSA headers to build, plus ffmpeg and (optionally) Rubber Band to run. **Windows:** install Rust with rustup (it sets up the Visual Studio C++ build tools) and ffmpeg (`winget install Gyan.FFmpeg`). Then:
 
 ```sh
 cargo build --release
@@ -89,4 +89,4 @@ karvus --transcribe FILE [melody|small|medium|large] [OUT.mid]   # audio to MIDI
 
 ## License
 
-Karvus is free software under the GNU General Public License, version 3 or (at your option) any later version. See [LICENSE](LICENSE). The FL Studio project reader in `src/daw/flp/parse.rs` is ported from [DawVert](https://github.com/DawVert/DawVert) (GPL-3.0-or-later).
+Karvus is free software under the GNU General Public License, version 3 or (at your option) any later version. See [LICENSE](LICENSE). The FL Studio project reader in `src/daw/flp/parse.rs` is ported from [DawVert](https://github.com/DawVert/DawVert) (GPL-3.0-or-later). The vocoder tuning uses [WORLD](https://github.com/mmorise/World) by Masanori Morise (modified BSD licence), built from source by the `rsworld-sys` crate (MIT).

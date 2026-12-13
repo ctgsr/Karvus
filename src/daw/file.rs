@@ -151,6 +151,17 @@ struct ProjectFile {
     tempo_map: super::tempo::TempoMap,
 }
 
+/// A file inside `NAME_files/`, from a name in a project file. Project files are untrusted:
+/// only a plain file name is accepted (no folders, `..`, absolute or network paths).
+fn project_file(dir: &Path, name: &str) -> Result<PathBuf> {
+    let p = Path::new(name);
+    let mut c = p.components();
+    match (c.next(), c.next()) {
+        (Some(std::path::Component::Normal(n)), None) if !name.contains(['/', '\\', ':']) && n == p.as_os_str() => Ok(dir.join(n)),
+        _ => Err(anyhow!("not a file of this project: {name}")),
+    }
+}
+
 fn files_dir(path: &Path) -> PathBuf {
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or("project".into());
     path.with_file_name(format!("{stem}_files"))
@@ -378,6 +389,10 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
 
     let load_plugin = |d: &mut DawState, pf: &PluginFile, warnings: &mut Vec<String>| -> Option<PluginSlot> {
         let r = PluginRef { format: parse_format(&pf.format), path: pf.path.clone(), sub_id: pf.sub_id.clone(), name: pf.name.clone() };
+        if !crate::plugins::is_trusted(&r) {
+            warnings.push(format!("{}: not loaded, {} is not an installed plugin (scan its folder to allow it)", pf.name, r.path.display()));
+            return None;
+        }
         match d.load_plugin(&r) {
             Ok(mut slot) => {
                 slot.enabled = pf.enabled;
@@ -386,7 +401,7 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
                 slot.sidechain = pf.sidechain.map(|i| i as u64);
                 let mut restored = false;
                 if let Some(sf) = &pf.state_file {
-                    if let Ok(data) = std::fs::read(dir.join(sf)) {
+                    if let Ok(data) = project_file(&dir, sf).and_then(|f| Ok(std::fs::read(f)?)) {
                         restored = slot.plugin.lock().load_state(&data);
                     }
                 }
@@ -431,7 +446,7 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
                     if let Some(file) = sample {
                         let b = match native_cache.get(file) {
                             Some(b) => Some(b.clone()),
-                            None => match load_file(&dir.join(file)) {
+                            None => match project_file(&dir, file).and_then(|f| load_file(&f)) {
                                 Ok((b, _)) => {
                                     let b = Arc::new(b);
                                     native_cache.insert(file.clone(), b.clone());
@@ -481,7 +496,7 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
                 ClipKind::Audio { file, offset, gain, video, fade_in, fade_out } => {
                     let buf = match audio_cache.get(file) {
                         Some(b) => b.clone(),
-                        None => match DawState::load_audio(&dir.join(file), sr) {
+                        None => match project_file(&dir, file).and_then(|f| DawState::load_audio(&f, sr).map_err(|e| anyhow!("{e}"))) {
                             Ok((b, _)) => {
                                 audio_cache.insert(file.clone(), b.clone());
                                 b
@@ -746,4 +761,19 @@ pub fn recover(d: &mut DawState, info: &AutosaveInfo) -> Result<Vec<String>> {
     d.project.name = info.name.clone();
     d.saved = 0;
     Ok(w)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Names of files in `NAME_files/` from a project can't reach outside that folder.
+    #[test]
+    fn project_files_stay_in_their_folder() {
+        let dir = Path::new("proj_files");
+        assert_eq!(project_file(dir, "s1.wav").unwrap(), dir.join("s1.wav"));
+        for bad in ["../x.wav", "a/b.wav", "a\\b.wav", "/etc/passwd", "C:x.wav", "\\\\host\\share\\x.wav", "..", ".", ""] {
+            assert!(project_file(dir, bad).is_err(), "{bad} accepted");
+        }
+    }
 }

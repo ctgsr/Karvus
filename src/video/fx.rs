@@ -25,10 +25,16 @@ pub enum VideoFxType {
     ChromaKey,
     Opacity,
     NoteFade,
+    Grade,
+    Swirl,
+    Wave,
+    Outline,
+    Shadow,
+    Echo,
 }
 
 impl VideoFxType {
-    pub const ALL: [VideoFxType; 16] = [
+    pub const ALL: [VideoFxType; 22] = [
         Self::Transform,
         Self::Pulse,
         Self::Hit,
@@ -45,6 +51,12 @@ impl VideoFxType {
         Self::ChromaKey,
         Self::Opacity,
         Self::NoteFade,
+        Self::Grade,
+        Self::Swirl,
+        Self::Wave,
+        Self::Outline,
+        Self::Shadow,
+        Self::Echo,
     ];
 
     pub fn name(self) -> &'static str {
@@ -66,6 +78,12 @@ impl VideoFxType {
             ChromaKey => "Chroma key",
             Opacity => "Opacity",
             NoteFade => "Note fade",
+            Grade => "Colour grade",
+            Swirl => "Vibrato swirl",
+            Wave => "Scratch wave",
+            Outline => "Outline",
+            Shadow => "Drop shadow",
+            Echo => "Echo",
         }
     }
 
@@ -88,6 +106,12 @@ impl VideoFxType {
             ChromaKey => "Make one colour (green screen) transparent",
             Opacity => "See-through cell",
             NoteFade => "Fade every note's video in and out",
+            Grade => "Exposure, contrast, white balance, saturation and vibrance, then lift / gamma / gain",
+            Swirl => "Twists the middle of the picture back and forth: with the sampler's vibrato, or its own wobble",
+            Wave => "Ripples and smears the picture sideways while a scratch moves it (backwards flips the ripple), or all the time",
+            Outline => "A line around the picture's shape: around a chroma-keyed cut-out, or the cell's edge",
+            Shadow => "A soft shadow behind the picture's shape",
+            Echo => "Older copies of the cell fade out behind it, like a delay for the picture",
         }
     }
 
@@ -167,6 +191,66 @@ impl VideoFxType {
             }
             NoteFade => {
                 const P: &[ParamDesc] = &[lin("Fade in", 0.0, 2000.0, 20.0, "ms"), lin("Fade out", 0.0, 2000.0, 120.0, "ms")];
+                P
+            }
+            Grade => {
+                const P: &[ParamDesc] = &[
+                    lin("Exposure", -4.0, 4.0, 0.0, "st"),
+                    lin("Contrast", 0.0, 2.0, 1.0, "×"),
+                    lin("Temperature", -1.0, 1.0, 0.0, ""),
+                    lin("Tint", -1.0, 1.0, 0.0, ""),
+                    lin("Saturation", 0.0, 2.0, 1.0, "×"),
+                    lin("Vibrance", -1.0, 1.0, 0.0, ""),
+                    lin("Lift", -0.5, 0.5, 0.0, ""),
+                    lin("Gamma", 0.2, 3.0, 1.0, ""),
+                    lin("Gain", 0.0, 2.0, 1.0, "×"),
+                ];
+                P
+            }
+            Swirl => {
+                const P: &[ParamDesc] = &[
+                    choice("Follow", &["Sampler vibrato", "Own wobble"], 0.0),
+                    lin("Amount", 0.0, 1.0, 0.25, ""),
+                    lin("Radius", 0.05, 1.5, 0.45, ""),
+                    lin("Rate", 0.1, 20.0, 5.0, "Hz"),
+                    lin("Centre X", 0.0, 1.0, 0.5, ""),
+                    lin("Centre Y", 0.0, 1.0, 0.5, ""),
+                ];
+                P
+            }
+            Wave => {
+                const P: &[ParamDesc] = &[
+                    choice("Follow", &["Sampler scratch", "Always"], 0.0),
+                    lin("Amount", 0.0, 0.3, 0.08, ""),
+                    lin("Waves", 0.25, 64.0, 8.0, ""),
+                    lin("Smear", 0.0, 1.0, 0.3, ""),
+                    lin("Speed", 0.0, 8.0, 1.0, "/s"),
+                ];
+                P
+            }
+            Outline => {
+                const P: &[ParamDesc] = &[
+                    lin("Thickness", 0.0, 40.0, 6.0, "px"),
+                    lin("Hue", 0.0, 360.0, 0.0, "°"),
+                    lin("Saturation", 0.0, 1.0, 0.0, ""),
+                    lin("Brightness", 0.0, 1.0, 1.0, ""),
+                    lin("Softness", 0.0, 1.0, 0.2, ""),
+                    lin("Opacity", 0.0, 1.0, 1.0, ""),
+                ];
+                P
+            }
+            Shadow => {
+                const P: &[ParamDesc] = &[
+                    lin("Distance", 0.0, 80.0, 12.0, "px"),
+                    lin("Angle", -180.0, 180.0, 45.0, "°"),
+                    lin("Blur", 0.0, 40.0, 8.0, "px"),
+                    lin("Opacity", 0.0, 1.0, 0.6, ""),
+                    lin("Brightness", 0.0, 1.0, 0.0, ""),
+                ];
+                P
+            }
+            Echo => {
+                const P: &[ParamDesc] = &[int("Copies", 1.0, 8.0, 3.0), lin("Delay", 0.0625, 4.0, 0.25, "beats"), lin("Fade", 0.05, 1.0, 0.55, "×"), lin("Zoom", 0.5, 1.5, 1.0, "×")];
                 P
             }
         }

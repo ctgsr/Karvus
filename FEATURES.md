@@ -7,7 +7,7 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 ### Workspace
 - Floating windows for Instrument, Piano roll, Patterns, Mixer, Automation, Video and Preview, shown and hidden with buttons or F6–F12 (F5 opens Render).
 - File browser with preview on click, drag and drop onto tracks and the sampler, and drops from the system file manager.
-- Settings window (Ctrl+,): themes (Karvus, Ocean, Forest, Sunset, Violet, Mono, High contrast), every colour editable, interface size, model folder and downloads, GPU / CPU default, MuScriptor helper path, autosave on / off and interval, Follow at start, note naming, computer keyboard, audio device, sample-editor export options.
+- Settings window (Ctrl+,): themes (Karvus, Ocean, Forest, Sunset, Violet, Mono, Light, High contrast), every colour editable, theme export / import (.json), interface size, VST2 / VST3 / CLAP plugin folders, an opt-out of the installed-plugins check for projects, model folder and downloads, GPU / CPU default, MuScriptor helper path, autosave on / off and interval, Follow at start, note naming, computer keyboard, audio device, sample-editor export options.
 - Recent projects: the last 20 `.karvus` and `.flp` files, with missing ones greyed out and removable.
 - About window (click KARVUS in the top-left corner): version, the commit it was built from, a "Copy build info" button for bug reports, and the licence.
 - Metronome, with bar accents and clicks on the time signature's beat unit.
@@ -23,7 +23,7 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Copy, cut, paste, duplicate and delete clips (Ctrl+C / X / V / D, Del). Paste goes at the pointer and keeps the spacing between clips. Pressing paste again places the next copy right after.
 - Double-click an instrument track to create a MIDI clip.
 - Loop region (Ctrl+drag on the ruler).
-- Zoom (Ctrl+wheel, buttons), Shift+wheel scrolling, and the view scrolls when you drag past its edge.
+- Zoom (Ctrl+wheel, buttons), Shift+wheel scrolling, and the view scrolls when you drag past its edge. Zooming out goes as far as the whole song, and the ruler thins its bar numbers to fit.
 - Shift or Alt while dragging anything turns grid snapping off.
 - Audio clip fades: fade-in and fade-out handles with an adjustable curve (fast, straight, slow), and an automatic 4 ms anti-click fade on trimmed edges.
 
@@ -58,6 +58,10 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Ruler with bar numbers, the playhead and a clip-length marker.
 - Time zoom, key-height zoom, Fit, edge scrolling, Follow playback.
 - Ghost note preview under the cursor, and a velocity lane.
+- Syllables: keys 0–9 give the selected notes a syllable of the sampler's sample (Alt+0–9 sets it for new notes only). Notes show their syllable's number and text; clicking a note picks up its length, velocity and syllable for the pencil.
+- Quick notation (Type…): type a phrase and place it after the clip's notes, phrase after phrase.
+  - Syllables, on a 1/16 grid: `1`–`9` a syllable, `*` doubles a length, `'` or `#` a 1/32 starting part-way into the syllable, `x` two of those; `_` rests a 1/16 (`_*` an 1/8), `/` a 1/32.
+  - Chords, one beat each: symbols like `C Am7 F#m7b5 G7/B Dsus4 C6/9 Cadd9 C7#9`, or letters (`ceg`); `*` doubles, `_` rests. Slash chords put the bass below the root. A phrase with a mistake places nothing and lists what's wrong.
 
 ### Patterns
 - MIDI clips are linked patterns, as in FL Studio. Editing one copy edits all of them.
@@ -83,6 +87,9 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Root note from pitch detection, set by hand, or read from the WAV `smpl` chunk.
 - Optional flatten (autotune) of the sample before mapping.
 - Waveform with start / end / loop handles. Drop a file to replace the sample.
+- Syllables, for sentence mixing: split the sample into numbered parts with text (double-click the waveform to add a marker, drag it, right-click to remove, or Auto-split at word and syllable starts). Each note plays its syllable (or the whole region), optionally from part-way in; the syllable is its own loop. The video follows.
+- Vibrato like a wobbling turntable: depth in cents, rate in Hz or synced to the tempo, five shapes, phase and a fade-in delay.
+- Scratch: a curve of playback speed over each note (below 0 = backwards), timed by the note's length, seconds or beats, with silence, wrap or ping-pong when it runs off the part. Presets: normal, stop, reverse, baby scratch (any number of strokes over 1/16 to 1/2), tape stop, chirp and rewind. A curve that starts backwards starts from the end. The video scrubs along.
 - ADSR graph, knobs, reverse, loop (forward / ping-pong), one-shot, cut-itself, mono + glide, velocity, key tracking.
 - Keyboard strip showing the root and the rendered keys, which auditions the whole rack.
 - Send the sample to the sample editor, send it as a clip, or convert it to MIDI.
@@ -131,6 +138,7 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 
 ### Projects
 - `.karvus` JSON plus a `_files/` folder with the audio and plugin states.
+- Opening a project is safe with files from others: it only loads plugins that are installed (standard plugin folders, scanned folders, or ones you loaded this session; others are skipped with a warning, unless Settings allows any plugin), only reads files inside its own `_files/` folder, and never touches network paths.
 - Asks before throwing away unsaved changes, including unsaved changes in the sample editor.
 - Undo / redo of every project change, built-in device knobs included.
 - Autosave every minute while there are unsaved changes, and crash recovery that keeps the original file path.
@@ -153,8 +161,8 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Every note plays its instrument's video in a grid cell, previewed live and rendered.
 - Sources: video files (mp4, mkv, webm, mov, avi…), pictures (PNG, JPEG, WebP, BMP, TIFF, animated GIF) or solid colours, for any instrument (plugins too). Each rack layer sends its own video. Audio clips imported from video show their picture.
 - Editing a video's sound in the sample editor (cuts, crops, reverses, stretches, sample-rate changes) produces a matching cut video in the background, with undo. Cuts are cached and reused.
-- Per track: follow the sampler's region and reverse, offset, speed (follow pitch or normal), flips (alternate, cycle, by pitch, by beat or bar position), note-end behaviour (freeze, keep playing, hide, smart), fit (fill, fit, stretch).
-- Video effects: zoom / pan / rotate, note pulse, hit zoom, spin per note, shake, mirror, pixelate, colour, tint, invert, posterize, scanlines, old TV / VHS, chroma key, opacity, note fade. A chain per track, with every parameter automatable and modulatable.
+- Per track: follow the sampler's region, reverse, syllables and scratch, offset, speed (follow pitch or normal), flips (alternate, cycle, by pitch, by beat or bar position), note-end behaviour (freeze, keep playing, hide, smart), fit (fill, fit, stretch).
+- Video effects: zoom / pan / rotate, note pulse, hit zoom, spin per note, shake, mirror, pixelate, colour, tint, invert, posterize, scanlines, old TV / VHS, chroma key, opacity, note fade, colour grade (exposure, contrast, temperature / tint, saturation, vibrance, lift / gamma / gain), vibrato swirl (follows the sampler's vibrato, or wobbles by itself), scratch wave (ripples and smears sideways while a scratch moves, flipped when it goes backwards), outline and drop shadow (around the picture's shape, a chroma-keyed cut-out too), and echo (up to 8 fading, optionally zooming copies trailing by a delay in beats). A chain per track, with every parameter automatable and modulatable.
 - Video effect presets (Worn VHS, Arcade screen, Black and white film…) and user presets.
 - Scenes: grid layouts from 1×1 to 16×16 with gap and background. A track can fill several cells. With no scenes, tracks get an automatic grid.
 - Layers (sub-scenes): grids stacked over areas of the frame, with opacity, show switch, fill colour and reordering.
@@ -173,13 +181,30 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
   - Summarising the pitch: median, mean, most common note, loudest frame, attack, or typed in by hand.
   - Targets: any note (FL Studio, scientific or Ableton octave naming), the nearest note of 12 scales, or any frequency.
   - Octave handling, a cents offset and an A4 reference.
-  - Correction modes: static shift, flatten / autotune (strength, retune speed, vibrato kept), or root note only.
+  - Correction modes: static shift, flatten / autotune (strength, retune speed, vibrato kept), vocoder, or root note only.
+  - Vocoder (WORLD analysis and resynthesis): four engines (hard, soft, vocal tract with a formant warp, harmonic + noise), voicing handling (strict, force voiced, dilate), strength / retune speed / vibrato, formant shift in cents, and breathiness that can favour the highs. Clicks the resynthesis leaves are found and repaired.
+  - Stretch & clean up after tuning: a time stretch with any algorithm; a smart low cut under the lowest fundamental; cleanliness (keeps narrow bands around each harmonic and lets the noise between them fall away); a per-harmonic limiter drawn as a graph of the sound's first 20 harmonics (loudest and RMS level, the average spectrum behind), where each harmonic's ceiling is dragged down, with a compression amount that sets knee and release; and normalize to -0.1 dBFS.
+  - Preview with A/B: the A key (or the button) switches between the original and the preview.
+  - Shortcuts in the Tune tab: Ctrl+Up / Down moves the target a semitone, Ctrl+Shift+Up / Down an octave; Ctrl+E exports (save as), Ctrl+Shift+E quick-exports, Ctrl+M renders the multisample.
   - A reference tone and a pitch contour over the waveform.
   - Saved WAVs carry a `smpl` chunk with the root note and loop points.
-- Time stretch: resample / tape, OLA, WSOLA, phase vocoder, phase-locked PV, PV with transients, PaulStretch, granular, and Rubber Band (R3 / R2 with every option). Stretch by a factor, to a length, or to beats at a BPM.
-- Pitch shift: resample (nearest / linear / cubic / sinc), stretch + resample, PSOLA, spectral with formant preservation and shift, frequency shift, Rubber Band. All but stretch + resample can follow an autotune curve.
-- Effects chain: 40 built-in effects mixed freely with VST2 / VST3 / CLAP plugins, each with dry/wet, bypass and tail length. Native editors or generic sliders.
+  - Loop finder: the period comes from autocorrelation; a template from the middle of the sound is matched in quarter-period steps, the end nudged within a period, and the jump crossfaded (equal power, gain-matched) so it is seamless.
+  - Quick export next to the source as `NAME_NOTE_tuned.wav` (never overwrites).
+  - Multisample: renders the tuned sample at every note of a range (any step, by default the source note ±2 octaves, in parallel), with a start trim, optionally finding a loop in each note and running the built-in effects chain on each, as WAVs with root notes plus an SFZ map. Runs in the background with progress and cancel.
+- Time stretch: resample / tape, OLA, WSOLA, phase vocoder, phase-locked PV, PV with transients, PaulStretch, granular, TD-PSOLA (pitched sounds, exact timbre), and Rubber Band (R3 / R2 with every option). Stretch by a factor, to a length, or to beats at a BPM.
+- Pitch shift: resample (nearest / linear / cubic / sinc), stretch + resample, PSOLA, spectral with formant preservation and shift, harmonic shift (moves each harmonic peak with its phase, optional formants), a zero-padded phase vocoder (fine frequency resolution for low notes), frequency shift, Rubber Band. All but stretch + resample can follow an autotune curve.
+- Effects chain: 47 built-in effects mixed freely with VST2 / VST3 / CLAP plugins, each with dry/wet, bypass and tail length. Native editors or generic sliders.
+  - Shaping: Stack (pitched copies by resampling, linear or ×1.5 spacing, mirrored below, linear / exponential taper), oversampled Saturation (soft, hard, tube; 2× / 4× / 8×), Noise blur (white / pink / brown noise shaped by the sound's envelope, with a tail, width and tone), and a Resonance suppressor (dynamic spectral notches with depth, sharpness, selectivity, attack / release, and a "listen to what's removed" switch with its own gain).
+  - The Compressor has mix and lookahead; the Frequency shifter shifts in Hz (inharmonic) or in cents (resampled).
+  - Harmonics (for pitched sounds, following the detected pitch): Harmonic cleanup (cleanliness and smart low cut, as in the Tune tab), Harmonic limiter (a ceiling per harmonic for the first 20, with a compression amount), and Breathiness (WORLD aperiodicity raised up to 5×, optionally only in the highs).
 - Drums: one-click fixes (trim, punch, tighten, kick drop, crunch…), hit detection, and exporting each hit to its own WAV.
+  - Kit: up to 16 pads. A pad mixes layers (from the editor or files), each with gain, start offset, tape-style pitch, mute and solo; pads have volume, mute and solo too.
+  - Each layer has a trim (drag the handles, detect silence, snap to zero crossings) and a chain of nodes; each pad has a chain after the mix. Nodes: a volume envelope and a pitch envelope (points with curve tension drawn over the waveform, pre-gain / pre-shift, fade to silence, snap to semitones), a 12-band EQ (peak, shelves, low / high pass) drawn as a response curve, Blur with its own noise EQ or a loaded impulse response, a Resonance suppressor with a sensitivity curve and a heatmap of what it cuts, a Compressor showing its gain reduction, a Frequency shifter showing the input's pitch, Stack listing its voices (interval and level), and any other built-in effect. Nodes can be bypassed, reordered and listened to at any point of the chain; Freeze renders a layer's trim and chain into it.
+  - Open a layer in the editor, shape it with the effects, and store it back; merge a pad's layers to shape the whole hit. Undo / redo for every kit change.
+  - Compare a pad with its dry layers and with a reference hit (A switches pad / dry, Shift+R plays the reference).
+  - Analysis: the pad's spectrum (whole hit or the first 100 ms) against the dry layers and the reference, the crest factor, and the layers' phase agreement.
+  - A 16-step loop at a tempo (20–300 BPM) plays the pads together and follows every change (K starts and stops it); hits are cut at the bar end. Rhythm presets fill the first three pads: basic beat, four on the floor, half time, clear.
+  - Export one pad, quick export next to the source (`NAME_shaped.wav`: 24-bit, -1 dBFS, tail trimmed, mono), or the whole kit as one-shot WAVs (16 / 24-bit or 32-bit float; normalize as is / 0 / -1 / -3 dBFS; trim the silent tail; mono or stereo; a file suffix; numbered new files or replace) with an SFZ map on consecutive keys from a root. Kits save as `.karvuskit` files with their audio.
 - Editing: undo / redo, cut / copy / paste, crop, silence, loop points, sample-rate conversion.
 - Audition keyboard (mouse or computer keys) relative to the root note.
 - Find sounds in the open file, and send to the DAW.

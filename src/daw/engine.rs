@@ -290,6 +290,10 @@ impl Rt {
                         }
                         if on >= p && on < p_end && off > on {
                             trt.held.push(note.key);
+                            if note.syl > 0 || note.syl_off > 0.0 {
+                                let len = tm.secs(c.start + (note.start + note.len).min(c.len)) - tm.secs(c.start + note.start);
+                                trt.events.push(MidiEvent::slice((on - p) as u32, note.key, note.syl, note.syl_off, len));
+                            }
                             trt.events.push(MidiEvent::note_on((on - p) as u32, note.key, note.vel));
                         }
                     }
@@ -371,7 +375,7 @@ impl Rt {
                 for slot in &t.insts {
                     ev2.clear();
                     for e in events.iter() {
-                        if e.is_note_on() || e.is_note_off() || e.is_tuning() {
+                        if e.is_note_on() || e.is_note_off() || e.is_tuning() || e.is_slice() {
                             if e.d1 < slot.key_lo || e.d1 > slot.key_hi {
                                 continue;
                             }
@@ -390,9 +394,12 @@ impl Rt {
                         InstSnap::Sampler(s) => {
                             let v = voices.entry(slot.id).or_default();
                             v.offline = self.offline;
+                            v.spb = 60.0 / bpm.max(1.0);
                             v.render(s, ev2, [&mut il[..n], &mut ir[..n]], sr)
                         }
                         InstSnap::Plugin(pl) => {
+                            // syllable choices are for samplers only
+                            ev2.retain(|e| !e.is_slice());
                             let mut g = pl.lock();
                             apply_params(&snap.auto, &av, &mut self.sent, slot.id, &mut **g);
                             g.set_transport(&tp);

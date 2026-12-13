@@ -38,6 +38,41 @@ pub struct Settings {
     /// Find sounds: how to scan, and which sounds to show.
     pub finder_detect: crate::finder::Detect,
     pub finder_filter: crate::finder::Filter,
+    /// Projects may load any plugin file they name, not only installed ones (unsafe with
+    /// projects from others: loading a plugin runs its code).
+    pub load_any_plugin: bool,
+    /// Extra plugin folders, searched before the standard ones.
+    pub plugin_paths: PluginPaths,
+}
+
+/// Plugin folders per format, set in Settings.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginPaths {
+    pub vst2: Vec<PathBuf>,
+    pub vst3: Vec<PathBuf>,
+    pub clap: Vec<PathBuf>,
+}
+
+impl PluginPaths {
+    pub fn get(&self, f: crate::plugins::Format) -> &[PathBuf] {
+        use crate::plugins::Format;
+        match f {
+            Format::Vst2 => &self.vst2,
+            Format::Vst3 => &self.vst3,
+            Format::Clap => &self.clap,
+            Format::Builtin => &[],
+        }
+    }
+    pub fn get_mut(&mut self, f: crate::plugins::Format) -> Option<&mut Vec<PathBuf>> {
+        use crate::plugins::Format;
+        match f {
+            Format::Vst2 => Some(&mut self.vst2),
+            Format::Vst3 => Some(&mut self.vst3),
+            Format::Clap => Some(&mut self.clap),
+            Format::Builtin => None,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -57,6 +92,8 @@ impl Default for Settings {
             confirm_unsaved: true,
             finder_detect: Default::default(),
             finder_filter: Default::default(),
+            load_any_plugin: false,
+            plugin_paths: Default::default(),
         }
     }
 }
@@ -117,6 +154,10 @@ impl Settings {
         }
         if self.helper.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
             self.helper = None;
+        }
+        for v in [&mut self.plugin_paths.vst2, &mut self.plugin_paths.vst3, &mut self.plugin_paths.clap] {
+            v.retain(|p| !p.as_os_str().is_empty());
+            v.dedup();
         }
         self.finder_detect.sanitize();
         self.finder_filter.sanitize();

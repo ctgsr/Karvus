@@ -2,6 +2,7 @@
 //! generated automatically and presets are plain `Vec<f32>`.
 
 use super::fft::{hann, Fft, C32};
+use super::shape;
 use super::notes::semitones_to_ratio;
 use super::pitch::{freq_shift, shift_constant, spectral_shift, PitchAlgo, PitchParams};
 use super::resample::{read, resample_speed, Interp};
@@ -45,10 +46,10 @@ pub(crate) const fn toggle(name: &'static str, default: bool) -> ParamDesc {
 
 const STRETCH_ALGOS: &[&str] = &[
     "Resample (tape)", "OLA", "WSOLA", "Phase vocoder", "PV phase-locked", "PV + transients", "PaulStretch", "Granular",
-    "Rubber Band",
+    "Rubber Band", "TD-PSOLA",
 ];
 const RB_ENGINES: &[&str] = &["R3 finer (best)", "R2 faster"];
-const PITCH_ALGOS: &[&str] = &["Resample (len changes)", "Stretch+resample", "PSOLA", "Spectral", "Frequency shift", "Rubber Band"];
+const PITCH_ALGOS: &[&str] = &["Resample (len changes)", "Stretch+resample", "PSOLA", "Spectral", "Frequency shift", "Rubber Band", "Harmonic shift", "Zero-padded vocoder"];
 const INTERPS: &[&str] = &["Nearest (crunchy)", "Linear", "Cubic", "Sinc (HQ)"];
 const FFT_SIZES: &[&str] = &["512", "1024", "2048", "4096", "8192", "16384", "32768"];
 const CURVES: &[&str] = &["Linear", "Exponential", "Logarithmic", "S-curve"];
@@ -99,6 +100,13 @@ pub enum EffectType {
     MakeLoop,
     Robotize,
     Whisperize,
+    Stack,
+    Saturation,
+    NoiseBlur,
+    ResonanceSuppressor,
+    HarmonicCleanup,
+    HarmonicLimiter,
+    Breathiness,
 }
 
 impl EffectType {
@@ -106,12 +114,14 @@ impl EffectType {
         EffectType::Gain, EffectType::Normalize, EffectType::FadeIn, EffectType::FadeOut, EffectType::Reverse,
         EffectType::Invert, EffectType::DcRemove, EffectType::TrimSilence, EffectType::PadSilence, EffectType::Stereo,
         EffectType::TimeStretch, EffectType::PitchShift, EffectType::Speed, EffectType::FormantShift,
-        EffectType::PitchEnvelope, EffectType::TapeStop, EffectType::Vibrato, EffectType::Filter, EffectType::Comb,
+        EffectType::PitchEnvelope, EffectType::TapeStop, EffectType::Vibrato, EffectType::Stack, EffectType::Filter, EffectType::Comb,
+        EffectType::ResonanceSuppressor,
         EffectType::Compressor, EffectType::Limiter, EffectType::Gate, EffectType::TransientShaper,
-        EffectType::Envelope, EffectType::Distortion, EffectType::Bitcrusher, EffectType::Chorus,
+        EffectType::Envelope, EffectType::Distortion, EffectType::Saturation, EffectType::Bitcrusher, EffectType::Chorus,
         EffectType::Flanger, EffectType::Phaser, EffectType::Tremolo, EffectType::AutoPan, EffectType::RingMod,
-        EffectType::FreqShift, EffectType::Delay, EffectType::Reverb, EffectType::ReverseReverb,
+        EffectType::FreqShift, EffectType::Delay, EffectType::Reverb, EffectType::ReverseReverb, EffectType::NoiseBlur,
         EffectType::Stutter, EffectType::MakeLoop, EffectType::Robotize, EffectType::Whisperize,
+        EffectType::HarmonicCleanup, EffectType::HarmonicLimiter, EffectType::Breathiness,
     ];
 
     pub fn name(self) -> &'static str {
@@ -156,6 +166,13 @@ impl EffectType {
             EffectType::MakeLoop => "Make loopable (crossfade)",
             EffectType::Robotize => "Robotize",
             EffectType::Whisperize => "Whisperize",
+            EffectType::Stack => "Stack (pitched copies)",
+            EffectType::Saturation => "Saturation (oversampled)",
+            EffectType::NoiseBlur => "Noise blur (texture)",
+            EffectType::ResonanceSuppressor => "Resonance suppressor",
+            EffectType::HarmonicCleanup => "Harmonic cleanup",
+            EffectType::HarmonicLimiter => "Harmonic limiter",
+            EffectType::Breathiness => "Breathiness",
         }
     }
 
@@ -163,13 +180,14 @@ impl EffectType {
         use EffectType::*;
         match self {
             Gain | Normalize | FadeIn | FadeOut | Reverse | Invert | DcRemove | TrimSilence | PadSilence | Stereo => "Utility",
-            TimeStretch | PitchShift | Speed | FormantShift | PitchEnvelope | TapeStop | Vibrato => "Time & pitch",
-            Filter | Comb => "Filter",
+            TimeStretch | PitchShift | Speed | FormantShift | PitchEnvelope | TapeStop | Vibrato | Stack => "Time & pitch",
+            Filter | Comb | ResonanceSuppressor => "Filter",
             Compressor | Limiter | Gate | TransientShaper | Envelope => "Dynamics & drums",
-            Distortion | Bitcrusher => "Distortion",
+            Distortion | Saturation | Bitcrusher => "Distortion",
             Chorus | Flanger | Phaser | Tremolo | AutoPan | RingMod | FreqShift => "Modulation",
-            Delay | Reverb | ReverseReverb => "Space",
+            Delay | Reverb | ReverseReverb | NoiseBlur => "Space",
             Stutter | MakeLoop | Robotize | Whisperize => "YTPMV / spectral",
+            HarmonicCleanup | HarmonicLimiter | Breathiness => "Harmonics (pitched sounds)",
         }
     }
 
@@ -249,6 +267,8 @@ impl EffectType {
                 lin("Knee", 0.0, 24.0, 6.0, "dB"),
                 lin("Makeup", -12.0, 36.0, 0.0, "dB"),
                 choice("Detector", &["Peak", "RMS"], 0.0),
+                lin("Mix", 0.0, 1.0, 1.0, ""),
+                lin("Lookahead", 0.0, 20.0, 0.0, "ms"),
             ]; P }
             Limiter => { const P: &[ParamDesc] = &[
                 lin("Ceiling", -24.0, 0.0, -0.3, "dB"),
@@ -285,7 +305,12 @@ impl EffectType {
             Tremolo => { const P: &[ParamDesc] = &[log("Rate", 0.1, 50.0, 6.0, "Hz"), lin("Depth", 0.0, 1.0, 0.7, ""), choice("Shape", &["Sine", "Square", "Triangle", "Saw down"], 0.0)]; P }
             AutoPan => { const P: &[ParamDesc] = &[log("Rate", 0.05, 20.0, 1.0, "Hz"), lin("Depth", 0.0, 1.0, 1.0, "")]; P }
             RingMod => { const P: &[ParamDesc] = &[log("Frequency", 1.0, 5000.0, 440.0, "Hz"), choice("Wave", &["Sine", "Square", "Triangle"], 0.0), lin("Mix", 0.0, 1.0, 1.0, "")]; P }
-            FreqShift => { const P: &[ParamDesc] = &[lin("Shift", -2000.0, 2000.0, 100.0, "Hz"), lin("Mix", 0.0, 1.0, 1.0, "")]; P }
+            FreqShift => { const P: &[ParamDesc] = &[
+                lin("Shift", -2000.0, 2000.0, 100.0, "Hz"),
+                lin("Mix", 0.0, 1.0, 1.0, ""),
+                choice("Mode", &["Hz (inharmonic)", "Cents (resample)"], 0.0),
+                lin("Cents", -2400.0, 2400.0, 0.0, "c"),
+            ]; P }
             Delay => { const P: &[ParamDesc] = &[log("Time", 1.0, 2000.0, 250.0, "ms"), lin("Feedback", 0.0, 0.98, 0.4, ""), toggle("Ping-pong", false), log("Damping", 500.0, 20000.0, 8000.0, "Hz"), lin("Mix", 0.0, 1.0, 0.35, ""), log("Tail", 0.0, 10000.0, 1000.0, "ms")]; P }
             Reverb => { const P: &[ParamDesc] = &[lin("Room size", 0.0, 1.0, 0.7, ""), lin("Damping", 0.0, 1.0, 0.4, ""), lin("Width", 0.0, 1.0, 1.0, ""), log("Pre-delay", 0.0, 200.0, 10.0, "ms"), lin("Mix", 0.0, 1.0, 0.3, ""), log("Tail", 0.0, 10000.0, 2000.0, "ms")]; P }
             ReverseReverb => { const P: &[ParamDesc] = &[lin("Room size", 0.0, 1.0, 0.8, ""), lin("Damping", 0.0, 1.0, 0.3, ""), log("Swell length", 50.0, 8000.0, 1200.0, "ms"), lin("Reverb level", 0.0, 2.0, 1.0, "")]; P }
@@ -300,6 +325,60 @@ impl EffectType {
             MakeLoop => { const P: &[ParamDesc] = &[log("Crossfade", 1.0, 2000.0, 50.0, "ms"), choice("Curve", &["Equal power", "Linear"], 0.0)]; P }
             Robotize => { const P: &[ParamDesc] = &[log("Robot pitch", 30.0, 1000.0, 130.81, "Hz"), choice("FFT size", FFT_SIZES, 1.0)]; P }
             Whisperize => { const P: &[ParamDesc] = &[choice("FFT size", FFT_SIZES, 0.0), int("Seed", 0.0, 9999.0, 1.0)]; P }
+            Stack => { const P: &[ParamDesc] = &[
+                int("Copies", 0.0, 12.0, 2.0),
+                lin("Interval", -2400.0, 2400.0, 700.0, "c"),
+                choice("Spacing", &["Linear", "Exponential (x1.5)"], 0.0),
+                toggle("Mirror (copies below too)", false),
+                choice("Taper", &["None", "Linear", "Exponential"], 0.0),
+                lin("Taper amount", 0.0, 1.0, 0.5, ""),
+                lin("Output", -24.0, 12.0, -6.0, "dB"),
+            ]; P }
+            Saturation => { const P: &[ParamDesc] = &[
+                choice("Mode", &["Soft (tanh)", "Hard clip", "Tube (asym)"], 0.0),
+                lin("Drive", 0.0, 1.0, 0.3, ""),
+                lin("Output", -24.0, 6.0, 0.0, "dB"),
+                lin("Mix", 0.0, 1.0, 1.0, ""),
+                choice("Oversampling", &["2x (fast)", "4x", "8x (high)"], 1.0),
+            ]; P }
+            NoiseBlur => { const P: &[ParamDesc] = &[
+                choice("Noise", &["White", "Pink", "Brown"], 0.0),
+                lin("Blend", 0.0, 1.0, 0.2, ""),
+                log("Tail", 0.0, 5000.0, 0.0, "ms"),
+                lin("Tail end", -96.0, -6.0, -48.0, "dB"),
+                lin("Width", 0.0, 1.0, 0.3, ""),
+                lin("Smoothness", 0.0, 1.0, 0.3, ""),
+                log("Noise tone", 200.0, 22000.0, 22000.0, "Hz"),
+                int("Seed (0 = random)", 0.0, 9999.0, 1.0),
+            ]; P }
+            ResonanceSuppressor => { const P: &[ParamDesc] = &[
+                lin("Depth", 0.0, 1.0, 0.3, ""),
+                lin("Sharpness", 0.0, 1.0, 0.5, ""),
+                lin("Selectivity", 0.0, 10.0, 3.0, ""),
+                log("Attack", 1.0, 100.0, 5.0, "ms"),
+                log("Release", 10.0, 500.0, 50.0, "ms"),
+                lin("Mix", 0.0, 1.0, 1.0, ""),
+                toggle("Listen to removed", false),
+                lin("Removed gain", 0.0, 24.0, 12.0, "dB"),
+            ]; P }
+            HarmonicCleanup => { const P: &[ParamDesc] = &[
+                lin("Cleanliness", 0.0, 100.0, 60.0, "%"),
+                lin("Smart low cut", 0.0, 100.0, 0.0, "%"),
+            ]; P }
+            HarmonicLimiter => { const P: &[ParamDesc] = &[
+                lin("Compression amount", 0.0, 100.0, 50.0, ""),
+                lin("H1", -48.0, 0.0, 0.0, "dB"), lin("H2", -48.0, 0.0, 0.0, "dB"), lin("H3", -48.0, 0.0, 0.0, "dB"),
+                lin("H4", -48.0, 0.0, 0.0, "dB"), lin("H5", -48.0, 0.0, 0.0, "dB"), lin("H6", -48.0, 0.0, 0.0, "dB"),
+                lin("H7", -48.0, 0.0, 0.0, "dB"), lin("H8", -48.0, 0.0, 0.0, "dB"), lin("H9", -48.0, 0.0, 0.0, "dB"),
+                lin("H10", -48.0, 0.0, 0.0, "dB"), lin("H11", -48.0, 0.0, 0.0, "dB"), lin("H12", -48.0, 0.0, 0.0, "dB"),
+                lin("H13", -48.0, 0.0, 0.0, "dB"), lin("H14", -48.0, 0.0, 0.0, "dB"), lin("H15", -48.0, 0.0, 0.0, "dB"),
+                lin("H16", -48.0, 0.0, 0.0, "dB"), lin("H17", -48.0, 0.0, 0.0, "dB"), lin("H18", -48.0, 0.0, 0.0, "dB"),
+                lin("H19", -48.0, 0.0, 0.0, "dB"), lin("H20", -48.0, 0.0, 0.0, "dB"),
+            ]; P }
+            Breathiness => { const P: &[ParamDesc] = &[
+                lin("Amount", 0.0, 5.0, 1.0, "×"),
+                lin("Highs only", 0.0, 1.0, 0.0, ""),
+            ]; P }
         }
     }
 
@@ -311,7 +390,7 @@ impl EffectType {
     pub fn changes_length(self) -> bool {
         use EffectType::*;
         matches!(self, TrimSilence | PadSilence | TimeStretch | PitchShift | Speed | PitchEnvelope | TapeStop
-            | Delay | Reverb | ReverseReverb | Stutter | MakeLoop)
+            | Delay | Reverb | ReverseReverb | Stutter | MakeLoop | Stack | NoiseBlur)
     }
 
     pub fn process(self, v: &[f32], buf: &AudioBuf) -> AudioBuf {
@@ -682,6 +761,12 @@ fn process(t: EffectType, v: &[f32], buf: &AudioBuf) -> AudioBuf {
         }
         FreqShift => {
             let (hz, mix) = (v[0] as f64, v[1]);
+            if c(2) == 1 {
+                if v[3].abs() < 1e-6 {
+                    return buf.clone();
+                }
+                return buf.map_channels(|_, ch| resample_speed(ch, 2f64.powf(v[3] as f64 / 1200.0), Interp::Sinc));
+            }
             buf.map_channels(|_, ch| {
                 let w = freq_shift(ch, srf as f64, &|_| hz);
                 ch.iter().zip(&w).map(|(a, b)| a * (1.0 - mix) + b * mix).collect()
@@ -811,6 +896,34 @@ fn process(t: EffectType, v: &[f32], buf: &AudioBuf) -> AudioBuf {
                 for c in spec.iter_mut() { *c = C32::from_polar(c.norm(), rng.next_f32() * 2.0 * PI); }
             }))
         }
+        Stack => shape::stack(buf, c(0), v[1], c(2) == 1, v[3] > 0.5, c(4), v[5], v[6]),
+        Saturation => shape::saturate(buf, c(0), v[1], v[2], v[3], 2 << c(4).min(2)),
+        NoiseBlur => shape::noise_blur(buf, &shape::BlurParams {
+            colour: c(0),
+            blend: v[1],
+            tail_ms: v[2],
+            tail_db: v[3],
+            width: v[4],
+            smoothness: v[5],
+            tone_hz: v[6],
+            seed: v[7] as u64,
+            bands: Vec::new(),
+            ir: None,
+        }),
+        ResonanceSuppressor => shape::suppress_resonances(buf, &shape::ResonanceParams {
+            depth: v[0],
+            sharpness: v[1],
+            selectivity: v[2],
+            attack_ms: v[3],
+            release_ms: v[4],
+            mix: v[5],
+            delta: v[6] > 0.5,
+            delta_gain_db: v[7],
+            sensitivity: Vec::new(),
+        }),
+        HarmonicCleanup => crate::dsp::clean::Cleanup { cleanliness: v[0], low_cut: v[1], ..Default::default() }.apply(buf),
+        HarmonicLimiter => crate::dsp::clean::Cleanup { limiter: true, limit_amount: v[0], offsets: v[1..].to_vec(), ..Default::default() }.apply(buf),
+        Breathiness => buf.map_channels(|_, ch| crate::dsp::world::breathe(ch, buf.sample_rate, v[0] as f64, v[1] as f64)),
     }
 }
 
@@ -945,6 +1058,14 @@ fn coef(sr: f32, ms: f32) -> f32 {
 }
 
 fn compressor(buf: &AudioBuf, v: &[f32]) -> AudioBuf {
+    let gains = compressor_gains(buf, v);
+    let makeup = db(v[5]);
+    let mix = v.get(7).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+    buf.map_channels(|_, ch| ch.iter().zip(&gains).map(|(x, g)| x * (1.0 - mix) + x * g * makeup * mix).collect())
+}
+
+/// The compressor's gain per sample (without makeup), lookahead applied.
+pub fn compressor_gains(buf: &AudioBuf, v: &[f32]) -> Vec<f32> {
     let sr = buf.sample_rate as f32;
     let (thr, ratio, att, rel, knee, makeup, rms) = (v[0], v[1], coef(sr, v[2]), coef(sr, v[3]), v[4], db(v[5]), v[6] > 0.5);
     let len = buf.len();
@@ -973,10 +1094,27 @@ fn compressor(buf: &AudioBuf, v: &[f32]) -> AudioBuf {
         };
         let a = if target < gr_db { att } else { rel };
         gr_db = a * gr_db + (1.0 - a) * target;
-        gains[i] = db(gr_db) * makeup;
+        gains[i] = db(gr_db);
     }
-    let _ = env;
-    buf.map_channels(|_, ch| ch.iter().zip(&gains).map(|(x, g)| x * g).collect())
+    let _ = (env, makeup);
+    // lookahead: each sample takes the deepest reduction of the next `la` samples
+    let la = (v.get(8).copied().unwrap_or(0.0).clamp(0.0, 20.0) / 1000.0 * sr) as usize;
+    if la > 0 {
+        let mut q: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+        let mut out = vec![1.0f32; len];
+        for j in (0..len).rev() {
+            while q.back().is_some_and(|&b| gains[b] >= gains[j]) {
+                q.pop_back();
+            }
+            q.push_back(j);
+            while q.front().is_some_and(|&f| f > j + la) {
+                q.pop_front();
+            }
+            out[j] = gains[*q.front().unwrap()];
+        }
+        return out;
+    }
+    gains
 }
 
 fn limiter(buf: &AudioBuf, v: &[f32]) -> AudioBuf {

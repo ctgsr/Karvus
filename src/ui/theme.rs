@@ -47,8 +47,32 @@ pub const PRESETS: &[(&str, Palette)] = &[
     ("Sunset", p([255, 120, 60], [255, 200, 90], [255, 245, 170], [22, 15, 15], [31, 21, 22], [43, 30, 31], [170, 145, 145])),
     ("Violet", p([175, 110, 255], [255, 120, 210], [255, 225, 110], [16, 14, 24], [24, 21, 34], [35, 31, 48], [150, 140, 175])),
     ("Mono", p([235, 235, 240], [170, 180, 195], [255, 210, 80], [14, 14, 15], [22, 22, 24], [33, 33, 36], [140, 140, 148])),
+    ("Light", Palette { accent: [214, 40, 120], wave: [20, 120, 190], playhead: [220, 140, 0], target: [220, 110, 20], contour: [40, 150, 40], good: [30, 150, 70], warn: [200, 110, 0], bg_deep: [250, 250, 252], bg: [236, 237, 241], bg_raised: [224, 226, 232], text_dim: [95, 100, 115] }),
     ("High contrast", p([255, 230, 0], [0, 230, 255], [255, 60, 60], [0, 0, 0], [8, 8, 10], [22, 22, 26], [200, 200, 210])),
 ];
+
+/// A theme file (export / import in Settings > Appearance).
+#[derive(Serialize, Deserialize)]
+pub struct ThemeFile {
+    pub name: String,
+    pub palette: Palette,
+}
+
+impl ThemeFile {
+    pub fn save(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+    pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        let mut t: Self = serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("not a Karvus theme: {e}"))?;
+        t.name = t.name.trim().chars().filter(|c| !c.is_control()).take(40).collect();
+        if t.name.is_empty() {
+            t.name = path.file_stem().map(|s| s.to_string_lossy().chars().take(40).collect()).unwrap_or_else(|| "Custom".into());
+        }
+        Ok(t)
+    }
+}
 
 static PALETTE: RwLock<Palette> = RwLock::new(PRESETS[0].1);
 
@@ -92,6 +116,29 @@ pub mod pal {
     pub fn bg_raised() -> Color32 {
         c(|p| p.bg_raised)
     }
+    /// Is the palette light (dark text on light panels)?
+    pub fn is_light() -> bool {
+        let [r, g, b] = PALETTE.read().bg;
+        (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000 > 140
+    }
+    /// A fixed shade drawn for dark themes (grid lines, lane fills…): kept on dark themes,
+    /// its lightness flipped (tint kept) on light ones.
+    pub fn dk(r: u8, g: u8, b: u8) -> Color32 {
+        if !is_light() {
+            return Color32::from_rgb(r, g, b);
+        }
+        let l = (r as i32 * 299 + g as i32 * 587 + b as i32 * 114) / 1000;
+        let f = |c: u8| (c as i32 + 255 - 2 * l).clamp(0, 255) as u8;
+        Color32::from_rgb(f(r), f(g), f(b))
+    }
+    /// Strong text on panels: white on dark themes, near black on light ones.
+    pub fn text() -> Color32 {
+        if is_light() {
+            Color32::from_rgb(20, 22, 28)
+        } else {
+            Color32::WHITE
+        }
+    }
     pub fn text_dim() -> Color32 {
         c(|p| p.text_dim)
     }
@@ -116,14 +163,16 @@ pub fn set(ctx: &egui::Context, p: Palette) {
 
 pub fn apply(ctx: &egui::Context) {
     use pal::*;
-    let mut v = Visuals::dark();
+    let light = is_light();
+    let mut v = if light { Visuals::light() } else { Visuals::dark() };
     let (accent, bg, raised) = (accent(), bg(), bg_raised());
-    let white = Color32::from_rgb(255, 255, 255);
+    // towards the text: lighter on dark themes, darker on light ones
+    let white = if light { Color32::BLACK } else { Color32::from_rgb(255, 255, 255) };
     v.panel_fill = bg;
     v.window_fill = raised;
     v.extreme_bg_color = bg_deep();
     v.faint_bg_color = mix(bg, white, 0.03);
-    v.selection.bg_fill = mix(accent, Color32::BLACK, 0.42);
+    v.selection.bg_fill = if light { mix(accent, Color32::WHITE, 0.6) } else { mix(accent, Color32::BLACK, 0.42) };
     v.selection.stroke = Stroke::new(1.0, accent);
     v.hyperlink_color = accent;
     let r = CornerRadius::same(5);
@@ -132,9 +181,9 @@ pub fn apply(ctx: &egui::Context) {
     v.widgets.hovered.corner_radius = r;
     v.widgets.active.corner_radius = r;
     v.widgets.open.corner_radius = r;
-    let idle = mix(raised, white, 0.04);
-    let hover = mix(raised, white, 0.12);
-    let active = mix(accent, Color32::BLACK, 0.53);
+    let idle = if light { mix(raised, Color32::WHITE, 0.5) } else { mix(raised, white, 0.04) };
+    let hover = mix(raised, white, 0.08);
+    let active = if light { mix(accent, Color32::WHITE, 0.5) } else { mix(accent, Color32::BLACK, 0.53) };
     v.widgets.inactive.weak_bg_fill = idle;
     v.widgets.inactive.bg_fill = idle;
     v.widgets.hovered.weak_bg_fill = hover;
@@ -148,4 +197,24 @@ pub fn apply(ctx: &egui::Context) {
         s.spacing.button_padding = egui::vec2(8.0, 3.0);
         s.spacing.slider_width = 170.0;
     });
+}
+
+#[cfg(test)]
+mod theme_file_tests {
+    use super::*;
+
+    /// An exported theme imports with the same colours; a bad file is an error.
+    #[test]
+    fn theme_export_import() {
+        let dir = std::env::temp_dir().join(format!("karvus_theme_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("t.json");
+        let t = ThemeFile { name: "Mine".into(), palette: PRESETS[3].1 };
+        t.save(&f).unwrap();
+        let back = ThemeFile::load(&f).unwrap();
+        assert_eq!((back.name.as_str(), back.palette), ("Mine", PRESETS[3].1));
+        std::fs::write(&f, "{\"name\": 3}").unwrap();
+        assert!(ThemeFile::load(&f).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

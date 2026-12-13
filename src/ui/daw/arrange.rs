@@ -40,7 +40,9 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         let d = &mut app.daw;
         if zoom != 1.0 {
             let px = pointer.map(|p| p.x).unwrap_or(lane_x0);
-            zoom_time_at(&mut d.view_beat, &mut d.px_per_beat, zoom, px - lane_x0, 2.0, 600.0);
+            // zooming out stops once the whole song fits (and never past 2 px a beat for a short one)
+            let fit = ((full.right() - lane_x0) / (d.project.song_end().max(16.0) * 1.05) as f32).min(2.0);
+            zoom_time_at(&mut d.view_beat, &mut d.px_per_beat, zoom, px - lane_x0, fit.max(0.02), 600.0);
         } else if shift || scroll.x.abs() > scroll.y.abs() {
             let dx = if shift { scroll.y + scroll.x } else { scroll.x };
             d.view_beat = (d.view_beat - (dx / d.px_per_beat) as f64).max(0.0);
@@ -98,17 +100,17 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     // grid
     let lane_painter = ui.painter_at(lanes);
     for (i, (_, r)) in rows.iter().enumerate() {
-        let fill = if i % 2 == 0 { Color32::from_rgb(22, 23, 30) } else { Color32::from_rgb(26, 27, 35) };
+        let fill = if i % 2 == 0 { pal::dk(22, 23, 30) } else { pal::dk(26, 27, 35) };
         lane_painter.rect_filled(*r, 0.0, fill);
     }
     let (first, last) = (view_beat, beat_of(full.right()));
     // bar lines (every 4th when zoomed far out), beats between them when there's room
     let bars: Vec<(i64, f64)> = tempo.bar_lines(first, last).collect();
-    let bar_every = if ppb * bpb as f32 > 20.0 { 1 } else if ppb * bpb as f32 > 6.0 { 4 } else { 16 };
+    let bar_every = every(ppb * bpb as f32, 8.0);
     for (i, &(n, b)) in bars.iter().enumerate() {
         let x = x_of(b);
         if n % bar_every == 0 {
-            lane_painter.line_segment([pos2(x, lanes.top()), pos2(x, lanes.bottom())], Stroke::new(1.0, Color32::from_rgb(52, 54, 68)));
+            lane_painter.line_segment([pos2(x, lanes.top()), pos2(x, lanes.bottom())], Stroke::new(1.0, pal::dk(52, 54, 68)));
         }
         if ppb >= 12.0 {
             let end = bars.get(i + 1).map(|b| b.1).unwrap_or(b + tempo.bar_len(b));
@@ -116,13 +118,13 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             let mut k = b + unit;
             while k < end - 1e-9 {
                 let x = x_of(k);
-                lane_painter.line_segment([pos2(x, lanes.top()), pos2(x, lanes.bottom())], Stroke::new(1.0, Color32::from_rgb(34, 35, 45)));
+                lane_painter.line_segment([pos2(x, lanes.top()), pos2(x, lanes.bottom())], Stroke::new(1.0, pal::dk(34, 35, 45)));
                 k += unit;
             }
         }
     }
     if let Some((_, r)) = rows.last() {
-        lane_painter.line_segment([pos2(lanes.left(), r.bottom()), pos2(lanes.right(), r.bottom())], Stroke::new(1.0, Color32::from_rgb(52, 54, 68)));
+        lane_painter.line_segment([pos2(lanes.left(), r.bottom()), pos2(lanes.right(), r.bottom())], Stroke::new(1.0, pal::dk(52, 54, 68)));
     }
     // loop shading
     if d.project.loop_on {
@@ -732,10 +734,15 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     // ---------------------------------------------------------------- ruler
     let rp = ui.painter_at(ruler);
     rp.rect_filled(ruler, 0.0, pal::bg());
-    let label_every = if ppb * bpb as f32 > 50.0 { 1 } else if ppb * bpb as f32 > 18.0 { 4 } else { 16 };
+    // labels at least ~44 px apart (wider numbers further out), ticks at least 5
+    let digits = format!("{}", bars.last().map(|b| b.0 + 1).unwrap_or(1)).len() as f32;
+    let label_every = every(ppb * bpb as f32, 14.0 + 8.0 * digits);
+    let tick_every = every(ppb * bpb as f32, 5.0);
     for (i, &(bar, b)) in bars.iter().enumerate() {
         let x = x_of(b);
-        rp.line_segment([pos2(x, ruler.top() + 12.0), pos2(x, ruler.bottom())], Stroke::new(1.0, pal::text_dim()));
+        if bar % tick_every == 0 {
+            rp.line_segment([pos2(x, ruler.top() + if bar % label_every == 0 { 12.0 } else { 18.0 }), pos2(x, ruler.bottom())], Stroke::new(1.0, pal::text_dim()));
+        }
         if bar % label_every == 0 {
             rp.text(pos2(x + 3.0, ruler.top() + 2.0), Align2::LEFT_TOP, format!("{}", bar + 1), FontId::monospace(11.0), pal::text_dim());
         }
@@ -745,7 +752,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             let mut k = b + unit;
             while k < end - 1e-9 {
                 let x = x_of(k);
-                rp.line_segment([pos2(x, ruler.bottom() - 5.0), pos2(x, ruler.bottom())], Stroke::new(1.0, Color32::from_rgb(70, 72, 90)));
+                rp.line_segment([pos2(x, ruler.bottom() - 5.0), pos2(x, ruler.bottom())], Stroke::new(1.0, pal::dk(70, 72, 90)));
                 k += unit;
             }
         }
@@ -900,7 +907,7 @@ fn tempo_lane(d: &mut crate::daw::DawState, ui: &mut Ui, rect: Rect, view_beat: 
     let tempo = d.project.tempo();
     let map = &d.project.tempo_map;
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 0.0, Color32::from_rgb(22, 24, 30));
+    p.rect_filled(rect, 0.0, pal::dk(22, 24, 30));
     // the curve's range
     let (mut lo, mut hi) = map.points.iter().fold((d.project.bpm, d.project.bpm), |(lo, hi), t| (lo.min(t.bpm), hi.max(t.bpm)));
     if hi - lo < 20.0 {
@@ -929,7 +936,7 @@ fn tempo_lane(d: &mut crate::daw::DawState, ui: &mut Ui, rect: Rect, view_beat: 
         p.circle_filled(c, if active { 4.5 } else { 3.5 }, if t.ramp { pal::wave() } else { Color32::WHITE });
         // (a glide shows as "~")
         let label = format!("{}{}", if t.ramp { "~" } else { "" }, if t.bpm.fract().abs() < 1e-6 { format!("{:.0}", t.bpm) } else { format!("{:.2}", t.bpm) });
-        p.text(pos2(x + 5.0, rect.top() + 1.0), Align2::LEFT_TOP, label, FontId::proportional(9.0), Color32::WHITE);
+        p.text(pos2(x + 5.0, rect.top() + 1.0), Align2::LEFT_TOP, label, FontId::proportional(9.0), pal::text());
     }
     // signatures
     for s in map.sigs.iter() {
@@ -1106,7 +1113,7 @@ fn scene_lane(d: &mut crate::daw::DawState, ui: &mut Ui, rect: Rect, view_beat: 
     let beat_of = |x: f32| view_beat + ((x - rect.left()) / ppb) as f64;
     let snap = if d.snap > 0.0 { d.snap } else { 1.0 };
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 0.0, Color32::from_rgb(24, 25, 32));
+    p.rect_filled(rect, 0.0, pal::dk(24, 25, 32));
     let v = &d.project.video;
     let name = |id: u64| v.scene(id).map(|s| s.name.clone()).unwrap_or("?".into());
     let idx = |id: u64| v.scenes.iter().position(|s| s.id == id).unwrap_or(0);
@@ -1139,7 +1146,7 @@ fn scene_lane(d: &mut crate::daw::DawState, ui: &mut Ui, rect: Rect, view_beat: 
             p.line_segment([pos2(x_of(a), rect.top()), pos2(x_of(a), rect.bottom())], Stroke::new(2.0, col));
         }
         let label = if cue.is_some() { name(scene) } else { format!("({})", name(scene)) };
-        p.text(pos2(x0 + 5.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(11.0), if cue.is_some() { Color32::WHITE } else { pal::text_dim() });
+        p.text(pos2(x0 + 5.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(11.0), if cue.is_some() { pal::text() } else { pal::text_dim() });
     }
     // interaction: hit-test at the press position
     let resp = ui.interact(rect, ui.scope_id().with("scene_lane"), Sense::click_and_drag());
@@ -1269,7 +1276,7 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
         let col = track_color(t.color);
         let indent = depth as f32 * INDENT;
         let r = Rect::from_min_max(pos2(r.left() + indent, r.top()), r.max);
-        p.rect_filled(r.shrink(1.0), 3.0, if selected { pal::bg_raised() } else if t.kind == TrackKind::Group { Color32::from_rgb(32, 33, 43) } else { Color32::from_rgb(28, 29, 37) });
+        p.rect_filled(r.shrink(1.0), 3.0, if selected { pal::bg_raised() } else if t.kind == TrackKind::Group { pal::dk(32, 33, 43) } else { pal::dk(28, 29, 37) });
         p.rect_filled(Rect::from_min_size(r.min + vec2(1.0, 1.0), vec2(4.0, r.height() - 2.0)), 2.0, col);
         let resp = child.interact(r, child.scope_id().with(("track_hdr", *id)), Sense::click_and_drag());
         if resp.clicked() || resp.drag_started() {
@@ -1506,6 +1513,15 @@ pub fn open_clip_in_editor(app: &mut App, cid: u64) {
 }
 
 /// Zoom a time axis by `factor`, keeping the beat under `px_from_left` in place.
+/// How many bars apart marks go so they are at least `min_px` apart: 1, 2, 4, 8… bars.
+pub fn every(bar_px: f32, min_px: f32) -> i64 {
+    let mut n = 1i64;
+    while (n as f32) * bar_px < min_px && n < 1 << 20 {
+        n *= 2;
+    }
+    n
+}
+
 pub fn zoom_time_at(view_beat: &mut f64, px_per_beat: &mut f32, factor: f32, px_from_left: f32, min: f32, max: f32) {
     let beat_at = *view_beat + (px_from_left / *px_per_beat) as f64;
     *px_per_beat = (*px_per_beat * factor).clamp(min, max);

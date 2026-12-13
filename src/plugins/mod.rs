@@ -106,7 +106,26 @@ pub struct MidiEvent {
 /// CLAP / VST3 plugins get a tuning note expression, VST2 plugins a pitch bend.
 pub const TUNING: u8 = 0xF5;
 
+/// Not a MIDI status: sent just before a note on, it tells samplers which syllable key `d1`
+/// plays (`d2`, 1 = the first, 0 = the whole region), where in it to start and how long the
+/// note is (see `slice` / `slice_info`). Only sampler slots receive it.
+pub const SLICE: u8 = 0xF6;
+
 impl MidiEvent {
+    /// A syllable choice for the next note on of `key`: start `off` (0..1) into syllable
+    /// `syl`, for a note `len` seconds long (0 = unknown).
+    pub fn slice(offset: u32, key: u8, syl: u8, off: f32, len: f64) -> Self {
+        let o = (off.clamp(0.0, 1.0) * 1023.0).round() as i32;
+        let ms = ((len.max(0.0) * 1000.0).round() as i64).min((1 << 20) - 1) as i32;
+        Self { offset, status: SLICE, d1: key.min(127), d2: syl, tuning: (ms << 10) | o }
+    }
+    pub fn is_slice(&self) -> bool {
+        self.status == SLICE
+    }
+    /// (syllable, offset 0..1, note length in seconds or 0) of a `SLICE` event.
+    pub fn slice_info(&self) -> (u8, f64, f64) {
+        (self.d2, (self.tuning & 1023) as f64 / 1023.0, (self.tuning >> 10) as f64 / 1000.0)
+    }
     pub fn tuning(offset: u32, key: u8, semitones: f64) -> Self {
         Self { offset, status: TUNING, d1: key.min(127), d2: 0, tuning: (semitones * 10_000.0).round() as i32 }
     }
@@ -280,7 +299,16 @@ pub(crate) fn home() -> PathBuf {
 
 /// Standard search paths for a plugin format: `VST_PATH` / `VST3_PATH` / `CLAP_PATH`, then
 /// the system's usual folders (on Linux incl. NixOS profile paths).
+/// Where plugins of this format are looked for: the folders set in Settings, then the
+/// standard ones.
 pub fn search_paths(fmt: Format) -> Vec<PathBuf> {
+    let mut v = crate::settings::get().plugin_paths.get(fmt).to_vec();
+    v.extend(default_search_paths(fmt));
+    v
+}
+
+/// The standard plugin folders of this OS (and the `VST_PATH`-style variables).
+pub fn default_search_paths(fmt: Format) -> Vec<PathBuf> {
     let (dir, env) = match fmt {
         Format::Vst2 => ("vst", "VST_PATH"),
         Format::Vst3 => ("vst3", "VST3_PATH"),
@@ -380,6 +408,41 @@ pub fn enumerate(r: &PluginRef) -> Result<Vec<PluginRef>> {
         Format::Vst3 => vst3::enumerate(&r.path),
         Format::Builtin => Ok(builtin::ALL.iter().map(builtin::plugin_ref).collect()),
     }
+}
+
+/// Plugin files loaded on the user's own request in this process (picker, CLI): a project
+/// may load those again.
+static TRUSTED: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
+
+/// Remember a plugin file the user chose, so projects may load it.
+pub fn trust(path: &Path) {
+    if let Ok(p) = crate::platform::canonicalize(path) {
+        let mut t = TRUSTED.lock();
+        if !t.contains(&p) {
+            t.push(p);
+        }
+    }
+}
+
+/// May a project file load this plugin? Loading a plugin runs its code, so a project may only
+/// name built-ins, plugins under the standard plugin folders, plugins the plugin database
+/// has scanned (incl. the user's extra folders), and files the user loaded in this session.
+pub fn is_trusted(r: &PluginRef) -> bool {
+    if r.format == Format::Builtin || crate::settings::get().load_any_plugin {
+        return true;
+    }
+    if crate::platform::is_network_path(&r.path) {
+        return false;
+    }
+    let Ok(p) = crate::platform::canonicalize(&r.path) else { return false };
+    if TRUSTED.lock().contains(&p) {
+        return true;
+    }
+    let under = |dir: &Path| crate::platform::canonicalize(dir).map(|d| p.starts_with(&d)).unwrap_or(false);
+    if search_paths(r.format).iter().any(|d| !crate::platform::is_network_path(d) && under(d)) {
+        return true;
+    }
+    db::scanned_paths().iter().any(|f| !crate::platform::is_network_path(f) && (crate::platform::canonicalize(f).map(|f| p.starts_with(&f)).unwrap_or(false)))
 }
 
 pub fn load(r: &PluginRef, sample_rate: f64) -> Result<Box<dyn Plugin>> {

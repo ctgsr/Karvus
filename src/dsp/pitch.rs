@@ -22,12 +22,16 @@ pub enum PitchAlgo {
     FrequencyShift,
     /// Rubber Band Library pitch shifter (uses the stretch params' Rubber Band options).
     RubberBand,
+    /// Spectral peaks moved as phase-locked blocks: sharp harmonics on pitched sounds.
+    Harmonic,
+    /// Zero-padded phase vocoder (Lanczos-resampled spectrum), unvoiced parts left alone.
+    ZeroPadded,
 }
 
 impl PitchAlgo {
-    pub const ALL: [PitchAlgo; 6] = [
+    pub const ALL: [PitchAlgo; 8] = [
         PitchAlgo::Resample, PitchAlgo::StretchResample, PitchAlgo::Psola, PitchAlgo::Spectral,
-        PitchAlgo::FrequencyShift, PitchAlgo::RubberBand,
+        PitchAlgo::FrequencyShift, PitchAlgo::RubberBand, PitchAlgo::Harmonic, PitchAlgo::ZeroPadded,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -37,6 +41,8 @@ impl PitchAlgo {
             PitchAlgo::Spectral => "Spectral / phase vocoder (+formants)",
             PitchAlgo::FrequencyShift => "Frequency shift (inharmonic)",
             PitchAlgo::RubberBand => "Rubber Band (studio quality)",
+            PitchAlgo::Harmonic => "Harmonic shift (pitched sounds, sharp harmonics)",
+            PitchAlgo::ZeroPadded => "Zero-padded vocoder (smooth, keeps noise)",
         }
     }
     pub fn from_index(i: usize) -> Self {
@@ -128,6 +134,8 @@ pub fn shift_curve(buf: &AudioBuf, ratio_at: &dyn Fn(usize) -> f64, p: &PitchPar
             spectral_shift(c, p.fft_size, ratio_at, p.preserve_formants, p.formant_shift)
         }),
         PitchAlgo::RubberBand => crate::dsp::rubberband::pitch_curve(buf, ratio_at, &rb_opts(p)),
+        PitchAlgo::Harmonic => buf.map_channels(|_, c| super::harmonic::harmonic_shift(c, buf.sample_rate, ratio_at, p.preserve_formants)),
+        PitchAlgo::ZeroPadded => buf.map_channels(|_, c| super::harmonic::zeropad_shift(c, buf.sample_rate, ratio_at, p.preserve_formants)),
         PitchAlgo::FrequencyShift => {
             // convert ratio to Hz offset using detected fundamental
             let track = analyze(&buf.mono(), buf.sample_rate, &p.detect);

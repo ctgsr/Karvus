@@ -188,6 +188,21 @@ fn note_keys(d: &mut DawState, ui: &mut Ui) -> bool {
             }
         }
     }
+    // syllables: 0-9 with notes selected (they also become the pencil's), Alt+0-9 any time
+    const DIGITS: [Key; 10] = [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+    let digit = ui.input_mut(|i| DIGITS.iter().position(|k| i.consume_key(Modifiers::ALT, *k) || (has_sel && i.consume_key(Modifiers::NONE, *k))));
+    if let Some(syl) = digit {
+        d.pr.syl = syl as u8;
+        if has_sel {
+            d.push_undo();
+            if let Some(ns) = d.selected_notes_mut() {
+                for n in ns.iter_mut().filter(|n| n.selected && !n.slide) {
+                    n.syl = syl as u8;
+                }
+            }
+            d.snap_dirty = true;
+        }
+    }
     if !has_sel {
         return consumed_d;
     }
@@ -267,6 +282,7 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
 
     toolbar(d, ui, cid, track_col, clip_len);
     tool_panel(d, ui, cid);
+    notation_panel(d, ui, cid);
 
     let full = ui.available_rect_before_wrap();
     let ruler = Rect::from_min_max(pos2(full.left() + KEYS_W, full.top()), pos2(full.right(), full.top() + RULER_H));
@@ -319,24 +335,24 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
     for k in kmin..=kmax {
         let y = y_of(k);
         let r = Rect::from_min_size(pos2(grid.left(), y), vec2(grid.width(), kh));
-        let mut fill = if is_black(k) { Color32::from_rgb(20, 21, 27) } else { Color32::from_rgb(28, 29, 37) };
+        let mut fill = if is_black(k) { pal::dk(20, 21, 27) } else { pal::dk(28, 29, 37) };
         let ks = d.project.key_scale;
         if ks.active() {
             // scale rows lit, others dark, the root tinted
             fill = if (k - ks.root as i32).rem_euclid(12) == 0 {
-                Color32::from_rgb(44, 32, 46)
+                pal::dk(44, 32, 46)
             } else if ks.contains(k) {
-                Color32::from_rgb(32, 33, 43)
+                pal::dk(32, 33, 43)
             } else {
-                Color32::from_rgb(16, 16, 21)
+                pal::dk(16, 16, 21)
             };
         }
         if hover_key == Some(k) {
-            fill = Color32::from_rgb(36, 37, 50);
+            fill = pal::dk(36, 37, 50);
         }
         painter.rect_filled(r, 0.0, fill);
         if k % 12 == 0 {
-            painter.line_segment([pos2(grid.left(), r.bottom()), pos2(grid.right(), r.bottom())], Stroke::new(1.0, Color32::from_rgb(60, 62, 78)));
+            painter.line_segment([pos2(grid.left(), r.bottom()), pos2(grid.right(), r.bottom())], Stroke::new(1.0, pal::dk(60, 62, 78)));
         }
     }
     let bpb = d.project.tempo().bar_len(clip_start);
@@ -345,11 +361,11 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
     while x_of(b) < grid.right() {
         let x = x_of(b);
         let col = if (b / bpb).fract().abs() < 1e-6 {
-            Color32::from_rgb(70, 72, 92)
+            pal::dk(70, 72, 92)
         } else if b.fract().abs() < 1e-6 {
-            Color32::from_rgb(46, 48, 62)
+            pal::dk(46, 48, 62)
         } else {
-            Color32::from_rgb(34, 35, 46)
+            pal::dk(34, 35, 46)
         };
         painter.line_segment([pos2(x, grid.top()), pos2(x, grid.bottom())], Stroke::new(1.0, col));
         b += sub;
@@ -368,6 +384,8 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
         Some(ClipData::Midi(n)) => n.clone(),
         _ => Vec::new(),
     };
+    // the texts of the track's first sampler's syllables
+    let syl_names: Vec<String> = d.project.track(track_id).and_then(|t| t.instruments.iter().find_map(|s| s.sampler())).map(|s| s.settings.syllables.iter().map(|y| y.text.clone()).collect()).unwrap_or_default();
     let note_rect = |n: &Note| Rect::from_min_size(pos2(x_of(n.start), y_of(n.key as i32)), vec2(((n.len as f32) * ppb).max(4.0), kh));
     // 0 body, 1 left edge, 2 right edge
     let hit = |p: egui::Pos2| -> Option<(usize, u8)> {
@@ -402,10 +420,24 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
         if r.width() > 10.0 {
             painter.rect_filled(Rect::from_min_max(pos2(rr.right() - 3.0, rr.top() + 1.0), pos2(rr.right() - 1.0, rr.bottom() - 1.0)), 1.0, Color32::from_black_alpha(90));
         }
-        let outline = if n.selected { Stroke::new(1.5, Color32::WHITE) } else { Stroke::new(1.0, Color32::from_rgb(10, 10, 14)) };
+        let outline = if n.selected { Stroke::new(1.5, Color32::WHITE) } else { Stroke::new(1.0, pal::dk(10, 10, 14)) };
         painter.rect_stroke(rr, 2.0, outline, egui::StrokeKind::Inside);
-        if r.width() > 26.0 && kh >= 10.0 {
-            painter.text(r.left_center() + vec2(3.0, 0.0), Align2::LEFT_CENTER, conv.midi_to_name(n.key as i32), FontId::proportional((kh * 0.7).min(11.0)), Color32::BLACK);
+        let mut name_w = 0.0;
+        if n.syl > 0 && r.width() > 9.0 && kh >= 7.0 {
+            // the syllable: a dark badge with its number (and its text, when it fits)
+            let txt = match syl_names.get(n.syl as usize - 1).filter(|t| !t.is_empty()) {
+                Some(t) if r.width() > 60.0 => format!("{} {t}", n.syl),
+                _ => format!("{}", n.syl),
+            };
+            let txt = if n.syl_off > 0.0 { format!("{txt}'") } else { txt };
+            let g = painter.layout_no_wrap(txt, FontId::proportional((kh * 0.7).min(11.0)), Color32::WHITE);
+            let br = Rect::from_min_size(rr.left_top() + vec2(1.0, 1.0), vec2((g.size().x + 4.0).min(rr.width() - 2.0), rr.height() - 2.0));
+            painter.rect_filled(br, 2.0, Color32::from_black_alpha(150));
+            painter.with_clip_rect(br).galley(br.left_center() + vec2(2.0, -g.size().y * 0.5), g, Color32::WHITE);
+            name_w = br.width() + 2.0;
+        }
+        if r.width() > 26.0 + name_w && kh >= 10.0 {
+            painter.text(r.left_center() + vec2(3.0 + name_w, 0.0), Align2::LEFT_CENTER, conv.midi_to_name(n.key as i32), FontId::proportional((kh * 0.7).min(11.0)), Color32::BLACK);
         }
     }
     let ph = d.position_beats() - clip_start;
@@ -489,6 +521,9 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
                     // clicking a note makes it the template for new notes
                     d.pr.last_len = n0.len;
                     d.pr.last_vel = n0.vel;
+                    if !n0.slide {
+                        d.pr.syl = n0.syl;
+                    }
                     if zone == 0 && !n0.slide {
                         d.live_note(track_id, n0.key, true);
                         d.pr.sounding = Some(n0.key);
@@ -501,7 +536,7 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
                     let start = snap_floor(beat_of(p.x), snap).max(0.0);
                     if (0..128).contains(&k) && start < clip_len {
                         d.push_undo();
-                        let n = Note { start, len: d.pr.last_len, key: k as u8, vel: d.pr.last_vel, selected: true, slide: d.pr.slide };
+                        let n = Note { start, len: d.pr.last_len, key: k as u8, vel: d.pr.last_vel, selected: true, slide: d.pr.slide, syl: if d.pr.slide { 0 } else { d.pr.syl }, ..Default::default() };
                         let mut idx = 0;
                         if let Some(ns) = d.selected_notes_mut() {
                             if !shift {
@@ -734,6 +769,8 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
         snap_combo(ui, "pr_snap", &mut d.pr.snap);
         ui.label("New note");
         ui.add(egui::DragValue::new(&mut d.pr.last_len).range(0.015625..=64.0).speed(0.02).custom_formatter(|v, _| len_label(v))).on_hover_text("Length of new notes (clicking a note copies its length)");
+        ui.add(egui::DragValue::new(&mut d.pr.syl).range(0..=99).prefix("syl ").custom_formatter(|v, _| if v < 0.5 { "all".into() } else { format!("{v:.0}") }))
+            .on_hover_text("Syllable of new notes: the part of the sample they play (split it in the sampler). Keys 0–9 set it on the selected notes, Alt+0–9 any time");
         scale_controls(d, ui, cid);
         ui.toggle_value(&mut d.pr.slide, "Slide").on_hover_text("Draw slide notes: a slide note makes no sound, it glides the notes it overlaps to its key over its length");
         ui.separator();
@@ -805,6 +842,13 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
         })
         .response
         .on_hover_text(format!("Strum, flam, arpeggiate, chop, humanize, velocity ramps… on {target} notes, previewed as you change them"));
+        if ui.selectable_label(d.pr.notation.is_some(), "Type…").on_hover_text("Quick notation: type syllables (1 2* 3' _) or chords (C Am7 G/B) and place them").clicked() {
+            if d.pr.notation.is_some() {
+                d.pr.notation = None;
+            } else {
+                open_notation(d, cid);
+            }
+        }
         ui.separator();
         ui.label("Clip");
         let mut len = clip_len;
@@ -946,6 +990,110 @@ fn close_tool(d: &mut DawState, keep: bool) {
 }
 
 /// The open note tool: its settings, live preview, Apply / Cancel.
+/// Opens the quick notation bar on the clip: new phrases go after its last note, syllables on
+/// the sampler's root key.
+pub fn open_notation(d: &mut DawState, cid: u64) {
+    let Some((t, c)) = d.project.clip(cid) else { return };
+    let at = match &c.data {
+        ClipData::Midi(ns) => ns.iter().map(|n| n.start + n.len).fold(0.0, f64::max),
+        _ => 0.0,
+    };
+    let key = t.instruments.iter().find_map(|s| s.sampler()).map(|s| s.settings.root.round().clamp(0.0, 127.0) as u8).unwrap_or(60);
+    let old = d.pr.notation.take().unwrap_or(crate::daw::Notation { off: 0.5, ..Default::default() });
+    d.pr.notation = Some(crate::daw::Notation { at, key, error: None, ..old });
+}
+
+/// Puts the typed phrase into the clip at `at` (selected, the rest deselected) and moves
+/// `at` past it. Returns the error text when it doesn't parse.
+pub fn place_notation(d: &mut DawState, cid: u64) -> Result<usize, String> {
+    use crate::daw::notation;
+    let Some(nt) = d.pr.notation.clone() else { return Ok(0) };
+    let count = d.project.clip(cid).and_then(|(t, _)| t.instruments.iter().find_map(|s| s.sampler())).map(|s| s.settings.syllables.len()).unwrap_or(0);
+    let vel = d.pr.last_vel;
+    let (notes, len): (Vec<Note>, f64) = if nt.chords {
+        let (ch, len) = notation::parse_chords(&nt.text, 60 + 12 * nt.octave).map_err(|e| e.join("; "))?;
+        (ch.iter().flat_map(|(keys, s, l)| keys.iter().map(move |k| Note { start: nt.at + s, len: *l, key: *k as u8, vel, selected: true, ..Default::default() })).collect(), len)
+    } else {
+        let (st, len) = notation::parse_syllables(&nt.text, count, nt.off).map_err(|e| e.join("; "))?;
+        (st.iter().map(|s| Note { start: nt.at + s.start, len: s.len, key: nt.key, vel, selected: true, syl: s.syl, syl_off: s.off, ..Default::default() }).collect(), len)
+    };
+    if notes.is_empty() && len <= 0.0 {
+        return Ok(0);
+    }
+    d.push_undo();
+    let n = notes.len();
+    if let Some(ns) = d.selected_notes_mut() {
+        for x in ns.iter_mut() {
+            x.selected = false;
+        }
+        ns.extend(notes);
+        sort_notes(ns);
+    }
+    if let Some(nt) = &mut d.pr.notation {
+        nt.at += len;
+    }
+    grow_clip(d, cid);
+    d.snap_dirty = true;
+    Ok(n)
+}
+
+fn notation_panel(d: &mut DawState, ui: &mut Ui, cid: u64) {
+    if d.pr.notation.is_none() {
+        return;
+    }
+    let mut place = false;
+    let mut close = false;
+    let count = d.project.clip(cid).and_then(|(t, _)| t.instruments.iter().find_map(|s| s.sampler())).map(|s| s.settings.syllables.len()).unwrap_or(0);
+    let Some(nt) = &mut d.pr.notation else { return };
+    egui::Frame::new().fill(pal::bg_raised()).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("TYPE NOTES").strong().color(pal::accent()));
+            ui.selectable_value(&mut nt.chords, false, "Syllables").on_hover_text("1–9 a syllable for a 1/16 (* doubles, ' or # a 1/32 from part-way in, x two 1/32s); _ rests a 1/16, / a 1/32");
+            ui.selectable_value(&mut nt.chords, true, "Chords").on_hover_text("Chord symbols one beat each (C Am7 F#m7b5 G7/B Dsus4 C6/9, or letters: ceg); * doubles, _ rests");
+            let hint = if nt.chords { "C Am* F G7" } else { "1 1 2* _ 3' 3' 4x" };
+            let r = ui.add(egui::TextEdit::singleline(&mut nt.text).hint_text(hint).desired_width(260.0).font(egui::TextStyle::Monospace));
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                place = true;
+                r.request_focus();
+            }
+            if r.changed() {
+                nt.error = None;
+            }
+            ui.label(RichText::new("at").small().color(pal::text_dim()));
+            ui.add(egui::DragValue::new(&mut nt.at).range(0.0..=100000.0).speed(0.05).custom_formatter(|v, _| format!("{:.2}", v + 1.0)).custom_parser(|s| s.parse::<f64>().ok().map(|v| v - 1.0)))
+                .on_hover_text("The beat (in the clip) the next phrase starts on; it moves on after each one");
+            if nt.chords {
+                ui.add(egui::DragValue::new(&mut nt.octave).range(-4..=4).prefix("oct "));
+            } else {
+                ui.add(egui::DragValue::new(&mut nt.key).range(0..=127).prefix("key ")).on_hover_text("The key syllable notes go on (the sampler's root plays them unpitched)");
+                ui.add(egui::DragValue::new(&mut nt.off).range(0.0..=0.95).speed(0.01).prefix("' at ").custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).on_hover_text("Where ' starts inside its syllable");
+                if count > 0 {
+                    ui.label(RichText::new(format!("{count} syllables")).small().color(pal::text_dim()));
+                } else {
+                    ui.label(RichText::new("no syllables yet: split the sample in the sampler").small().color(pal::warn()));
+                }
+            }
+            if ui.button(RichText::new("Place").strong()).on_hover_text("Or press Enter").clicked() {
+                place = true;
+            }
+            if ui.button("Close").clicked() {
+                close = true;
+            }
+        });
+        if let Some(e) = &nt.error {
+            ui.label(RichText::new(e).small().color(pal::warn()));
+        }
+    });
+    if close {
+        d.pr.notation = None;
+    } else if place {
+        let r = place_notation(d, cid);
+        if let Some(nt) = &mut d.pr.notation {
+            nt.error = r.err();
+        }
+    }
+}
+
 fn tool_panel(d: &mut DawState, ui: &mut Ui, cid: u64) {
     let Some(t) = &mut d.pr.tool else { return };
     if t.clip != cid {
@@ -1003,7 +1151,7 @@ fn ruler_ui(d: &mut DawState, ui: &mut Ui, ruler: Rect, x_of: impl Fn(f64) -> f3
         let x = x_of(bar * bpb);
         if (bar / bar_step).fract().abs() < 1e-6 {
             rp.line_segment([pos2(x, ruler.top() + 6.0), pos2(x, ruler.bottom())], Stroke::new(1.0, pal::text_dim()));
-            rp.text(pos2(x + 3.0, ruler.top() + 1.0), Align2::LEFT_TOP, format!("{}", bar as i64 + 1), FontId::proportional(10.0), Color32::from_rgb(180, 182, 196));
+            rp.text(pos2(x + 3.0, ruler.top() + 1.0), Align2::LEFT_TOP, format!("{}", bar as i64 + 1), FontId::proportional(10.0), pal::dk(180, 182, 196));
         }
         bar += 1.0;
     }
@@ -1095,7 +1243,7 @@ fn keys_ui(d: &mut DawState, ui: &mut Ui, keys: Rect, kmin: i32, kmax: i32, y_of
 fn velocity_ui(d: &mut DawState, ui: &mut Ui, vel: Rect, full: Rect, notes: &[Note], x_of: impl Fn(f64) -> f32, track_col: Color32) {
     let vp = ui.painter_at(vel);
     vp.rect_filled(vel, 0.0, pal::bg());
-    vp.line_segment([vel.left_top(), vel.right_top()], Stroke::new(1.0, Color32::from_rgb(60, 62, 78)));
+    vp.line_segment([vel.left_top(), vel.right_top()], Stroke::new(1.0, pal::dk(60, 62, 78)));
     ui.painter().text(pos2(full.left() + 4.0, vel.center().y), Align2::LEFT_CENTER, "VEL", FontId::proportional(10.0), pal::text_dim());
     for n in notes {
         let x = x_of(n.start);
@@ -1232,12 +1380,71 @@ mod tests {
         assert!(h.notes().iter().any(|n| n.key == 60 && !n.slide));
     }
 
+    /// Digits give the selected notes a syllable and make it the pencil's; Alt+digit sets only
+    /// the pencil's; clicking a note picks up its syllable.
+    #[test]
+    fn syllable_keys() {
+        let mut h = Harness::new();
+        let key = |k: Key, m: Modifiers| vec![Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: m }];
+        for (s, k) in [(0.0, 60u8), (2.0, 62)] {
+            h.d.selected_notes_mut().unwrap().push(Note { start: s, len: 1.0, key: k, vel: 100, selected: k == 60, ..Default::default() });
+        }
+        h.frame(key(Key::Num3, Modifiers::NONE));
+        let n = h.notes();
+        assert_eq!((n[0].syl, n[1].syl), (3, 0), "only the selected note");
+        assert_eq!(h.d.pr.syl, 3);
+        // nothing selected: a plain digit does nothing (it plays the computer keyboard), Alt+digit sets the pencil
+        h.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        h.frame(key(Key::Num5, Modifiers::NONE));
+        assert_eq!(h.d.pr.syl, 3);
+        h.mods = Modifiers::ALT;
+        h.frame(key(Key::Num5, Modifiers::ALT));
+        h.mods = Modifiers::NONE;
+        assert_eq!(h.d.pr.syl, 5);
+        assert_eq!(h.notes()[0].syl, 3, "Alt+digit leaves unselected notes alone");
+        let p = h.pos(4.1, 65);
+        h.drag(p, p, Default::default());
+        assert!(h.notes().iter().any(|n| n.key == 65 && n.syl == 5), "new notes get the pencil's syllable");
+        // clicking the first note picks up its syllable
+        let p = h.pos(0.4, 60);
+        h.drag(p, p, Default::default());
+        assert_eq!(h.d.pr.syl, 3);
+    }
+
+    /// Typed syllables and chords land after the clip's notes, one phrase after another;
+    /// a bad phrase places nothing.
+    #[test]
+    fn quick_notation() {
+        let mut h = Harness::new();
+        let cid = h.d.selected_clip.unwrap();
+        h.d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 1.0, key: 60, vel: 100, ..Default::default() });
+        open_notation(&mut h.d, cid);
+        let nt = h.d.pr.notation.as_mut().unwrap();
+        assert_eq!(nt.at, 1.0);
+        nt.text = "1 2* _ 3'".into();
+        assert_eq!(place_notation(&mut h.d, cid), Ok(3));
+        let n = h.notes();
+        let typed: Vec<(f64, u8, f32)> = n.iter().filter(|n| n.selected).map(|n| (n.start, n.syl, n.syl_off)).collect();
+        assert_eq!(typed, vec![(1.0, 1, 0.0), (1.25, 2, 0.0), (2.0, 3, 0.5)]);
+        assert_eq!(h.d.pr.notation.as_ref().unwrap().at, 2.125);
+        // chords follow on
+        let nt = h.d.pr.notation.as_mut().unwrap();
+        nt.chords = true;
+        nt.text = "C G/B".into();
+        assert_eq!(place_notation(&mut h.d, cid), Ok(6));
+        assert!(h.notes().iter().any(|n| n.key == 59 && n.start == 3.125), "G/B puts B under the G");
+        let before = h.notes().len();
+        h.d.pr.notation.as_mut().unwrap().text = "C Hm".into();
+        assert!(place_notation(&mut h.d, cid).is_err());
+        assert_eq!(h.notes().len(), before);
+    }
+
     /// Notes paste where the pointer is, again right after, and from clipboard text.
     #[test]
     fn copy_paste_notes() {
         let mut h = Harness::new();
         for (s, k) in [(0.0, 60u8), (0.5, 62)] {
-            h.d.selected_notes_mut().unwrap().push(Note { start: s, len: 1.0, key: k, vel: 100, selected: true, slide: false });
+            h.d.selected_notes_mut().unwrap().push(Note { start: s, len: 1.0, key: k, vel: 100, selected: true, slide: false, ..Default::default() });
         }
         h.frame(vec![Event::Copy]);
         assert_eq!(h.d.pr.clipboard.len(), 2);
@@ -1254,7 +1461,7 @@ mod tests {
         h.frame(vec![Event::Paste(text)]);
         assert_eq!(starts(&mut h), vec![0.0, 0.5, 4.0, 4.5, 5.5, 6.0]);
         // notes copied somewhere else (another project or Karvus) arrive as text
-        let other = notes_to_text(&[Note { start: 2.0, len: 0.5, key: 72, vel: 90, selected: false, slide: false }]);
+        let other = notes_to_text(&[Note { start: 2.0, len: 0.5, key: 72, vel: 90, selected: false, slide: false, ..Default::default() }]);
         let p = h.pos(1.0, 70);
         h.frame(vec![Event::PointerMoved(p)]);
         h.frame(vec![Event::Paste(other)]);
@@ -1311,7 +1518,7 @@ mod tests {
         use crate::daw::notefn::NoteFn;
         let mut h = Harness::new();
         for k in [60u8, 64, 67] {
-            h.d.selected_notes_mut().unwrap().push(Note { start: 1.0, len: 1.0, key: k, vel: 100, selected: false, slide: false });
+            h.d.selected_notes_mut().unwrap().push(Note { start: 1.0, len: 1.0, key: k, vel: 100, selected: false, slide: false, ..Default::default() });
         }
         let before = h.notes();
         let cid = h.d.selected_clip.unwrap();

@@ -111,6 +111,8 @@ pub struct TuneUi {
     pub show_contour: bool,
     pub write_root: bool,
     pub ref_tone: bool,
+    pub export: ui::tune_export::ExportUi,
+    pub clean: ui::tune_clean::CleanUi,
 }
 
 pub struct StretchUi {
@@ -130,6 +132,8 @@ pub struct DrumUi {
     pub min_gap_ms: f32,
     pub onsets: Vec<usize>,
     pub onsets_gen: u64,
+    pub kit: ui::kit::Kit,
+    pub ui: ui::kit_ui::KitUi,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -305,6 +309,8 @@ impl App {
                 show_contour: true,
                 write_root: true,
                 ref_tone: false,
+                export: Default::default(),
+                clean: Default::default(),
             },
             stretch: StretchUi {
                 mode: StretchMode::Factor,
@@ -319,7 +325,7 @@ impl App {
             },
             chain: Vec::new(),
             next_slot_id: 1,
-            drums: DrumUi { sensitivity: 0.5, min_gap_ms: 60.0, onsets: Vec::new(), onsets_gen: u64::MAX },
+            drums: DrumUi { sensitivity: 0.5, min_gap_ms: 60.0, onsets: Vec::new(), onsets_gen: u64::MAX, kit: Default::default(), ui: Default::default() },
             browser: PluginBrowser {
                 db: {
                     let mut db = crate::plugins::db::PluginDb::new();
@@ -364,6 +370,22 @@ impl App {
                 ui::finder::open_file(&mut app, PathBuf::from(p));
             }
         }
+        // ... with "Tune" or "Drums", the sample editor on that tab (KARVUS_KIT=FILE opens a kit)
+        if let Ok(w) = std::env::var("KARVUS_WINDOWS") {
+            let w = w.to_lowercase();
+            if w.split(',').any(|x| x.trim() == "tune") {
+                app.tab = Tab::Tune;
+            }
+            if w.split(',').any(|x| x.trim() == "drums") {
+                app.tab = Tab::Drums;
+            }
+        }
+        if let Some(p) = std::env::var_os("KARVUS_KIT") {
+            match ui::kit::Kit::load(std::path::Path::new(&p)) {
+                Ok(k) => app.drums.kit = k,
+                Err(e) => app.status = format!("Couldn't open the kit: {e:#}"),
+            }
+        }
         if let Some(f) = file {
             if ui::daw::is_project(&f) {
                 app.mode = Mode::Daw;
@@ -375,6 +397,15 @@ impl App {
                     if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("notetool")).unwrap_or(false) {
                         if let Some(c) = app.daw.selected_clip {
                             ui::daw::pianoroll::open_tool(&mut app.daw, c, crate::daw::notefn::NoteFn::Chop);
+                        }
+                    }
+                    // ... with "Type", the quick notation bar
+                    if std::env::var("KARVUS_WINDOWS").map(|w| w.split(',').any(|x| x.trim().eq_ignore_ascii_case("type"))).unwrap_or(false) {
+                        if let Some(c) = app.daw.selected_clip {
+                            ui::daw::pianoroll::open_notation(&mut app.daw, c);
+                            if let Some(n) = &mut app.daw.pr.notation {
+                                n.text = "1 2 3* _ 4' 4' 3x 1**".into();
+                            }
                         }
                     }
                 }
@@ -885,6 +916,30 @@ impl App {
         self.player.as_ref().map(|p| p.state.lock().playing).unwrap_or(false)
     }
 
+    /// Switches playback between the original (A) and the last preview (B).
+    pub fn ab_compare(&mut self) {
+        if self.preview_playing {
+            self.play();
+        } else {
+            self.play_preview();
+        }
+    }
+
+    /// Moves the Tune target note by `semitones` (switching the target to a note).
+    pub fn shift_tune_target(&mut self, semitones: i32) {
+        let conv = self.convention;
+        let t = &mut self.tune;
+        let midi = match t.kind {
+            TargetKind::Note => conv.note_to_midi(t.pitch_class, t.octave),
+            _ => t.analysis.as_ref().and_then(|a| a.target_hz).map(|h| crate::dsp::notes::hz_to_midi(h, t.settings.a4).round() as i32).unwrap_or(60),
+        };
+        let m = (midi + semitones).clamp(0, 127);
+        t.kind = TargetKind::Note;
+        t.pitch_class = m.rem_euclid(12) as usize;
+        t.octave = conv.midi_octave(m);
+        self.status = format!("Target {}", conv.midi_to_name(m));
+    }
+
     pub fn play_preview(&mut self) {
         if let Some(p) = self.preview.clone() {
             let len = p.len();
@@ -1051,17 +1106,24 @@ impl App {
         self.tune.analysis_key = Some((self.selection, self.generation));
     }
 
-    pub fn run_tune(&mut self, target: JobTarget) {
+    /// The tune analysis of the current selection (or sample), redone if it is out of date.
+    /// None (with a status message) when no pitch was found.
+    pub fn fresh_tune_analysis(&mut self) -> Option<TuneAnalysis> {
         self.sync_tune_target();
         let stale = self.tune.analysis_key != Some((self.selection, self.generation));
         if self.tune.analysis.is_none() || stale {
             self.analyze_tune();
         }
-        let Some(a) = self.tune.analysis.clone() else { return };
+        let a = self.tune.analysis.clone()?;
         if a.source_hz.is_none() {
             self.status = "No pitch detected — adjust detection settings or enter the pitch manually.".into();
-            return;
+            return None;
         }
+        Some(a)
+    }
+
+    pub fn run_tune(&mut self, target: JobTarget) {
+        let Some(a) = self.fresh_tune_analysis() else { return };
         let s = self.tune.settings.clone();
         let label = match (a.source_hz, a.target_hz) {
             (Some(f), Some(t)) => format!(

@@ -6,6 +6,7 @@ use super::track_color;
 use crate::app::App;
 use crate::daw::project::{InstKind, Sampler, TrackKind};
 use crate::daw::sampler::{LoopMode, SamplerSettings};
+use crate::daw::voicemod;
 use crate::dsp::notes::{describe_hz, hz_to_midi, midi_to_hz, OctaveConvention};
 use crate::dsp::pitch::PitchAlgo;
 use crate::dsp::pitch_detect::{DetectAlgo, Summary};
@@ -112,8 +113,8 @@ fn rack_cards(d: &mut crate::daw::DawState, conv: OctaveConvention, ui: &mut Ui,
         let is_sampler = slot.sampler().is_some();
         let card = ui.scope_builder(egui::UiBuilder::new().id_salt(("slot", slot.id)).sense(Sense::click()), |ui| {
             egui::Frame::new()
-            .fill(if selected { pal::bg_raised() } else { Color32::from_rgb(28, 29, 37) })
-            .stroke(Stroke::new(1.0, if selected { col } else { Color32::from_rgb(44, 46, 58) }))
+            .fill(if selected { pal::bg_raised() } else { pal::dk(28, 29, 37) })
+            .stroke(Stroke::new(1.0, if selected { col } else { pal::dk(44, 46, 58) }))
             .corner_radius(6.0)
             .inner_margin(egui::Margin::same(6))
             .show(ui, |ui| {
@@ -123,7 +124,7 @@ fn rack_cards(d: &mut crate::daw::DawState, conv: OctaveConvention, ui: &mut Ui,
                         actions.push(RackAction::Changed);
                     }
                     ui.label(RichText::new(if is_sampler { "SMP" } else { "VST" }).monospace().small().color(if is_sampler { pal::accent() } else { pal::wave() }));
-                    let name = ui.add(egui::Label::new(RichText::new(slot.name()).strong().color(if slot.enabled { Color32::WHITE } else { pal::text_dim() })).sense(Sense::click()).truncate());
+                    let name = ui.add(egui::Label::new(RichText::new(slot.name()).strong().color(if slot.enabled { pal::text() } else { pal::text_dim() })).sense(Sense::click()).truncate());
                     if name.clicked() {
                         actions.push(RackAction::Select(slot.id));
                     }
@@ -379,13 +380,37 @@ fn sampler_panel(app: &mut App, ui: &mut Ui, tid: u64, sid: u64) {
         ui.add_space(4.0);
         let key_h = 46.0;
         let modules_h = (ui.available_height() - key_h - 8.0).max(120.0);
-        egui::ScrollArea::both().id_salt(("smods", sid)).max_height(modules_h).auto_shrink([false, true]).show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                tune_module(ui, s, conv, sid, &mut df);
-                pitch_module(ui, s, sid);
-                envelope_module(ui, &mut s.settings);
-                playback_module(ui, &mut s.settings);
-            });
+        // the modules wrap onto more rows in a narrow window
+        egui::ScrollArea::vertical().id_salt(("smods", sid)).max_height(modules_h).auto_shrink([false, false]).show(ui, |ui| {
+            // cards in rows by their widths (plus frame margins)
+            const WIDTHS: [f32; 7] = [250.0, 300.0, 270.0, 230.0, 250.0, 240.0, 300.0];
+            let avail = ui.available_width();
+            let mut rows: Vec<Vec<usize>> = vec![vec![]];
+            let mut x = 0.0;
+            for (i, w) in WIDTHS.iter().enumerate() {
+                let need = w + 16.0 + ui.spacing().item_spacing.x;
+                if x + need > avail && !rows.last().unwrap().is_empty() {
+                    rows.push(vec![]);
+                    x = 0.0;
+                }
+                rows.last_mut().unwrap().push(i);
+                x += need;
+            }
+            for row in rows {
+                ui.horizontal_top(|ui| {
+                    for i in row {
+                        match i {
+                            0 => tune_module(ui, s, conv, sid, &mut df),
+                            1 => pitch_module(ui, s, sid),
+                            2 => envelope_module(ui, &mut s.settings),
+                            3 => playback_module(ui, &mut s.settings),
+                            4 => syllable_module(ui, s, sid),
+                            5 => vibrato_module(ui, &mut s.settings, sid),
+                            _ => scratch_module(ui, &mut s.settings, sid),
+                        }
+                    }
+                });
+            }
         });
         ui.add_space(4.0);
         let cached = s.rt.as_ref().map(|r| r.cached_keys()).unwrap_or_default();
@@ -477,16 +502,31 @@ fn waveform(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention) 
         p.rect_filled(Rect::from_x_y_ranges(xs(la)..=xs(lb), wr.top()..=wr.top() + 8.0), 2.0, pal::target());
         p.rect_filled(Rect::from_x_y_ranges(xs(la)..=xs(lb), wr.y_range()), 0.0, Color32::from_rgba_unmultiplied(255, 160, 60, 18));
     }
-    // handles: 0 start, 1 end, 2 loop start, 3 loop end
+    // syllables: numbered parts, banded
+    for (i, sy) in st.syllables.iter().enumerate() {
+        let r = Rect::from_x_y_ranges(xs(sy.start)..=xs(sy.end), wr.top() + 22.0..=wr.top() + 38.0);
+        p.rect_filled(r.shrink2(vec2(1.0, 0.0)), 3.0, pal::accent().gamma_multiply(if i % 2 == 0 { 0.30 } else { 0.18 }));
+        let label = if sy.text.is_empty() { format!("{}", i + 1) } else { format!("{} {}", i + 1, sy.text) };
+        p.with_clip_rect(r).text(r.left_center() + vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(11.0), pal::text());
+    }
+    // handles: 0 start, 1 end, 2 loop start, 3 loop end, 4 + i syllable marker i
     let handles: Vec<(usize, f32, Color32, &str)> = {
         let mut v = vec![(0, xs(st.start), pal::good(), "S"), (1, xs(st.end), Color32::from_rgb(255, 90, 90), "E")];
         if looping {
             v.push((2, xs(la), pal::target(), "L"));
             v.push((3, xs(lb), pal::target(), "L"));
         }
+        for (i, sy) in st.syllables.iter().enumerate().skip(1) {
+            v.push((3 + i, xs(sy.start), pal::accent(), "|"));
+        }
         v
     };
     for (i, x, c, l) in &handles {
+        if *i >= 4 {
+            p.line_segment([pos2(*x, wr.top() + 20.0), pos2(*x, wr.bottom())], Stroke::new(1.5, *c));
+            p.rect_filled(Rect::from_min_size(pos2(*x - 4.0, wr.top() + 22.0), vec2(8.0, 16.0)), 2.0, *c);
+            continue;
+        }
         let top = if *i >= 2 { wr.top() } else { wr.bottom() - 14.0 };
         p.line_segment([pos2(*x, wr.top()), pos2(*x, wr.bottom())], Stroke::new(2.0, *c));
         p.rect_filled(Rect::from_min_size(pos2(*x - 7.0, top), vec2(14.0, 14.0)), 3.0, *c);
@@ -511,14 +551,42 @@ fn waveform(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention) 
                 0 => st.start = f.min(st.end - 0.002),
                 1 => st.end = f.max(st.start + 0.002),
                 2 => st.loop_start = ((f - st.start) / reg).clamp(0.0, st.loop_end - 0.002),
-                _ => st.loop_end = ((f - st.start) / reg).clamp(st.loop_start + 0.002, 1.0),
+                3 => st.loop_end = ((f - st.start) / reg).clamp(st.loop_start + 0.002, 1.0),
+                m => {
+                    let i = m - 3;
+                    if i < st.syllables.len() {
+                        let v = f.clamp(st.syllables[i - 1].start + 0.002, st.syllables[i].end - 0.002);
+                        st.syllables[i - 1].end = v;
+                        st.syllables[i].start = v;
+                    }
+                }
+            }
+        }
+    }
+    // double-click adds a syllable marker, right-click on one removes it
+    if resp.double_clicked() {
+        if let Some(pp) = resp.interact_pointer_pos() {
+            let mut m: Vec<f64> = st.syllables.iter().skip(1).map(|s| s.start).collect();
+            m.push(fx(pp.x));
+            st.syllables = voicemod::split_at(&m, &st.syllables);
+        }
+    }
+    if resp.secondary_clicked() {
+        if let Some(pp) = resp.interact_pointer_pos() {
+            if let Some(i) = st.syllables.iter().enumerate().skip(1).find(|(_, s)| (xs(s.start) - pp.x).abs() < 6.0).map(|(i, _)| i) {
+                let end = st.syllables[i].end;
+                st.syllables[i - 1].end = end;
+                st.syllables.remove(i);
+                if st.syllables.len() == 1 {
+                    st.syllables.clear();
+                }
             }
         }
     }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
-    resp.on_hover_text("Drag S / E to set the region the sampler plays, L handles for the loop. Drop a file to replace the sample.");
+    resp.on_hover_text("Drag S / E to set the region the sampler plays, L handles for the loop. Double-click to add a syllable marker (drag it, right-click to remove). Drop a file to replace the sample.");
     dropped
 }
 
@@ -593,10 +661,12 @@ fn pitch_module(ui: &mut Ui, s: &mut Sampler, sid: u64) {
             (PitchAlgo::Spectral, "Spectral", "phase vocoder, formant control"),
             (PitchAlgo::RubberBand, "Rubber Band", "studio quality"),
             (PitchAlgo::FrequencyShift, "Frequency shift", "inharmonic, metallic"),
+            (PitchAlgo::Harmonic, "Harmonic shift", "pitched sounds, sharp harmonics"),
+            (PitchAlgo::ZeroPadded, "Zero-padded vocoder", "smooth, noise left alone"),
         ];
         for (a, name, desc) in algos {
             let sel = st.pitch.algo == a;
-            let r = ui.add(egui::Button::new(RichText::new(name).strong().color(if sel { Color32::WHITE } else { pal::text_dim() })).selected(sel).min_size(vec2(284.0, 20.0)));
+            let r = ui.add(egui::Button::new(RichText::new(name).strong().color(if sel { pal::text() } else { pal::text_dim() })).selected(sel).min_size(vec2(284.0, 20.0)));
             let desc = if a == PitchAlgo::RubberBand && !crate::dsp::rubberband::available() { "the Rubber Band library isn't installed: uses the spectral shifter" } else { desc };
             if r.on_hover_text(desc).clicked() {
                 st.pitch.algo = a;
@@ -745,6 +815,150 @@ fn playback_module(ui: &mut Ui, st: &mut SamplerSettings) {
                 st.max_voices = vo.round() as usize;
             }
         });
+    });
+}
+
+fn syllable_module(ui: &mut Ui, s: &mut Sampler, sid: u64) {
+    let sample = s.sample.clone();
+    let st = &mut s.settings;
+    module(ui, "SYLLABLES  (notes pick one)", 250.0, |ui| {
+        let sens_id = ui.scope_id().with(("syl_sens", sid));
+        let mut sens: f64 = ui.data(|d| d.get_temp(sens_id)).unwrap_or(0.5);
+        ui.horizontal(|ui| {
+            knob(ui, &mut sens, 0.0, 1.0, 0.5, false, "Sensitivity", |v| format!("{:.0}%", v * 100.0));
+            ui.vertical(|ui| {
+                if ui.add_enabled(sample.is_some(), egui::Button::new("Auto-split")).on_hover_text("Put a marker where each word or syllable starts (the region's texts are kept by position)").clicked() {
+                    if let Some(b) = &sample {
+                        let mono: Vec<f32> = if b.num_channels() > 1 { b.channels[0].iter().zip(&b.channels[1]).map(|(a, c)| 0.5 * (a + c)).collect() } else { b.channels[0].clone() };
+                        let m = voicemod::detect_syllables(&mono, b.sample_rate, sens, 0.06);
+                        st.syllables = if m.is_empty() { Vec::new() } else { voicemod::split_at(&m, &st.syllables) };
+                    }
+                }
+                if ui.add_enabled(!st.syllables.is_empty(), egui::Button::new("Clear")).clicked() {
+                    st.syllables.clear();
+                }
+            });
+        });
+        ui.data_mut(|d| d.insert_temp(sens_id, sens));
+        if st.syllables.is_empty() {
+            ui.label(RichText::new("Double-click the waveform to split it. In the piano roll, keys 1–9 give the selected notes a syllable (0 = the whole region); the video follows.").small().color(pal::text_dim()));
+        }
+        egui::ScrollArea::vertical().id_salt(("syls", sid)).max_height(110.0).show(ui, |ui| {
+            for (i, sy) in st.syllables.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{:>2}", i + 1)).monospace().color(pal::accent()));
+                    ui.add(egui::TextEdit::singleline(&mut sy.text).hint_text("text").desired_width(110.0));
+                    ui.label(RichText::new(format!("{:.0}–{:.0}%", sy.start * 100.0, sy.end * 100.0)).small().color(pal::text_dim()));
+                });
+            }
+        });
+    });
+}
+
+fn vibrato_module(ui: &mut Ui, st: &mut SamplerSettings, sid: u64) {
+    use voicemod::{Shape, SYNC_DIVISIONS};
+    let v = &mut st.vibrato;
+    module(ui, "VIBRATO  (turntable wobble)", 240.0, |ui| {
+        ui.horizontal(|ui| {
+            let l = if v.on { "On" } else { "Off" };
+            ui.toggle_value(&mut v.on, l);
+            egui::ComboBox::from_id_salt(("vib_shape", sid)).selected_text(v.shape.label()).show_ui(ui, |ui| {
+                for s in Shape::ALL {
+                    ui.selectable_value(&mut v.shape, s, s.label());
+                }
+            });
+            let cur = SYNC_DIVISIONS.iter().find(|d| (d.0 - v.sync_beats).abs() < 1e-6).map(|d| d.1).unwrap_or("Free (Hz)");
+            egui::ComboBox::from_id_salt(("vib_sync", sid)).selected_text(cur).show_ui(ui, |ui| {
+                for (b, l) in SYNC_DIVISIONS {
+                    ui.selectable_value(&mut v.sync_beats, *b, *l);
+                }
+            });
+        });
+        ui.add_enabled_ui(v.on, |ui| {
+            ui.horizontal(|ui| {
+                knob(ui, &mut v.depth_cents, 0.0, 1200.0, 50.0, false, "Depth", |x| format!("{x:.0}c"));
+                if v.sync_beats <= 0.0 {
+                    knob(ui, &mut v.rate_hz, 0.1, 20.0, 5.5, true, "Rate", |x| format!("{x:.1}Hz"));
+                }
+                knob(ui, &mut v.phase, 0.0, 1.0, 0.0, false, "Phase", |x| format!("{:.0}°", x * 360.0));
+                knob(ui, &mut v.delay_ms, 0.0, 2000.0, 0.0, false, "Delay", |x| format!("{x:.0}ms"));
+            });
+        });
+    });
+}
+
+fn scratch_module(ui: &mut Ui, st: &mut SamplerSettings, sid: u64) {
+    use voicemod::{Edge, TimeMode, SCRATCH_MAX_RATE};
+    let sc = &mut st.scratch;
+    module(ui, "SCRATCH  (speed over the note)", 300.0, |ui| {
+        ui.horizontal(|ui| {
+            let l = if sc.on { "On" } else { "Off" };
+            ui.toggle_value(&mut sc.on, l);
+            egui::ComboBox::from_id_salt(("scr_preset", sid)).selected_text("Preset…").show_ui(ui, |ui| {
+                for (name, time, pts) in voicemod::scratch_presets() {
+                    if ui.selectable_label(false, name).clicked() {
+                        sc.on = true;
+                        sc.time = time;
+                        sc.points = pts;
+                    }
+                }
+            });
+            egui::ComboBox::from_id_salt(("scr_edge", sid)).selected_text(sc.edge.label()).show_ui(ui, |ui| {
+                for e in Edge::ALL {
+                    ui.selectable_value(&mut sc.edge, e, e.label());
+                }
+            }).response.on_hover_text("What plays when the scratch runs off the sample (or syllable)");
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Time").small().color(pal::text_dim()));
+            egui::ComboBox::from_id_salt(("scr_time", sid)).selected_text(sc.time.label()).show_ui(ui, |ui| {
+                for t in TimeMode::ALL {
+                    ui.selectable_value(&mut sc.time, t, t.label());
+                }
+            });
+            // a baby scratch: forward-back strokes
+            let bid = ui.scope_id().with(("baby", sid));
+            let (mut n, mut beats): (usize, f64) = ui.data(|d| d.get_temp(bid)).unwrap_or((2, 1.0));
+            ui.add(egui::DragValue::new(&mut n).range(1..=8).suffix("×"));
+            egui::ComboBox::from_id_salt(("baby_len", sid)).width(48.0).selected_text(match beats { b if b < 0.3 => "1/16", b if b < 0.6 => "1/8", b if b < 1.5 => "1/4", _ => "1/2" }).show_ui(ui, |ui| {
+                for (b, l) in [(0.25, "1/16"), (0.5, "1/8"), (1.0, "1/4"), (2.0, "1/2")] {
+                    ui.selectable_value(&mut beats, b, l);
+                }
+            });
+            if ui.button("Baby").on_hover_text("Forward-back strokes over the chosen length").clicked() {
+                sc.on = true;
+                sc.time = TimeMode::Beats;
+                sc.points = voicemod::baby_scratch(n, beats);
+            }
+            ui.data_mut(|d| d.insert_temp(bid, (n, beats)));
+        });
+        let x1 = match sc.time {
+            TimeMode::Note => 1.0,
+            _ => sc.points.iter().map(|p| p.0).fold(1.0f64, f64::max).max(0.5) * 1.15,
+        };
+        let pts_now = sc.points.clone();
+        let curve = move |x: f64| voicemod::rate_at(&pts_now, x);
+        const GY: &[(f64, &str)] = &[(-2.0, "-2"), (-1.0, "-1"), (0.0, "0"), (1.0, "1"), (2.0, "2")];
+        let e = crate::ui::curves::Editor {
+            size: vec2(284.0, 120.0),
+            axes: crate::ui::curves::Axes { x0: 0.0, x1, y0: -SCRATCH_MAX_RATE.min(3.0), y1: SCRATCH_MAX_RATE.min(3.0), log_x: false },
+            min_points: 1,
+            max_points: 64,
+            sorted: true,
+            snap_y: Some(0.25),
+            curve: Some(&curve),
+            grid_y: GY,
+            grid_x: &[],
+        };
+        let sel_id = ui.scope_id().with(("scr_sel", sid));
+        let mut sel: Option<usize> = ui.data(|d| d.get_temp(sel_id)).unwrap_or(None);
+        ui.add_enabled_ui(sc.on, |ui| {
+            if crate::ui::curves::edit(ui, &e, &mut sc.points, &mut sel, |_, _| {}) {
+                sc.sort();
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(sel_id, sel));
+        ui.label(RichText::new(format!("Speed (1 = normal, below 0 = backwards) over {}. The video scrubs along.", match sc.time { TimeMode::Note => "the note", TimeMode::Seconds => "seconds", TimeMode::Beats => "beats" })).small().color(pal::text_dim()));
     });
 }
 
@@ -903,7 +1117,7 @@ fn draw_wave(p: &egui::Painter, r: Rect, b: &crate::audio::AudioBuf, col: Color3
     let w = r.width().max(1.0) as usize;
     let mid = r.center().y;
     let h = r.height() * 0.48;
-    p.line_segment([pos2(r.left(), mid), pos2(r.right(), mid)], Stroke::new(1.0, Color32::from_rgb(40, 42, 54)));
+    p.line_segment([pos2(r.left(), mid), pos2(r.right(), mid)], Stroke::new(1.0, pal::dk(40, 42, 54)));
     for x in 0..w {
         let a = x * n / w;
         let e = ((x + 1) * n / w).min(n).max(a + 1);

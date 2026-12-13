@@ -92,7 +92,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 .dnd_drag_source(id, PatternDrag(p.id), |ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
                     let painter = ui.painter_at(r);
-                    painter.rect_filled(r, 4.0, if selected { pal::bg_raised() } else { Color32::from_rgb(28, 29, 37) });
+                    painter.rect_filled(r, 4.0, if selected { pal::bg_raised() } else { pal::dk(28, 29, 37) });
                     if selected {
                         painter.rect_stroke(r, 4.0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
                     }
@@ -175,7 +175,7 @@ mod tests {
         let mut d = DawState::new();
         let tid = d.project.tracks[0].id;
         let a = d.add_midi_clip(tid, 0.0, 4.0).unwrap();
-        d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 1.0, key: 60, vel: 100, selected: true, slide: false });
+        d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 1.0, key: 60, vel: 100, selected: true, slide: false, ..Default::default() });
         let pat = d.project.clip(a).unwrap().1.pattern;
         let b = d.insert_pattern(pat, None, 8.0).unwrap();
         let c = d.insert_pattern(pat, None, 16.0).unwrap();
@@ -183,7 +183,7 @@ mod tests {
         assert_eq!(d.patterns()[0].count, 3);
         // edit copy b: a and c follow
         d.selected_clip = Some(b);
-        d.selected_notes_mut().unwrap().push(Note { start: 2.0, len: 1.0, key: 67, vel: 100, selected: false, slide: false });
+        d.selected_notes_mut().unwrap().push(Note { start: 2.0, len: 1.0, key: 67, vel: 100, selected: false, slide: false, ..Default::default() });
         d.sync_patterns();
         for id in [a, c] {
             let ClipData::Midi(n) = &d.project.clip(id).unwrap().1.data else { panic!() };

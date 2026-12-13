@@ -7,6 +7,7 @@ mod dsp;
 mod playback;
 mod plugins;
 mod models;
+mod multisample;
 mod platform;
 mod presets;
 mod finder;
@@ -138,6 +139,8 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
                     "psola" => dsp::pitch::PitchAlgo::Psola,
                     "freqshift" => dsp::pitch::PitchAlgo::FrequencyShift,
                     "rubberband" | "rb" => dsp::pitch::PitchAlgo::RubberBand,
+                    "harmonic" => dsp::pitch::PitchAlgo::Harmonic,
+                    "zeropad" => dsp::pitch::PitchAlgo::ZeroPadded,
                     _ => dsp::pitch::PitchAlgo::Spectral,
                 };
             }
@@ -212,7 +215,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
                 let render_ms = t0.elapsed().as_millis();
                 let t = p.track_mut(tid).unwrap();
                 t.instruments = vec![InstSlot::new(77, InstKind::Sampler(Box::new(Sampler { rt: Some(rt), ..Default::default() })))];
-                let notes: Vec<Note> = keys.iter().enumerate().map(|(i, k)| Note { start: i as f64, len: 0.9, key: *k, vel: 127, selected: false, slide: false }).collect();
+                let notes: Vec<Note> = keys.iter().enumerate().map(|(i, k)| Note { start: i as f64, len: 0.9, key: *k, vel: 127, selected: false, slide: false, ..Default::default() }).collect();
                 t.clips.push(Clip { id: 99, name: "riff".into(), start: 0.0, len: 4.0, data: ClipData::Midi(notes), muted: false, pattern: 0 });
                 let shared = daw::engine::Shared::offline(sr);
                 let out = shared.render_offline(&p.snapshot(), sr as u64 * 2, &|_| {});
@@ -250,7 +253,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
                 let tid = p.add_track(TrackKind::Instrument, "synth");
                 let t = p.track_mut(tid).unwrap();
                 t.instruments = vec![InstSlot::new(78, InstKind::Plugin(PluginSlot { sidechain: None, id: 5, plugin: shared_pl.clone(), r: r.clone(), name: "synth".into(), enabled: true, mix: 1.0, builtin: None }))];
-                t.clips.push(Clip { id: 9, name: "c".into(), start: 0.0, len: 4.0, data: ClipData::Midi(vec![Note { start: 0.0, len: 1.5, key: 60, vel: 110, selected: false, slide: false }]), muted: false, pattern: 0 });
+                t.clips.push(Clip { id: 9, name: "c".into(), start: 0.0, len: 4.0, data: ClipData::Midi(vec![Note { start: 0.0, len: 1.5, key: 60, vel: 110, selected: false, slide: false, ..Default::default() }]), muted: false, pattern: 0 });
                 let shared = daw::engine::Shared::offline(sr);
                 let out = shared.render_offline(&p.snapshot(), sr as u64 * 2, &|_| {});
                 let seg = out.slice(4000, 30000);
@@ -289,7 +292,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             hi.transpose = 12;
             hi.volume = 0.5;
             t.instruments = vec![lo, hi];
-            let notes = vec![Note { start: 0.0, len: 0.9, key: 55, vel: 127, selected: false, slide: false }, Note { start: 1.0, len: 0.9, key: 64, vel: 127, selected: false, slide: false }];
+            let notes = vec![Note { start: 0.0, len: 0.9, key: 55, vel: 127, selected: false, slide: false, ..Default::default() }, Note { start: 1.0, len: 0.9, key: 64, vel: 127, selected: false, slide: false, ..Default::default() }];
             t.clips.push(Clip { id: 99, name: "c".into(), start: 0.0, len: 4.0, data: ClipData::Midi(notes), muted: false, pattern: 0 });
             let shared = daw::engine::Shared::offline(sr);
             let out = shared.render_offline(&p.snapshot(), sr as u64 * 2, &|_| {});
@@ -329,7 +332,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             let cid = d.add_midi_clip(tid, 0.0, 8.0).unwrap();
             if let Some(n) = d.selected_notes_mut() {
                 for (i, k) in [60u8, 63, 67, 70, 72, 70, 67, 63, 60, 60, 67, 65].iter().enumerate() {
-                    n.push(Note { start: i as f64 * 0.5, len: 0.45, key: *k, vel: 90 + (i as u8 % 3) * 15, selected: false, slide: false });
+                    n.push(Note { start: i as f64 * 0.5, len: 0.45, key: *k, vel: 90 + (i as u8 % 3) * 15, selected: false, slide: false, ..Default::default() });
                 }
             }
             d.duplicate_clip(cid);
@@ -351,7 +354,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
                 let _ = c;
                 if let Some(n) = d.selected_notes_mut() {
                     for (i, k) in [48u8, 48, 55, 51].iter().enumerate() {
-                        n.push(Note { start: i as f64 * 2.0, len: 1.8, key: *k, vel: 100, selected: false, slide: false });
+                        n.push(Note { start: i as f64 * 2.0, len: 1.8, key: *k, vel: 100, selected: false, slide: false, ..Default::default() });
                     }
                 }
             }
@@ -780,7 +783,7 @@ fn video_test(args: &[String]) -> anyhow::Result<()> {
     d.add_midi_clip(tid, 0.0, 8.0).unwrap();
     if let Some(n) = d.selected_notes_mut() {
         for (i, k) in [60u8, 60, 67, 65, 60, 72, 67, 60].iter().enumerate() {
-            n.push(Note { start: i as f64, len: 0.9, key: *k, vel: 100, selected: false, slide: false });
+            n.push(Note { start: i as f64, len: 0.9, key: *k, vel: 100, selected: false, slide: false, ..Default::default() });
         }
     }
     {

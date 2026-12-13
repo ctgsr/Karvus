@@ -56,7 +56,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     });
     if has_panel {
         let pr = egui::Rect::from_min_max(egui::pos2(full.right() - PANEL_W, full.top()), full.max);
-        ui.painter().rect_filled(pr, 6.0, egui::Color32::from_rgb(28, 29, 37));
+        ui.painter().rect_filled(pr, 6.0, pal::dk(28, 29, 37));
         let mut pui = ui.new_child(egui::UiBuilder::new().max_rect(pr.shrink(8.0)).layout(egui::Layout::top_down(egui::Align::Min)));
         pui.set_clip_rect(pr);
         fx_panel(app, &mut pui, &mut action);
@@ -153,7 +153,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
     };
     let members = track.filter(|_| is_group).map(|g| p.tracks.iter().filter(|t| p.parent_of(t.id) == Some(g)).count());
     egui::Frame::new()
-        .fill(if selected { pal::bg_raised() } else if is_group { egui::Color32::from_rgb(33, 34, 45) } else { egui::Color32::from_rgb(28, 29, 37) })
+        .fill(if selected { pal::bg_raised() } else if is_group { pal::dk(33, 34, 45) } else { pal::dk(28, 29, 37) })
         .corner_radius(6.0)
         .inner_margin(egui::Margin::same(6))
         .show(ui, |ui| {
@@ -266,7 +266,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                             };
                             let sel = fx_sel == Some((track, slot.id));
                             let w = ui.available_width() - if has_ed { 34.0 } else { 0.0 };
-                            let name = RichText::new(&slot.name).small().color(if sel { egui::Color32::WHITE } else { egui::Color32::from_rgb(215, 218, 230) });
+                            let name = RichText::new(&slot.name).small().color(if sel { pal::text() } else { pal::text().gamma_multiply(0.85) });
                             let r = ui.add_sized([w.max(40.0), 18.0], egui::Button::new(name).selected(sel).truncate());
                             let r = r.on_hover_text("Show parameters (double-click: open the plugin window; right-click: copy)");
                             if r.double_clicked() && has_ed {

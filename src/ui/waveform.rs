@@ -184,7 +184,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         let x = s2x(t * sr);
         if x >= rect.left() && x <= rect.right() {
             painter.line_segment([pos2(x, ruler.bottom() - 6.0), pos2(x, ruler.bottom())], Stroke::new(1.0, pal::text_dim()));
-            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, Color32::from_rgb(30, 32, 40)));
+            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, pal::dk(30, 32, 40)));
             let label = if step < 0.01 { format!("{:.4}s", t) } else if step < 1.0 { format!("{:.2}s", t) } else { format!("{:.0}s", t) };
             painter.text(pos2(x + 3.0, ruler.top() + 2.0), egui::Align2::LEFT_TOP, label, egui::FontId::monospace(10.0), pal::text_dim());
         }
@@ -217,9 +217,9 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         let lane = Rect::from_min_size(pos2(rect.left(), rect.top() + lane_h * ch as f32), vec2(rect.width(), lane_h));
         let mid = lane.center().y;
         let amp = lane_h * 0.46;
-        painter.line_segment([pos2(lane.left(), mid), pos2(lane.right(), mid)], Stroke::new(1.0, Color32::from_rgb(45, 48, 60)));
+        painter.line_segment([pos2(lane.left(), mid), pos2(lane.right(), mid)], Stroke::new(1.0, pal::dk(45, 48, 60)));
         if ch > 0 {
-            painter.line_segment([lane.left_top(), lane.right_top()], Stroke::new(1.0, Color32::from_rgb(40, 42, 52)));
+            painter.line_segment([lane.left_top(), lane.right_top()], Stroke::new(1.0, pal::dk(40, 42, 52)));
         }
         if app.spp > 1.5 {
             let cols = rect.width() as usize;

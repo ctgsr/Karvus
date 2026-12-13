@@ -175,6 +175,18 @@ pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
     Ok(p)
 }
 
+/// Is this a network path (`\\host\share`, `//host/share`, `\\?\UNC\…`)? Touching one makes
+/// Windows connect to that host (and offer the user's credentials), so paths from untrusted
+/// files are refused before any file call. Always false outside Windows.
+pub fn is_network_path(path: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let s = path.to_string_lossy();
+    let s = s.replace('/', "\\");
+    s.starts_with("\\\\") && !(s.starts_with("\\\\?\\") && !s[4..].to_ascii_uppercase().starts_with("UNC\\"))
+}
+
 /// Is this directory entry hidden by the system (Windows' hidden / system attributes,
 /// e.g. the old "Application Data" links in the home folder)? Dot files are checked apart.
 pub fn is_hidden(e: &std::fs::DirEntry) -> bool {

@@ -62,6 +62,12 @@ fn cache_path() -> PathBuf {
     base.join("karvus").join("plugins.json")
 }
 
+/// Plugin files (or bundles) the database has described without errors, from its cache.
+pub fn scanned_paths() -> Vec<PathBuf> {
+    let cache: CacheFile = std::fs::read_to_string(cache_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    cache.files.into_iter().filter(|(_, c)| c.error.is_none() && !c.entries.is_empty()).map(|(k, _)| PathBuf::from(k)).collect()
+}
+
 fn mtime(p: &Path) -> u64 {
     let meta = std::fs::metadata(p).ok();
     // bundles: use the newest of dir + binary

@@ -299,7 +299,7 @@ pub fn to_parts(t: &Transcript, beats: &dyn Fn(f64) -> f64) -> Vec<(String, Vec<
         let start = beats(n.start);
         let len = if n.drum { 0.25 } else { (beats(n.end) - start).max(1.0 / 32.0) };
         let key = (n.drum, if n.drum { 128 } else { n.program });
-        groups.entry(key).or_default().push(super::project::Note { start, len, key: n.key, vel: n.vel, selected: false, slide: false });
+        groups.entry(key).or_default().push(super::project::Note { start, len, key: n.key, vel: n.vel, selected: false, slide: false, ..Default::default() });
     }
     let mut out: Vec<(String, Vec<super::project::Note>)> = Vec::new();
     for ((drum, p), mut notes) in groups {

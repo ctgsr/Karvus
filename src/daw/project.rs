@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Note {
     /// Beats from the clip start.
     pub start: f64,
@@ -20,6 +20,20 @@ pub struct Note {
     /// the notes it overlaps on the same track to its key, and they stay there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub slide: bool,
+    /// Syllable of the sampler's sample this note plays (1 = the first; 0 = the whole
+    /// region). Other instruments ignore it.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub syl: u8,
+    /// Where the note starts inside its syllable, 0..1 of the syllable's length.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub syl_off: f32,
+}
+
+fn is_zero_u8(x: &u8) -> bool {
+    *x == 0
+}
+fn is_zero_f32(x: &f32) -> bool {
+    *x == 0.0
 }
 
 /// How far (in semitones) the slide notes in `notes` have bent `note` at `t` (beats from
@@ -675,7 +689,7 @@ mod slide_tests {
     use super::*;
 
     fn n(start: f64, len: f64, key: u8, slide: bool) -> Note {
-        Note { start, len, key, vel: 100, selected: false, slide }
+        Note { start, len, key, vel: 100, selected: false, slide, ..Default::default() }
     }
 
     #[test]

@@ -168,7 +168,7 @@ pub fn parse(bytes: &[u8]) -> Result<MidiFile> {
                     } else if !open[ch][key as usize].is_empty() {
                         // first in, first out
                         let (start, vel) = open[ch][key as usize].remove(0);
-                        notes[ch].push(Note { start: beat(start), len: beat(tick - start).max(1.0 / 64.0), key, vel, selected: false, slide: false });
+                        notes[ch].push(Note { start: beat(start), len: beat(tick - start).max(1.0 / 64.0), key, vel, selected: false, slide: false, ..Default::default() });
                     }
                     f.end = f.end.max(beat(tick));
                 }
@@ -188,7 +188,7 @@ pub fn parse(bytes: &[u8]) -> Result<MidiFile> {
         for ch in 0..16 {
             for key in 0..128 {
                 for &(start, vel) in &open[ch][key] {
-                    notes[ch].push(Note { start: beat(start), len: (beat(tick) - beat(start)).max(0.25), key: key as u8, vel, selected: false, slide: false });
+                    notes[ch].push(Note { start: beat(start), len: (beat(tick) - beat(start)).max(0.25), key: key as u8, vel, selected: false, slide: false, ..Default::default() });
                 }
             }
         }
@@ -370,7 +370,7 @@ mod tests {
     use super::*;
 
     fn n(start: f64, len: f64, key: u8) -> Note {
-        Note { start, len, key, vel: 100, selected: false, slide: false }
+        Note { start, len, key, vel: 100, selected: false, slide: false, ..Default::default() }
     }
 
     /// Written notes read back the same, with the tempo.
@@ -433,7 +433,7 @@ mod tests {
     /// Tempo and signature changes later in a file go into the tempo map.
     #[test]
     fn tempo_changes_import() {
-        let f = MidiFile { tempos: vec![(0.0, 100.0), (8.0, 150.0)], signatures: vec![(0.0, 4, 4), (16.0, 7, 8)], parts: vec![Part { name: "x".into(), notes: vec![Note { start: 0.0, len: 1.0, key: 60, vel: 100, selected: false, slide: false }], ..Default::default() }], ..Default::default() };
+        let f = MidiFile { tempos: vec![(0.0, 100.0), (8.0, 150.0)], signatures: vec![(0.0, 4, 4), (16.0, 7, 8)], parts: vec![Part { name: "x".into(), notes: vec![Note { start: 0.0, len: 1.0, key: 60, vel: 100, selected: false, slide: false, ..Default::default() }], ..Default::default() }], ..Default::default() };
         let mut d = DawState::new();
         import_tracks(&mut d, &f, "song", 0.0);
         assert_eq!(d.project.bpm, 100.0);

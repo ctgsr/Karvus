@@ -7,7 +7,7 @@ older.
 To **build** Karvus you need:
 
 - Rust (with rustup)
-- a C compiler
+- a C and C++ compiler (the WORLD vocoder is compiled from C++ sources)
 - on Linux: `pkg-config` and the ALSA headers
 
 To **run** it, you can also install:
@@ -65,7 +65,7 @@ Then [get Rust](#rust) and [build](#after-building).
 ## Fedora
 
 ```sh
-sudo dnf install gcc pkgconf-pkg-config alsa-lib-devel git
+sudo dnf install gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel git
 sudo dnf install ffmpeg-free rubberband
 ```
 
@@ -92,7 +92,7 @@ safer choice: `sudo pacman -S rustup && rustup default stable`. Then [build](#af
 ## openSUSE
 
 ```sh
-sudo zypper install gcc pkgconf alsa-devel git
+sudo zypper install gcc gcc-c++ pkgconf alsa-devel git
 ```
 
 openSUSE's own ffmpeg can't encode H.264 or H.265. For MP4 renders, install ffmpeg from
@@ -117,7 +117,7 @@ MIDI) is built from, so it's built into Karvus without a download.
 
 Install the equivalents of:
 
-- **Build:** a C compiler (gcc or clang), `pkg-config` (or `pkgconf`), the ALSA development files (`alsa-lib-devel`, `alsa-devel`, `libasound2-dev`…) and git.
+- **Build:** a C and C++ compiler (gcc and g++, or clang), `pkg-config` (or `pkgconf`), the ALSA development files (`alsa-lib-devel`, `alsa-devel`, `libasound2-dev`…) and git.
 - **Run:** ffmpeg, and optionally Rubber Band 3.0+.
 - **Optional, for audio to MIDI:** CMake and a C++23 compiler, see [below](#audio-to-midi-muscriptor).
 
@@ -301,7 +301,7 @@ The models download from inside the app.
 |---|---|
 | `package … requires rustc 1.96` or `rust-version` errors | Your Rust is too old: `rustup update`, and make sure `rustc --version` is the rustup one (`which rustc`). |
 | `The system library 'alsa' required by crate 'alsa-sys' was not found` | Install the ALSA development package and `pkg-config` (see your distribution above). |
-| `linker 'cc' not found` | Install a C compiler (`build-essential`, `gcc`, `base-devel`). |
+| `linker 'cc' not found` | Install a C and C++ compiler (`build-essential`, `gcc gcc-c++`, `base-devel`). |
 | Windows: `link.exe not found` | Install the Visual Studio C++ build tools (step 1). |
 | "ffmpeg not found", or video doesn't load | Install ffmpeg, or set `KARVUS_FFMPEG_DIR` to the folder with `ffmpeg` and `ffprobe`. |
 | MP4 render fails, WebM works | Your ffmpeg has no H.264 / H.265 encoder: see Fedora / openSUSE above. |

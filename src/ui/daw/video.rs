@@ -266,7 +266,7 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
             ui.end_row();
             if kind == TrackKind::Instrument {
                 ui.label("");
-                ui.checkbox(&mut v.sync_sampler, "Follow the sample region").on_hover_text("Start where the sampler's sample region starts, stop at its end, and play backwards when it's reversed");
+                ui.checkbox(&mut v.sync_sampler, "Follow the sample region").on_hover_text("Start where the sampler's sample region (or the note's syllable) starts, stop at its end, play backwards when it's reversed, and scrub along with its scratch");
                 ui.end_row();
             }
         });
@@ -325,7 +325,7 @@ fn effects(ui: &mut Ui, v: &mut TrackVideo) -> Vec<u64> {
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
                 .show_header(ui, |ui| {
                     ui.checkbox(&mut fx.enabled, "");
-                    ui.label(RichText::new(fx.kind.name()).color(if fx.enabled { egui::Color32::WHITE } else { pal::text_dim() })).on_hover_text(fx.kind.help());
+                    ui.label(RichText::new(fx.kind.name()).color(if fx.enabled { pal::text() } else { pal::text_dim() })).on_hover_text(fx.kind.help());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("×").on_hover_text("Remove").clicked() {
                             action = Some((i, 0));
@@ -919,11 +919,11 @@ pub fn layout_grid(d: &mut DawState, ui: &mut Ui, size: egui::Vec2) -> Rect {
     painter.rect_stroke(area, 2.0, Stroke::new(1.0, pal::accent().gamma_multiply(if layer.is_some() { 0.8 } else { 0.0 })), egui::StrokeKind::Inside);
     for c in 1..cols {
         let x = area.left() + area.width() * c as f32 / cols as f32;
-        painter.line_segment([pos2(x, area.top()), pos2(x, area.bottom())], Stroke::new(1.0, Color32::from_rgb(60, 62, 78)));
+        painter.line_segment([pos2(x, area.top()), pos2(x, area.bottom())], Stroke::new(1.0, pal::dk(60, 62, 78)));
     }
     for r in 1..rows {
         let y = area.top() + area.height() * r as f32 / rows as f32;
-        painter.line_segment([pos2(area.left(), y), pos2(area.right(), y)], Stroke::new(1.0, Color32::from_rgb(60, 62, 78)));
+        painter.line_segment([pos2(area.left(), y), pos2(area.right(), y)], Stroke::new(1.0, pal::dk(60, 62, 78)));
     }
     let local = [0.0, 0.0, area.width(), area.height()];
     for s in &g.slots {

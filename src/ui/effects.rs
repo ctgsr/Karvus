@@ -49,7 +49,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut slot.enabled, "").on_hover_text("Enable / bypass");
                     let arrow = if slot.expanded { "[-]" } else { "[+]" };
-                    let name = RichText::new(format!("{arrow} {}", slot.name())).strong().color(if slot.is_plugin() { pal::wave() } else { egui::Color32::WHITE });
+                    let name = RichText::new(format!("{arrow} {}", slot.name())).strong().color(if slot.is_plugin() { pal::wave() } else { pal::text() });
                     if ui.add(egui::Label::new(name).sense(egui::Sense::click()).truncate()).clicked() {
                         slot.expanded = !slot.expanded;
                     }

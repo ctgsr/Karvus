@@ -49,6 +49,8 @@ pub enum Correction {
     Flatten,
     /// Don't touch audio: just write the detected root note into the file.
     RootNoteOnly,
+    /// Resynthesis with the WORLD vocoder at the target pitch (`TuneSettings::vocoder`).
+    Vocoder,
 }
 
 #[derive(Clone, Debug)]
@@ -71,6 +73,14 @@ pub struct TuneSettings {
     /// Flatten: how much of the natural vibrato/wobble to keep (0..1).
     pub keep_vibrato: f64,
     pub pitch: PitchParams,
+    /// Vocoder correction: engine, voicing, formants, breathiness. Its soft retune uses
+    /// `strength`, `retune_ms` and `keep_vibrato`.
+    pub vocoder: crate::dsp::world::Settings,
+    /// Time stretch after tuning (1 = off).
+    pub stretch: f64,
+    pub stretch_params: crate::dsp::stretch::StretchParams,
+    /// Low cut, cleanliness, harmonic limiter, normalize: run last.
+    pub cleanup: crate::dsp::clean::Cleanup,
 }
 
 impl Default for TuneSettings {
@@ -89,6 +99,10 @@ impl Default for TuneSettings {
             retune_ms: 30.0,
             keep_vibrato: 0.0,
             pitch: PitchParams::default(),
+            vocoder: Default::default(),
+            stretch: 1.0,
+            stretch_params: crate::dsp::stretch::StretchParams { algo: crate::dsp::stretch::StretchAlgo::Wsola, ..Default::default() },
+            cleanup: Default::default(),
         }
     }
 }
@@ -193,7 +207,19 @@ impl TuneSettings {
 
     /// Apply tuning to `buf`. Returns the new buffer and the MIDI root note that should be
     /// written to the file's smpl chunk.
+    /// Then time stretch and clean-up.
     pub fn apply(&self, buf: &AudioBuf, a: &TuneAnalysis) -> (AudioBuf, Option<(u8, f32)>) {
+        let (mut out, root) = self.apply_pitch(buf, a);
+        if self.correction == Correction::RootNoteOnly {
+            return (out, root);
+        }
+        if (self.stretch - 1.0).abs() > 1e-6 {
+            out = crate::dsp::stretch::stretch(&out, self.stretch, &self.stretch_params);
+        }
+        (self.cleanup.apply(&out), root)
+    }
+
+    fn apply_pitch(&self, buf: &AudioBuf, a: &TuneAnalysis) -> (AudioBuf, Option<(u8, f32)>) {
         let root_after = |hz: f64| {
             let m = hz_to_midi(hz, self.a4);
             let n = m.round();
@@ -207,6 +233,15 @@ impl TuneSettings {
             Correction::Static => {
                 let out = shift_constant(buf, a.ratio, &self.pitch);
                 (out, a.target_hz.and_then(root_after))
+            }
+            Correction::Vocoder => {
+                let Some(t) = a.target_hz else { return (buf.clone(), None) };
+                let mut v = self.vocoder.clone();
+                v.amount = self.strength;
+                v.retune_ms = self.retune_ms;
+                v.vibrato = self.keep_vibrato;
+                let out = buf.map_channels(|_, c| crate::dsp::world::tune(c, buf.sample_rate, t, &v).audio);
+                (out, root_after(t))
             }
             Correction::Flatten => {
                 let curve = self.flatten_curve(a);

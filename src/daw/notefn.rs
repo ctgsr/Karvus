@@ -211,7 +211,7 @@ pub fn apply(f: NoteFn, p: &[f32], notes: &[Note], grid: f64, bps: f64) -> Vec<N
                         };
                         let (key, vel) = seq[i];
                         let base = held[0];
-                        out.push(Note { start: t0.max(start), len: step * gate, key, vel, selected: base.selected, slide: false });
+                        out.push(Note { start: t0.max(start), len: step * gate, key, vel, selected: base.selected, slide: false, ..Default::default() });
                         idx += 1;
                     }
                     k += 1;
@@ -295,7 +295,7 @@ mod tests {
     use super::*;
 
     fn n(start: f64, len: f64, key: u8) -> Note {
-        Note { start, len, key, vel: 100, selected: false, slide: false }
+        Note { start, len, key, vel: 100, selected: false, slide: false, ..Default::default() }
     }
     fn starts(v: &[Note]) -> Vec<(f64, u8)> {
         v.iter().map(|n| ((n.start * 1000.0).round() / 1000.0, n.key)).collect()

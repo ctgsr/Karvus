@@ -443,19 +443,19 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, header: Rect, env: Rect, vie
     if ppb > 10.0 {
         for b in first..=last {
             let x = x_of(b as f64);
-            p.line_segment([pos2(x, env.top()), pos2(x, env.bottom())], Stroke::new(1.0, Color32::from_rgb(36, 38, 48)));
+            p.line_segment([pos2(x, env.top()), pos2(x, env.bottom())], Stroke::new(1.0, pal::dk(36, 38, 48)));
         }
     }
     if ppb * tempo.bar_len(vb) as f32 >= 3.0 {
         for (_, b) in tempo.bar_lines(vb, beat_of(env.right())) {
             let x = x_of(b);
-            p.line_segment([pos2(x, env.top()), pos2(x, env.bottom())], Stroke::new(1.0, Color32::from_rgb(60, 62, 78)));
+            p.line_segment([pos2(x, env.top()), pos2(x, env.bottom())], Stroke::new(1.0, pal::dk(60, 62, 78)));
         }
     }
     let lane = &d.project.automation.lanes[li];
     let mid = if target_is_bipolar(target) { Some(y_of(0.5)) } else { None };
     if let Some(y) = mid {
-        p.line_segment([pos2(env.left(), y), pos2(env.right(), y)], Stroke::new(1.0, Color32::from_rgb(50, 52, 66)));
+        p.line_segment([pos2(env.left(), y), pos2(env.right(), y)], Stroke::new(1.0, pal::dk(50, 52, 66)));
     }
     let mut line = Vec::new();
     let mut x = env.left();
@@ -500,14 +500,14 @@ fn target_is_bipolar(t: Target) -> bool {
 fn lfo_display(ui: &mut Ui, l: &Lfo, now: (f64, f32)) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 70.0), Sense::hover());
     let p = ui.painter_at(r);
-    p.rect_filled(r, 6.0, Color32::from_rgb(14, 15, 20));
+    p.rect_filled(r, 6.0, pal::dk(14, 15, 20));
     let inner = r.shrink(6.0);
     let bip = l.bipolar && matches!(l.kind, Kind::Lfo | Kind::Steps) || l.kind == Kind::Expression && l.expr == Expr::Key;
     let y_of = |v: f32| inner.bottom() - v * inner.height();
     // output (−1..1 or 0..1) to 0..1
     let norm = |v: f32| if bip { 0.5 + 0.5 * v } else { v };
     if bip {
-        p.line_segment([pos2(inner.left(), y_of(0.5)), pos2(inner.right(), y_of(0.5))], Stroke::new(1.0, Color32::from_rgb(40, 42, 54)));
+        p.line_segment([pos2(inner.left(), y_of(0.5)), pos2(inner.right(), y_of(0.5))], Stroke::new(1.0, pal::dk(40, 42, 54)));
     }
     let col = if l.enabled { pal::accent() } else { pal::text_dim() };
     let base = if bip { y_of(0.5) } else { inner.bottom() };

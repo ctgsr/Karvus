@@ -6,6 +6,7 @@
 //! key is ready it stays silent (or, if asked, previews with realtime resampling, which
 //! ignores the pitch algorithm). Offline renders (export) wait for every key.
 
+use super::voicemod::{self, Edge, Scratch, Syllable, Vibrato};
 use crate::audio::AudioBuf;
 use crate::dsp::notes::midi_to_hz;
 use crate::dsp::pitch::{shift_constant, PitchAlgo, PitchParams};
@@ -79,6 +80,15 @@ pub struct SamplerSettings {
     /// What unrendered keys play while their render is being made.
     #[serde(default)]
     pub unrendered: Unrendered,
+    /// Parts of the sample notes can pick (as fractions of the whole sample).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub syllables: Vec<Syllable>,
+    /// Vinyl-style vibrato on every voice.
+    #[serde(default)]
+    pub vibrato: Vibrato,
+    /// Scratch curve: each voice's playback rate over its note's time.
+    #[serde(default)]
+    pub scratch: Scratch,
 }
 
 impl Default for SamplerSettings {
@@ -115,6 +125,9 @@ impl Default for SamplerSettings {
             // Resample mode plays with the pitch settings' interpolation (`sync_interp`)
             interp: PitchParams::default().interp,
             unrendered: Unrendered::Silent,
+            syllables: Vec::new(),
+            vibrato: Vibrato::default(),
+            scratch: Scratch::default(),
         }
     }
 }
@@ -142,6 +155,17 @@ impl SamplerSettings {
             return 2f64.powf((self.transpose as f64 + self.fine_cents / 100.0) / 12.0);
         }
         2f64.powf((key as f64 + self.transpose as f64 + self.fine_cents / 100.0 - self.root) / 12.0)
+    }
+
+    /// Syllable `syl` (1-based; 0 = all) as 0..1 of the prepared source (trimmed to the
+    /// region, reversed with it).
+    pub fn syllable_span(&self, syl: u8) -> (f64, f64) {
+        let Some(s) = (syl as usize).checked_sub(1).and_then(|i| self.syllables.get(i)) else { return (0.0, 1.0) };
+        let (a, b) = (self.start.min(self.end), self.start.max(self.end));
+        let w = (b - a).max(1e-9);
+        let f = |x: f64| ((x - a) / w).clamp(0.0, 1.0);
+        let (lo, hi) = (f(s.start.min(s.end)), f(s.start.max(s.end)));
+        if self.reverse { (1.0 - hi, 1.0 - lo) } else { (lo, hi) }
     }
 
     /// Does this algorithm need offline per-key rendering?
@@ -349,6 +373,13 @@ struct Voice {
     released_by_noteoff: bool,
     loop_a: f64,
     loop_b: f64,
+    /// The part of `buf` this voice plays (a syllable, or all of it).
+    lo: f64,
+    hi: f64,
+    /// Seconds since the note started.
+    t: f64,
+    /// Seconds per scratch-curve unit.
+    unit: f64,
 }
 
 /// Per-track voice allocator (lives on the audio thread).
@@ -357,6 +388,10 @@ pub struct SamplerVoices {
     voices: Vec<Voice>,
     /// Offline render (export): wait for unrendered keys instead of skipping them.
     pub offline: bool,
+    /// Seconds per beat now (tempo-synced vibrato, scratch curves in beats).
+    pub spb: f64,
+    /// Syllable choices waiting for their note on: (key, syllable, offset, note length).
+    slices: Vec<(u8, u8, f64, f64)>,
 }
 
 impl SamplerVoices {
@@ -370,6 +405,13 @@ impl SamplerVoices {
 
     fn note_on(&mut self, rt: &SamplerRt, key: u8, vel: u8, out_sr: f64) {
         let s = rt.settings();
+        let (syl, off, note_len) = match self.slices.iter().position(|x| x.0 == key) {
+            Some(i) => {
+                let x = self.slices.swap_remove(i);
+                (x.1, x.2, x.3)
+            }
+            None => (0, 0.0, 0.0),
+        };
         let ratio = s.ratio(key);
         let mut rendered = rt.rendered(key);
         if s.needs_render() && rendered.is_none() {
@@ -411,12 +453,22 @@ impl SamplerVoices {
                 v.cut = Some(1.0);
             }
         }
-        let (la, lb) = (s.loop_start.clamp(0.0, 1.0) * len, s.loop_end.clamp(0.0, 1.0) * len);
+        let (fa, fb) = s.syllable_span(syl);
+        let (lo, hi) = (fa * len, (fb * len).max(fa * len + 1.0).min(len));
+        let pos = lo + off * (hi - lo);
+        // a syllable loops inside itself
+        let (la, lb) = if syl > 0 { (lo, hi) } else { (s.loop_start.clamp(0.0, 1.0) * len, s.loop_end.clamp(0.0, 1.0) * len) };
+        let spb = if self.spb > 0.0 { self.spb } else { 0.5 };
+        // a note of unknown length (played live) takes the part's own length
+        let note_len = if note_len > 0.0 { note_len } else { (hi - pos) / (step * out_sr).max(1e-9) };
+        let unit = s.scratch.unit(note_len, spb);
+        // a scratch that starts backwards starts from the far end
+        let pos = if s.scratch.active() && s.scratch.rate(0.0, unit) < 0.0 { (lo + hi - pos - 1.0).max(lo) } else { pos };
         let start_step = if s.mono && s.glide_ms > 0.0 && !s.needs_render() { prev_step.unwrap_or(step) } else { step };
         self.voices.push(Voice {
             key,
             buf,
-            pos: 0.0,
+            pos,
             step: start_step,
             target_step: step,
             bend: 1.0,
@@ -429,6 +481,10 @@ impl SamplerVoices {
             released_by_noteoff: false,
             loop_a: la.min(lb),
             loop_b: lb.max(la + 16.0).min(len),
+            lo,
+            hi,
+            t: 0.0,
+            unit,
         });
         if self.voices.len() > 256 {
             self.voices.remove(0);
@@ -440,7 +496,7 @@ impl SamplerVoices {
         for v in self.voices.iter_mut() {
             if v.key == key && !v.released_by_noteoff && v.cut.is_none() {
                 v.released_by_noteoff = true;
-                if !s.one_shot || s.loop_mode != LoopMode::Off {
+                if !s.one_shot || s.loop_mode != LoopMode::Off || s.scratch.active() {
                     v.stage = Stage::Release;
                 }
             }
@@ -460,6 +516,12 @@ impl SamplerVoices {
                     self.note_on(rt, e.d1, e.d2, out_sr);
                 } else if e.is_note_off() {
                     self.note_off(rt, e.d1);
+                } else if e.is_slice() {
+                    let (syl, off, len) = e.slice_info();
+                    self.slices.retain(|x| x.0 != e.d1);
+                    if self.slices.len() < 128 {
+                        self.slices.push((e.d1, syl, off, len));
+                    }
                 } else if e.is_tuning() {
                     let b = 2f64.powf(e.semitones() / 12.0);
                     for v in self.voices.iter_mut().filter(|v| v.key == e.d1 && v.cut.is_none()) {
@@ -487,9 +549,11 @@ impl SamplerVoices {
         let glide = if s.glide_ms > 0.0 { 1.0 - (-1.0 / ms(s.glide_ms)).exp() } else { 1.0 };
         let pan = s.pan.clamp(-1.0, 1.0) as f32;
         let (pl, pr) = ((1.0 - pan).min(1.0), (1.0 + pan).min(1.0));
+        let spb = if self.spb > 0.0 { self.spb } else { 0.5 };
+        let dt = 1.0 / out_sr;
+        let (vib, scr) = (s.vibrato.active(), s.scratch.active());
         for v in self.voices.iter_mut() {
             let nch = v.buf.num_channels().max(1);
-            let len = v.buf.len() as f64;
             for i in 0..l.len() {
                 if v.stage == Stage::Done {
                     break;
@@ -532,16 +596,39 @@ impl SamplerVoices {
                     g *= *c;
                 }
                 let g = g as f32 * v.gain;
-                let step = v.step * v.bend;
+                let mut step = v.step * v.bend;
+                if vib {
+                    step *= s.vibrato.ratio(v.t, spb);
+                }
+                if scr {
+                    // the curve drives the readhead; the edge mode decides what lies outside
+                    let rate = s.scratch.rate(v.t, v.unit);
+                    if let Some(p) = voicemod::fold(v.pos, v.lo, v.hi - 1.0, s.scratch.edge) {
+                        let st = step * rate.abs().max(0.05);
+                        let a = read(&v.buf.channels[0], p, s.interp, st);
+                        let b = if nch > 1 { read(&v.buf.channels[1], p, s.interp, st) } else { a };
+                        l[i] += a * g * pl;
+                        r[i] += b * g * pr;
+                    }
+                    v.step += (v.target_step - v.step) * glide;
+                    v.pos += step * rate;
+                    v.t += dt;
+                    // past the end of the curve, moving out of the part for good: finished
+                    if s.scratch.edge == Edge::Silence && v.t > v.unit * s.scratch.points.last().map(|p| p.0).unwrap_or(0.0) && ((rate >= 0.0 && v.pos >= v.hi - 1.0) || (rate <= 0.0 && v.pos < v.lo)) {
+                        v.stage = Stage::Done;
+                    }
+                    continue;
+                }
                 let a = read(&v.buf.channels[0], v.pos, s.interp, step);
                 let b = if nch > 1 { read(&v.buf.channels[1], v.pos, s.interp, step) } else { a };
                 l[i] += a * g * pl;
                 r[i] += b * g * pr;
                 v.step += (v.target_step - v.step) * glide;
                 v.pos += step * v.dir;
+                v.t += dt;
                 match s.loop_mode {
                     LoopMode::Off => {
-                        if v.pos >= len - 1.0 {
+                        if v.pos >= v.hi - 1.0 {
                             v.stage = Stage::Done;
                         }
                     }
@@ -650,4 +737,60 @@ mod tests {
         assert!(off > 0.05, "offline render skipped the key ({off})");
     }
 
+    /// Plays `events` (at sample 0) through a fresh voice set for `secs`.
+    fn run(rt: &SamplerRt, events: &[MidiEvent], secs: f64) -> Vec<f32> {
+        let n = (44100.0 * secs) as usize;
+        let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
+        let mut v = SamplerVoices { spb: 0.5, ..Default::default() };
+        let mut t = 0;
+        while t < n {
+            let e = (t + 512).min(n);
+            v.render(rt, if t == 0 { events } else { &[] }, [&mut l[t..e], &mut r[t..e]], 44100.0);
+            t = e;
+        }
+        l
+    }
+
+    /// A note picks a syllable (and a point inside it) and stops at its end; a scratch
+    /// moves the readhead back and forth; a curve starting backwards starts at the end.
+    #[test]
+    fn syllables_and_scratch() {
+        let n = 44100;
+        // a ramp: each sample says where it is
+        let src = AudioBuf { channels: vec![(0..n).map(|i| 0.1 + 0.8 * i as f32 / n as f32).collect()], sample_rate: 44100 };
+        let mut s = SamplerSettings { root: 60.0, attack_ms: 0.0, decay_ms: 0.0, sustain: 1.0, release_ms: 0.0, declick_ms: 0.0, unrendered: Unrendered::Resample, ..Default::default() };
+        s.pitch.algo = crate::dsp::pitch::PitchAlgo::Resample;
+        s.syllables = voicemod::split_at(&[0.5], &[]);
+        let at = |x: &[f32], secs: f64| x[(secs * 44100.0) as usize];
+        let rt = SamplerRt::new(s.clone(), prepare_source(&src, &s));
+        let whole = run(&rt, &[MidiEvent::note_on(0, 60, 127)], 1.2);
+        let g = at(&whole, 0.1) / 0.18; // velocity / volume gain
+        let val = |x: &[f32], secs: f64| at(x, secs) / g;
+        assert!((val(&whole, 0.2) - 0.26).abs() < 0.01, "{}", val(&whole, 0.2));
+        let syl = run(&rt, &[MidiEvent::slice(0, 60, 2, 0.5, 1.0), MidiEvent::note_on(0, 60, 127)], 1.2);
+        // starts three quarters in, ends with the sample
+        assert!((val(&syl, 0.0) - 0.7).abs() < 0.01, "{}", val(&syl, 0.0));
+        assert!(val(&syl, 0.3).abs() < 1e-3, "past the syllable: {}", val(&syl, 0.3));
+        let first = run(&rt, &[MidiEvent::slice(0, 60, 1, 0.0, 1.0), MidiEvent::note_on(0, 60, 127)], 1.2);
+        assert!(val(&first, 0.45) > 0.4 && val(&first, 0.55).abs() < 1e-3, "the first syllable stops at the marker");
+        // forward for 0.25 s, then backwards
+        let mut sc = s.clone();
+        sc.scratch = Scratch { on: true, time: voicemod::TimeMode::Seconds, points: vec![(0.0, 1.0), (0.25, 1.0), (0.2501, -1.0)], edge: Edge::Silence };
+        let rt = SamplerRt::new(sc.clone(), prepare_source(&src, &sc));
+        let x = run(&rt, &[MidiEvent::note_on(0, 60, 127)], 1.0);
+        assert!((val(&x, 0.25) - 0.3).abs() < 0.01, "{}", val(&x, 0.25));
+        assert!((val(&x, 0.4) - 0.18).abs() < 0.01, "{}", val(&x, 0.4));
+        assert!(val(&x, 0.6).abs() < 1e-3, "back past the start: silent");
+        // backwards from the start: plays from the end
+        sc.scratch.points = vec![(0.0, -1.0)];
+        let rt = SamplerRt::new(sc.clone(), prepare_source(&src, &sc));
+        let x = run(&rt, &[MidiEvent::note_on(0, 60, 127)], 1.0);
+        assert!((val(&x, 0.1) - 0.82).abs() < 0.01, "{}", val(&x, 0.1));
+        // vibrato speeds and slows the readhead around the normal rate
+        let mut sv = s.clone();
+        sv.vibrato = Vibrato { on: true, depth_cents: 1200.0, rate_hz: 1.0, ..Default::default() };
+        let rt = SamplerRt::new(sv.clone(), prepare_source(&src, &sv));
+        let x = run(&rt, &[MidiEvent::note_on(0, 60, 127)], 1.0);
+        assert!(val(&x, 0.25) > val(&whole, 0.25) + 0.05, "ahead after the fast half");
+    }
 }

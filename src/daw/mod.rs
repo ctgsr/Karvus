@@ -5,12 +5,14 @@ pub mod engine;
 pub mod file;
 pub mod flp;
 pub mod midi_import;
+pub mod notation;
 pub mod notefn;
 pub mod tempo;
 pub mod transcribe;
 pub mod project;
 pub mod render;
 pub mod sampler;
+pub mod voicemod;
 
 use crate::audio::AudioBuf;
 use crate::plugins::{self, PluginRef, BLOCK};
@@ -98,6 +100,23 @@ pub struct NoteDrag {
     pub dup_from: Option<usize>,
 }
 
+/// Quick notation: notes typed as text (see `notation`).
+#[derive(Clone, Debug, Default)]
+pub struct Notation {
+    pub text: String,
+    /// Chord symbols instead of syllable digits.
+    pub chords: bool,
+    /// Where the next phrase goes, in beats from the clip start.
+    pub at: f64,
+    /// Key of syllable notes.
+    pub key: u8,
+    /// Chord octave shift.
+    pub octave: i32,
+    /// Where `'` starts inside a syllable (0..1).
+    pub off: f32,
+    pub error: Option<String>,
+}
+
 pub struct PianoRoll {
     pub view_beat: f64,
     pub px_per_beat: f32,
@@ -107,6 +126,8 @@ pub struct PianoRoll {
     pub snap: f64,
     pub last_len: f64,
     pub last_vel: u8,
+    /// Syllable of new notes (0 = the whole sample).
+    pub syl: u8,
     /// New notes are slide notes.
     pub slide: bool,
     pub drag: Option<NoteDrag>,
@@ -123,6 +144,8 @@ pub struct PianoRoll {
     pub tool: Option<NoteTool>,
     /// Each tool's last settings.
     pub tool_params: HashMap<&'static str, Vec<f32>>,
+    /// The quick notation bar, when open.
+    pub notation: Option<Notation>,
 }
 
 /// A note tool open in the piano roll: the clip's notes before it, so it can be previewed,
@@ -438,6 +461,7 @@ impl DawState {
                 snap: 0.25,
                 last_len: 1.0,
                 last_vel: 100,
+                syl: 0,
                 slide: false,
                 drag: None,
                 box_sel: None,
@@ -448,6 +472,7 @@ impl DawState {
                 last_paste: None,
                 tool: None,
                 tool_params: HashMap::new(),
+                notation: None,
             },
             meters: HashMap::new(),
             master_meter: [0.0; 2],
@@ -1275,6 +1300,8 @@ impl DawState {
     pub fn load_plugin(&mut self, r: &PluginRef) -> Result<PluginSlot, String> {
         let sr = self.sr();
         let mut p = plugins::load(r, sr).map_err(|e| format!("{e:#}"))?;
+        // (project files check `plugins::is_trusted` before getting here)
+        plugins::trust(&r.path);
         p.activate(sr, BLOCK).map_err(|e| format!("{e:#}"))?;
         let name = p.name();
         let id = self.project.new_id();
@@ -2006,13 +2033,13 @@ mod tests {
             zc as f64 / 2.0 / (b - a)
         };
         // a slide note alone is silent
-        d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 1.0, key: 72, vel: 127, selected: false, slide: true });
+        d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 1.0, key: 72, vel: 127, selected: false, slide: true, ..Default::default() });
         let o = render(&d);
         assert!(o.iter().all(|v| v.abs() < 1e-6), "a slide note makes no sound");
         // C5 held; a slide to C6 at beat 2 (1 s) over one beat (0.5 s)
         d.selected_notes_mut().unwrap().clear();
-        d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 8.0, key: 60, vel: 127, selected: false, slide: false });
-        d.selected_notes_mut().unwrap().push(Note { start: 2.0, len: 1.0, key: 72, vel: 127, selected: false, slide: true });
+        d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 8.0, key: 60, vel: 127, selected: false, slide: false, ..Default::default() });
+        d.selected_notes_mut().unwrap().push(Note { start: 2.0, len: 1.0, key: 72, vel: 127, selected: false, slide: true, ..Default::default() });
         let o = render(&d);
         let (before, mid, after) = (hz(&o, 0.2, 0.9), hz(&o, 1.2, 1.3), hz(&o, 1.7, 2.4));
         println!("slide: {before:.1} Hz, {mid:.1} Hz, {after:.1} Hz");
@@ -2041,7 +2068,7 @@ mod tests {
         let tid = d.project.tracks.iter().find(|t| t.kind == TrackKind::Instrument).unwrap().id;
         d.load_sample_into(tid, None, buf, "tone", None, Some((60, 0.0)));
         d.add_midi_clip(tid, 0.0, 8.0).unwrap();
-        d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 8.0, key: 60, vel: 127, selected: false, slide: false });
+        d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 8.0, key: 60, vel: 127, selected: false, slide: false, ..Default::default() });
         d.update(false);
         let render = |d: &DawState| {
             let shared = engine::Shared::offline(sr);
@@ -2084,8 +2111,8 @@ mod tests {
         d.add_midi_clip(tid, 0.0, 8.0).unwrap();
         // two notes; the second starts off the beat grid, at beat 1.3 (0.65 s)
         let notes = d.selected_notes_mut().unwrap();
-        notes.push(Note { start: 0.0, len: 0.75, key: 60, vel: 127, selected: false, slide: false });
-        notes.push(Note { start: 1.3, len: 1.5, key: 60, vel: 64, selected: false, slide: false });
+        notes.push(Note { start: 0.0, len: 0.75, key: 60, vel: 127, selected: false, slide: false, ..Default::default() });
+        notes.push(Note { start: 1.3, len: 1.5, key: 60, vel: 64, selected: false, slide: false, ..Default::default() });
         d.update(false);
         let render = |d: &DawState| {
             let shared = engine::Shared::offline(sr);
@@ -2158,7 +2185,7 @@ mod tests {
         let t1 = d.project.tracks[1].id;
         let slot = d.project.tracks[0].instruments[0].id;
         let c = d.add_midi_clip(t0, 0.0, 4.0).unwrap();
-        d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 1.0, key: 60, vel: 100, selected: false, slide: false });
+        d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 1.0, key: 60, vel: 100, selected: false, slide: false, ..Default::default() });
         let pat = d.project.clip(c).unwrap().1.pattern;
         d.insert_pattern(pat, None, 4.0);
         d.add_midi_clip(t0, 8.0, 4.0).unwrap();
@@ -2183,6 +2210,32 @@ mod tests {
         assert_eq!((a.lfos[0].kind, a.lfos[0].trigger, a.lfos[0].source, a.lfos[0].steps.clone()), (Kind::Steps, Trigger::Single, Some(n1), vec![0.1, 0.9]), "modulator settings and source track");
         let pats = d.patterns();
         assert_eq!(pats.iter().map(|p| p.count).collect::<Vec<_>>(), vec![2, 1], "links kept");
+    }
+
+    /// A project naming a plugin file outside the plugin folders (and never loaded by the
+    /// user) doesn't load it: opening a project must not run code it points at.
+    #[test]
+    fn project_cannot_load_unknown_plugin() {
+        let mut d = DawState::new();
+        let t0 = d.project.tracks[0].id;
+        let r = crate::plugins::builtin::plugin_ref(&&crate::plugins::builtin::utility::DESC);
+        d.add_fx(Some(t0), &r);
+        let dir = std::env::temp_dir().join(format!("karvus_untrusted_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.karvus");
+        file::save(&d, &path).unwrap();
+        let evil = dir.join("evil.clap");
+        std::fs::write(&evil, b"not a plugin").unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let fx = &mut v["tracks"][0]["fx"][0];
+        fx["format"] = "CLAP".into();
+        fx["path"] = evil.display().to_string().into();
+        std::fs::write(&path, v.to_string()).unwrap();
+        assert!(!crate::plugins::is_trusted(&PluginRef { format: crate::plugins::Format::Clap, path: evil.clone(), sub_id: None, name: String::new() }));
+        let w = file::load(&mut d, &path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(d.project.tracks[0].fx.is_empty(), "untrusted plugin was loaded");
+        assert!(w.iter().any(|w| w.contains("not an installed plugin")), "warnings: {w:?}");
     }
 
     /// A built-in device in a track's FX chain and on the master keeps its settings across
@@ -2690,7 +2743,7 @@ mod tests {
         let opacity = tr.video.add_fx(VideoFx::new(VideoFxType::Opacity));
         let zoom = tr.video.add_fx(VideoFx::new(VideoFxType::Transform));
         let c = d.add_midi_clip(t0, 0.0, 8.0).unwrap();
-        d.selected_notes_mut().unwrap().push(Note { start: 4.0, len: 1.0, key: 60, vel: 100, selected: false, slide: false });
+        d.selected_notes_mut().unwrap().push(Note { start: 4.0, len: 1.0, key: 60, vel: 100, selected: false, slide: false, ..Default::default() });
         let _ = c;
         // a lane fades the opacity from 0 at beat 0 to 1 at beat 4
         d.project.automation.lanes.push(Lane { id: 1, target: Target::VideoFx { track: t0, fx: opacity, param: 0 }, enabled: true, points: vec![Point { beat: 0.0, value: 0.0, curve: 0.0 }, Point { beat: 4.0, value: 1.0, curve: 0.0 }] });
@@ -2797,7 +2850,7 @@ mod tests {
         d.load_sample_into(tid, None, buf, "tone", None, Some((60, 0.0)));
         let cid = d.add_midi_clip(tid, 0.0, 4.0).unwrap();
         d.selected_clip = Some(cid);
-        d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 1.0, key: 64, vel: 127, selected: false, slide: false });
+        d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 1.0, key: 64, vel: 127, selected: false, slide: false, ..Default::default() });
         let settle = |d: &mut DawState| {
             let t0 = std::time::Instant::now();
             while t0.elapsed().as_secs() < 20 {
