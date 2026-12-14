@@ -461,7 +461,32 @@ pub fn is_trusted(r: &PluginRef) -> bool {
     db::scanned_paths().iter().any(|f| !crate::platform::is_network_path(f) && (crate::platform::canonicalize(f).map(|f| p.starts_with(&f)).unwrap_or(false)))
 }
 
+/// The file each loaded plugin came from, by format and name (for the editor's crash guard).
+static FILES: parking_lot::Mutex<Vec<(Format, String, PathBuf)>> = parking_lot::Mutex::new(Vec::new());
+
 pub fn load(r: &PluginRef, sample_rate: f64) -> Result<Box<dyn Plugin>> {
+    if r.format == Format::Builtin {
+        return builtin::create(r.sub_id.as_deref().unwrap_or(""), sample_rate);
+    }
+    let _g = db::guard("loading", &r.path);
+    let p = load_unguarded(r, sample_rate)?;
+    let mut f = FILES.lock();
+    let name = p.name();
+    if !f.iter().any(|(fm, n, _)| *fm == r.format && *n == name) {
+        f.push((r.format, name, r.path.clone()));
+    }
+    Ok(p)
+}
+
+/// Open a plugin's editor, guarded: if Karvus goes down meanwhile, the plugin is quarantined.
+pub fn open_editor(p: &mut dyn Plugin) -> Result<()> {
+    let (fmt, name) = (p.format(), p.name());
+    let path = FILES.lock().iter().find(|(f, n, _)| *f == fmt && *n == name).map(|(_, _, p)| p.clone());
+    let _g = path.map(|path| db::guard("opening the editor of", &path));
+    p.open_editor()
+}
+
+fn load_unguarded(r: &PluginRef, sample_rate: f64) -> Result<Box<dyn Plugin>> {
     match r.format {
         Format::Vst2 => Ok(Box::new(vst2::Vst2Plugin::load(&r.path, sample_rate)?)),
         Format::Clap => Ok(Box::new(clap::ClapPlugin::load(&r.path, r.sub_id.as_deref(), sample_rate)?)),

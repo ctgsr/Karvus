@@ -31,10 +31,20 @@ pub enum VideoFxType {
     Outline,
     Shadow,
     Echo,
+    Blend,
+    Blur,
+    Glow,
+    Sharpen,
+    RgbSplit,
+    Vignette,
+    Grain,
+    Kaleidoscope,
+    Lut,
+    Mask,
 }
 
 impl VideoFxType {
-    pub const ALL: [VideoFxType; 22] = [
+    pub const ALL: [VideoFxType; 32] = [
         Self::Transform,
         Self::Pulse,
         Self::Hit,
@@ -57,6 +67,16 @@ impl VideoFxType {
         Self::Outline,
         Self::Shadow,
         Self::Echo,
+        Self::Blend,
+        Self::Blur,
+        Self::Glow,
+        Self::Sharpen,
+        Self::RgbSplit,
+        Self::Vignette,
+        Self::Grain,
+        Self::Kaleidoscope,
+        Self::Lut,
+        Self::Mask,
     ];
 
     pub fn name(self) -> &'static str {
@@ -84,6 +104,16 @@ impl VideoFxType {
             Outline => "Outline",
             Shadow => "Drop shadow",
             Echo => "Echo",
+            Blend => "Blend mode",
+            Blur => "Blur",
+            Glow => "Glow",
+            Sharpen => "Sharpen",
+            RgbSplit => "RGB split",
+            Vignette => "Vignette",
+            Grain => "Film grain",
+            Kaleidoscope => "Kaleidoscope",
+            Lut => "LUT (.cube)",
+            Mask => "Mask",
         }
     }
 
@@ -112,6 +142,16 @@ impl VideoFxType {
             Outline => "A line around the picture's shape: around a chroma-keyed cut-out, or the cell's edge",
             Shadow => "A soft shadow behind the picture's shape",
             Echo => "Older copies of the cell fade out behind it, like a delay for the picture",
+            Blend => "How the cell mixes with what is under it: add light, screen, multiply, subtract, keep the lighter or the darker",
+            Blur => "Soften the picture",
+            Glow => "Bright parts bloom into a soft haze",
+            Sharpen => "Crisper edges",
+            RgbSplit => "Red and blue drift apart from green, like a misaligned lens",
+            Vignette => "Darken towards the cell's edges",
+            Grain => "Moving film grain",
+            Kaleidoscope => "Fold the picture into mirrored slices around its middle",
+            Lut => "A colour look from a .cube file (film emulations, camera log to video…)",
+            Mask => "Show only a rectangle, ellipse or diamond of the cell (or everything but it), with a soft edge",
         }
     }
 
@@ -253,11 +293,94 @@ impl VideoFxType {
                 const P: &[ParamDesc] = &[int("Copies", 1.0, 8.0, 3.0), lin("Delay", 0.0625, 4.0, 0.25, "beats"), lin("Fade", 0.05, 1.0, 0.55, "×"), lin("Zoom", 0.5, 1.5, 1.0, "×")];
                 P
             }
+            Blend => {
+                const P: &[ParamDesc] = &[choice("Mode", &BlendMode::LABELS, 1.0)];
+                P
+            }
+            Blur => {
+                const P: &[ParamDesc] = &[lin("Radius", 0.0, 40.0, 6.0, "px")];
+                P
+            }
+            Glow => {
+                const P: &[ParamDesc] = &[lin("Radius", 2.0, 60.0, 16.0, "px"), lin("Amount", 0.0, 2.0, 0.8, ""), lin("Threshold", 0.0, 0.95, 0.6, "")];
+                P
+            }
+            Sharpen => {
+                const P: &[ParamDesc] = &[lin("Amount", 0.0, 3.0, 1.0, "")];
+                P
+            }
+            RgbSplit => {
+                const P: &[ParamDesc] = &[lin("Distance", 0.0, 40.0, 6.0, "px"), lin("Angle", -180.0, 180.0, 0.0, "°")];
+                P
+            }
+            Vignette => {
+                const P: &[ParamDesc] = &[lin("Amount", 0.0, 1.0, 0.5, ""), lin("Size", 0.2, 1.5, 0.8, ""), lin("Softness", 0.05, 1.0, 0.5, "")];
+                P
+            }
+            Grain => {
+                const P: &[ParamDesc] = &[lin("Amount", 0.0, 1.0, 0.25, "")];
+                P
+            }
+            Kaleidoscope => {
+                const P: &[ParamDesc] = &[int("Slices", 2.0, 16.0, 6.0), lin("Turn", -180.0, 180.0, 0.0, "°")];
+                P
+            }
+            Lut => {
+                const P: &[ParamDesc] = &[lin("Amount", 0.0, 1.0, 1.0, "")];
+                P
+            }
+            Mask => {
+                const P: &[ParamDesc] = &[
+                    choice("Shape", &["Rectangle", "Ellipse", "Diamond"], 1.0),
+                    lin("Centre X", -1.0, 1.0, 0.0, ""),
+                    lin("Centre Y", -1.0, 1.0, 0.0, ""),
+                    lin("Width", 0.0, 2.0, 0.7, ""),
+                    lin("Height", 0.0, 2.0, 0.7, ""),
+                    lin("Feather", 0.0, 1.0, 0.2, ""),
+                    choice("Invert", &["Off", "On"], 0.0),
+                ];
+                P
+            }
         }
     }
 
     pub fn defaults(self) -> Vec<f32> {
         self.params().iter().map(|p| p.default).collect()
+    }
+}
+
+/// How a cell mixes with what is under it. Each one is exact with the GPU's fixed blending
+/// (see `gpu::blend_state`), so both compositors draw the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Add,
+    Screen,
+    Multiply,
+    Subtract,
+    Lighten,
+    Darken,
+}
+
+impl BlendMode {
+    pub const ALL: [BlendMode; 7] = [Self::Normal, Self::Add, Self::Screen, Self::Multiply, Self::Subtract, Self::Lighten, Self::Darken];
+    pub const LABELS: [&'static str; 7] = ["Normal", "Add", "Screen", "Multiply", "Subtract", "Lighten", "Darken"];
+    pub fn from_param(v: f32) -> Self {
+        Self::ALL[(v.round().max(0.0) as usize).min(Self::ALL.len() - 1)]
+    }
+    /// `dst` (0..1) with a cell's premultiplied colour `pc` and coverage `pa` mixed in.
+    pub fn apply(self, dst: f32, pc: f32, pa: f32) -> f32 {
+        match self {
+            Self::Normal => dst * (1.0 - pa) + pc,
+            Self::Add => dst + pc,
+            Self::Screen => dst + pc * (1.0 - dst),
+            Self::Multiply => dst * (1.0 - pa + pc),
+            Self::Subtract => dst - pc,
+            Self::Lighten => dst.max(pc),
+            // the picture faded towards white by its transparency, then the darker one
+            Self::Darken => dst.min(pc + 1.0 - pa),
+        }
     }
 }
 
@@ -269,11 +392,14 @@ pub struct VideoFx {
     pub kind: VideoFxType,
     pub enabled: bool,
     pub params: Vec<f32>,
+    /// A file the effect reads (the LUT's .cube).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<std::path::PathBuf>,
 }
 
 impl VideoFx {
     pub fn new(kind: VideoFxType) -> Self {
-        Self { id: 0, kind, enabled: true, params: kind.defaults() }
+        Self { id: 0, kind, enabled: true, params: kind.defaults(), file: None }
     }
     /// Parameter `i`, falling back to the default (older files may have fewer values).
     pub fn p(&self, i: usize) -> f32 {

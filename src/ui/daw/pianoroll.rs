@@ -6,6 +6,7 @@
 //! Shift or Alt while dragging disables snapping. Keys: arrows move / transpose (Shift = octave / length),
 //! Ctrl+C/X/V/D, Delete, Ctrl+A, Esc.
 
+use crate::ui::HintExt as _;
 use super::{snap_beat, snap_combo, snap_floor, track_color};
 use crate::app::App;
 use crate::daw::project::{ClipData, Note};
@@ -52,8 +53,8 @@ fn text_to_notes(t: &str) -> Option<Vec<Note>> {
 /// Make the clip long enough for its notes (rounded up to a bar).
 fn grow_clip(d: &mut DawState, cid: u64) {
     let bpb = d.project.clip(cid).map(|(_, c)| d.project.tempo().bar_len(c.start)).unwrap_or(4.0);
-    if let Some((t, i)) = d.project.find_clip_mut(cid) {
-        let c = &mut t.clips[i];
+    if let Some(c) = d.project.clip_mut(cid) {
+        
         if let ClipData::Midi(ns) = &c.data {
             let end = ns.iter().map(|n| n.start + n.len).fold(0.0, f64::max);
             if end > c.len + 1e-9 {
@@ -93,22 +94,25 @@ pub fn keys(app: &mut App, ui: &mut Ui) -> bool {
 /// The note keys on the DAW state (headless tests call this).
 fn note_keys(d: &mut DawState, ui: &mut Ui) -> bool {
     let Some(cid) = d.selected_clip.filter(|c| d.project.clip(*c).map(|(_, c)| c.is_midi()).unwrap_or(false)) else { return false };
+    if d.project.clip(cid).is_some_and(|(t, _)| t.frozen.is_some()) {
+        return false;
+    }
     let clip_start = d.project.clip(cid).map(|(_, c)| c.start).unwrap_or(0.0);
     let clip_len = d.project.clip(cid).map(|(_, c)| c.len).unwrap_or(0.0);
     let has_sel = d.selected_notes_mut().map(|n| n.iter().any(|n| n.selected)).unwrap_or(false);
     let step = if d.pr.snap > 0.0 { d.pr.snap } else { 0.25 };
-    let cmd = |k: Key| egui::KeyboardShortcut::new(Modifiers::COMMAND, k);
+    use crate::ui::shortcuts::{on, Cmd};
     let mut consumed_d = false;
 
     // copy / cut / paste / duplicate. Notes also go on the system clipboard as text, so they
     // paste into another project or another Karvus.
-    if has_sel && ui.input_mut(|i| i.consume_shortcut(&cmd(Key::C)) || i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
+    if has_sel && on(ui, Cmd::Copy) {
         d.pr.clipboard = d.selected_notes_mut().map(|n| n.iter().filter(|n| n.selected).copied().collect()).unwrap_or_default();
         d.pr.last_paste = None;
         ui.ctx().copy_text(notes_to_text(&d.pr.clipboard));
         d.status = Some(format!("Copied {} notes", d.pr.clipboard.len()));
     }
-    if has_sel && ui.input_mut(|i| i.consume_shortcut(&cmd(Key::X)) || i.events.iter().any(|e| matches!(e, egui::Event::Cut))) {
+    if has_sel && on(ui, Cmd::Cut) {
         d.pr.clipboard = d.selected_notes_mut().map(|n| n.iter().filter(|n| n.selected).copied().collect()).unwrap_or_default();
         d.pr.last_paste = None;
         ui.ctx().copy_text(notes_to_text(&d.pr.clipboard));
@@ -120,7 +124,7 @@ fn note_keys(d: &mut DawState, ui: &mut Ui) -> bool {
     }
     let (paste, text) = ui.input_mut(|i| {
         let text = i.events.iter().find_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None });
-        (i.consume_shortcut(&cmd(Key::V)) || text.is_some(), text)
+        (crate::ui::shortcuts::pressed(i, Cmd::Paste) || text.is_some(), text)
     });
     // notes copied in another project / Karvus arrive as text
     if let Some(ns) = text.as_deref().and_then(text_to_notes) {
@@ -162,7 +166,7 @@ fn note_keys(d: &mut DawState, ui: &mut Ui) -> bool {
         grow_clip(d, cid);
         d.snap_dirty = true;
     }
-    if has_sel && ui.input_mut(|i| i.consume_shortcut(&cmd(Key::D))) {
+    if has_sel && on(ui, Cmd::Duplicate) {
         consumed_d = true;
         d.push_undo();
         if let Some(ns) = d.selected_notes_mut() {
@@ -181,7 +185,7 @@ fn note_keys(d: &mut DawState, ui: &mut Ui) -> bool {
         grow_clip(d, cid);
         d.snap_dirty = true;
     }
-    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+    if on(ui, Cmd::Deselect) {
         if let Some(ns) = d.selected_notes_mut() {
             for n in ns.iter_mut() {
                 n.selected = false;
@@ -294,6 +298,9 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
         }
     }
 
+    if super::frozen_banner(d, ui, track_id) {
+        ui.disable();
+    }
     toolbar(d, ui, cid, track_col, clip_len);
     tool_panel(d, ui, cid);
     notation_panel(d, ui, cid);
@@ -812,7 +819,7 @@ fn sub_picker(d: &mut DawState, ui: &mut Ui, cid: u64) {
             }
         })
         .response
-        .on_hover_text("Sub-sampler: which of the sampler's samples new notes play (Shift+0–9; with notes selected it sets theirs too)");
+        .hint("Sub-sampler: which of the sampler's samples new notes play (Shift+0–9; with notes selected it sets theirs too)");
     if let Some(i) = pick {
         d.pr.sub = i;
         let any = d.selected_notes_mut().is_some_and(|n| n.iter().any(|n| n.selected));
@@ -835,12 +842,12 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
         ui.label("Snap");
         snap_combo(ui, "pr_snap", &mut d.pr.snap);
         ui.label("New note");
-        ui.add(egui::DragValue::new(&mut d.pr.last_len).range(0.015625..=64.0).speed(0.02).custom_formatter(|v, _| len_label(v))).on_hover_text("Length of new notes (clicking a note copies its length)");
+        ui.add(egui::DragValue::new(&mut d.pr.last_len).range(0.015625..=64.0).speed(0.02).custom_formatter(|v, _| len_label(v))).hint("Length of new notes (clicking a note copies its length)");
         ui.add(egui::DragValue::new(&mut d.pr.syl).range(0..=99).prefix("syl ").custom_formatter(|v, _| if v < 0.5 { "all".into() } else { format!("{v:.0}") }))
-            .on_hover_text("Syllable of new notes: the part of the sample they play (split it in the sampler). Keys 0–9 set it on the selected notes, Alt+0–9 any time");
+            .hint("Syllable of new notes: the part of the sample they play (split it in the sampler). Keys 0–9 set it on the selected notes, Alt+0–9 any time");
         sub_picker(d, ui, cid);
         scale_controls(d, ui, cid);
-        ui.toggle_value(&mut d.pr.slide, "Slide").on_hover_text("Draw slide notes: a slide note makes no sound, it glides the notes it overlaps to its key over its length");
+        ui.toggle_value(&mut d.pr.slide, "Slide").hint("Draw slide notes: a slide note makes no sound, it glides the notes it overlaps to its key over its length");
         ui.separator();
         // selected notes: length & velocity
         let sel: Vec<Note> = match d.project.clip(cid).map(|(_, c)| &c.data) {
@@ -850,11 +857,11 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
         if let Some(first) = sel.first() {
             ui.label(RichText::new(format!("{} selected", sel.len())).color(pal::accent()));
             let mut len = first.len;
-            let lr = ui.add(egui::DragValue::new(&mut len).range(0.015625..=256.0).speed(0.02).custom_formatter(|v, _| len_label(v))).on_hover_text("Length of the selected notes");
+            let lr = ui.add(egui::DragValue::new(&mut len).range(0.015625..=256.0).speed(0.02).custom_formatter(|v, _| len_label(v))).hint("Length of the selected notes");
             let mut vel = first.vel as i32;
-            let vr = ui.add(egui::DragValue::new(&mut vel).range(1..=127).prefix("vel ")).on_hover_text("Velocity of the selected notes");
+            let vr = ui.add(egui::DragValue::new(&mut vel).range(1..=127).prefix("vel ")).hint("Velocity of the selected notes");
             let mut slide = sel.iter().all(|n| n.slide);
-            if ui.checkbox(&mut slide, "slide").on_hover_text("Make the selected notes slide notes (they glide the notes they overlap)").changed() {
+            if ui.checkbox(&mut slide, "slide").hint("Make the selected notes slide notes (they glide the notes they overlap)").changed() {
                 set_slide(d, slide);
             }
             if lr.drag_started() || vr.drag_started() || ((lr.changed() || vr.changed()) && !lr.dragged() && !vr.dragged()) {
@@ -882,19 +889,19 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
         ui.separator();
         let mut op: Option<&str> = None;
         let target = if sel.is_empty() { "all" } else { "selected" };
-        if ui.button("Quantize").on_hover_text(format!("Snap {target} note starts to the grid")).clicked() {
+        if ui.button("Quantize").hint(format!("Snap {target} note starts to the grid")).clicked() {
             op = Some("q");
         }
-        if ui.button("Q ends").on_hover_text(format!("Snap {target} note ends to the grid")).clicked() {
+        if ui.button("Q ends").hint(format!("Snap {target} note ends to the grid")).clicked() {
             op = Some("qe");
         }
-        if ui.button("Legato").on_hover_text(format!("Stretch {target} notes up to the next note")).clicked() {
+        if ui.button("Legato").hint(format!("Stretch {target} notes up to the next note")).clicked() {
             op = Some("legato");
         }
-        if ui.button("×2").on_hover_text("Double length").clicked() {
+        if ui.button("×2").hint("Double length").clicked() {
             op = Some("x2");
         }
-        if ui.button("÷2").on_hover_text("Halve length").clicked() {
+        if ui.button("÷2").hint("Halve length").clicked() {
             op = Some("d2");
         }
         if ui.button("Select all").clicked() {
@@ -902,15 +909,15 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
         }
         ui.menu_button("Tools", |ui| {
             for f in crate::daw::notefn::NoteFn::ALL {
-                if ui.button(f.name()).on_hover_text(f.help()).clicked() {
+                if ui.button(f.name()).hint(f.help()).clicked() {
                     open_tool(d, cid, f);
                     ui.close();
                 }
             }
         })
         .response
-        .on_hover_text(format!("Strum, flam, arpeggiate, chop, humanize, velocity ramps… on {target} notes, previewed as you change them"));
-        if ui.selectable_label(d.pr.notation.is_some(), "Type…").on_hover_text("Quick notation: type syllables (1 2* 3' _) or chords (C Am7 G/B) and place them").clicked() {
+        .hint(format!("Strum, flam, arpeggiate, chop, humanize, velocity ramps… on {target} notes, previewed as you change them"));
+        if ui.selectable_label(d.pr.notation.is_some(), "Type…").hint("Quick notation: type syllables (1 2* 3' _) or chords (C Am7 G/B) and place them").clicked() {
             if d.pr.notation.is_some() {
                 d.pr.notation = None;
             } else {
@@ -921,30 +928,30 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
         ui.label("Clip");
         let mut len = clip_len;
         if ui.add(egui::DragValue::new(&mut len).range(0.25..=4096.0).speed(0.25).suffix(" beats")).changed() {
-            if let Some((t, i)) = d.project.find_clip_mut(cid) {
-                t.clips[i].len = len;
+            if let Some(clip) = d.project.clip_mut(cid) {
+                clip.len = len;
             }
             d.snap_dirty = true;
         }
         ui.separator();
         ui.label(RichText::new("Zoom").small().color(pal::text_dim()));
         let mid_x = ui.max_rect().width() * 0.5;
-        if ui.small_button("-").on_hover_text("Zoom out (Ctrl+wheel)").clicked() {
+        if ui.small_button("-").hint("Zoom out (Ctrl+wheel)").clicked() {
             super::arrange::zoom_time_at(&mut d.pr.view_beat, &mut d.pr.px_per_beat, 1.0 / 1.4, mid_x, 8.0, 800.0);
         }
-        if ui.small_button("+").on_hover_text("Zoom in (Ctrl+wheel)").clicked() {
+        if ui.small_button("+").hint("Zoom in (Ctrl+wheel)").clicked() {
             super::arrange::zoom_time_at(&mut d.pr.view_beat, &mut d.pr.px_per_beat, 1.4, mid_x, 8.0, 800.0);
         }
-        if ui.small_button("Keys -").on_hover_text("Smaller keys (Alt+wheel)").clicked() {
+        if ui.small_button("Keys -").hint("Smaller keys (Alt+wheel)").clicked() {
             zoom_keys_at(d, 1.0 / 1.25, 150.0);
         }
-        if ui.small_button("Keys +").on_hover_text("Bigger keys (Alt+wheel)").clicked() {
+        if ui.small_button("Keys +").hint("Bigger keys (Alt+wheel)").clicked() {
             zoom_keys_at(d, 1.25, 150.0);
         }
-        if ui.small_button("Fit").on_hover_text("Show the whole clip and its notes").clicked() {
+        if ui.small_button("Fit").hint("Show the whole clip and its notes").clicked() {
             fit_view(d, cid, ui.max_rect().width() - KEYS_W, 260.0);
         }
-        ui.label(RichText::new("?").color(pal::text_dim())).on_hover_text(
+        ui.label(RichText::new("?").color(pal::text_dim())).hint(
             "Click: add note · drag while adding: set its length\n\
              Drag note: move · drag left/right edge: change start/length\n\
              Ctrl+drag note: duplicate · Shift+click: add to selection\n\
@@ -996,7 +1003,7 @@ fn scale_controls(d: &mut DawState, ui: &mut Ui, cid: u64) {
             }
         })
         .response
-        .on_hover_text("Key of the song");
+        .hint("Key of the song");
     egui::ComboBox::from_id_salt(ui.scope_id().with("pr_scale"))
         .width(118.0)
         .selected_text(if ks.active() { ks.scale.label() } else { "No scale" })
@@ -1006,14 +1013,14 @@ fn scale_controls(d: &mut DawState, ui: &mut Ui, cid: u64) {
             }
         })
         .response
-        .on_hover_text("Scale: its rows are lit in the piano roll");
+        .hint("Scale: its rows are lit in the piano roll");
     if ks.active() {
-        changed |= ui.toggle_value(&mut ks.snap, "On scale").on_hover_text("New and moved notes land on the scale; Up/Down step along it (Shift or Alt while dragging: free)").changed();
-        if ui.button("Fit to scale").on_hover_text("Move notes that are off the scale to the nearest scale note (the selected ones, or all)").clicked() {
+        changed |= ui.toggle_value(&mut ks.snap, "On scale").hint("New and moved notes land on the scale; Up/Down step along it (Shift or Alt while dragging: free)").changed();
+        if ui.button("Fit to scale").hint("Move notes that are off the scale to the nearest scale note (the selected ones, or all)").clicked() {
             d.push_undo();
             let ks = d.project.key_scale;
-            if let Some((t, i)) = d.project.find_clip_mut(cid) {
-                if let ClipData::Midi(ns) = &mut t.clips[i].data {
+            if let Some(clip) = d.project.clip_mut(cid) {
+                if let ClipData::Midi(ns) = &mut clip.data {
                     let any = ns.iter().any(|n| n.selected);
                     for n in ns.iter_mut().filter(|n| !any || n.selected) {
                         n.key = ks.nearest(n.key as i32) as u8;
@@ -1050,8 +1057,8 @@ fn close_tool(d: &mut DawState, keep: bool) {
     let grid = d.pr.snap;
     let bps = clip_bps(d, t.clip);
     let notes = if keep { crate::daw::notefn::apply(t.f, &t.params, &t.original, grid, bps) } else { t.original };
-    if let Some((tr, i)) = d.project.find_clip_mut(t.clip) {
-        tr.clips[i].data = ClipData::Midi(notes);
+    if let Some(clip) = d.project.clip_mut(t.clip) {
+        clip.data = ClipData::Midi(notes);
     }
     grow_clip(d, t.clip);
     d.snap_dirty = true;
@@ -1116,8 +1123,8 @@ fn notation_panel(d: &mut DawState, ui: &mut Ui, cid: u64) {
     egui::Frame::new().fill(pal::bg_raised()).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("TYPE NOTES").strong().color(pal::accent()));
-            ui.selectable_value(&mut nt.chords, false, "Syllables").on_hover_text("1–9 a syllable for a 1/16 (* doubles, ' or # a 1/32 from part-way in, x two 1/32s); _ rests a 1/16, / a 1/32");
-            ui.selectable_value(&mut nt.chords, true, "Chords").on_hover_text("Chord symbols one beat each (C Am7 F#m7b5 G7/B Dsus4 C6/9, or letters: ceg); * doubles, _ rests");
+            ui.selectable_value(&mut nt.chords, false, "Syllables").hint("1–9 a syllable for a 1/16 (* doubles, ' or # a 1/32 from part-way in, x two 1/32s); _ rests a 1/16, / a 1/32");
+            ui.selectable_value(&mut nt.chords, true, "Chords").hint("Chord symbols one beat each (C Am7 F#m7b5 G7/B Dsus4 C6/9, or letters: ceg); * doubles, _ rests");
             let hint = if nt.chords { "C Am* F G7" } else { "1 1 2* _ 3' 3' 4x" };
             let r = ui.add(egui::TextEdit::singleline(&mut nt.text).hint_text(hint).desired_width(260.0).font(egui::TextStyle::Monospace));
             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -1129,19 +1136,19 @@ fn notation_panel(d: &mut DawState, ui: &mut Ui, cid: u64) {
             }
             ui.label(RichText::new("at").small().color(pal::text_dim()));
             ui.add(egui::DragValue::new(&mut nt.at).range(0.0..=100000.0).speed(0.05).custom_formatter(|v, _| format!("{:.2}", v + 1.0)).custom_parser(|s| s.parse::<f64>().ok().map(|v| v - 1.0)))
-                .on_hover_text("The beat (in the clip) the next phrase starts on; it moves on after each one");
+                .hint("The beat (in the clip) the next phrase starts on; it moves on after each one");
             if nt.chords {
                 ui.add(egui::DragValue::new(&mut nt.octave).range(-4..=4).prefix("oct "));
             } else {
-                ui.add(egui::DragValue::new(&mut nt.key).range(0..=127).prefix("key ")).on_hover_text("The key syllable notes go on (the sampler's root plays them unpitched)");
-                ui.add(egui::DragValue::new(&mut nt.off).range(0.0..=0.95).speed(0.01).prefix("' at ").custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).on_hover_text("Where ' starts inside its syllable");
+                ui.add(egui::DragValue::new(&mut nt.key).range(0..=127).prefix("key ")).hint("The key syllable notes go on (the sampler's root plays them unpitched)");
+                ui.add(egui::DragValue::new(&mut nt.off).range(0.0..=0.95).speed(0.01).prefix("' at ").custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).hint("Where ' starts inside its syllable");
                 if count > 0 {
                     ui.label(RichText::new(format!("{count} syllables")).small().color(pal::text_dim()));
                 } else {
                     ui.label(RichText::new("no syllables yet: split the sample in the sampler").small().color(pal::warn()));
                 }
             }
-            if ui.button(RichText::new("Place").strong()).on_hover_text("Or press Enter").clicked() {
+            if ui.button(RichText::new("Place").strong()).hint("Or press Enter").clicked() {
                 place = true;
             }
             if ui.button("Close").clicked() {
@@ -1171,7 +1178,7 @@ fn tool_panel(d: &mut DawState, ui: &mut Ui, cid: u64) {
     let mut action = None;
     egui::Frame::new().fill(pal::bg_raised()).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(t.f.name()).strong().color(pal::accent())).on_hover_text(t.f.help());
+            ui.label(RichText::new(t.f.name()).strong().color(pal::accent())).hint(t.f.help());
             let sel = t.original.iter().filter(|n| n.selected).count();
             ui.label(RichText::new(if sel > 0 { format!("{sel} selected notes") } else { "all notes".into() }).small().color(pal::text_dim()));
             for (j, pd) in t.f.params().iter().enumerate() {
@@ -1180,7 +1187,7 @@ fn tool_panel(d: &mut DawState, ui: &mut Ui, cid: u64) {
                     crate::ui::widgets::param(ui, ("note_tool", t.f.name(), j), pd, &mut t.params[j]);
                 });
             }
-            ui.checkbox(&mut t.preview, "Preview").on_hover_text("Hear and see the result while you change the settings");
+            ui.checkbox(&mut t.preview, "Preview").hint("Hear and see the result while you change the settings");
             if ui.button(RichText::new("Apply").strong()).clicked() {
                 action = Some(true);
             }
@@ -1200,8 +1207,8 @@ fn tool_panel(d: &mut DawState, ui: &mut Ui, cid: u64) {
     if t.shown.as_ref() != Some(&state) {
         let notes = if t.preview { crate::daw::notefn::apply(t.f, &t.params, &t.original, d.pr.snap, bps) } else { t.original.clone() };
         t.shown = Some(state);
-        if let Some((tr, i)) = d.project.find_clip_mut(cid) {
-            tr.clips[i].data = ClipData::Midi(notes);
+        if let Some(clip) = d.project.clip_mut(cid) {
+            clip.data = ClipData::Midi(notes);
         }
         grow_clip(d, cid);
         d.snap_dirty = true;
@@ -1248,8 +1255,8 @@ fn ruler_ui(d: &mut DawState, ui: &mut Ui, ruler: Rect, x_of: impl Fn(f64) -> f3
         if r.dragged() && on_end {
             let snap = if super::free(ui) { 1.0 / 64.0 } else if d.pr.snap > 0.0 { d.pr.snap } else { 0.25 };
             let l = snap_beat(beat_of(p.x), snap).max(snap);
-            if let Some((t, i)) = d.project.find_clip_mut(cid) {
-                t.clips[i].len = l;
+            if let Some(clip) = d.project.clip_mut(cid) {
+                clip.len = l;
             }
             d.snap_dirty = true;
         } else if r.clicked() || (r.dragged() && !on_end) {
@@ -1264,7 +1271,7 @@ fn ruler_ui(d: &mut DawState, ui: &mut Ui, ruler: Rect, x_of: impl Fn(f64) -> f3
             }
         }
     }
-    r.on_hover_text("Click to move the playhead · drag the coloured marker to change the clip length");
+    r.hint("Click to move the playhead · drag the coloured marker to change the clip length");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1353,7 +1360,7 @@ fn velocity_ui(d: &mut DawState, ui: &mut Ui, vel: Rect, full: Rect, notes: &[No
             d.snap_dirty = true;
         }
     }
-    vr.on_hover_text("Drag over the bars to set velocities");
+    vr.hint("Drag over the bars to set velocities");
 }
 
 #[cfg(test)]

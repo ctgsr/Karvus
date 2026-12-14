@@ -7,13 +7,17 @@ mod desktop;
 mod dsp;
 mod playback;
 mod plugins;
+mod midi_in;
 mod models;
 mod multisample;
 mod nostr;
 mod platform;
 mod presets;
+mod rawimport;
 mod finder;
+mod mcp;
 mod recent;
+mod sandbox;
 mod settings;
 mod ui;
 mod video;
@@ -162,6 +166,21 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "--nostr-test" => nostr::self_test(),
+        "--mcp" => mcp::run_stdio(args.get(1).map(PathBuf::from)),
+        "--midi-inputs" => {
+            for p in midi_in::ports() {
+                println!("{p}");
+            }
+            Ok(())
+        }
+        "--gpu-info" => {
+            println!("video compositor: {}", video::gpu::adapter_name().unwrap_or_else(|| "CPU (no usable GPU)".into()));
+            let f = video::hwenc::found();
+            let name = |h: Option<video::hwenc::Hw>| h.map(|h| h.label()).unwrap_or("software");
+            println!("H.264 encoder: {}", name(f.h264));
+            println!("H.265 encoder: {}", name(f.hevc));
+            Ok(())
+        }
         "--audio-devices" => {
             settings::load();
             for h in audio_dev::hosts() {
@@ -834,7 +853,7 @@ fn video_test(args: &[String]) -> anyhow::Result<()> {
     v.scenes.push(Scene::auto(a, "Both", &[tid, aud]));
     v.scenes.push(Scene { id: b, name: "Solo".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(tid, 0, 0, 1, 1)] }, bg: [0, 0, 0], layers: vec![] });
     let cid = v.new_id();
-    v.cues.push(Cue { id: cid, beat: 4.0, scene: b, transition: Transition::Morph, len: 1.0 });
+    v.cues.push(Cue { id: cid, beat: 4.0, scene: b, transition: Transition::Morph, len: 1.0, ease: Default::default(), lead: false });
     // not cued: a full-frame clip behind a 3×3 of the sampler, with a 4×4 of voice and
     // trail cells in the top-right quarter (for screenshots of the layer editor)
     let (c, l1, l2) = (v.new_id(), v.new_id(), v.new_id());
@@ -954,7 +973,7 @@ fn video_test(args: &[String]) -> anyhow::Result<()> {
     {
         use daw::automation::*;
         let a = &mut d.project.automation;
-        a.lanes.push(Lane { id: 1, target: Target::TrackVolume(tid), enabled: true, points: vec![Point { beat: 0.0, value: 0.3, curve: 0.0 }, Point { beat: 4.0, value: 0.66, curve: 0.4 }, Point { beat: 6.0, value: 0.5, curve: 0.0 }] });
+        a.lanes.push(Lane { id: 1, target: Target::TrackVolume(tid), enabled: true, points: vec![Point { beat: 0.0, value: 0.3, curve: 0.0, ease: Default::default() }, Point { beat: 4.0, value: 0.66, curve: 0.4, ease: Default::default() }, Point { beat: 6.0, value: 0.5, curve: 0.0, ease: Default::default() }] });
         a.lfos.push(Lfo { id: 2, name: "Wobble".into(), shape: Shape::Triangle, beats: 0.5, routes: vec![Route { target: Target::TrackPan(tid), amount: 0.6, base: 0.5 }], ..Default::default() });
         a.next_id = 3;
         if let Some(c) = d.project.track(tid).and_then(|t| t.clips.first()).map(|c| c.pattern) {

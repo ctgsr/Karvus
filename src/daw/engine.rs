@@ -32,8 +32,12 @@ struct Preview {
 pub struct Shared {
     pub snap: Mutex<Arc<Snap>>,
     pub transport: Mutex<Transport>,
-    /// Live MIDI from the UI (keyboard, piano roll clicks): (track id, event).
+    /// Live MIDI from the UI (keyboard, piano roll clicks) and MIDI inputs: (track id, event).
     pub live: Mutex<Vec<(u64, MidiEvent)>>,
+    /// The tracks MIDI inputs play (set by the UI).
+    pub midi_targets: Mutex<Vec<u64>>,
+    /// The sub-sampler MIDI input notes play (the piano roll's choice; 0 = the main one).
+    pub midi_sub: std::sync::atomic::AtomicU8,
     rt: Mutex<Rt>,
     pub suspended: AtomicBool,
     preview: Mutex<Option<Preview>>,
@@ -75,6 +79,8 @@ pub fn monitor(flags: u32, l: &mut [f32], r: &mut [f32]) {
 
 #[derive(Default)]
 struct TrackRt {
+    /// Playing a session clip (the arrangement is silent) as of the last block.
+    session: bool,
     /// Sampler voices per rack slot.
     voices: HashMap<u64, SamplerVoices>,
     ev2: Vec<MidiEvent>,
@@ -336,24 +342,35 @@ impl Rt {
                     trt.events.push(MidiEvent { offset: 0, ..*e });
                 }
             }
-            // arrangement notes
+            // arrangement notes, or the launched session clips' (a track plays one or the other)
             if playing {
-                for c in &t.clips {
+                let session = snap.session_only || t.launch.iter().any(|l| l.live(b0, b1));
+                if session != trt.session {
+                    trt.session = session;
+                    for k in trt.held.drain(..) {
+                        trt.events.push(MidiEvent::note_off(0, k));
+                    }
+                }
+                let mut lp = [(0usize, 0.0f64, 0.0f64, 0.0f64); 8];
+                let nl = launch_passes(&t.launch, b0, b1, 0.0, &mut lp);
+                let arr = t.clips.iter().filter(|_| !session).map(|c| (c, c.start, c.len, c.start));
+                let ses = lp[..nl].iter().map(|&(li, s, l, f)| (&t.launch[li].clip, s, l, f));
+                for (c, c_start, c_len, from) in arr.chain(ses) {
                     let ClipSnapData::Midi(notes) = &c.data else { continue };
-                    let cs = smp(c.start);
-                    let ce = smp(c.start + c.len);
+                    let cs = smp(c_start);
+                    let ce = smp(c_start + c_len);
                     if ce <= p as f64 || cs >= p_end as f64 {
                         continue;
                     }
                     let has_slides = notes.iter().any(|n| n.slide);
                     for note in notes.iter() {
-                        if note.start >= c.len || note.start < 0.0 || note.slide {
+                        if note.start >= c_len || note.start < 0.0 || note.slide {
                             continue;
                         }
-                        let on = smp(c.start + note.start).round() as u64;
-                        let off = smp(c.start + (note.start + note.len).min(c.len)).round() as u64;
+                        let on = smp(c_start + note.start).round() as u64;
+                        let off = smp(c_start + (note.start + note.len).min(c_len)).round() as u64;
                         if has_slides && on < p_end && off > p {
-                            slide_events(&mut trt.events, notes, note, c.start, &smp, &beat_of, p, n, on, off, c.len);
+                            slide_events(&mut trt.events, notes, note, c_start, &smp, &beat_of, p, n, on, off, c_len);
                         }
                         if off >= p && off < p_end {
                             if let Some(i) = trt.held.iter().position(|k| *k == note.key) {
@@ -361,13 +378,13 @@ impl Rt {
                                 trt.events.push(MidiEvent::note_off((off - p) as u32, note.key));
                             }
                         }
-                        if on >= p && on < p_end && off > on {
+                        if on >= p && on < p_end && off > on && c_start + note.start >= from - 1e-9 {
                             trt.held.push(note.key);
                             if note.sub > 0 {
                                 trt.events.push(MidiEvent::sub((on - p) as u32, note.key, note.sub));
                             }
                             if note.syl > 0 || note.syl_off > 0.0 {
-                                let len = tm.secs(c.start + (note.start + note.len).min(c.len)) - tm.secs(c.start + note.start);
+                                let len = tm.secs(c_start + (note.start + note.len).min(c_len)) - tm.secs(c_start + note.start);
                                 trt.events.push(MidiEvent::slice((on - p) as u32, note.key, note.syl, note.syl_off, len));
                             }
                             trt.events.push(MidiEvent::note_on((on - p) as u32, note.key, note.vel));
@@ -442,11 +459,36 @@ impl Rt {
                 }
             }
             let trt = self.tracks.get_mut(&t.id).expect("added above");
+            // video only: no sound at all
+            if t.silent {
+                for b in [&mut trt.l, &mut trt.r, &mut trt.ol, &mut trt.or] {
+                    b[..n].fill(0.0);
+                }
+                continue;
+            }
             // a group starts from the tracks inside it (they ran first)
             trt.l[..n].copy_from_slice(&trt.gl[..n]);
             trt.r[..n].copy_from_slice(&trt.gr[..n]);
+            // frozen: its audio from the song start in place of instruments, clips and inserts
+            if let Some(buf) = &t.frozen {
+                if playing && !buf.is_empty() {
+                    let ratio = buf.sample_rate as f64 / sr;
+                    let ch0 = &buf.channels[0];
+                    let ch1 = &buf.channels[(buf.num_channels() - 1).min(1)];
+                    for i in 0..n {
+                        let src = (p + i as u64) as f64 * ratio;
+                        let k = src as usize;
+                        if k + 1 >= ch0.len() {
+                            break;
+                        }
+                        let f = (src - k as f64) as f32;
+                        trt.l[i] += ch0[k] + (ch0[k + 1] - ch0[k]) * f;
+                        trt.r[i] += ch1[k] + (ch1[k + 1] - ch1[k]) * f;
+                    }
+                }
+            }
             // instrument rack: every slot gets the notes in its key range (transposed)
-            {
+            if t.frozen.is_none() {
                 let TrackRt { voices, events, ev2, il, ir, l, r, bend_sent, slot_delay, .. } = &mut *trt;
                 for slot in &t.insts {
                     ev2.clear();
@@ -498,19 +540,25 @@ impl Rt {
                     }
                 }
             }
-            // audio clips
-            if playing {
-                for c in &t.clips {
+            // audio clips (or the launched session clips)
+            if playing && t.frozen.is_none() {
+                let session = snap.session_only || t.launch.iter().any(|l| l.live(b0, b1));
+                let tail_b = super::project::CLIP_FX_TAIL_SECS * bpm / 60.0;
+                let mut lp = [(0usize, 0.0f64, 0.0f64, 0.0f64); 8];
+                let nl = launch_passes(&t.launch, b0, b1, tail_b, &mut lp);
+                let arr = t.clips.iter().filter(|_| !session).map(|c| (c, c.start, c.len, c.start));
+                let ses = lp[..nl].iter().map(|&(li, s, l, f)| (&t.launch[li].clip, s, l, f));
+                for (c, c_start, c_len, from) in arr.chain(ses) {
                     let ClipSnapData::Audio { buf, offset, gain, fade_in, fade_out } = &c.data else { continue };
-                    let cs = smp(c.start) as i64;
-                    let ce = smp(c.start + c.len) as i64;
+                    let cs = smp(c_start) as i64;
+                    let ce = smp(c_start + c_len) as i64;
                     let has_fx = c.fx.iter().any(|f| f.enabled);
                     // a clip's effects run on past its end for their tails
                     let tail_end = if has_fx { ce + (super::project::CLIP_FX_TAIL_SECS * sr) as i64 } else { ce };
                     if (p as i64) >= tail_end || (p_end as i64) <= cs || buf.is_empty() {
                         continue;
                     }
-                    let a = (p as i64).max(cs);
+                    let a = (p as i64).max(cs).max(smp(from) as i64);
                     let b = (p_end as i64).min(ce);
                     let TrackRt { l: tl_, r: tr_, cl, cr, ctl, ctr, .. } = &mut *trt;
                     if has_fx {
@@ -524,7 +572,7 @@ impl Rt {
                     // fades (in output samples) and a short anti-click where the clip cuts into the audio
                     let clip_n = (ce - cs) as f64;
                     let audio_end = cs as f64 + (ch0.len() as f64 - *offset as f64) / ratio;
-                    let (fi, fo) = (smp(c.start + fade_in.len.min(c.len)) - cs as f64, ce as f64 - smp(c.start + c.len - fade_out.len.min(c.len)));
+                    let (fi, fo) = (smp(c_start + fade_in.len.min(c_len)) - cs as f64, ce as f64 - smp(c_start + c_len - fade_out.len.min(c_len)));
                     let declick = super::project::DECLICK_SECS * sr;
                     let (cut_in, cut_out) = (*offset > 0, audio_end > ce as f64 + 1.0);
                     let fading = fi > 0.0 || fo > 0.0 || cut_in || cut_out;
@@ -565,7 +613,7 @@ impl Rt {
             // fx
             let mut k = 0;
             for fx in &t.fx {
-                if !fx.enabled {
+                if !fx.enabled || t.frozen.is_some() {
                     continue;
                 }
                 {
@@ -672,6 +720,25 @@ impl Rt {
                 self.ml[i] = self.ml[i] * (1.0 - m) + self.mtl[i] * m;
                 self.mr[i] = self.mr[i] * (1.0 - m) + self.mtr[i] * m;
             }
+        }
+        // a tap: one track's signal instead of the master
+        if let Some((id, pt)) = snap.tap {
+            self.auto_vals = av;
+            match self.tracks.get(&id).filter(|t| t.l.len() >= n) {
+                Some(t) => {
+                    let (l, r) = match pt {
+                        super::project::TapPoint::PreFader => (&t.l, &t.r),
+                        super::project::TapPoint::PostFader => (&t.ol, &t.or),
+                    };
+                    out_l.copy_from_slice(&l[..n]);
+                    out_r.copy_from_slice(&r[..n]);
+                }
+                None => {
+                    out_l.fill(0.0);
+                    out_r.fill(0.0);
+                }
+            }
+            return;
         }
         let mv = auto_val(&snap.auto, &av, Target::MasterVolume).map(|a| [norm_to_vol(a[0]), norm_to_vol(a[1])]).unwrap_or([snap.master_volume; 2]);
         self.auto_vals = av;
@@ -821,6 +888,8 @@ impl Shared {
             snap: Mutex::new(Arc::new(Snap::default())),
             transport: Mutex::new(Transport::default()),
             live: Mutex::new(Vec::new()),
+            midi_targets: Mutex::new(Vec::new()),
+            midi_sub: std::sync::atomic::AtomicU8::new(0),
             rt: Mutex::new(Rt::new(sr as f64)),
             suspended: AtomicBool::new(false),
             monitor: AtomicU32::new(0),
@@ -1018,6 +1087,23 @@ where
 /// Tuning events for one sounding note bent by slide notes, every few samples while a
 /// slide moves it and at the end of each slide. `on` / `off`: the note's sample range.
 #[allow(clippy::too_many_arguments)]
+/// The passes of each launched clip that touch `b0 - back .. b1`: (launch index, start,
+/// length, play from). No allocation (audio thread).
+fn launch_passes(launch: &[super::session::LaunchSnap], b0: f64, b1: f64, back: f64, out: &mut [(usize, f64, f64, f64); 8]) -> usize {
+    let mut n = 0;
+    for (li, l) in launch.iter().enumerate() {
+        let mut tmp = [(0.0, 0.0, 0.0); 4];
+        let k = l.passes(b0, b1, back, &mut tmp);
+        for &(s, len, from) in &tmp[..k] {
+            if n < out.len() {
+                out[n] = (li, s, len, from);
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 fn slide_events(out: &mut Vec<MidiEvent>, notes: &[Note], note: &Note, clip_start: f64, smp: &dyn Fn(f64) -> f64, beat_of: &dyn Fn(f64) -> f64, p: u64, n: usize, on: u64, off: u64, clip_len: f64) {
     const STEP: usize = 32;
     let p_end = p + n as u64;

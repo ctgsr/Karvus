@@ -61,7 +61,9 @@ karvus [project.karvus | sample.wav]
 karvus --tune IN.wav OUT.wav C5 [resample|stretch|psola|spectral|freqshift|rubberband]
 karvus --install-desktop                         # Linux: add Karvus and its icon to the app menu (--uninstall-desktop removes them)
 karvus --list-plugins
+karvus --gpu-info                                # the GPU used for video, and the hardware H.264 / H.265 encoders
 karvus --audio-devices                           # audio backends (ALSA, JACK, WASAPI) and their devices
+karvus --midi-inputs                             # MIDI input ports (keyboards, controllers)
 karvus --plugin-test PATH [ID]
 karvus --plugin-gui PATH [SECONDS]
 karvus --synth-test PLUGIN [ID] [OUT.wav]        # play a C5 chord through an instrument
@@ -77,7 +79,34 @@ karvus --midi-info FILE.mid                      # list a MIDI file's tracks, ch
 karvus --download-model small|medium|large      # download a MuScriptor model (as the Convert to MIDI window does)
 karvus --transcribe FILE [melody|small|medium|large] [OUT.mid]   # audio to MIDI, printing the notes per instrument
 karvus --nostr-test                              # sign / verify Nostr posts and the encrypted key (no network)
+karvus --mcp [PROJECT.karvus]                    # MCP server on stdin / stdout for assistants (see below)
 ```
+
+## Assistants (MCP)
+
+`karvus --mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server, so an assistant such as
+Claude Code or Claude Desktop can build and change projects: tracks, MIDI clips and notes, samples, instruments
+and effects (Karvus devices and installed plugins), device parameters, tempo, transport, undo, save and render.
+
+- With **Settings > Assistants (MCP) > Let assistants work on the open project** on, `karvus --mcp` works on the
+  project open in the running Karvus window: changes show up live and each one is an undo step there.
+- Otherwise, or with a project file given, it works headless on that file (`save` writes it; renders finish
+  before the call returns).
+
+Claude Code:
+
+```sh
+claude mcp add karvus -- karvus --mcp
+```
+
+Claude Desktop (`claude_desktop_config.json`), or any client that starts a server by command:
+
+```json
+{ "mcpServers": { "karvus": { "command": "/path/to/karvus", "args": ["--mcp"] } } }
+```
+
+The link to a running window is a socket on 127.0.0.1 guarded by a random token in a file only you can read
+(`$XDG_RUNTIME_DIR/karvus-mcp.json`); it is off until you turn it on.
 
 ## Limitations
 

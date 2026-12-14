@@ -1,3 +1,4 @@
+use crate::ui::HintExt as _;
 use super::layout::preview_apply;
 use super::theme::*;
 use super::widgets::param;
@@ -47,14 +48,14 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut slot.enabled, "").on_hover_text("Enable / bypass");
+                    ui.checkbox(&mut slot.enabled, "").hint("Enable / bypass");
                     let arrow = if slot.expanded { "[-]" } else { "[+]" };
                     let name = RichText::new(format!("{arrow} {}", slot.name())).strong().color(if slot.is_plugin() { pal::wave() } else { pal::text() });
                     if ui.add(egui::Label::new(name).sense(egui::Sense::click()).truncate()).clicked() {
                         slot.expanded = !slot.expanded;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("x").on_hover_text("Remove").clicked() {
+                        if ui.small_button("x").hint("Remove").clicked() {
                             action = Some((i, 0));
                         }
                         if i + 1 < n && ui.small_button("v").clicked() {
@@ -89,14 +90,14 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                                         plugin.close_editor();
                                     }
                                 } else if ui.button("Open editor").clicked() {
-                                    if let Err(e) = plugin.open_editor() {
+                                    if let Err(e) = crate::plugins::open_editor(&mut **plugin) {
                                         status = Some(format!("Editor failed: {e:#}"));
                                     }
                                 }
                             }
                             ui.label("Tail");
                             ui.add(egui::DragValue::new(tail).range(0.0..=30.0).suffix(" s").speed(0.05))
-                                .on_hover_text("Extra silence processed after the sample so reverb/delay tails are kept");
+                                .hint("Extra silence processed after the sample so reverb/delay tails are kept");
                         });
                         let count = plugin.param_count();
                         ui.horizontal(|ui| {

@@ -2,6 +2,7 @@
 //! piano roll, drag it onto a track to place a copy, or copy / paste / insert / clone it.
 //! Copies of a pattern stay linked: editing one edits all of them.
 
+use crate::ui::HintExt as _;
 use super::track_color;
 use crate::app::App;
 use crate::daw::{PatternDrag, PatternInfo, Win};
@@ -41,30 +42,30 @@ pub fn view(app: &mut App, ui: &mut Ui) {
 
     ui.horizontal_wrapped(|ui| {
         let has = cur.is_some();
-        if ui.add_enabled(has, egui::Button::new("Insert")).on_hover_text("Place a copy of the selected pattern at the playhead (linked)").clicked() {
+        if ui.add_enabled(has, egui::Button::new("Insert")).hint("Place a copy of the selected pattern at the playhead (linked)").clicked() {
             if let Some(p) = cur {
                 d.insert_pattern(p, sel_track, at);
             }
         }
-        if ui.add_enabled(has, egui::Button::new("Copy")).on_hover_text("Copy the selected pattern").clicked() {
+        if ui.add_enabled(has, egui::Button::new("Copy")).hint("Copy the selected pattern").clicked() {
             d.pattern_clipboard = cur;
         }
-        if ui.add_enabled(d.pattern_clipboard.is_some(), egui::Button::new("Paste")).on_hover_text("Paste the copied pattern at the playhead, on the selected track (linked)").clicked() {
+        if ui.add_enabled(d.pattern_clipboard.is_some(), egui::Button::new("Paste")).hint("Paste the copied pattern at the playhead, on the selected track (linked)").clicked() {
             if let Some(p) = d.pattern_clipboard {
                 d.insert_pattern(p, sel_track, at);
             }
         }
-        if ui.add_enabled(has, egui::Button::new("Clone")).on_hover_text("A new pattern with the same notes, at the playhead").clicked() {
+        if ui.add_enabled(has, egui::Button::new("Clone")).hint("A new pattern with the same notes, at the playhead").clicked() {
             if let Some(p) = cur {
                 d.clone_pattern(p, sel_track, at);
             }
         }
-        if ui.add_enabled(d.selected_clip.is_some() && has, egui::Button::new("Make unique")).on_hover_text("Unlink the selected clip from the other copies").clicked() {
+        if ui.add_enabled(d.selected_clip.is_some() && has, egui::Button::new("Make unique")).hint("Unlink the selected clip from the other copies").clicked() {
             if let Some(c) = d.selected_clip {
                 d.make_unique(c);
             }
         }
-        if ui.add_enabled(has, egui::Button::new("Delete")).on_hover_text("Delete the pattern and every copy of it").clicked() {
+        if ui.add_enabled(has, egui::Button::new("Delete")).hint("Delete the pattern and every copy of it").clicked() {
             if let Some(p) = cur {
                 d.delete_pattern(p);
             }

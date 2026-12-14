@@ -5,6 +5,7 @@
 //! delete it. Modulators (LFO, ADSR, steps, note expressions) route to any target with a
 //! bipolar amount; LFOs and steps can restart on the notes of their source tracks.
 
+use crate::ui::HintExt as _;
 use super::track_color;
 use crate::daw::automation::*;
 use crate::daw::project::{InstKind, Project};
@@ -246,13 +247,50 @@ pub fn view(d: &mut DawState, ui: &mut Ui) {
                 ("Key track", "The last note's key, around C5", Lfo { kind: Kind::Expression, expr: Expr::Key, ..Default::default() }),
             ];
             for (name, help, l) in presets {
-                if ui.button(name).on_hover_text(help).clicked() {
+                if ui.button(name).hint(help).clicked() {
                     let a = &mut d.project.automation;
                     let id = a.new_id();
                     let n = a.lfos.iter().filter(|x| x.name.starts_with(name)).count() + 1;
                     a.lfos.push(Lfo { id, name: format!("{name} {n}"), ..l });
                     ui.close();
                 }
+            }
+        });
+        let n = d.project.midi_map.len();
+        let title = if d.learning.is_some() { "MIDI mappings (learning…)".to_string() } else { format!("MIDI mappings ({n})") };
+        ui.menu_button(title, |ui| {
+            if d.learning.is_some() {
+                ui.label(RichText::new("Move a controller on your MIDI device to map it").color(pal::accent()));
+                if ui.button("Cancel learning").clicked() {
+                    d.learning = None;
+                    d.status = None;
+                    ui.close();
+                }
+                ui.separator();
+            }
+            ui.menu_button("Learn…", |ui| {
+                if let Some(t) = target_menu(ui, &d.project, &mut filter) {
+                    let name = target_label(&d.project, t);
+                    d.learn_midi(t, &name);
+                }
+            });
+            if n == 0 {
+                ui.label(RichText::new("No controllers mapped. Right-click a sampler knob, or a track header, > Learn MIDI controller.").small().color(pal::text_dim()));
+            }
+            let mut remove = None;
+            for (i, m) in d.project.midi_map.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let src = if m.cc == crate::midi_in::BEND_CC { format!("Bend ch {}", m.ch + 1) } else { format!("CC {} ch {}", m.cc, m.ch + 1) };
+                    ui.label(RichText::new(src).monospace().small());
+                    ui.label(target_label(&d.project, m.target));
+                    if ui.small_button("×").hint("Forget this mapping").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = remove {
+                d.push_undo();
+                d.project.midi_map.remove(i);
             }
         });
         d.auto_ui.filter = filter;
@@ -298,7 +336,7 @@ pub fn add_lane(d: &mut DawState, t: Target) {
     let v = d.project.target_base(t).unwrap_or(0.5);
     let a = &mut d.project.automation;
     let id = a.new_id();
-    a.lanes.push(Lane { id, target: t, enabled: true, points: vec![Point { beat: 0.0, value: v, curve: 0.0 }] });
+    a.lanes.push(Lane { id, target: t, enabled: true, points: vec![Point { beat: 0.0, value: v, curve: 0.0, ease: Default::default() }] });
     d.snap_dirty = true;
 }
 
@@ -401,7 +439,7 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, header: Rect, env: Rect, vie
                 }
             } else {
                 let b = super::snap_beat(beat_of(p.x), snap).max(0.0);
-                lane.points.push(Point { beat: b, value: val_of(p.y), curve: 0.0 });
+                lane.points.push(Point { beat: b, value: val_of(p.y), curve: 0.0, ease: Default::default() });
                 lane.sort();
                 let i = lane.points.iter().position(|q| q.beat == b).unwrap_or(0);
                 d.auto_ui.drag = Some((id, i, false));
@@ -426,7 +464,7 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, header: Rect, env: Rect, vie
                 } else if i < lane.points.len() {
                     let b = super::snap_beat(beat_of(p.x), snap).max(0.0);
                     let v = val_of(p.y);
-                    let moved = Point { beat: b, value: v, curve: lane.points[i].curve };
+                    let moved = Point { beat: b, value: v, ..lane.points[i] };
                     lane.points[i] = moved;
                     lane.sort();
                     let ni = lane.points.iter().position(|q| *q == moved).unwrap_or(i);
@@ -439,16 +477,49 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, header: Rect, env: Rect, vie
             }
         }
     }
+    // right-click: on a point deletes it, on a segment picks its easing
+    let seg_id = ui.scope_id().with(("auto_seg", id));
     if resp.secondary_clicked() {
+        let mut seg = None;
         if let Some(p) = resp.interact_pointer_pos() {
             if let Some(i) = hit(&lane.points, p) {
                 if lane.points.len() > 1 {
                     lane.points.remove(i);
                     d.snap_dirty = true;
                 }
+            } else {
+                let i = lane.points.partition_point(|q| q.beat <= beat_of(p.x));
+                if i > 0 && i < lane.points.len() {
+                    seg = Some(i - 1);
+                }
             }
         }
+        ui.data_mut(|m| m.insert_temp(seg_id, seg));
     }
+    resp.context_menu(|ui| {
+        let Some(i) = ui.data(|m| m.get_temp::<Option<usize>>(seg_id)).flatten().filter(|i| *i + 1 < lane.points.len()) else {
+            ui.close();
+            return;
+        };
+        ui.label(RichText::new("Easing to the next point").small().color(pal::text_dim()));
+        for e in crate::video::model::Ease::ALL {
+            let name = if e == crate::video::model::Ease::Auto { "Curve (Ctrl+drag to bend)" } else { e.label() };
+            if ui.selectable_label(lane.points[i].ease == e, name).clicked() {
+                lane.points[i].ease = e;
+                d.snap_dirty = true;
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("Same easing for all segments").clicked() {
+            let e = lane.points[i].ease;
+            for q in lane.points.iter_mut() {
+                q.ease = e;
+            }
+            d.snap_dirty = true;
+            ui.close();
+        }
+    });
     // draw
     let p = ui.painter_at(env);
     p.rect_filled(env, 4.0, pal::bg_deep());
@@ -499,7 +570,7 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, header: Rect, env: Rect, vie
         p.line_segment([pos2(px, env.top()), pos2(px, env.bottom())], Stroke::new(1.5, pal::playhead()));
     }
     if resp.hovered() {
-        resp.on_hover_text("Click: add a point · drag: move (Alt: free) · Ctrl+drag a segment: bend · right-click: delete · Ctrl+wheel: zoom");
+        resp.hint("Click: add a point · drag: move (Alt: free) · Ctrl+drag a segment: bend · right-click: delete · Ctrl+wheel: zoom");
     }
     delete
 }
@@ -605,7 +676,7 @@ fn steps_editor(ui: &mut Ui, steps: &mut [f32], bipolar: bool) -> bool {
         let y = r.bottom() - v * r.height();
         p.rect_filled(Rect::from_x_y_ranges(x0..=x0 + w - 2.0, y.min(mid)..=y.max(mid).max(y + 2.0)), 2.0, if k % 4 == 0 { pal::accent() } else { pal::accent().gamma_multiply(0.7) });
     }
-    resp.on_hover_text("Drag to draw the steps");
+    resp.hint("Drag to draw the steps");
     changed
 }
 
@@ -645,7 +716,7 @@ fn amount_bar(ui: &mut Ui, v: &mut f32) -> bool {
     p.rect_filled(fill, 2.0, if *v >= 0.0 { pal::wave() } else { pal::target() });
     p.line_segment([pos2(cx, r.top()), pos2(cx, r.bottom())], Stroke::new(1.0, pal::text_dim()));
     p.text(r.center(), Align2::CENTER_CENTER, format!("{:+.0}%", *v * 100.0), FontId::proportional(10.0), Color32::WHITE);
-    resp.on_hover_text("Amount: drag (double-click resets)");
+    resp.hint("Amount: drag (double-click resets)");
     changed
 }
 
@@ -709,14 +780,14 @@ fn lfos(d: &mut DawState, ui: &mut Ui) {
                     ui.horizontal(|ui| {
                         ui.add_sized([110.0, 16.0], egui::Label::new(RichText::new(label).small().color(col)).truncate());
                         changed |= amount_bar(ui, &mut route.amount);
-                        if ui.small_button("x").on_hover_text("Remove this routing").clicked() {
+                        if ui.small_button("x").hint("Remove this routing").clicked() {
                             del = Some(ri);
                         }
                     });
                     if matches!(route.target, Target::Param { .. }) && !has_lane {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Centre").small().color(pal::text_dim()));
-                            changed |= ui.add(egui::Slider::new(&mut route.base, 0.0..=1.0).show_value(false)).on_hover_text("The parameter's value the LFO swings around").changed();
+                            changed |= ui.add(egui::Slider::new(&mut route.base, 0.0..=1.0).show_value(false)).hint("The parameter's value the LFO swings around").changed();
                         });
                     }
                 }
@@ -769,7 +840,7 @@ fn modulator_controls(ui: &mut Ui, l: &mut Lfo, tracks: &[(u64, String)]) -> boo
                     Shape::Random => "S&H",
                     Shape::Smooth => "Drift",
                 };
-                if ui.add(egui::Button::new(RichText::new(short).small()).selected(l.shape == s)).on_hover_text(s.label()).clicked() {
+                if ui.add(egui::Button::new(RichText::new(short).small()).selected(l.shape == s)).hint(s.label()).clicked() {
                     l.shape = s;
                     changed = true;
                 }
@@ -802,8 +873,8 @@ fn modulator_controls(ui: &mut Ui, l: &mut Lfo, tracks: &[(u64, String)]) -> boo
     }
     if cyclic {
         ui.horizontal(|ui| {
-            changed |= ui.toggle_value(&mut l.sync, "Sync").on_hover_text("Lock the rate to the song's tempo").changed();
-            changed |= ui.toggle_value(&mut l.bipolar, "Bipolar").on_hover_text("Swing both ways around the target's value (off: only adds)").changed();
+            changed |= ui.toggle_value(&mut l.sync, "Sync").hint("Lock the rate to the song's tempo").changed();
+            changed |= ui.toggle_value(&mut l.bipolar, "Bipolar").hint("Swing both ways around the target's value (off: only adds)").changed();
             ui.separator();
             for t in Trigger::ALL {
                 let help = match t {
@@ -811,7 +882,7 @@ fn modulator_controls(ui: &mut Ui, l: &mut Lfo, tracks: &[(u64, String)]) -> boo
                     Trigger::Note => "Restarts on every note of its source",
                     Trigger::Single => "Plays one cycle per note, then holds",
                 };
-                if ui.add(egui::Button::new(RichText::new(t.label()).small()).selected(l.trigger == t)).on_hover_text(help).clicked() {
+                if ui.add(egui::Button::new(RichText::new(t.label()).small()).selected(l.trigger == t)).hint(help).clicked() {
                     l.trigger = t;
                     changed = true;
                 }
@@ -865,7 +936,7 @@ fn modulator_controls(ui: &mut Ui, l: &mut Lfo, tracks: &[(u64, String)]) -> boo
                 Some(id) => tracks.iter().find(|t| t.0 == id).map(|t| t.1.clone()).unwrap_or_else(|| "?".into()),
             };
             egui::ComboBox::from_id_salt("src").width(130.0).selected_text(cur).show_ui(ui, |ui| {
-                if ui.selectable_label(l.source.is_none(), "Its targets' tracks").on_hover_text("The tracks it modulates (every track when it only modulates the master)").clicked() {
+                if ui.selectable_label(l.source.is_none(), "Its targets' tracks").hint("The tracks it modulates (every track when it only modulates the master)").clicked() {
                     l.source = None;
                     changed = true;
                 }

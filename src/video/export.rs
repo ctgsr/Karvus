@@ -1,7 +1,6 @@
 //! Offline render of the song's picture to a video file: frames from the compositor and
 //! the audio mixdown, encoded by ffmpeg with the codec arguments `daw::render` picks.
 
-use super::compose;
 use super::media::{Image, Source, VideoCache};
 use super::snap::VideoSnap;
 use crate::audio::{save_wav, AudioBuf, SampleMeta, WavFormat};
@@ -80,7 +79,7 @@ pub fn render_to_file(snap: &VideoSnap, audio: &AudioBuf, out: &Path, cache: &Vi
             result = Err(anyhow!("cancelled"));
             break;
         }
-        compose::render(snap, t0 + n as f64 / fps, &mut img, &get);
+        super::render(snap, t0 + n as f64 / fps, &mut img, &get);
         if let Err(e) = stdin.write_all(&img.px) {
             result = Err(anyhow!("ffmpeg stopped taking frames: {e}"));
             break;

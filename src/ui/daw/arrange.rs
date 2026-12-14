@@ -1,5 +1,6 @@
 //! Arrangement: track headers, ruler, clips (drag / resize / duplicate), loop, playhead.
 
+use crate::ui::HintExt as _;
 use super::{snap_beat, track_color};
 use crate::app::App;
 use crate::daw::project::{ClipData, TrackKind};
@@ -338,14 +339,18 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                         d.selected_clip = Some(cid);
                     }
                     d.selected_track = Some(tid);
-                    if dragging {
+                    let frozen = d.project.track(tid).is_some_and(|t| t.frozen.is_some());
+                    if dragging && frozen {
+                        d.status = Some("That track is frozen: unfreeze it (right-click its header) to move its clips".into());
+                    }
+                    if dragging && !frozen {
                         if let Some((_, c)) = d.project.clip(cid) {
                             let group: Vec<(u64, f64)> = if kind == ClipDragKind::Move {
                                 d.selected_clips().into_iter().filter(|o| *o != cid).filter_map(|o| d.project.clip(o).map(|(_, c)| (o, c.start))).collect()
                             } else {
                                 Vec::new()
                             };
-                            d.clip_drag = Some(ClipDrag { kind, clip: cid, grab_beat: beat_of(p.x), orig: c.clone(), moved: false, group });
+                            d.clip_drag = Some(ClipDrag { kind, clip: cid, grab_beat: beat_of(p.x), orig: c.clone(), moved: false, group, track: tid });
                         }
                     }
                     if resp.double_clicked() && matches!(kind, ClipDragKind::FadeIn | ClipDragKind::FadeOut) {
@@ -541,6 +546,28 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         }
     }
     if resp.drag_stopped() {
+        // dropped on a Session slot (drawn this frame or the last): the clips go back where
+        // they were and copies go into the slots
+        let pass = ui.ctx().cumulative_pass_nr();
+        let slot = pointer.filter(|_| d.session_slots.0 + 1 >= pass).and_then(|q| d.session_slots.1.iter().find(|s| s.0.contains(q)).map(|s| (s.1, s.2)));
+        if let (Some((tid, row)), Some(drag)) = (slot, d.clip_drag.as_ref().filter(|c| c.kind == ClipDragKind::Move)) {
+            let (cid, orig, track, group) = (drag.clip, drag.orig.clone(), drag.track, drag.group.clone());
+            if let Some((t, i)) = d.project.find_clip_mut(cid) {
+                let mut c = t.clips.remove(i);
+                c.start = orig.start;
+                if let Some(t) = d.project.track_mut(track) {
+                    t.clips.push(c);
+                }
+            }
+            for (gid, gs) in &group {
+                if let Some((gt, gi)) = d.project.find_clip_mut(*gid) {
+                    gt.clips[gi].start = *gs;
+                }
+            }
+            let ids: Vec<u64> = std::iter::once(cid).chain(group.iter().map(|g| g.0)).collect();
+            let n = d.drop_clips_on_slot(&ids, tid, row);
+            d.status = Some(format!("Put {n} clip(s) in the Session"));
+        }
         d.clip_drag = None;
         // drop clip notes that fell before a left-trim
         d.snap_dirty = true;
@@ -568,16 +595,16 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             }
             let n = d.selected_clips().len();
             let what = if n > 1 { format!(" {n} clips") } else { String::new() };
-            if ui.button(format!("Duplicate{what}  (Ctrl+D)")).on_hover_text(if is_midi { "The copy stays linked to the same pattern" } else { "" }).clicked() {
+            if ui.button(crate::ui::shortcuts::with_key(&format!("Duplicate{what}"), crate::ui::shortcuts::Cmd::Duplicate)).hint(if is_midi { "The copy stays linked to the same pattern" } else { "" }).clicked() {
                 d.duplicate_clips();
                 ui.close();
             }
-            if ui.button(format!("Copy{what}  (Ctrl+C)")).clicked() {
+            if ui.button(crate::ui::shortcuts::with_key(&format!("Copy{what}"), crate::ui::shortcuts::Cmd::Copy)).clicked() {
                 let n = d.copy_clips();
                 ui.ctx().copy_text(format!("{n} Karvus clip(s)"));
                 ui.close();
             }
-            if ui.button(format!("Cut{what}  (Ctrl+X)")).clicked() {
+            if ui.button(crate::ui::shortcuts::with_key(&format!("Cut{what}"), crate::ui::shortcuts::Cmd::Cut)).clicked() {
                 d.cut_clips();
                 ui.ctx().copy_text(format!("{} Karvus clip(s)", d.clip_clipboard.len()));
                 ui.close();
@@ -614,7 +641,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                         let taken = d.clip_on_key(k).filter(|(_, c)| c.id != cid).map(|(_, c)| c.name.clone());
                         let r = ui.add(egui::Button::new(RichText::new(k.to_string()).monospace().strong()).selected(key == k).min_size(vec2(26.0, 24.0)));
                         let r = match taken {
-                            Some(n) => r.on_hover_text(format!("Now on {n}: it moves to this clip")),
+                            Some(n) => r.hint(format!("Now on {n}: it moves to this clip")),
                             None => r,
                         };
                         if r.clicked() {
@@ -628,8 +655,27 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     ui.close();
                 }
             });
-            if ui.button("Clip effects…").on_hover_text("Effects and video effects on this clip alone (the inspector's Clip section)").clicked() {
+            if ui.button("Clip effects…").hint("Effects and video effects on this clip alone (the inspector's Clip section)").clicked() {
                 d.inspector.show_clip = true;
+                ui.close();
+            }
+            if ui.button("Send to Session").hint("Copies of the selected clips (or this one) into a new scene of the Session, which opens").clicked() {
+                let mut ids = d.selected_clips();
+                if !ids.contains(&cid) {
+                    ids = vec![cid];
+                }
+                if let Some(r) = d.send_to_session(&ids) {
+                    d.status = Some(format!("Put {} clip(s) in scene {} of the Session", ids.len(), r + 1));
+                    d.show(crate::daw::Win::Session);
+                }
+                ui.close();
+            }
+            if ui.button(crate::ui::shortcuts::with_key("Split at playhead", crate::ui::shortcuts::Cmd::Split)).clicked() {
+                d.select_clips(vec![cid]);
+                let at = d.position_beats();
+                if d.split_clips_at(at) == 0 {
+                    d.status = Some("The playhead isn't inside this clip".into());
+                }
                 ui.close();
             }
             if ui.button("Mute / unmute").clicked() {
@@ -655,7 +701,8 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     ui.close();
                 }
                 fade_menu(d, ui, cid);
-                if ui.button("Convert to MIDI…").on_hover_text("Write the clip's notes out as MIDI: a melody, or a whole mix (drums too) with MuScriptor").clicked() {
+                strip_menu(d, ui, cid);
+                if ui.button("Convert to MIDI…").hint("Write the clip's notes out as MIDI: a melody, or a whole mix (drums too) with MuScriptor").clicked() {
                     ui.close();
                     super::transcribe::open_clip(app, cid);
                     return;
@@ -729,6 +776,16 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 app.daw.status = Some(format!("Could not cut {}: {e:#}", s.name));
             }
         }
+    }
+    // a Session clip dragged onto the arrangement: a copy at that beat
+    if let Some(sd) = resp.dnd_release_payload::<super::session::SlotDrag>() {
+        if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
+            let beat = snap_beat(beat_of(p.x), app.daw.snap).max(0.0);
+            app.daw.slot_to_arrangement((sd.0, sd.1), row_at(p.y), beat);
+        }
+    }
+    if let Some(p) = resp.dnd_hover_payload::<super::session::SlotDrag>().and(ui.input(|i| i.pointer.hover_pos())) {
+        lane_painter.line_segment([pos2(p.x, lanes.top()), pos2(p.x, lanes.bottom())], Stroke::new(1.0, pal::accent()));
     }
     // a pattern dragged from the Patterns window
     if let Some(pd) = resp.dnd_release_payload::<crate::daw::PatternDrag>() {
@@ -848,7 +905,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             }
         }
     }
-    rr.on_hover_text("Click/drag: move playhead. Ctrl+drag (or right-drag): set loop region. Ctrl+M: a marker at the playhead.");
+    rr.hint("Click/drag: move playhead. Ctrl+drag (or right-drag): set loop region. Ctrl+M: a marker at the playhead.");
 
     // markers: flags on the ruler (after it, so they take their own clicks)
     let mut marker_act: Option<(u64, Option<f64>, Option<String>, bool)> = None; // (id, move to, rename, remove)
@@ -878,7 +935,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             }
         }
         let name_id = ui.scope_id().with(("marker_name", m.id));
-        r.on_hover_text(format!("{}: click to jump, drag to move, right-click to rename", m.name)).context_menu(|ui| {
+        r.hint(format!("{}: click to jump, drag to move, right-click to rename", m.name)).context_menu(|ui| {
             let mut name: String = ui.data(|x| x.get_temp(name_id)).unwrap_or_else(|| m.name.clone());
             let te = ui.text_edit_singleline(&mut name);
             if te.changed() {
@@ -981,7 +1038,7 @@ fn automation_rows(d: &mut crate::daw::DawState, ui: &mut Ui, auto_rows: &[AutoR
                     }
                 })
                 .response
-                .on_hover_text("Automate a volume, a pan or a parameter of this track");
+                .hint("Automate a volume, a pan or a parameter of this track");
                 d.auto_ui.filter = filter;
                 if let Some(t) = add {
                     super::automation::add_lane(d, t);
@@ -1156,7 +1213,7 @@ fn tempo_lane(d: &mut crate::daw::DawState, ui: &mut Ui, rect: Rect, view_beat: 
     if r.secondary_clicked() {
         d.tempo_ui.menu = r.interact_pointer_pos().map(|p| hit(d, p));
     }
-    r.on_hover_text("Tempo: double-click adds a change · drag a point: sideways to move, up / down for the tempo (Shift: no snap, Ctrl: fine) · right-click: tempo, glide, time signature, delete")
+    r.hint("Tempo: double-click adds a change · drag a point: sideways to move, up / down for the tempo (Shift: no snap, Ctrl: fine) · right-click: tempo, glide, time signature, delete")
         .context_menu(|ui| {
             let Some(h) = d.tempo_ui.menu else { return };
             let m = &mut d.project.tempo_map;
@@ -1169,7 +1226,7 @@ fn tempo_lane(d: &mut crate::daw::DawState, ui: &mut Ui, rect: Rect, view_beat: 
                         ui.label("BPM");
                         changed |= ui.add(egui::DragValue::new(&mut t.bpm).range(10.0..=999.0).speed(0.2).max_decimals(2)).changed();
                     });
-                    changed |= ui.checkbox(&mut t.ramp, "Glide from the previous tempo").on_hover_text("Speed up / slow down smoothly up to this point, instead of jumping here").changed();
+                    changed |= ui.checkbox(&mut t.ramp, "Glide from the previous tempo").hint("Speed up / slow down smoothly up to this point, instead of jumping here").changed();
                     if ui.button("Delete").clicked() {
                         m.points.remove(i);
                         changed = true;
@@ -1201,7 +1258,7 @@ fn tempo_lane(d: &mut crate::daw::DawState, ui: &mut Ui, rect: Rect, view_beat: 
                         changed = true;
                         ui.close();
                     }
-                    if !m.is_empty() && ui.button("Clear the tempo map").on_hover_text("Back to one tempo and signature for the whole song").clicked() {
+                    if !m.is_empty() && ui.button("Clear the tempo map").hint("Back to one tempo and signature for the whole song").clicked() {
                         *m = Default::default();
                         changed = true;
                         ui.close();
@@ -1312,7 +1369,7 @@ fn scene_lane(d: &mut crate::daw::DawState, ui: &mut Ui, rect: Rect, view_beat: 
             let v = &mut d.project.video;
             let scene = d.video.scene.filter(|s| v.scene(*s).is_some()).unwrap_or(v.scenes[0].id);
             let id = v.new_id();
-            v.cues.push(Cue { id, beat, scene, transition: Transition::Cut, len: 1.0 });
+            v.cues.push(Cue { id, beat, scene, transition: Transition::Cut, len: 1.0, ease: Default::default(), lead: false });
             v.sort_cues();
         }
     } else if resp.clicked() {
@@ -1351,13 +1408,22 @@ fn scene_lane(d: &mut crate::daw::DawState, ui: &mut Ui, rect: Rect, view_beat: 
             ui.separator();
             ui.add(egui::DragValue::new(&mut c.len).range(0.0..=64.0).speed(0.05).prefix("over ").suffix(" beats"));
         });
+        ui.checkbox(&mut c.lead, "Land on the beat (lead-in)").hint("The transition starts its length before the cue and finishes on it");
+        ui.menu_button("Easing", |ui| {
+            for e in crate::video::model::Ease::ALL {
+                if ui.selectable_label(c.ease == e, e.label()).clicked() {
+                    c.ease = e;
+                    ui.close();
+                }
+            }
+        });
         ui.separator();
         if ui.button("Delete cue").clicked() {
             v.cues.retain(|c| c.id != id);
             ui.close();
         }
     });
-    resp.on_hover_text("Scene cues. Drag a start to move it, click to edit that scene, double-click to add a cue, right-click to change or delete one.");
+    resp.hint("Scene cues. Drag a start to move it, click to edit that scene, double-click to add a cue, right-click to change or delete one.");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1387,7 +1453,18 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
     let mut new_group: Option<u64> = None;
     let mut ungroup: Option<u64> = None;
     let mut automate: Option<crate::daw::automation::Target> = None;
+    let mut learn: Option<crate::daw::automation::Target> = None;
     let mut filter = std::mem::take(&mut d.auto_ui.filter);
+    // frozen tracks: (frozen, out of date); and a freeze / unfreeze picked in a menu
+    let sr = d.engine.sample_rate();
+    let frozen: std::collections::HashMap<u64, bool> = d.project.tracks.iter().filter(|t| t.frozen.is_some()).map(|t| (t.id, t.freeze_stale(&d.project, sr))).collect();
+    let pc = |p: &std::sync::atomic::AtomicU32| p.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0;
+    let freezing = d.freeze.as_ref().map(|j| (j.track, pc(&j.progress)));
+    let bouncing = d.bounce.as_ref().map(|j| (j.track, pc(&j.progress)));
+    let busy = freezing.is_some() || bouncing.is_some();
+    let mut freeze_act: Option<(u64, bool)> = None;
+    let mut bounce_act: Option<u64> = None;
+    let mut bounce_opts = d.bounce_opts;
     for (id, row) in rows {
         let r = Rect::from_min_max(pos2(headers.left(), row.top()), pos2(headers.right(), row.bottom()));
         if r.bottom() < headers.top() || r.top() > headers.bottom() {
@@ -1419,7 +1496,7 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
                 let c = ar.center();
                 let pts = if t.folded { vec![c + vec2(-3.0, -5.0), c + vec2(4.0, 0.0), c + vec2(-3.0, 5.0)] } else { vec![c + vec2(-5.0, -3.0), c + vec2(5.0, -3.0), c + vec2(0.0, 4.0)] };
                 ui.painter().add(egui::Shape::convex_polygon(pts, if aresp.hovered() { pal::accent() } else { pal::text_dim() }, Stroke::NONE));
-                if aresp.on_hover_text(if t.folded { "Show the tracks in this group" } else { "Hide the tracks in this group" }).clicked() {
+                if aresp.hint(if t.folded { "Show the tracks in this group" } else { "Hide the tracks in this group" }).clicked() {
                     t.folded = !t.folded;
                 }
             }
@@ -1447,31 +1524,39 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
                 } else if lr.clicked() {
                     d.selected_track = Some(*id);
                     if t.kind == TrackKind::Instrument {
-                        // (field by field: `t` borrows the project)
-                        let w = crate::daw::Win::Instrument;
-                        d.windows.open[w as usize] = true;
-                        d.windows.focus = w;
-                        d.windows.raise = Some(w);
+                        d.windows.show(crate::daw::Win::Instrument);
                     }
                 }
             }
         });
+        if let Some(&stale) = frozen.get(id) {
+            let (text, c, tip) = if stale { ("FROZEN (OUT OF DATE)", pal::target(), "Frozen, but it has changed since: right-click > Refreeze") } else { ("FROZEN", pal::accent(), "Frozen: it plays its rendered audio. Right-click > Unfreeze to edit it") };
+            inner.label(RichText::new(text).monospace().small().color(c)).hint(tip);
+        } else if let Some((_, pc)) = freezing.filter(|f| f.0 == *id) {
+            inner.label(RichText::new(format!("FREEZING {pc:.0}%")).monospace().small().color(pal::text_dim()));
+            inner.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        } else if let Some((_, pc)) = bouncing.filter(|f| f.0 == *id) {
+            inner.label(RichText::new(format!("BOUNCING {pc:.0}%")).monospace().small().color(pal::text_dim()));
+            inner.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        } else if t.video_only {
+            inner.label(RichText::new("VIDEO ONLY").monospace().small().color(pal::wave())).hint("No sound: only its video shows (the inspector switches it back)");
+        }
         inner.horizontal(|ui| {
-            if ui.add(egui::Button::new(RichText::new("M").small()).selected(t.mute).min_size(vec2(20.0, 16.0))).on_hover_text("Mute").clicked() {
+            if ui.add(egui::Button::new(RichText::new("M").small()).selected(t.mute).min_size(vec2(20.0, 16.0))).hint("Mute").clicked() {
                 t.mute = !t.mute;
                 d.snap_dirty = true;
             }
-            if ui.add(egui::Button::new(RichText::new("S").small()).selected(t.solo).min_size(vec2(20.0, 16.0))).on_hover_text("Solo").clicked() {
+            if ui.add(egui::Button::new(RichText::new("S").small()).selected(t.solo).min_size(vec2(20.0, 16.0))).hint("Solo").clicked() {
                 t.solo = !t.solo;
                 d.snap_dirty = true;
             }
             let tip = if n_lanes == 0 { "Automation: show a row under the track to add lanes".to_string() } else { format!("Automation: show this track's {n_lanes} lane(s) under it") };
             let label = if n_lanes == 0 { RichText::new("A").small() } else { RichText::new("A").small().color(pal::accent()) };
-            if ui.add(egui::Button::new(label).selected(t.show_auto).min_size(vec2(20.0, 16.0))).on_hover_text(tip).clicked() {
+            if ui.add(egui::Button::new(label).selected(t.show_auto).min_size(vec2(20.0, 16.0))).hint(tip).clicked() {
                 t.show_auto = !t.show_auto;
             }
             ui.spacing_mut().slider_width = (52.0 - indent).max(24.0);
-            if ui.add(egui::Slider::new(&mut t.volume, 0.0..=1.5).show_value(false)).on_hover_text("Volume").changed() {
+            if ui.add(egui::Slider::new(&mut t.volume, 0.0..=1.5).show_value(false)).hint("Volume").changed() {
                 d.snap_dirty = true;
             }
             let m = d.meters.get(id).copied().unwrap_or([0.0; 2]);
@@ -1499,9 +1584,15 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
                     automate = Some(x);
                 }
             });
+            ui.menu_button("Learn MIDI controller", |ui| {
+                ui.label(RichText::new("Pick what to control, then move a knob or fader on your MIDI controller").small().color(pal::text_dim()));
+                if let Some(x) = super::automation::track_targets(ui, t, &mut filter) {
+                    learn = Some(x);
+                }
+            });
             ui.separator();
             ui.menu_button("Group", |ui| {
-                if ui.button("New group with this track").on_hover_text("A group track (a bus with its own effects and fader) with this track inside").clicked() {
+                if ui.button("New group with this track").hint("A group track (a bus with its own effects and fader) with this track inside").clicked() {
                     new_group = Some(*id);
                     ui.close();
                 }
@@ -1519,17 +1610,53 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
                     regroup = Some((*id, None));
                     ui.close();
                 }
-                if t.kind == TrackKind::Group && ui.button("Ungroup").on_hover_text("Delete the group track; its tracks stay, outside it").clicked() {
+                if t.kind == TrackKind::Group && ui.button("Ungroup").hint("Delete the group track; its tracks stay, outside it").clicked() {
                     ungroup = Some(*id);
                     ui.close();
                 }
+            });
+            if t.kind != TrackKind::Group {
+                ui.separator();
+                match frozen.get(id) {
+                    Some(stale) => {
+                        if *stale && ui.button("Refreeze").hint("Render the track again as it is now").clicked() {
+                            freeze_act = Some((*id, true));
+                            ui.close();
+                        }
+                        if ui.button("Unfreeze").hint("Play the instruments and effects live again, to edit them").clicked() {
+                            freeze_act = Some((*id, false));
+                            ui.close();
+                        }
+                    }
+                    None => {
+                        if ui.add_enabled(!busy, egui::Button::new("Freeze")).hint("Render the track (after its effects) and play that instead, to save CPU. The video still follows its notes.").clicked() {
+                            freeze_act = Some((*id, true));
+                            ui.close();
+                        }
+                    }
+                }
+            }
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.menu_button("Bounce to audio track", |ui| {
+                    ui.label(RichText::new("Render this track onto a new audio track under it").small().color(pal::text_dim()));
+                    egui::ComboBox::from_id_salt(ui.scope_id().with("bounce_from")).selected_text(bounce_opts.0.label()).show_ui(ui, |ui| {
+                        for f in crate::daw::BounceFrom::ALL {
+                            ui.selectable_value(&mut bounce_opts.0, f, f.label());
+                        }
+                    });
+                    ui.checkbox(&mut bounce_opts.1, "Make this track video only").hint("Silence this track but keep its video, so the new audio track takes over its sound");
+                    if ui.button("Bounce").clicked() {
+                        bounce_act = Some(*id);
+                        ui.close();
+                    }
+                });
             });
             ui.separator();
             if ui.button("Move up").clicked() {
                 nudge = Some((*id, false));
                 ui.close();
             }
-            if ui.button("Move down").on_hover_text("Or drag the track's header").clicked() {
+            if ui.button("Move down").hint("Or drag the track's header").clicked() {
                 nudge = Some((*id, true));
                 ui.close();
             }
@@ -1541,6 +1668,19 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
         });
     }
     d.auto_ui.filter = filter;
+    d.bounce_opts = bounce_opts;
+    if let Some(t) = learn {
+        let name = super::automation::target_label(&d.project, t);
+        d.learn_midi(t, &name);
+    }
+    if let Some(id) = bounce_act {
+        d.bounce_track(id, bounce_opts.0, bounce_opts.1);
+    }
+    match freeze_act {
+        Some((id, true)) => d.freeze_track(id),
+        Some((id, false)) => d.unfreeze_track(id),
+        None => {}
+    }
     if let Some(t) = automate {
         super::automation::add_lane(d, t);
         if let Some(tr) = t.track().and_then(|id| d.project.track_mut(id)) {
@@ -1562,13 +1702,13 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
         // (wraps onto a second line in a narrow header column)
         let r = Rect::from_min_size(pos2(headers.left() + 8.0, y), vec2(headers.width() - 16.0, 52.0));
         let mut c = child.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true)));
-        if c.button("+ Instrument").on_hover_text("Sampler or VST/CLAP instrument track").clicked() {
+        if c.button("+ Instrument").hint("Sampler or VST/CLAP instrument track").clicked() {
             d.add_track(TrackKind::Instrument);
         }
         if c.button("+ Audio").clicked() {
             d.add_track(TrackKind::Audio);
         }
-        if c.button("+ Group").on_hover_text("A group track: put tracks in it (right-click a track > Group) to mix them together through its effects and fader").clicked() {
+        if c.button("+ Group").hint("A group track: put tracks in it (right-click a track > Group) to mix them together through its effects and fader").clicked() {
             match d.selected_track {
                 // the selected track goes in it
                 Some(sel) if d.project.track(sel).is_some() => {
@@ -1751,7 +1891,7 @@ mod tests {
         let (a, b) = (d.project.video.new_id(), d.project.video.new_id());
         d.project.video.scenes.push(Scene::auto(a, "A", &[]));
         d.project.video.scenes.push(Scene::auto(b, "B", &[]));
-        d.project.video.cues.push(Cue { id: 99, beat: 8.0, scene: b, transition: Transition::Cut, len: 1.0 });
+        d.project.video.cues.push(Cue { id: 99, beat: 8.0, scene: b, transition: Transition::Cut, len: 1.0, ease: Default::default(), lead: false });
         let ctx = egui::Context::default();
         let mut t = 0.0;
         let mut step = |d: &mut DawState, evs: Vec<Event>| {
@@ -1836,7 +1976,7 @@ fn fade_menu(d: &mut crate::daw::DawState, ui: &mut Ui, cid: u64) {
                 ui.add_sized([56.0, 18.0], egui::Label::new(label));
                 changed |= ui.add(egui::DragValue::new(&mut f.len).range(0.0..=len).speed(0.01).max_decimals(3).suffix(" beats")).changed();
                 ui.label("curve");
-                changed |= ui.add(egui::Slider::new(&mut f.curve, -1.0..=1.0).show_value(false)).on_hover_text("Left: fast start (logarithmic) · middle: straight · right: slow start (exponential)").changed();
+                changed |= ui.add(egui::Slider::new(&mut f.curve, -1.0..=1.0).show_value(false)).hint("Left: fast start (logarithmic) · middle: straight · right: slow start (exponential)").changed();
             });
         }
         if ui.button("No fades").clicked() {
@@ -1858,4 +1998,46 @@ fn fade_menu(d: &mut crate::daw::DawState, ui: &mut Ui, cid: u64) {
         }
         d.snap_dirty = true;
     }
+}
+
+/// Strip silence (audio clips): threshold, gaps, shortest sound, padding, and how many
+/// sounds that finds.
+fn strip_menu(d: &mut crate::daw::DawState, ui: &mut Ui, cid: u64) {
+    ui.menu_button("Strip silence", |ui| {
+        let s = &mut d.strip;
+        egui::Grid::new("strip_grid").num_columns(2).show(ui, |ui| {
+            ui.label("Threshold");
+            ui.add(egui::DragValue::new(&mut s.thresh_db).range(-90.0..=-6.0).speed(0.5).suffix(" dB"));
+            ui.end_row();
+            ui.label("Shortest gap");
+            ui.add(egui::DragValue::new(&mut s.min_gap).range(0.005..=5.0).speed(0.005).suffix(" s"));
+            ui.end_row();
+            ui.label("Shortest sound");
+            ui.add(egui::DragValue::new(&mut s.min_len).range(0.0..=5.0).speed(0.005).suffix(" s"));
+            ui.end_row();
+            ui.label("Padding (faded)");
+            ui.add(egui::DragValue::new(&mut s.pad).range(0.0..=1.0).speed(0.002).suffix(" s"));
+            ui.end_row();
+        });
+        let s = d.strip;
+        // (scanning a long clip every frame would be slow: remember the count per clip and settings)
+        let shape = d.project.clip(cid).map(|(_, c)| (c.start.to_bits(), c.len.to_bits(), match &c.data { ClipData::Audio(a) => a.offset, _ => 0 })).unwrap_or_default();
+        let key = egui::Id::NULL.with(("strip_count", cid, shape, s.thresh_db.to_bits(), s.min_gap.to_bits(), s.min_len.to_bits(), s.pad.to_bits()));
+        let found = match ui.data(|m| m.get_temp::<usize>(key)) {
+            Some(n) => n,
+            None => {
+                let n = d.project.clip(cid).map(|(_, c)| crate::daw::edit::sound_ranges(c, &d.project.tempo(), &s).len()).unwrap_or(0);
+                ui.data_mut(|m| m.insert_temp(key, n));
+                n
+            }
+        };
+        ui.label(RichText::new(format!("{found} sound{} found", if found == 1 { "" } else { "s" })).small().color(pal::text_dim()));
+        if ui.add_enabled(found > 0, egui::Button::new(format!("Strip into {found} clips"))).clicked() {
+            match d.strip_silence(cid, &s) {
+                Ok(n) => d.status = Some(format!("Stripped the silence: {n} clips")),
+                Err(e) => d.status = Some(format!("Strip silence: {e}")),
+            }
+            ui.close();
+        }
+    });
 }

@@ -2,6 +2,7 @@
 //! signed post with its link goes to the relays. Opened from the Render window; nothing is
 //! sent before the user clicks Publish.
 
+use crate::ui::HintExt as _;
 use crate::app::App;
 use crate::nostr::{self, Keys, PostKind};
 use crate::ui::theme::*;
@@ -68,6 +69,7 @@ pub fn window(app: &mut App, ui: &mut Ui) {
     let mut open = true;
     egui::Window::new("Share on Nostr")
         .id(egui::Id::NULL.with("karvus_share"))
+        .constrain_to(crate::ui::window_bounds(ui.ctx(), egui::Id::NULL.with("karvus_share")))
         .open(&mut open)
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(ui.ctx().content_rect().center())
@@ -111,7 +113,7 @@ fn body(app: &mut App, ui: &mut Ui) {
     let Some(file) = app.daw.share.file.clone() else { return };
     let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
     let video = nostr::is_video(&file);
-    ui.label(RichText::new(file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).strong()).on_hover_text(file.display().to_string());
+    ui.label(RichText::new(file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).strong()).hint(file.display().to_string());
     let what = match (video, app.daw.share.dim) {
         (true, Some((w, h))) => format!("video {w}×{h}"),
         (true, None) => "video".into(),
@@ -141,7 +143,7 @@ fn body(app: &mut App, ui: &mut Ui) {
     let ready = s.keys.is_some() && server.is_some() && !n.relays.is_empty() && !busy;
     let b = egui::Button::new(RichText::new("Publish").strong().size(15.0).color(egui::Color32::BLACK)).fill(pal::accent()).min_size(egui::vec2(ui.available_width(), 30.0));
     let hint = if s.keys.is_none() { "Unlock or create a key first" } else { "Upload the file and post it" };
-    if ui.add_enabled(ready, b).on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
+    if ui.add_enabled(ready, b).hint(hint).on_disabled_hover_text(hint).clicked() {
         let s = &mut app.daw.share;
         let n = &app.prefs.nostr;
         let post = nostr::Post { kind: if video { n.post_kind } else { PostKind::Note }, title: s.title.clone(), text: s.text.clone(), hashtags: nostr::parse_hashtags(&n.hashtags), dim: if video { s.dim } else { None } };
@@ -167,7 +169,7 @@ fn body(app: &mut App, ui: &mut Ui) {
             ui.label(RichText::new(format!("Posted to {ok} of {} relays", d.relays.len())).color(c));
             for (r, res) in &d.relays {
                 if let Err(e) = res {
-                    ui.label(RichText::new(e).small().color(pal::warn())).on_hover_text(r);
+                    ui.label(RichText::new(e).small().color(pal::warn())).hint(r);
                 }
             }
             ui.horizontal(|ui| {
@@ -210,17 +212,17 @@ fn account_body(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui:
     }
     if let Some(k) = s.keys.clone() {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(short(&k.npub())).monospace()).on_hover_text(k.npub());
-            if ui.small_button("Copy").on_hover_text("Copy your public key (npub)").clicked() {
+            ui.label(RichText::new(short(&k.npub())).monospace()).hint(k.npub());
+            if ui.small_button("Copy").hint("Copy your public key (npub)").clicked() {
                 ui.ctx().copy_text(k.npub());
             }
-            if ui.small_button("Lock").on_hover_text("Forget the unlocked key until you enter the password again").clicked() {
+            if ui.small_button("Lock").hint("Forget the unlocked key until you enter the password again").clicked() {
                 s.keys = None;
                 s.show_secret = false;
             }
         });
         ui.horizontal(|ui| {
-            if ui.small_button(if s.show_secret { "Hide secret key" } else { "Show secret key…" }).on_hover_text("For a backup, or to use the same account in another app").clicked() {
+            if ui.small_button(if s.show_secret { "Hide secret key" } else { "Show secret key…" }).hint("For a backup, or to use the same account in another app").clicked() {
                 s.show_secret = !s.show_secret;
             }
             if !s.confirm_forget {
@@ -259,7 +261,7 @@ fn account_body(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui:
     }
     if let Some(enc) = saved {
         if !npub.is_empty() {
-            ui.label(RichText::new(short(&npub)).monospace()).on_hover_text(&npub);
+            ui.label(RichText::new(short(&npub)).monospace()).hint(&npub);
         }
         let mut go = false;
         ui.horizontal(|ui| {
@@ -347,8 +349,8 @@ fn post(app: &mut App, ui: &mut Ui, video: bool) {
     if video {
         ui.horizontal(|ui| {
             ui.label(dim_label("Post as"));
-            changed |= ui.selectable_value(&mut n.post_kind, PostKind::Note, "Note").on_hover_text("A text note with the link: every Nostr app shows it").changed();
-            changed |= ui.selectable_value(&mut n.post_kind, PostKind::Video, "Video event").on_hover_text("A NIP-71 video (vertical videos as shorts): shown by video apps").changed();
+            changed |= ui.selectable_value(&mut n.post_kind, PostKind::Note, "Note").hint("A text note with the link: every Nostr app shows it").changed();
+            changed |= ui.selectable_value(&mut n.post_kind, PostKind::Video, "Video event").hint("A NIP-71 video (vertical videos as shorts): shown by video apps").changed();
         });
     }
     ui.add(egui::TextEdit::singleline(&mut s.title).hint_text("Title").desired_width(f32::INFINITY));
@@ -405,15 +407,15 @@ fn destinations(app: &mut App, ui: &mut Ui) {
     let n = &mut app.prefs.nostr;
     let s = &mut app.daw.share;
     let mut changed = false;
-    ui.label(RichText::new("Media servers (Blossom)").strong()).on_hover_text("The file is uploaded to the first one that takes it. Servers have their own size limits and rules; some need an account.");
+    ui.label(RichText::new("Media servers (Blossom)").strong()).hint("The file is uploaded to the first one that takes it. Servers have their own size limits and rules; some need an account.");
     changed |= url_list(ui, &mut n.servers, &mut s.new_server, "https://…", nostr::check_server, &mut s.error);
-    if n.servers.is_empty() && ui.small_button("Add the default servers").on_hover_text(nostr::DEFAULT_SERVERS.join("\n")).clicked() {
+    if n.servers.is_empty() && ui.small_button("Add the default servers").hint(nostr::DEFAULT_SERVERS.join("\n")).clicked() {
         n.servers = nostr::DEFAULT_SERVERS.iter().map(|s| s.to_string()).collect();
         changed = true;
     }
-    ui.label(RichText::new("Relays").strong()).on_hover_text("Where the post is sent");
+    ui.label(RichText::new("Relays").strong()).hint("Where the post is sent");
     changed |= url_list(ui, &mut n.relays, &mut s.new_relay, "wss://…", nostr::check_relay, &mut s.error);
-    if n.relays.is_empty() && ui.small_button("Add the default relays").on_hover_text(nostr::DEFAULT_RELAYS.join("\n")).clicked() {
+    if n.relays.is_empty() && ui.small_button("Add the default relays").hint(nostr::DEFAULT_RELAYS.join("\n")).clicked() {
         n.relays = nostr::DEFAULT_RELAYS.iter().map(|s| s.to_string()).collect();
         changed = true;
     }

@@ -1,6 +1,9 @@
 //! The DAW: project model, realtime engine, sampler instrument, project files.
 
 pub mod automation;
+pub mod cleanup;
+pub mod session;
+pub mod edit;
 pub mod engine;
 pub mod file;
 pub mod flp;
@@ -33,6 +36,7 @@ pub const MASTER_PEAK: u64 = u64::MAX;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Win {
     Instrument,
+    Devices,
     PianoRoll,
     Patterns,
     Mixer,
@@ -40,13 +44,15 @@ pub enum Win {
     Video,
     Preview,
     Render,
+    Session,
 }
 
 impl Win {
-    pub const ALL: [Win; 8] = [Win::Instrument, Win::PianoRoll, Win::Patterns, Win::Mixer, Win::Automation, Win::Video, Win::Preview, Win::Render];
+    pub const ALL: [Win; WIN_COUNT] = [Win::Instrument, Win::Devices, Win::PianoRoll, Win::Patterns, Win::Mixer, Win::Automation, Win::Video, Win::Preview, Win::Render, Win::Session];
     pub fn title(self) -> &'static str {
         match self {
             Win::Instrument => "Instrument",
+            Win::Devices => "Devices",
             Win::PianoRoll => "Piano roll",
             Win::Patterns => "Patterns",
             Win::Mixer => "Mixer",
@@ -54,30 +60,173 @@ impl Win {
             Win::Video => "Video",
             Win::Preview => "Preview",
             Win::Render => "Render",
+            Win::Session => "Session",
         }
     }
     /// Function key that shows / hides the window.
-    pub fn key(self) -> egui::Key {
-        use egui::Key::*;
+    /// The command that shows / hides the window (F4–F12 by default).
+    pub fn cmd(self) -> crate::ui::shortcuts::Cmd {
+        use crate::ui::shortcuts::Cmd::*;
         match self {
-            Win::Instrument => F6,
-            Win::PianoRoll => F7,
-            Win::Patterns => F8,
-            Win::Mixer => F9,
-            Win::Automation => F10,
-            Win::Video => F11,
-            Win::Preview => F12,
-            Win::Render => F5,
+            Win::Instrument => WinInstrument,
+            Win::Devices => WinDevices,
+            Win::PianoRoll => WinPianoRoll,
+            Win::Patterns => WinPatterns,
+            Win::Mixer => WinMixer,
+            Win::Automation => WinAutomation,
+            Win::Video => WinVideo,
+            Win::Preview => WinPreview,
+            Win::Render => WinRender,
+            Win::Session => WinSession,
         }
     }
 }
 
-/// Which windows are open, which was used last (it gets the keyboard), and which should
-/// come to the front on the next frame.
+pub const WIN_COUNT: usize = 10;
+
+/// Where the panels are. A panel is either a floating window or a tab of the dock (the panel
+/// along the bottom of the arrangement). `open` is for floating ones; the dock shows its `tab`
+/// while `dock_open`. The one used last gets the keyboard (`focus`), and `raise` brings a
+/// floating window to the front on the next frame.
 pub struct Windows {
-    pub open: [bool; 8],
+    pub open: [bool; WIN_COUNT],
+    pub docked: [bool; WIN_COUNT],
+    pub tab: Win,
+    pub dock_open: bool,
+    /// The dock fills the space of the arrangement.
+    pub dock_max: bool,
     pub focus: Win,
     pub raise: Option<Win>,
+}
+
+impl Windows {
+    /// The panels that start in the dock, and the dock's first tab.
+    pub const DEFAULT_DOCKED: [Win; 7] = [Win::Devices, Win::Session, Win::PianoRoll, Win::Instrument, Win::Mixer, Win::Automation, Win::Video];
+
+    pub fn new() -> Self {
+        let mut w = Self { open: [false; WIN_COUNT], docked: [false; WIN_COUNT], tab: Win::Devices, dock_open: true, dock_max: false, focus: Win::Devices, raise: None };
+        for d in Self::DEFAULT_DOCKED {
+            w.docked[d as usize] = true;
+        }
+        w.open[Win::Preview as usize] = true;
+        w
+    }
+
+    /// Whether a panel can go into the dock (the Render window is a dialog).
+    /// The Render window and the video Preview always float.
+    pub fn dockable(w: Win) -> bool {
+        !matches!(w, Win::Render | Win::Preview)
+    }
+
+    pub fn is_docked(&self, w: Win) -> bool {
+        self.docked[w as usize]
+    }
+
+    /// Whether a panel is on screen: its window is open, or it is the dock's tab.
+    pub fn is_open(&self, w: Win) -> bool {
+        if self.is_docked(w) {
+            self.dock_open && self.tab == w
+        } else {
+            self.open[w as usize]
+        }
+    }
+
+    /// Show a panel and give it the keyboard: open its window and bring it to the front, or
+    /// open the dock on its tab.
+    pub fn show(&mut self, w: Win) {
+        if self.is_docked(w) {
+            self.dock_open = true;
+            self.tab = w;
+        } else {
+            self.open[w as usize] = true;
+            self.raise = Some(w);
+        }
+        self.focus = w;
+    }
+
+    pub fn hide(&mut self, w: Win) {
+        if self.is_docked(w) {
+            if self.tab == w {
+                self.dock_open = false;
+            }
+        } else {
+            self.open[w as usize] = false;
+        }
+    }
+
+    pub fn toggle(&mut self, w: Win) {
+        if self.is_open(w) {
+            self.hide(w);
+        } else {
+            self.show(w);
+        }
+    }
+
+    /// The panels in the dock, in tab order.
+    pub fn tabs(&self) -> Vec<Win> {
+        Win::ALL.into_iter().filter(|w| self.is_docked(*w)).collect()
+    }
+
+    /// Move a floating window into the dock, as its shown tab.
+    pub fn dock(&mut self, w: Win) {
+        if !Self::dockable(w) {
+            return;
+        }
+        self.docked[w as usize] = true;
+        self.open[w as usize] = false;
+        self.show(w);
+    }
+
+    /// Take a panel out of the dock into its own window. The dock shows another tab, or
+    /// closes when it has none left.
+    pub fn float(&mut self, w: Win) {
+        if !self.is_docked(w) {
+            return;
+        }
+        self.docked[w as usize] = false;
+        if self.tab == w {
+            match self.tabs().first() {
+                Some(t) => self.tab = *t,
+                None => self.dock_open = false,
+            }
+        }
+        self.show(w);
+    }
+
+    /// The layout for the settings: the docked panels by name, then "-Name" for each panel
+    /// that could dock but floats, so a panel added later starts where it belongs by default.
+    pub fn docked_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.tabs().iter().map(|w| format!("{w:?}")).collect();
+        v.extend(Win::ALL.into_iter().filter(|w| Self::dockable(*w) && !self.is_docked(*w)).map(|w| format!("-{w:?}")));
+        v
+    }
+
+    /// Set the layout `docked_names` wrote. A panel it doesn't name takes its default place;
+    /// older layouts (docked names only) float the panels they leave out, except the ones that
+    /// came after them (`NEWER`).
+    pub fn set_docked(&mut self, names: &[String]) {
+        const NEWER: [Win; 1] = [Win::Session];
+        let old = !names.iter().any(|n| n.starts_with('-'));
+        for w in Win::ALL {
+            let name = format!("{w:?}");
+            let docked = if names.iter().any(|n| *n == name) {
+                true
+            } else if names.iter().any(|n| n.strip_prefix('-') == Some(name.as_str())) {
+                false
+            } else if old && !NEWER.contains(&w) {
+                false
+            } else {
+                Self::DEFAULT_DOCKED.contains(&w)
+            };
+            self.docked[w as usize] = Self::dockable(w) && docked;
+        }
+        if !self.is_docked(self.tab) {
+            match self.tabs().first() {
+                Some(t) => self.tab = *t,
+                None => self.dock_open = false,
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -185,6 +334,8 @@ pub struct ClipDrag {
     pub moved: bool,
     /// The other selected clips moving along: (id, start when the drag began).
     pub group: Vec<(u64, f64)>,
+    /// The track the clip was on when the drag began (a drop on a Session slot puts it back).
+    pub track: u64,
 }
 
 /// A copied clip: the clip, its track, and its place relative to the other copied clips
@@ -218,6 +369,56 @@ pub enum VideoTarget {
 pub struct BakeJob {
     pub target: VideoTarget,
     pub rx: Receiver<Result<PathBuf, String>>,
+}
+
+/// A MIDI recording: notes from the MIDI inputs, in song beats.
+pub struct MidiTake {
+    pub start_beat: f64,
+    pub tracks: Vec<u64>,
+    /// Keys down: (key, start beat, velocity).
+    held: Vec<(u8, f64, u8)>,
+    notes: Vec<Note>,
+}
+
+/// Where a bounce takes a track's sound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BounceFrom {
+    /// After its inserts: the new track takes over its fader, pan, sends and group.
+    #[default]
+    Inserts,
+    /// After its fader and pan, into the same group.
+    Fader,
+    /// Through its groups and the master effects (the track soloed), to the master.
+    Mix,
+}
+
+impl BounceFrom {
+    pub const ALL: [BounceFrom; 3] = [BounceFrom::Inserts, BounceFrom::Fader, BounceFrom::Mix];
+    pub fn label(self) -> &'static str {
+        match self {
+            BounceFrom::Inserts => "After inserts",
+            BounceFrom::Fader => "After fader",
+            BounceFrom::Mix => "Through the mix",
+        }
+    }
+}
+
+/// A track being bounced in the background.
+pub struct BounceJob {
+    pub track: u64,
+    pub from: BounceFrom,
+    pub video_only: bool,
+    pub rx: Receiver<AudioBuf>,
+    pub progress: Arc<AtomicU32>,
+}
+
+/// A track being frozen in the background.
+pub struct FreezeJob {
+    pub track: u64,
+    /// The `freeze_key` when it started.
+    pub key: u64,
+    pub rx: Receiver<AudioBuf>,
+    pub progress: Arc<AtomicU32>,
 }
 
 /// The mixdown being rendered for the sample editor.
@@ -327,6 +528,10 @@ pub struct DawState {
     pub sampler_tx: Sender<SamplerJob>,
     pub sampler_rx: Receiver<SamplerJob>,
     pub export: Option<ExportJob>,
+    pub freeze: Option<FreezeJob>,
+    pub bounce: Option<BounceJob>,
+    /// The bounce menu's choices: where from, and make the source video only.
+    pub bounce_opts: (BounceFrom, bool),
     pub browser_dir: PathBuf,
     pub browser_cache: Option<(PathBuf, Vec<(String, PathBuf, bool)>)>,
     pub browser_filter: String,
@@ -338,6 +543,10 @@ pub struct DawState {
     pub play_start: u64,
     /// A recording in progress.
     pub recording: Option<Recording>,
+    /// MIDI being recorded onto the armed instrument tracks.
+    pub midi_take: Option<MidiTake>,
+    /// MIDI learn: the next controller moved maps to this.
+    pub learning: Option<automation::Target>,
     pub kb_octave: i32,
     pub held_live: Vec<(u64, u8)>,
     /// Undo / redo: whole-project states (see `checkpoint`).
@@ -358,8 +567,21 @@ pub struct DawState {
     /// The render (Render window) running in the background, and the last one's result.
     pub render: Option<render::Job>,
     pub last_render: Option<Result<PathBuf, String>>,
+    /// The last render's loudness (and normalising gain).
+    pub last_render_report: Option<String>,
+    /// Strip silence settings, and the names typed for a new track template / snapshot.
+    pub strip: edit::StripSilence,
+    pub template_name: String,
+    pub snapshot_name: String,
     /// Videos being cut for samples sent back from the sample editor.
     pub bakes: Vec<BakeJob>,
+    /// File > Clean up project: what could go (open while Some).
+    pub cleanup: Option<Vec<cleanup::Item>>,
+    /// Session clips playing and queued (not saved).
+    pub launcher: session::Launcher,
+    /// Where the Session panel drew its slots (egui pass, then (rect, track, row)): the
+    /// arrangement drops dragged clips there.
+    pub session_slots: (u64, Vec<(egui::Rect, u64, usize)>),
     pub video: VideoUi,
     pub auto_ui: crate::ui::daw::automation::AutoUi,
     /// The "Convert to MIDI" window.
@@ -432,6 +654,8 @@ fn plugin_ptrs(p: &Project) -> Vec<usize> {
 
 pub struct VideoUi {
     pub tex: Option<egui::TextureHandle>,
+    /// The scope drawn over the preview.
+    pub scope_tex: Option<egui::TextureHandle>,
     pub frame: Option<crate::video::media::Image>,
     /// Scene shown in the layout editor.
     pub scene: Option<u64>,
@@ -495,7 +719,7 @@ impl DawState {
             snap_dirty: true,
             selected_track: None,
             selected_clip: None,
-            windows: Windows { open: [true, false, false, false, false, false, true, false], focus: Win::Instrument, raise: None },
+            windows: Windows::new(),
             view_beat: 0.0,
             px_per_beat: 28.0,
             scroll_y: 0.0,
@@ -537,6 +761,9 @@ impl DawState {
             sampler_tx,
             sampler_rx,
             export: None,
+            freeze: None,
+            bounce: None,
+            bounce_opts: (BounceFrom::Inserts, true),
             browser_dir: home,
             browser_cache: None,
             browser_filter: String::new(),
@@ -545,6 +772,8 @@ impl DawState {
             dsp_load: 0.0,
             play_start: 0,
             recording: None,
+            midi_take: None,
+            learning: None,
             kb_octave: 0,
             held_live: Vec::new(),
             undo: Vec::new(),
@@ -558,7 +787,14 @@ impl DawState {
             video_cache: Default::default(),
             render: None,
             last_render: None,
+            last_render_report: None,
+            strip: Default::default(),
+            template_name: String::new(),
+            snapshot_name: String::new(),
             bakes: Vec::new(),
+            cleanup: None,
+            launcher: Default::default(),
+            session_slots: (0, Vec::new()),
             auto_ui: Default::default(),
             transcribe: Default::default(),
             share: Default::default(),
@@ -570,12 +806,16 @@ impl DawState {
             clip_box: None,
             pattern_filter: String::new(),
             pattern_rename: None,
-            video: VideoUi { tex: None, frame: None, scene: None, paint: None, eraser: false, page: 0, grid_drag: None, layer: None, clipboard: None, cell_open: None, cue_drag: None, cue_menu: None },
+            video: VideoUi { tex: None, scope_tex: None, frame: None, scene: None, paint: None, eraser: false, page: 0, grid_drag: None, layer: None, clipboard: None, cell_open: None, cue_drag: None, cue_menu: None },
         };
         d.new_project();
+        if let Some(names) = crate::settings::get().docked {
+            d.windows.set_docked(&names);
+        }
         // GUI checks: KARVUS_WINDOWS=Video,Preview opens those windows instead
         if let Ok(list) = std::env::var("KARVUS_WINDOWS") {
-            d.windows.open = [false; 8];
+            d.windows.open = [false; WIN_COUNT];
+            d.windows.dock_open = false;
             for name in list.split(',') {
                 if let Some(w) = Win::ALL.iter().find(|w| w.title().eq_ignore_ascii_case(name.trim()) || format!("{w:?}").eq_ignore_ascii_case(name.trim())) {
                     d.show(*w);
@@ -586,22 +826,16 @@ impl DawState {
     }
 
     pub fn is_open(&self, w: Win) -> bool {
-        self.windows.open[w as usize]
+        self.windows.is_open(w)
     }
 
-    /// Open a window, bring it to the front and give it the keyboard.
+    /// Show a panel (its window, or its dock tab) and give it the keyboard.
     pub fn show(&mut self, w: Win) {
-        self.windows.open[w as usize] = true;
-        self.windows.focus = w;
-        self.windows.raise = Some(w);
+        self.windows.show(w);
     }
 
     pub fn toggle(&mut self, w: Win) {
-        if self.is_open(w) {
-            self.windows.open[w as usize] = false;
-        } else {
-            self.show(w);
-        }
+        self.windows.toggle(w);
     }
 
     pub fn sr(&self) -> f64 {
@@ -702,10 +936,83 @@ impl DawState {
         id
     }
 
-    /// Start recording the audio input onto the armed audio track (or a new one) and play.
+    /// Start a MIDI take on the armed instrument tracks (false: none is armed).
+    pub fn start_midi_take(&mut self, beat: f64) -> bool {
+        let tracks: Vec<u64> = self.project.tracks.iter().filter(|t| t.armed && t.kind == TrackKind::Instrument && t.frozen.is_none()).map(|t| t.id).collect();
+        if tracks.is_empty() {
+            return false;
+        }
+        self.midi_take = Some(MidiTake { start_beat: beat, tracks, held: Vec::new(), notes: Vec::new() });
+        true
+    }
+
+    /// A MIDI message at song beat `beat` into the take.
+    pub fn take_midi(&mut self, beat: f64, m: crate::midi_in::MidiMsg) {
+        use crate::midi_in::MidiMsg;
+        let Some(t) = &mut self.midi_take else { return };
+        let close = |t: &mut MidiTake, key: u8, end: f64| {
+            if let Some(i) = t.held.iter().position(|h| h.0 == key) {
+                let (key, start, vel) = t.held.remove(i);
+                t.notes.push(Note { key, start, len: (end - start).max(1.0 / 64.0), vel, ..Default::default() });
+            }
+        };
+        match m {
+            MidiMsg::NoteOn { key, vel } => {
+                close(t, key, beat);
+                t.held.push((key, beat, vel));
+            }
+            MidiMsg::NoteOff { key } => close(t, key, beat),
+            _ => {}
+        }
+    }
+
+    /// End the take at `end`: held notes end there, and the notes become a clip on each
+    /// armed track, from the bar the take started in to the bar line after the last note.
+    pub fn finish_midi_take(&mut self, end: f64) {
+        let Some(mut t) = self.midi_take.take() else { return };
+        for (key, start, vel) in std::mem::take(&mut t.held) {
+            t.notes.push(Note { key, start, len: (end - start).max(1.0 / 64.0), vel, ..Default::default() });
+        }
+        if t.notes.is_empty() {
+            return;
+        }
+        let tempo = self.project.tempo();
+        let first = t.notes.iter().map(|n| n.start).fold(t.start_beat, f64::min);
+        let last = t.notes.iter().map(|n| n.start + n.len).fold(0.0, f64::max);
+        let a = tempo.bar_at(first).1;
+        let (lb, ls) = tempo.bar_at(last);
+        let b = if last - ls > 1e-9 { tempo.bar_start(lb + 1) } else { ls };
+        self.push_undo();
+        let k = self.project.tracks.iter().flat_map(|t| t.clips.iter()).filter(|c| c.name.starts_with("Recording")).count() + 1;
+        let mut notes: Vec<Note> = t.notes.iter().map(|n| Note { start: n.start - a, ..*n }).collect();
+        notes.sort_by(|x, y| x.start.total_cmp(&y.start));
+        let mut ids = Vec::new();
+        for tid in t.tracks {
+            let (id, pattern) = (self.project.new_id(), self.project.new_id());
+            if let Some(tr) = self.project.track_mut(tid) {
+                tr.clips.push(Clip { id, name: format!("Recording {k}"), start: a, len: (b - a).max(1.0), data: ClipData::Midi(notes.clone()), muted: false, pattern, ..Default::default() });
+                ids.push(id);
+            }
+        }
+        self.select_clips(ids);
+        self.status = Some(format!("Recorded {} notes", notes.len()));
+        self.snap_dirty = true;
+    }
+
+    /// Start recording: MIDI onto the armed instrument tracks, the audio input onto the armed
+    /// audio track (or a new one), and play.
     pub fn record(&mut self) {
-        if self.recording.is_some() {
+        if self.recording.is_some() || self.midi_take.is_some() {
             self.finish_recording();
+            return;
+        }
+        let midi = self.start_midi_take(self.position_beats());
+        let audio_armed = self.project.tracks.iter().any(|t| t.armed && t.kind == TrackKind::Audio);
+        if midi && !audio_armed {
+            if !self.engine.shared.is_playing() {
+                self.play();
+            }
+            self.status = Some("Recording MIDI…".into());
             return;
         }
         match self.engine.open_input() {
@@ -733,6 +1040,9 @@ impl DawState {
 
     /// Stop recording: the take becomes an audio clip where recording started.
     pub fn finish_recording(&mut self) {
+        if self.midi_take.is_some() {
+            self.finish_midi_take(self.position_beats());
+        }
         self.engine.shared.rec_on.store(false, std::sync::atomic::Ordering::Relaxed);
         self.drain_recording();
         let Some(r) = self.recording.take() else { return };
@@ -897,7 +1207,7 @@ impl DawState {
         // plugins that go away: close their editors, and let the graveyard drop them later
         let keep: std::collections::HashSet<usize> = plugin_ptrs(&p).into_iter().collect();
         let old = std::mem::replace(&mut self.project, p);
-        self.engine.shared.set_snap(self.project.snapshot());
+        self.engine.shared.set_snap(self.live_snapshot());
         let gone: Vec<plugins::SharedPlugin> = all_plugins(&old).into_iter().filter(|x| !keep.contains(&(Arc::as_ptr(x) as *const () as usize))).collect();
         drop(old);
         for g in gone {
@@ -1027,7 +1337,7 @@ impl DawState {
                     f.sidechain = None;
                 }
             }
-            self.engine.shared.set_snap(self.project.snapshot());
+            self.engine.shared.set_snap(self.live_snapshot());
             self.bury_track(t);
             if self.selected_track == Some(id) {
                 self.selected_track = self.project.tracks.first().map(|t| t.id);
@@ -1240,7 +1550,7 @@ impl DawState {
         let mut fresh: Option<Vec<Note>> = None;
         let mut changed = false;
         for t in self.project.tracks.iter() {
-            for o in t.clips.iter().filter(|o| o.pattern == pat && o.id != cid) {
+            for o in t.clips.iter().chain(t.slots.iter().flatten().map(|s| &s.clip)).filter(|o| o.pattern == pat && o.id != cid) {
                 if let ClipData::Midi(on) = &o.data {
                     if !same(on, notes) || o.name != name {
                         changed = true;
@@ -1253,7 +1563,7 @@ impl DawState {
         }
         let src: Vec<Note> = notes.iter().map(|n| Note { selected: false, ..*n }).collect();
         for t in self.project.tracks.iter_mut() {
-            for o in t.clips.iter_mut().filter(|o| o.pattern == pat && o.id != cid) {
+            for o in t.clips.iter_mut().chain(t.slots.iter_mut().flatten().map(|s| &mut s.clip)).filter(|o| o.pattern == pat && o.id != cid) {
                 o.data = ClipData::Midi(fresh.get_or_insert_with(|| src.clone()).clone());
                 o.name = name.clone();
             }
@@ -1552,8 +1862,7 @@ impl DawState {
     /// Notes of the selected MIDI clip.
     pub fn selected_notes_mut(&mut self) -> Option<&mut Vec<Note>> {
         let id = self.selected_clip?;
-        let (t, i) = self.project.find_clip_mut(id)?;
-        match &mut t.clips[i].data {
+        match &mut self.project.clip_mut(id)?.data {
             ClipData::Midi(n) => Some(n),
             _ => None,
         }
@@ -1654,7 +1963,7 @@ impl DawState {
                 {
                     let mut p = slot.plugin.lock();
                     if p.has_editor() {
-                        if let Err(e) = p.open_editor() {
+                        if let Err(e) = crate::plugins::open_editor(&mut **p) {
                             self.status = Some(format!("{name}: could not open editor: {e:#}"));
                         }
                     }
@@ -2043,9 +2352,13 @@ impl DawState {
     /// Offline render of beats `a..b`. With `tail`, 2 s more for reverbs and releases,
     /// with the trailing silence trimmed; without, exactly `a..b` (loops).
     pub fn mixdown_range(&self, a: f64, b: f64, tail: bool) -> impl FnOnce(&dyn Fn(f32)) -> AudioBuf + Send + 'static {
+        self.mixdown_snap(a, b, tail, self.project.snapshot())
+    }
+
+    /// `mixdown_range` of a prepared snapshot (a tap, a soloed track…).
+    pub fn mixdown_snap(&self, a: f64, b: f64, tail: bool, snap: project::Snap) -> impl FnOnce(&dyn Fn(f32)) -> AudioBuf + Send + 'static {
         let start = self.beat_to_sample(a) as u64;
         let len = ((self.beat_to_sample(b.max(a)) - start as f64) + if tail { 2.0 * self.sr() } else { 0.0 }).max(0.0) as u64;
-        let snap = self.project.snapshot();
         let shared = self.engine.shared.clone();
         shared.stop();
         move |progress: &dyn Fn(f32)| {
@@ -2065,6 +2378,250 @@ impl DawState {
         }
     }
 
+    /// The tracks that get a stem, in display order: unmuted tracks with an unmuted clip,
+    /// and (with `stem_groups`) the groups holding one of them.
+    pub fn stem_tracks(&self) -> Vec<u64> {
+        let p = &self.project;
+        let sounds = |t: &Track| t.kind != TrackKind::Group && !t.mute && t.clips.iter().any(|c| !c.muted);
+        let tracks: Vec<u64> = p.tracks.iter().filter(|t| sounds(t)).map(|t| t.id).collect();
+        p.tree(false)
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| match p.track(*id) {
+                Some(t) if t.kind == TrackKind::Group => p.render.stem_groups && !t.mute && tracks.iter().any(|x| *x != t.id && p.contains(t.id, *x)),
+                Some(_) => tracks.contains(id),
+                None => false,
+            })
+            .collect()
+    }
+
+    /// One render per stem (named after its track), all the same length: the render range
+    /// plus 2 s of tails for whole-song renders. Stops playback.
+    pub fn stem_renders(&self) -> Vec<(String, render::StemFn)> {
+        let (a, b) = self.render_range();
+        let whole = self.project.render.range == render::Range::Song;
+        let start = self.beat_to_sample(a) as u64;
+        let len = ((self.beat_to_sample(b.max(a)) - start as f64) + if whole { 2.0 * self.sr() } else { 0.0 }).max(0.0) as u64;
+        let shared = self.engine.shared.clone();
+        shared.stop();
+        self.stem_tracks()
+            .into_iter()
+            .map(|id| {
+                let snap = match self.project.render.stem_content {
+                    render::StemContent::Mix => self.project.snapshot_soloed(id),
+                    render::StemContent::TrackOnly => {
+                        let mut s = self.project.snapshot();
+                        s.tap = Some((id, project::TapPoint::PostFader));
+                        s
+                    }
+                };
+                let shared = shared.clone();
+                let name = self.project.track(id).map(|t| t.name.clone()).unwrap_or_default();
+                let f: render::StemFn = Box::new(move |progress: &dyn Fn(f32)| shared.render_offline_from(&snap, start, len, progress));
+                (name, f)
+            })
+            .collect()
+    }
+
+    /// The render that freezes track `id` (after its inserts, from the song start to its
+    /// end plus 2 s), and the key it is made from. Groups can't be frozen.
+    fn freeze_render(&self, id: u64) -> Result<(impl FnOnce(&dyn Fn(f32)) -> AudioBuf + Send + 'static, u64), String> {
+        let t = self.project.track(id).ok_or("no such track")?;
+        if t.kind == TrackKind::Group {
+            return Err("Group tracks can't be frozen".into());
+        }
+        let mut p = self.project.clone();
+        if let Some(t) = p.track_mut(id) {
+            t.frozen = None;
+        }
+        let mut snap = p.snapshot();
+        snap.tap = Some((id, project::TapPoint::PreFader));
+        let len = (self.beat_to_sample(self.project.song_end()) + 2.0 * self.sr()).max(1.0) as u64;
+        let shared = self.engine.shared.clone();
+        shared.stop();
+        let key = self.project.freeze_key(id, self.engine.sample_rate());
+        Ok((move |progress: &dyn Fn(f32)| shared.render_offline_from(&snap, 0, len, progress), key))
+    }
+
+    fn set_frozen(&mut self, id: u64, audio: AudioBuf, key: u64) {
+        self.push_undo();
+        if let Some(t) = self.project.track_mut(id) {
+            t.frozen = Some(Frozen { audio: Arc::new(audio), key });
+            self.status = Some(format!("Froze {}", t.name));
+        }
+        self.snap_dirty = true;
+    }
+
+    /// Freeze track `id` now (blocking).
+    #[cfg(test)]
+    pub fn freeze_track_now(&mut self, id: u64) -> Result<(), String> {
+        let (f, key) = self.freeze_render(id)?;
+        let audio = f(&|_| {});
+        self.set_frozen(id, audio, key);
+        Ok(())
+    }
+
+    /// Freeze track `id` in the background (or refreeze it).
+    pub fn freeze_track(&mut self, id: u64) {
+        if self.freeze.is_some() || self.bounce.is_some() || self.render.is_some() || self.export.is_some() {
+            self.status = Some("Wait for the render that's running".into());
+            return;
+        }
+        match self.freeze_render(id) {
+            Ok((f, key)) => {
+                let progress = Arc::new(AtomicU32::new(0));
+                let (tx, rx) = channel();
+                let pr = progress.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(f(&|x| pr.store((x * 1000.0) as u32, Ordering::Relaxed)));
+                });
+                let name = self.project.track(id).map(|t| t.name.clone()).unwrap_or_default();
+                self.status = Some(format!("Freezing {name}…"));
+                self.freeze = Some(FreezeJob { track: id, key, rx, progress });
+            }
+            Err(e) => self.status = Some(e),
+        }
+    }
+
+    fn poll_freeze(&mut self) {
+        let Some(job) = &self.freeze else { return };
+        if let Ok(audio) = job.rx.try_recv() {
+            let (id, key) = (job.track, job.key);
+            self.freeze = None;
+            if self.project.track(id).is_some() {
+                self.set_frozen(id, audio, key);
+            }
+        }
+    }
+
+    /// The render a bounce of track `id` makes (from the song start to its end plus 2 s).
+    fn bounce_render(&self, id: u64, from: BounceFrom) -> Result<impl FnOnce(&dyn Fn(f32)) -> AudioBuf + Send + 'static, String> {
+        if self.project.track(id).is_none() {
+            return Err("no such track".into());
+        }
+        let snap = match from {
+            BounceFrom::Mix => self.project.snapshot_soloed(id),
+            BounceFrom::Inserts | BounceFrom::Fader => {
+                let mut s = self.project.snapshot();
+                s.tap = Some((id, if from == BounceFrom::Inserts { project::TapPoint::PreFader } else { project::TapPoint::PostFader }));
+                s
+            }
+        };
+        let len = (self.beat_to_sample(self.project.song_end()) + 2.0 * self.sr()).max(1.0) as u64;
+        let shared = self.engine.shared.clone();
+        shared.stop();
+        Ok(move |progress: &dyn Fn(f32)| shared.render_offline_from(&snap, 0, len, progress))
+    }
+
+    /// Put a bounce of track `id` on a new audio track right under it (leading and
+    /// trailing silence trimmed). One undo step. Returns the new track.
+    fn apply_bounce(&mut self, id: u64, from: BounceFrom, video_only: bool, mut audio: AudioBuf) -> Result<u64, String> {
+        let Some(src) = self.project.track(id).cloned() else { return Err("the track is gone".into()) };
+        let silent = |audio: &AudioBuf, i: usize| audio.channels.iter().all(|c| c[i].abs() < 1e-5);
+        let first = (0..audio.len()).find(|&i| !silent(&audio, i));
+        let Some(first) = first else { return Err(format!("{} made no sound to bounce", src.name)) };
+        let last = (0..audio.len()).rev().find(|&i| !silent(&audio, i)).unwrap_or(first);
+        let keep = (last + 2000).min(audio.len());
+        for c in audio.channels.iter_mut() {
+            c.truncate(keep);
+            c.drain(..first);
+        }
+        self.push_undo();
+        let name = format!("{} (bounce)", src.name);
+        let nb = self.project.add_track(TrackKind::Audio, &name);
+        // right under the source
+        if let Some(i) = self.project.tracks.iter().position(|t| t.id == nb) {
+            let t = self.project.tracks.remove(i);
+            let at = self.project.tracks.iter().position(|t| t.id == id).map(|i| i + 1).unwrap_or(self.project.tracks.len());
+            self.project.tracks.insert(at, t);
+        }
+        if from != BounceFrom::Mix {
+            self.project.set_parent(nb, src.parent);
+        }
+        let beat = self.sample_to_beat(first as f64);
+        let secs = audio.len() as f64 / audio.sample_rate.max(1) as f64;
+        let len = self.project.tempo().add_secs(beat, secs) - beat;
+        let cid = self.project.new_id();
+        let mut sends = Vec::new();
+        if from == BounceFrom::Inserts {
+            for s in &src.sends {
+                sends.push(project::TrackSend { id: self.project.new_id(), ..*s });
+            }
+        }
+        if let Some(t) = self.project.track_mut(nb) {
+            t.color = src.color;
+            if from == BounceFrom::Inserts {
+                (t.volume, t.pan, t.invert, t.sends) = (src.volume, src.pan, src.invert, sends);
+            } else {
+                (t.volume, t.pan) = (1.0, 0.0);
+            }
+            let buf = Arc::new(audio);
+            t.clips.push(Clip { id: cid, name: name.clone(), start: beat, len, data: ClipData::Audio(AudioClip { buf, offset: 0, gain: 1.0, video: None, path: None, fade_in: Default::default(), fade_out: Default::default() }), muted: false, pattern: 0, ..Default::default() });
+        }
+        if video_only {
+            if let Some(t) = self.project.track_mut(id) {
+                t.video_only = true;
+            }
+        }
+        self.selected_track = Some(nb);
+        self.status = Some(format!("Bounced {} to {name}", src.name));
+        self.snap_dirty = true;
+        Ok(nb)
+    }
+
+    /// Bounce now (blocking).
+    #[cfg(test)]
+    pub fn bounce_track_now(&mut self, id: u64, from: BounceFrom, video_only: bool) -> Result<u64, String> {
+        let f = self.bounce_render(id, from)?;
+        let audio = f(&|_| {});
+        self.apply_bounce(id, from, video_only, audio)
+    }
+
+    /// Bounce track `id` to a new audio track, in the background.
+    pub fn bounce_track(&mut self, id: u64, from: BounceFrom, video_only: bool) {
+        if self.freeze.is_some() || self.bounce.is_some() || self.render.is_some() || self.export.is_some() {
+            self.status = Some("Wait for the render that's running".into());
+            return;
+        }
+        match self.bounce_render(id, from) {
+            Ok(f) => {
+                let progress = Arc::new(AtomicU32::new(0));
+                let (tx, rx) = channel();
+                let pr = progress.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(f(&|x| pr.store((x * 1000.0) as u32, Ordering::Relaxed)));
+                });
+                let name = self.project.track(id).map(|t| t.name.clone()).unwrap_or_default();
+                self.status = Some(format!("Bouncing {name}…"));
+                self.bounce = Some(BounceJob { track: id, from, video_only, rx, progress });
+            }
+            Err(e) => self.status = Some(e),
+        }
+    }
+
+    fn poll_bounce(&mut self) {
+        let Some(job) = &self.bounce else { return };
+        if let Ok(audio) = job.rx.try_recv() {
+            let (id, from, vo) = (job.track, job.from, job.video_only);
+            self.bounce = None;
+            if let Err(e) = self.apply_bounce(id, from, vo, audio) {
+                self.status = Some(e);
+            }
+        }
+    }
+
+    /// Play track `id` live again.
+    pub fn unfreeze_track(&mut self, id: u64) {
+        if self.project.track(id).is_some_and(|t| t.frozen.is_some()) {
+            self.push_undo();
+            if let Some(t) = self.project.track_mut(id) {
+                t.frozen = None;
+                self.status = Some(format!("Unfroze {}", t.name));
+            }
+            self.snap_dirty = true;
+        }
+    }
+
     /// Render the song as the Render window says, in the background.
     pub fn start_render(&mut self) {
         if self.render.is_some() || self.export.is_some() {
@@ -2079,6 +2636,17 @@ impl DawState {
             return;
         }
         let s = self.project.render.clone();
+        if s.stem_render() {
+            let stems = self.stem_renders();
+            if stems.is_empty() {
+                self.status = Some("No stems to render: no unmuted track has clips".into());
+                return;
+            }
+            let dir = s.stem_dir(&self.project.name, self.project.path.as_deref());
+            self.last_render = None;
+            self.render = Some(render::start_stems(&s, stems, dir));
+            return;
+        }
         let out = s.out_path(&self.project.name, self.project.path.as_deref());
         if let Some(dir) = out.parent() {
             if let Err(e) = std::fs::create_dir_all(dir) {
@@ -2164,8 +2732,9 @@ impl DawState {
     pub fn poll_render(&mut self) {
         let Some(job) = &self.render else { return };
         if let Ok(r) = job.rx.try_recv() {
+            self.last_render_report = if r.is_ok() { job.report.lock().clone() } else { None };
             self.status = Some(match &r {
-                Ok(p) => format!("Rendered {}", p.display()),
+                Ok(p) => format!("Rendered {}", p.display()) + &self.last_render_report.as_ref().map(|x| format!(" · {x}")).unwrap_or_default(),
                 Err(e) => format!("Render failed: {e}"),
             });
             self.last_render = Some(r);
@@ -2177,7 +2746,8 @@ impl DawState {
 
     /// Pump plugin editors, collect jobs, push a new snapshot when the project changed.
     pub fn update(&mut self, pointer_down: bool) -> bool {
-        let mut busy = self.recording.is_some();
+        self.session_tick();
+        let mut busy = self.recording.is_some() || self.launcher.is_active();
         self.drain_recording();
         if busy && !self.engine.shared.is_playing() {
             self.finish_recording();
@@ -2196,7 +2766,7 @@ impl DawState {
             busy = true;
         }
         if self.snap_dirty {
-            self.engine.shared.set_snap(self.project.snapshot());
+            self.engine.shared.set_snap(self.live_snapshot());
             self.snap_dirty = false;
             for t in &self.project.tracks {
                 for sl in &t.instruments {
@@ -2230,6 +2800,11 @@ impl DawState {
         self.peaks.entry(MASTER_PEAK).or_default().feed(mm, dt);
         let falling = self.peaks.values().any(|p| p.active());
         self.poll_render();
+        self.poll_freeze();
+        self.poll_bounce();
+        if self.freeze.is_some() || self.bounce.is_some() {
+            busy = true;
+        }
         self.poll_bakes();
         if !self.bakes.is_empty() {
             busy = true;
@@ -2238,19 +2813,103 @@ impl DawState {
     }
 
     /// Live note from the UI (keyboard / piano roll) on the selected track.
+    /// Ask the track's samplers to render `key` (for live notes), on the piano roll's sub-sampler.
+    pub fn request_key(&self, track: u64, key: u8) {
+        let sub = self.pr.sub;
+        if let Some(t) = self.project.track(track) {
+            for sl in t.instruments.iter().filter(|s| s.key_lo <= key && key <= s.key_hi) {
+                let s = sl.sampler();
+                let rt = s.and_then(|s| s.unit(sub as usize)).and_then(|u| u.rt.as_ref()).or_else(|| s.and_then(|s| s.rt.as_ref()));
+                if let Some(rt) = rt {
+                    rt.request((key as i32 + sl.transpose).clamp(0, 127) as u8);
+                }
+            }
+        }
+    }
+
+    /// The tracks MIDI inputs play: the armed instrument tracks, else the selected track
+    /// (not a group or a frozen track).
+    pub fn midi_targets(&self) -> Vec<u64> {
+        let playable = |t: &&Track| t.kind == TrackKind::Instrument && t.frozen.is_none();
+        let armed: Vec<u64> = self.project.tracks.iter().filter(playable).filter(|t| t.armed).map(|t| t.id).collect();
+        if !armed.is_empty() {
+            return armed;
+        }
+        self.selected_track.and_then(|id| self.project.track(id)).filter(|t| playable(t)).map(|t| vec![t.id]).unwrap_or_default()
+    }
+
+    /// Messages from the MIDI inputs (after the sustain pedal), for recording and MIDI learn.
+    /// Start MIDI learn for `target` (`name` for the status line).
+    pub fn learn_midi(&mut self, target: automation::Target, name: &str) {
+        self.learning = Some(target);
+        self.status = Some(format!("MIDI learn: move a controller to map it to {name} (Automation window > MIDI mappings to cancel)"));
+    }
+
+    /// A controller (or pitch bend, `cc` 255) moved to `v` (0..1): finish MIDI learn, or move
+    /// the knobs mapped to it once it has picked them up (soft takeover).
+    pub fn midi_cc(&mut self, ch: u8, cc: u8, v: f32) {
+        if let Some(target) = self.learning.take() {
+            self.push_undo();
+            self.project.midi_map.retain(|m| m.target != target && (m.ch, m.cc) != (ch, cc));
+            self.project.midi_map.push(MidiMap { ch, cc, target, picked: false, last: None, prev_in: Some(v) });
+            let what = if cc == crate::midi_in::BEND_CC { "pitch bend".to_string() } else { format!("CC {cc}") };
+            self.status = Some(format!("Mapped {what} (channel {}): move it to the knob's value to take over", ch + 1));
+            return;
+        }
+        let mut changed = false;
+        for i in 0..self.project.midi_map.len() {
+            let m = &self.project.midi_map[i];
+            if (m.ch, m.cc) != (ch, cc) {
+                continue;
+            }
+            let target = m.target;
+            let Some(cur) = self.project.target_value(target) else { continue };
+            let m = &mut self.project.midi_map[i];
+            // moved another way since: pick it up again
+            if m.last.is_some_and(|l| (l - cur).abs() > 1e-3) {
+                m.picked = false;
+            }
+            let crossed = m.prev_in.is_some_and(|p| (p - cur) * (v - cur) <= 0.0);
+            if !m.picked && ((v - cur).abs() < 0.02 || crossed) {
+                m.picked = true;
+            }
+            m.prev_in = Some(v);
+            if m.picked {
+                m.last = Some(v);
+                changed |= self.project.set_target_base(target, v);
+            } else {
+                m.last = None;
+            }
+        }
+        if changed {
+            self.snap_dirty = true;
+        }
+    }
+
+    pub fn midi_in(&mut self, msgs: &[(std::time::Instant, crate::midi_in::MidiMsg)]) {
+        use crate::midi_in::{MidiMsg, BEND_CC};
+        for (_, m) in msgs {
+            match *m {
+                MidiMsg::Cc { ch, cc, value } => self.midi_cc(ch, cc, value as f32 / 127.0),
+                MidiMsg::Bend { ch, value } if self.learning.is_some() || self.project.midi_map.iter().any(|x| x.cc == BEND_CC) => self.midi_cc(ch, BEND_CC, value as f32 / 16383.0),
+                _ => {}
+            }
+        }
+        if self.midi_take.is_some() && self.engine.shared.is_playing() {
+            let tempo = self.project.tempo();
+            let now_secs = tempo.secs(self.position_beats());
+            for (at, m) in msgs {
+                let beat = tempo.beat((now_secs - at.elapsed().as_secs_f64()).max(0.0));
+                self.take_midi(beat, *m);
+            }
+        }
+    }
+
     pub fn live_note(&mut self, track: u64, key: u8, on: bool) {
         let e = if on { plugins::MidiEvent::note_on(0, key, self.pr.last_vel) } else { plugins::MidiEvent::note_off(0, key) };
         let sub = self.pr.sub;
         if on {
-            if let Some(t) = self.project.track(track) {
-                for sl in t.instruments.iter().filter(|s| s.key_lo <= key && key <= s.key_hi) {
-                    let s = sl.sampler();
-                    let rt = s.and_then(|s| s.unit(sub as usize)).and_then(|u| u.rt.as_ref()).or_else(|| s.and_then(|s| s.rt.as_ref()));
-                    if let Some(rt) = rt {
-                        rt.request((key as i32 + sl.transpose).clamp(0, 127) as u8);
-                    }
-                }
-            }
+            self.request_key(track, key);
             // samplers play it on the sub-sampler picked in the piano roll
             if sub > 0 {
                 self.engine.shared.send_live(track, plugins::MidiEvent::sub(0, key, sub));
@@ -2449,7 +3108,7 @@ mod tests {
             id: 1,
             target: Target::TrackVolume(tid),
             enabled: true,
-            points: vec![Point { beat: 0.0, value: 0.0, curve: 0.0 }, Point { beat: 4.0, value: vol_to_norm(1.0), curve: 0.0 }],
+            points: vec![Point { beat: 0.0, value: 0.0, curve: 0.0, ease: Default::default() }, Point { beat: 4.0, value: vol_to_norm(1.0), curve: 0.0, ease: Default::default() }],
         });
         let o = render(&d);
         let (a, b, c) = (pk(&o, 0.1, 0.3), pk(&o, 0.9, 1.1), pk(&o, 2.5, 3.0));
@@ -2558,9 +3217,9 @@ mod tests {
         let pat = d.project.clip(c).unwrap().1.pattern;
         d.insert_pattern(pat, None, 4.0);
         d.add_midi_clip(t0, 8.0, 4.0).unwrap();
-        d.project.automation.lanes.push(Lane { id: 1, target: Target::TrackVolume(t1), enabled: true, points: vec![Point { beat: 2.0, value: 0.25, curve: 0.3 }] });
+        d.project.automation.lanes.push(Lane { id: 1, target: Target::TrackVolume(t1), enabled: true, points: vec![Point { beat: 2.0, value: 0.25, curve: 0.3, ease: Default::default() }] });
         let vfx = d.project.track_mut(t1).unwrap().video.add_fx(crate::video::fx::VideoFx::new(crate::video::fx::VideoFxType::Opacity));
-        d.project.automation.lanes.push(Lane { id: 3, target: Target::VideoFx { track: t1, fx: vfx, param: 0 }, enabled: true, points: vec![Point { beat: 0.0, value: 0.5, curve: 0.0 }] });
+        d.project.automation.lanes.push(Lane { id: 3, target: Target::VideoFx { track: t1, fx: vfx, param: 0 }, enabled: true, points: vec![Point { beat: 0.0, value: 0.5, curve: 0.0, ease: Default::default() }] });
         let route = |t| Route { target: t, amount: 0.5, base: 0.5 };
         d.project.automation.lfos.push(Lfo { id: 2, routes: vec![route(Target::TrackPan(t0)), route(Target::SlotVolume(t0, slot))], kind: Kind::Steps, trigger: Trigger::Single, source: Some(t1), steps: vec![0.1, 0.9], ..Default::default() });
         let dir = std::env::temp_dir().join(format!("karvus_rt_{}", std::process::id()));
@@ -2573,7 +3232,7 @@ mod tests {
         let nslot = d.project.tracks[0].instruments[0].id;
         let a = &d.project.automation;
         assert_eq!(a.lanes[0].target, Target::TrackVolume(n1));
-        assert_eq!(a.lanes[0].points, vec![Point { beat: 2.0, value: 0.25, curve: 0.3 }]);
+        assert_eq!(a.lanes[0].points, vec![Point { beat: 2.0, value: 0.25, curve: 0.3, ease: Default::default() }]);
         assert_eq!(a.lanes[1].target, Target::VideoFx { track: n1, fx: vfx, param: 0 }, "video effect target");
         assert_eq!(a.lfos[0].routes.iter().map(|r| r.target).collect::<Vec<_>>(), vec![Target::TrackPan(n0), Target::SlotVolume(n0, nslot)]);
         assert_eq!((a.lfos[0].kind, a.lfos[0].trigger, a.lfos[0].source, a.lfos[0].steps.clone()), (Kind::Steps, Trigger::Single, Some(n1), vec![0.1, 0.9]), "modulator settings and source track");
@@ -3007,7 +3666,7 @@ mod tests {
     fn track_order_runs_keys_first() {
         use project::{track_order, FxSnap, TrackSnap};
         let pl = crate::plugins::share(crate::plugins::builtin::create("karvus.gate", 48000.0).unwrap());
-        let t = |id: u64, key: Option<u64>| TrackSnap { id, parent: None, volume: 1.0, pan: 0.0, invert: false, sends: vec![], delay: 0, audible: true, clips: vec![], insts: vec![], fx: key.map(|k| FxSnap { id: 100 + id, plugin: pl.clone(), enabled: true, mix: 1.0, latency: 0, sidechain: Some(k) }).into_iter().collect() };
+        let t = |id: u64, key: Option<u64>| TrackSnap { id, launch: vec![], parent: None, volume: 1.0, pan: 0.0, invert: false, sends: vec![], delay: 0, audible: true, clips: vec![], insts: vec![], fx: key.map(|k| FxSnap { id: 100 + id, plugin: pl.clone(), enabled: true, mix: 1.0, latency: 0, sidechain: Some(k) }).into_iter().collect(), frozen: None, silent: false };
         assert_eq!(track_order(&[t(1, Some(3)), t(2, None), t(3, Some(2))]), vec![1, 2, 0]);
         // a loop still runs every track once
         let o = track_order(&[t(1, Some(2)), t(2, Some(1)), t(3, None)]);
@@ -3115,7 +3774,7 @@ mod tests {
         d.selected_notes_mut().unwrap().push(Note { start: 4.0, len: 1.0, key: 60, vel: 100, selected: false, slide: false, ..Default::default() });
         let _ = c;
         // a lane fades the opacity from 0 at beat 0 to 1 at beat 4
-        d.project.automation.lanes.push(Lane { id: 1, target: Target::VideoFx { track: t0, fx: opacity, param: 0 }, enabled: true, points: vec![Point { beat: 0.0, value: 0.0, curve: 0.0 }, Point { beat: 4.0, value: 1.0, curve: 0.0 }] });
+        d.project.automation.lanes.push(Lane { id: 1, target: Target::VideoFx { track: t0, fx: opacity, param: 0 }, enabled: true, points: vec![Point { beat: 0.0, value: 0.0, curve: 0.0, ease: Default::default() }, Point { beat: 4.0, value: 1.0, curve: 0.0, ease: Default::default() }] });
         // a gate (note-triggered) opens the zoom while the note sounds
         d.project.automation.lfos.push(Lfo { id: 2, kind: Kind::Expression, expr: Expr::Gate, routes: vec![Route { target: Target::VideoFx { track: t0, fx: zoom, param: 0 }, amount: 0.5, base: 0.0 }], ..Default::default() });
         let snap = crate::video::snap::VideoSnap::build(&d.project);
@@ -3359,6 +4018,118 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A launched session clip plays in place of the track's arrangement, loops, and is saved.
+    #[test]
+    fn launched_clips_replace_the_arrangement() {
+        let mut d = DawState::new();
+        d.project.bpm = 120.0;
+        d.project.master_volume = 1.0;
+        for t in d.project.tracks.iter_mut() {
+            t.mute = true;
+        }
+        let a = d.project.add_track(TrackKind::Audio, "A");
+        d.project.track_mut(a).unwrap().volume = 1.0;
+        let sr = d.engine.sample_rate();
+        let c1 = d.add_audio_clip(Some(a), 0.0, tone(sr, 1.0), "one", None);
+        // another track with only an arrangement clip: silent while the Session is in charge
+        let b = d.project.add_track(TrackKind::Audio, "B");
+        d.project.track_mut(b).unwrap().volume = 1.0;
+        d.add_audio_clip(Some(b), 0.0, tone(sr, 4.0), "other", None);
+        d.project.track_mut(b).unwrap().mute = true;
+        let row = d.clip_to_slot(c1, None).unwrap();
+        {
+            let s = d.project.track_mut(a).unwrap().slots[row].as_mut().unwrap();
+            if let ClipData::Audio(x) = &mut s.clip.data {
+                x.gain = 0.25;
+            }
+            s.s.legato = true;
+        }
+        d.project.session.quantum = session::Quantum::Beat;
+        let at = d.launcher.launch(&d.project, a, Some(row), 0.5, true);
+        assert_eq!(at, 1.0);
+        d.launcher.engaged = false; // as if launched while the arrangement plays, to hear the hand-over
+        let out = engine::Shared::offline(sr).render_offline(&d.live_snapshot(), sr as u64 * 2, &|_| {});
+        let s = sr as usize;
+        let lvl = |x: f64, y: f64| rms(&out.channels[0][(x * s as f64) as usize..(y * s as f64) as usize]);
+        let (arr, ses, looped) = (lvl(0.1, 0.4), lvl(0.6, 0.9), lvl(1.6, 1.9));
+        assert!(arr > 0.15, "{arr}");
+        assert!((ses / arr - 0.25).abs() < 0.03, "the slot plays, the arrangement doesn't: {ses} vs {arr}");
+        assert!((looped / arr - 0.25).abs() < 0.03, "the slot loops past the arrangement's end: {looped}");
+        // launched from the Session: every other track's arrangement is silent too
+        d.project.track_mut(b).unwrap().mute = false;
+        d.launcher.engaged = true;
+        let out = engine::Shared::offline(sr).render_offline(&d.live_snapshot(), sr as u64 * 2, &|_| {});
+        let lvl = |x: f64, y: f64| rms(&out.channels[0][(x * s as f64) as usize..(y * s as f64) as usize]);
+        assert!(lvl(0.1, 0.4) < 1e-4, "nothing before the launch: {}", lvl(0.1, 0.4));
+        assert!((lvl(0.6, 0.9) / arr - 0.25).abs() < 0.03, "only the slot: {}", lvl(0.6, 0.9));
+        // back to the arrangement: both tracks' arrangement again
+        d.project.track_mut(b).unwrap().mute = true;
+        d.launcher.back_to_arrangement(1.0);
+        assert!(!d.launcher.is_active());
+        let out = engine::Shared::offline(sr).render_offline(&d.live_snapshot(), sr as u64, &|_| {});
+        assert!((rms(&out.channels[0][s * 6 / 10..s * 9 / 10]) / arr - 1.0).abs() < 0.05);
+        let dir = std::env::temp_dir().join(format!("karvus_session_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.karvus");
+        d.project.session.scenes[0].name = "Intro".into();
+        file::save(&d, &path).unwrap();
+        file::load(&mut d, &path).unwrap();
+        let t = d.project.tracks.iter().find(|t| t.name == "A").unwrap();
+        let s = t.slots[row].as_ref().expect("the slot is saved");
+        assert!(s.s.legato && s.clip.name == "one");
+        assert_eq!(d.project.session.scenes[0].name, "Intro");
+        assert_eq!(d.project.session.quantum, session::Quantum::Beat);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ways into the Session: arrangement clips dropped or sent, slots moved, scenes made from
+    /// the arrangement, and copies back.
+    #[test]
+    fn filling_the_session() {
+        let mut d = DawState::new();
+        let lead = d.project.add_track(TrackKind::Instrument, "Lead");
+        let bass = d.project.add_track(TrackKind::Instrument, "Bass");
+        let mk = |d: &mut DawState, t: u64, at: f64, key: u8| {
+            let id = d.add_midi_clip(t, at, 4.0).unwrap();
+            if let Some((tr, i)) = d.project.find_clip_mut(id) {
+                tr.clips[i].data = ClipData::Midi(vec![project::Note { key, start: 0.0, len: 1.0, vel: 100, ..Default::default() }, project::Note { key: key + 2, start: 2.0, len: 1.0, vel: 100, ..Default::default() }]);
+            }
+            id
+        };
+        let l1 = mk(&mut d, lead, 0.0, 60);
+        let l2 = mk(&mut d, lead, 4.0, 62);
+        let b1 = mk(&mut d, bass, 0.0, 36);
+        // dropped on a slot: the first where it's dropped, the next one down its own track
+        assert_eq!(d.drop_clips_on_slot(&[l1, l2], lead, 2), 2);
+        let slots = |d: &DawState, t: u64| d.project.track(t).unwrap().slots.iter().map(|s| s.as_ref().map(|s| s.clip.start)).collect::<Vec<_>>();
+        assert!(d.project.track(lead).unwrap().slots[2].is_some() && d.project.track(lead).unwrap().slots[3].is_some());
+        assert!(slots(&d, lead).iter().flatten().all(|s| *s == 0.0), "slot clips start at 0");
+        // sent: a row empty on both tracks
+        assert_eq!(d.send_to_session(&[l1, b1]), Some(0));
+        // moved and copied
+        assert!(d.move_slot((lead, 0), (lead, 5), false));
+        assert!(d.project.track(lead).unwrap().slots[0].is_none());
+        assert!(d.move_slot((lead, 5), (bass, 6), true));
+        assert!(d.project.track(lead).unwrap().slots[5].is_some() && d.project.track(bass).unwrap().slots[6].is_some());
+        // a scene every bar: bar 1 has both tracks' first notes, bar 2 only the lead
+        let used = 7;
+        let n = d.scenes_from_arrangement(false, 1);
+        assert_eq!(n, 2);
+        let notes = |d: &DawState, t: u64, r: usize| match &d.project.track(t).unwrap().slots[r].as_ref().unwrap().clip.data {
+            ClipData::Midi(n) => n.iter().map(|n| (n.key, n.start)).collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        assert_eq!(notes(&d, lead, used), vec![(60, 0.0), (62, 2.0)]);
+        assert_eq!(notes(&d, bass, used), vec![(36, 0.0), (38, 2.0)]);
+        assert_eq!(notes(&d, lead, used + 1), vec![(62, 0.0), (64, 2.0)]);
+        assert!(d.project.track(bass).unwrap().slots[used + 1].is_none());
+        assert_eq!(d.project.session.scenes[used].name, "Bars 1–1");
+        // and back: a copy at beat 8 on the bass track (it takes MIDI)
+        let id = d.slot_to_arrangement((lead, used + 1), Some(bass), 8.0).unwrap();
+        let (t, c) = d.project.clip(id).unwrap();
+        assert_eq!((t.id, c.start), (bass, 8.0));
+    }
+
     /// Sends add a track into a group besides its own output; pre-fader ones ignore its fader.
     #[test]
     fn sends_reach_their_group() {
@@ -3502,5 +4273,379 @@ mod tests {
         let slot = s.instruments[0].id;
         assert!(p.automation.lanes.iter().any(|l| l.target == automation::Target::Sampler { track: s.id, slot, param: automation::SParam::Cutoff.index() }));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The tap renders one track before or after its fader, muted or not; a soloed
+    /// snapshot equals soloing by hand.
+    #[test]
+    fn tap_points() {
+        let mut d = DawState::new();
+        d.project.bpm = 120.0;
+        d.project.master_volume = 1.0;
+        for t in d.project.tracks.iter_mut() {
+            t.mute = true;
+        }
+        let a = d.project.add_track(TrackKind::Audio, "A");
+        let b = d.project.add_track(TrackKind::Audio, "B");
+        let sr = d.engine.sample_rate();
+        d.add_audio_clip(Some(a), 0.0, tone(sr, 1.0), "t", None);
+        d.add_audio_clip(Some(b), 0.0, tone(sr, 1.0), "t", None);
+        let r = crate::plugins::builtin::plugin_ref(&&crate::plugins::builtin::utility::DESC);
+        d.add_fx(Some(a), &r);
+        d.project.track_mut(a).unwrap().volume = 0.5;
+        let render = |s: &project::Snap| engine::Shared::offline(sr).render_offline(s, sr as u64 / 2, &|_| {});
+        let tapped = |d: &DawState, pt: project::TapPoint| {
+            let mut s = d.project.snapshot();
+            s.tap = Some((a, pt));
+            rms(&render(&s).channels[0][4800..20000])
+        };
+        let (pre, post) = (tapped(&d, project::TapPoint::PreFader), tapped(&d, project::TapPoint::PostFader));
+        assert!(pre > 0.01);
+        assert!((post / pre - 0.5).abs() < 0.01, "post {post} pre {pre}");
+        d.project.track_mut(a).unwrap().mute = true;
+        assert!((tapped(&d, project::TapPoint::PreFader) - pre).abs() < 1e-4, "muted tracks still tap");
+        d.project.track_mut(a).unwrap().mute = false;
+        // a soloed snapshot sounds like soloing by hand, and leaves the project alone
+        let s1 = render(&d.project.snapshot_soloed(a));
+        assert!(!d.project.track(a).unwrap().solo);
+        d.project.track_mut(a).unwrap().solo = true;
+        let s2 = render(&d.project.snapshot());
+        assert!(s1.channels[0].iter().zip(&s2.channels[0]).all(|(x, y)| (x - y).abs() < 1e-6));
+        assert!(rms(&s1.channels[0][4800..20000]) > 0.01);
+    }
+
+    fn stems_project() -> (DawState, u64, u64, u32) {
+        let mut d = DawState::new();
+        d.project.bpm = 120.0;
+        d.project.master_volume = 1.0;
+        for t in d.project.tracks.iter_mut() {
+            t.mute = true;
+        }
+        let a = d.project.add_track(TrackKind::Audio, "A");
+        let b = d.project.add_track(TrackKind::Audio, "B/2");
+        let sr = d.engine.sample_rate();
+        d.add_audio_clip(Some(a), 0.0, tone(sr, 1.0), "t", None);
+        d.add_audio_clip(Some(b), 2.0, tone(sr, 0.5), "t", None);
+        (d, a, b, sr)
+    }
+
+    /// Stems all have one length from the render start, and through the mix they add up
+    /// to the song.
+    #[test]
+    fn stems_line_up() {
+        let (mut d, _, _, sr) = stems_project();
+        for content in [render::StemContent::Mix, render::StemContent::TrackOnly] {
+            d.project.render.stem_content = content;
+            let stems: Vec<AudioBuf> = d.stem_renders().into_iter().map(|(_, f)| f(&|_| {})).collect();
+            assert_eq!(stems.len(), 2);
+            assert_eq!(stems[0].len(), stems[1].len());
+            let full = engine::Shared::offline(sr).render_offline(&d.project.snapshot(), stems[0].len() as u64, &|_| {});
+            for i in (0..full.len()).step_by(7) {
+                let sum = stems[0].channels[0][i] + stems[1].channels[0][i];
+                assert!((sum - full.channels[0][i]).abs() < 1e-4, "{content:?} at {i}");
+            }
+        }
+    }
+
+    /// Muted and empty tracks get no stem; groups only when asked.
+    #[test]
+    fn stem_track_selection() {
+        let (mut d, a, b, _) = stems_project();
+        let empty = d.project.add_track(TrackKind::Audio, "Empty");
+        let muted = d.project.add_track(TrackKind::Audio, "Muted");
+        let sr = d.engine.sample_rate();
+        d.add_audio_clip(Some(muted), 0.0, tone(sr, 0.5), "t", None);
+        d.project.track_mut(muted).unwrap().mute = true;
+        assert_eq!(d.stem_tracks(), vec![a, b]);
+        let g = d.group_tracks(&[a, b]).unwrap();
+        assert_eq!(d.stem_tracks(), vec![a, b]);
+        d.project.render.stem_groups = true;
+        assert_eq!(d.stem_tracks(), vec![g, a, b]);
+        let _ = empty;
+        let names: Vec<String> = d.stem_renders().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names[2], "B/2");
+    }
+
+    /// A track with a clip and an insert, everything else muted.
+    fn freeze_project() -> (DawState, u64, u64, u32) {
+        let (mut d, a, b, sr) = stems_project();
+        let r = crate::plugins::builtin::plugin_ref(&&crate::plugins::builtin::utility::DESC);
+        d.add_fx(Some(a), &r);
+        d.project.track_mut(a).unwrap().volume = 0.5;
+        (d, a, b, sr)
+    }
+
+    /// Frozen, a track sounds as it did live, even when it was muted while freezing.
+    #[test]
+    fn freeze_matches_live() {
+        let (mut d, a, _, sr) = freeze_project();
+        let render = |d: &DawState| engine::Shared::offline(sr).render_offline(&d.project.snapshot(), sr as u64 * 2, &|_| {});
+        let live = render(&d);
+        d.project.track_mut(a).unwrap().mute = true;
+        d.freeze_track_now(a).unwrap();
+        assert!(d.project.track(a).unwrap().frozen.is_some());
+        d.project.track_mut(a).unwrap().mute = false;
+        let frozen = render(&d);
+        assert!(rms(&frozen.channels[0][4800..40000]) > 0.01);
+        for i in 0..live.len() {
+            assert!((live.channels[0][i] - frozen.channels[0][i]).abs() < 1e-4, "at {i}");
+        }
+        // a frozen track plays its frozen audio, not its clips and devices
+        let silent = Arc::new(AudioBuf::new(2, 16, sr));
+        d.project.track_mut(a).unwrap().frozen.as_mut().unwrap().audio = silent;
+        let b_muted = render(&d);
+        let tail = &b_muted.channels[0][4800..40000];
+        assert!(rms(tail) < rms(&live.channels[0][4800..40000]) * 0.01, "instruments and clips are skipped");
+        // unfreeze plays live again
+        d.unfreeze_track(a);
+        assert!(d.project.track(a).unwrap().frozen.is_none());
+        let again = render(&d);
+        assert!((rms(&again.channels[0][4800..40000]) - rms(&live.channels[0][4800..40000])).abs() < 1e-4);
+    }
+
+    /// The freeze survives save / load and undo / redo.
+    #[test]
+    fn freeze_saves_and_undoes() {
+        let (mut d, a, _, _) = freeze_project();
+        d.checkpoint();
+        d.freeze_track_now(a).unwrap();
+        d.checkpoint();
+        let n = d.project.track(a).unwrap().frozen.as_ref().unwrap().audio.len();
+        let dir = std::env::temp_dir().join(format!("karvus_freeze_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.karvus");
+        file::save(&d, &path).unwrap();
+        let mut e = DawState::new();
+        file::load(&mut e, &path).unwrap();
+        let t = e.project.tracks.iter().find(|t| t.name == "A").unwrap();
+        let f = t.frozen.as_ref().expect("still frozen after loading");
+        assert_eq!(f.audio.len(), n);
+        assert!(!t.freeze_stale(&e.project, e.engine.sample_rate()), "fresh after loading");
+        std::fs::remove_dir_all(&dir).ok();
+        d.undo();
+        assert!(d.project.track(a).unwrap().frozen.is_none());
+        d.redo();
+        assert!(d.project.track(a).unwrap().frozen.is_some());
+    }
+
+    /// Edits to what was frozen (or the tempo) make the freeze out of date; other tracks don't.
+    #[test]
+    fn freeze_goes_out_of_date() {
+        let (mut d, a, b, sr) = freeze_project();
+        d.freeze_track_now(a).unwrap();
+        let stale = |d: &DawState| d.project.track(a).unwrap().freeze_stale(&d.project, sr);
+        assert!(!stale(&d));
+        d.project.track_mut(b).unwrap().clips[0].start = 3.0;
+        d.project.track_mut(a).unwrap().volume = 0.9;
+        assert!(!stale(&d), "other tracks and the fader stay fresh");
+        if let ClipData::Audio(c) = &mut d.project.track_mut(a).unwrap().clips[0].data {
+            c.gain = 0.3;
+        }
+        assert!(stale(&d), "clip edit");
+        d.freeze_track_now(a).unwrap();
+        assert!(!stale(&d));
+        d.project.bpm = 90.0;
+        assert!(stale(&d), "tempo change");
+    }
+
+    /// A video-only track makes no sound (not even as a sidechain key) and saves.
+    #[test]
+    fn video_only_is_silent() {
+        let (mut d, a, b, sr) = stems_project();
+        let render = |d: &DawState| engine::Shared::offline(sr).render_offline(&d.project.snapshot(), sr as u64, &|_| {});
+        let both = rms(&render(&d).channels[0][4800..20000]);
+        d.project.track_mut(b).unwrap().mute = true;
+        let a_only = rms(&render(&d).channels[0][4800..20000]);
+        d.project.track_mut(a).unwrap().video_only = true;
+        assert!(rms(&render(&d).channels[0]) < 1e-6, "video only is silent");
+        assert!(both > 0.0 && a_only > 0.01);
+        let dir = std::env::temp_dir().join(format!("karvus_vo_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v.karvus");
+        file::save(&d, &path).unwrap();
+        let mut e = DawState::new();
+        file::load(&mut e, &path).unwrap();
+        assert!(e.project.tracks.iter().find(|t| t.name == "A").unwrap().video_only);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Bounce: a new audio track under the source plays what the source played after its
+    /// inserts; the source becomes video only; one undo takes it all back.
+    #[test]
+    fn bounce_track_matches() {
+        let (mut d, a, _, sr) = freeze_project();
+        let pre = |d: &DawState, id: u64| {
+            let mut s = d.project.snapshot();
+            s.tap = Some((id, project::TapPoint::PreFader));
+            engine::Shared::offline(sr).render_offline(&s, sr as u64 * 2, &|_| {})
+        };
+        let before = pre(&d, a);
+        d.checkpoint();
+        let n = d.project.tracks.len();
+        let nb = d.bounce_track_now(a, BounceFrom::Inserts, true).unwrap();
+        d.checkpoint();
+        assert_eq!(d.project.tracks.len(), n + 1);
+        let ia = d.project.tracks.iter().position(|t| t.id == a).unwrap();
+        assert_eq!(d.project.tracks[ia + 1].id, nb, "right under the source");
+        let t = d.project.track(nb).unwrap();
+        assert_eq!(t.kind, TrackKind::Audio);
+        assert_eq!(t.name, "A (bounce)");
+        assert!(d.project.track(a).unwrap().video_only);
+        let after = pre(&d, nb);
+        for i in (0..before.len()).step_by(5) {
+            assert!((before.channels[0][i] - after.channels[0][i]).abs() < 1e-3, "at {i}: {} vs {}", before.channels[0][i], after.channels[0][i]);
+        }
+        d.undo();
+        assert_eq!(d.project.tracks.len(), n);
+        assert!(!d.project.track(a).unwrap().video_only);
+    }
+
+    fn midi_take_project() -> (DawState, u64) {
+        let mut d = DawState::new();
+        d.project.bpm = 120.0;
+        let t = d.project.add_track(TrackKind::Instrument, "Keys");
+        d.project.track_mut(t).unwrap().armed = true;
+        // 3/4 from bar 2 (beat 4): bars at 0, 4, 7, 10…
+        d.project.tempo_map.sigs.push(crate::daw::tempo::SigPoint { beat: 4.0, num: 3, den: 4 });
+        d.project.tempo_map.points.push(crate::daw::tempo::TempoPoint { beat: 4.0, bpm: 90.0, ramp: false });
+        d.project.tempo_map.normalise();
+        (d, t)
+    }
+
+    fn take_notes(d: &DawState, t: u64) -> Vec<(f64, f64, f64, f64, u8)> {
+        d.project.track(t).unwrap().clips.iter().flat_map(|c| match &c.data {
+            ClipData::Midi(n) => n.iter().map(|n| (c.start, c.len, n.start, n.len, n.key)).collect::<Vec<_>>(),
+            _ => vec![],
+        }).collect()
+    }
+
+    /// A take becomes a clip from the bar it started in to the bar line after its last
+    /// note, through the tempo map and signature changes.
+    #[test]
+    fn midi_take_to_clip() {
+        use crate::midi_in::MidiMsg;
+        let (mut d, t) = midi_take_project();
+        assert!(d.start_midi_take(5.0));
+        d.take_midi(5.5, MidiMsg::NoteOn { key: 60, vel: 100 });
+        d.take_midi(6.0, MidiMsg::NoteOff { key: 60 });
+        d.take_midi(7.25, MidiMsg::NoteOn { key: 64, vel: 80 });
+        d.take_midi(7.5, MidiMsg::NoteOff { key: 64 });
+        d.finish_midi_take(8.0);
+        let n = take_notes(&d, t);
+        assert_eq!(n.len(), 2);
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(close(n[0].0, 4.0) && close(n[0].1, 6.0), "clip {:?}", n[0]);
+        assert!(close(n[0].2, 1.5) && close(n[0].3, 0.5) && n[0].4 == 60);
+        assert!(close(n[1].2, 3.25) && close(n[1].3, 0.25) && n[1].4 == 64);
+        let c = &d.project.track(t).unwrap().clips[0];
+        assert!(c.pattern != 0);
+        assert!(d.midi_take.is_none());
+        d.checkpoint();
+        d.undo();
+        assert!(d.project.track(t).unwrap().clips.is_empty(), "one undo step");
+    }
+
+    /// Notes still held when recording stops end there.
+    #[test]
+    fn sustain_and_stop_close_notes() {
+        use crate::midi_in::MidiMsg;
+        let (mut d, t) = midi_take_project();
+        d.start_midi_take(0.0);
+        d.take_midi(1.0, MidiMsg::NoteOn { key: 60, vel: 100 });
+        d.finish_midi_take(2.5);
+        let n = take_notes(&d, t);
+        assert_eq!(n.len(), 1);
+        assert!((n[0].3 - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn midi_take_empty_adds_nothing() {
+        let (mut d, t) = midi_take_project();
+        d.start_midi_take(0.0);
+        d.finish_midi_take(3.0);
+        assert!(d.project.track(t).unwrap().clips.is_empty());
+        d.project.track_mut(t).unwrap().armed = false;
+        assert!(!d.start_midi_take(0.0), "nothing armed");
+    }
+
+    /// MIDI learn maps the next controller to the knob; it takes over only once it reaches
+    /// the knob's value, then follows.
+    #[test]
+    fn midi_learn_maps_and_takes_over() {
+        use automation::{vol_to_norm, Target};
+        let mut d = DawState::new();
+        let t = d.project.add_track(TrackKind::Audio, "A");
+        d.project.track_mut(t).unwrap().volume = crate::daw::automation::norm_to_vol(0.3);
+        let vol = |d: &DawState| vol_to_norm(d.project.track(t).unwrap().volume);
+        d.learning = Some(Target::TrackVolume(t));
+        d.midi_cc(0, 21, 0.9);
+        assert!(d.learning.is_none());
+        assert_eq!(d.project.midi_map.len(), 1);
+        assert!((vol(&d) - 0.3).abs() < 1e-3, "learning doesn't move it");
+        d.midi_cc(0, 21, 0.8);
+        assert!((vol(&d) - 0.3).abs() < 1e-3, "far from the knob: no jump");
+        d.midi_cc(0, 21, 0.25);
+        assert!((vol(&d) - 0.25).abs() < 1e-3, "crossed the knob: taken over");
+        d.midi_cc(0, 21, 0.6);
+        assert!((vol(&d) - 0.6).abs() < 1e-3, "follows");
+        // moved by hand: the controller has to pick it up again
+        d.project.track_mut(t).unwrap().volume = crate::daw::automation::norm_to_vol(0.1);
+        d.midi_cc(0, 21, 0.62);
+        assert!((vol(&d) - 0.1).abs() < 1e-3);
+        // other controllers do nothing
+        d.midi_cc(0, 22, 0.1);
+        assert!((vol(&d) - 0.1).abs() < 1e-3);
+    }
+
+    /// Learning again replaces a mapping of the same knob or the same controller.
+    #[test]
+    fn midi_learn_replaces() {
+        use automation::Target;
+        let mut d = DawState::new();
+        let t = d.project.add_track(TrackKind::Audio, "A");
+        d.learning = Some(Target::TrackVolume(t));
+        d.midi_cc(0, 21, 0.5);
+        d.learning = Some(Target::TrackVolume(t));
+        d.midi_cc(0, 22, 0.5);
+        assert_eq!(d.project.midi_map.len(), 1);
+        assert_eq!(d.project.midi_map[0].cc, 22);
+        d.learning = Some(Target::TrackPan(t));
+        d.midi_cc(0, 22, 0.5);
+        assert_eq!(d.project.midi_map.len(), 1);
+        assert_eq!(d.project.midi_map[0].target, Target::TrackPan(t));
+    }
+
+    /// Mappings save and load with the right tracks and plugins.
+    #[test]
+    fn midi_map_round_trip() {
+        use automation::Target;
+        let mut d = DawState::new();
+        let _ = d.project.add_track(TrackKind::Audio, "first");
+        let t = d.project.add_track(TrackKind::Audio, "A");
+        let r = crate::plugins::builtin::plugin_ref(&&crate::plugins::builtin::utility::DESC);
+        d.add_fx(Some(t), &r);
+        let fx = d.project.track(t).unwrap().fx[0].id;
+        d.learning = Some(Target::Param { track: Some(t), plugin: fx, index: 0 });
+        d.midi_cc(3, 30, 0.5);
+        d.learning = Some(Target::TrackPan(t));
+        d.midi_cc(0, 31, 0.5);
+        let dir = std::env::temp_dir().join(format!("karvus_mm_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.karvus");
+        file::save(&d, &path).unwrap();
+        let mut e = DawState::new();
+        file::load(&mut e, &path).unwrap();
+        let t2 = e.project.tracks.iter().find(|x| x.name == "A").unwrap();
+        let (t2id, fx2) = (t2.id, t2.fx[0].id);
+        assert_eq!(e.project.midi_map.len(), 2);
+        assert!(e.project.midi_map.iter().any(|m| m.ch == 3 && m.cc == 30 && m.target == Target::Param { track: Some(t2id), plugin: fx2, index: 0 }));
+        assert!(e.project.midi_map.iter().any(|m| m.cc == 31 && m.target == Target::TrackPan(t2id)));
+        std::fs::remove_dir_all(&dir).ok();
+        // a mapped plugin parameter moves with the controller once picked up
+        let before = e.project.target_value(Target::Param { track: Some(t2id), plugin: fx2, index: 0 }).unwrap();
+        e.midi_cc(3, 30, before);
+        e.midi_cc(3, 30, (before + 0.1).min(1.0));
+        let after = e.project.target_value(Target::Param { track: Some(t2id), plugin: fx2, index: 0 }).unwrap();
+        assert!((after - (before + 0.1).min(1.0)).abs() < 1e-3, "{before} -> {after}");
     }
 }

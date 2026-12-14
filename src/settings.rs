@@ -50,6 +50,88 @@ pub struct Settings {
     /// Sharing renders on Nostr: relays, media servers, the public key and the last post's
     /// choices (the secret key is kept apart, encrypted: `nostr::key_path`).
     pub nostr: NostrSettings,
+    /// MIDI inputs (keyboards and controllers).
+    pub midi: MidiSettings,
+    /// Quality of the live video preview (renders always use the full size).
+    pub video_preview: VideoPreview,
+    /// The scope over the video preview.
+    pub video_scope: crate::video::scopes::Scope,
+    /// The panels kept in the dock along the bottom (by name; None: the default set).
+    pub docked: Option<Vec<String>>,
+    /// Assistants (MCP clients such as Claude Code, through `karvus --mcp`) may work on the
+    /// open project.
+    pub mcp_live: bool,
+    /// Draw the video (preview and renders) on the GPU when there is one.
+    pub video_gpu: bool,
+    /// Encode H.264 / H.265 renders on the graphics card when ffmpeg can.
+    pub video_hw_encode: bool,
+    /// Keep preview-size copies of videos in the cache, so projects open quickly.
+    pub video_proxies: bool,
+    /// Changed keyboard shortcuts: command id -> keys ("Ctrl+Shift+S"); the rest keep their defaults.
+    pub shortcuts: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// How the live video preview is decoded and drawn. Lower values keep long videos and big
+/// scenes smooth on slow machines; renders don't use them.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoPreview {
+    /// Sources are decoded at most this many pixels high.
+    pub height: u32,
+    /// Sources are decoded at most this many frames per second.
+    pub fps: u32,
+    /// The picture is drawn at this fraction of the window's pixels…
+    pub scale: f32,
+    /// …and at most this wide.
+    pub max_width: u32,
+    /// Smooth (linear) scaling on screen; off shows the pixels.
+    pub smooth: bool,
+}
+
+impl Default for VideoPreview {
+    fn default() -> Self {
+        Self { height: 360, fps: 30, scale: 1.0, max_width: 1280, smooth: true }
+    }
+}
+
+impl VideoPreview {
+    pub const HEIGHTS: [u32; 6] = [144, 240, 360, 480, 720, 1080];
+    pub const FPS: [u32; 5] = [12, 15, 24, 30, 60];
+    pub const WIDTHS: [u32; 5] = [640, 960, 1280, 1920, 3840];
+    pub const PRESETS: [(&'static str, VideoPreview); 5] = [
+        ("Draft", VideoPreview { height: 240, fps: 15, scale: 0.5, max_width: 640, smooth: true }),
+        ("Low", VideoPreview { height: 360, fps: 24, scale: 0.75, max_width: 960, smooth: true }),
+        ("Normal", VideoPreview { height: 360, fps: 30, scale: 1.0, max_width: 1280, smooth: true }),
+        ("High", VideoPreview { height: 720, fps: 30, scale: 1.0, max_width: 1920, smooth: true }),
+        ("Full", VideoPreview { height: 1080, fps: 60, scale: 1.0, max_width: 3840, smooth: true }),
+    ];
+
+    /// The preset these values match, if any.
+    pub fn preset(&self) -> Option<&'static str> {
+        Self::PRESETS.iter().find(|(_, p)| p == self).map(|(n, _)| *n)
+    }
+
+    pub fn sanitize(&mut self) {
+        self.height = self.height.clamp(72, 2160);
+        self.fps = self.fps.clamp(1, 120);
+        self.scale = if self.scale.is_finite() { self.scale.clamp(0.1, 1.0) } else { 1.0 };
+        self.max_width = self.max_width.clamp(64, 7680);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MidiSettings {
+    /// Every input, including ones plugged in later.
+    pub all: bool,
+    /// The inputs used when `all` is off (by port name).
+    pub inputs: Vec<String>,
+}
+
+impl Default for MidiSettings {
+    fn default() -> Self {
+        Self { all: true, inputs: Vec::new() }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -135,6 +217,15 @@ impl Default for Settings {
             plugin_paths: Default::default(),
             audio: Default::default(),
             nostr: Default::default(),
+            midi: Default::default(),
+            video_preview: Default::default(),
+            video_scope: Default::default(),
+            docked: None,
+            mcp_live: false,
+            video_gpu: true,
+            video_hw_encode: true,
+            video_proxies: true,
+            shortcuts: Default::default(),
         }
     }
 }
@@ -210,6 +301,7 @@ impl Settings {
         }
         self.finder_detect.sanitize();
         self.finder_filter.sanitize();
+        self.video_preview.sanitize();
     }
 }
 

@@ -1,6 +1,7 @@
 //! The project bin (browser panel): media and samples gathered for the project, in
 //! folders. Items drag onto tracks and samplers like files from disk; a click previews.
 
+use crate::ui::HintExt as _;
 use super::is_audio;
 use crate::app::App;
 use crate::daw::project::{BinItem, ClipData};
@@ -70,7 +71,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let mut act: Option<Act> = None;
     ui.horizontal_wrapped(|ui| {
         let open = app.bin_import.is_some();
-        if ui.add_enabled(!open, egui::Button::new("Import…")).on_hover_text("Add audio, video or pictures to the bin").clicked() {
+        if ui.add_enabled(!open, egui::Button::new("Import…")).hint("Add audio, video or pictures to the bin").clicked() {
             let exts: Vec<&str> = super::MEDIA_EXT.iter().copied().chain(crate::video::IMAGE_EXT.iter().copied()).collect();
             app.bin_import = Some(crate::ui::dialog::pick_files(crate::ui::dialog::new().add_filter("Audio, video or picture", &exts).add_filter("All files", &["*"])));
         }
@@ -78,7 +79,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             let n = add(app, &ps, "");
             app.daw.status = Some(format!("{n} file{} added to the bin", if n == 1 { "" } else { "s" }));
         }
-        if ui.button("Gather").on_hover_text("Add every file the project uses (clip sources, samples, videos)").clicked() {
+        if ui.button("Gather").hint("Add every file the project uses (clip sources, samples, videos)").clicked() {
             let ps = project_media(app);
             let n = add(app, &ps, "Used");
             app.daw.status = Some(format!("{n} file{} gathered into the bin", if n == 1 { "" } else { "s" }));
@@ -187,7 +188,7 @@ fn item(ui: &mut Ui, b: &BinItem, folders: &[String], has_sampler: bool, act: &m
     if r.clicked() && !missing {
         *act = Some(Act::Preview(b.path.clone()));
     }
-    let r = r.on_hover_text(format!("{}{}\nClick: preview. Drag onto a track or sampler. Right-click for more.", b.path.display(), if missing { " (missing)" } else { "" }));
+    let r = r.hint(format!("{}{}\nClick: preview. Drag onto a track or sampler. Right-click for more.", b.path.display(), if missing { " (missing)" } else { "" }));
     r.context_menu(|ui| {
         let name_id = ui.scope_id().with(("bin_rename", b.id));
         let mut name: String = ui.data(|d| d.get_temp(name_id)).unwrap_or_else(|| b.name.clone());
@@ -232,7 +233,7 @@ fn item(ui: &mut Ui, b: &BinItem, folders: &[String], has_sampler: bool, act: &m
             ui.data_mut(|d| d.insert_temp(nid, nf));
         });
         ui.separator();
-        if ui.button("Remove from the bin").on_hover_text("The file stays on disk").clicked() {
+        if ui.button("Remove from the bin").hint("The file stays on disk").clicked() {
             *act = Some(Act::Remove(b.id));
             ui.close();
         }

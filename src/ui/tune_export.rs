@@ -1,6 +1,7 @@
 //! Tune tab, part 4: pitch-synced loop points, quick export next to the source, and rendering
 //! the tuned sample at a range of notes with an SFZ map.
 
+use crate::ui::HintExt as _;
 use super::theme::*;
 use super::widgets::{card, section};
 use crate::app::App;
@@ -77,7 +78,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
             ui.add(egui::DragValue::new(&mut e.xfade).range(1.0..=8.0).speed(0.05).suffix(" periods"));
         });
         ui.horizontal(|ui| {
-            if ui.button("Find loop").on_hover_text("Sets the sample's loop (saved in the WAV's smpl chunk)").clicked() {
+            if ui.button("Find loop").hint("Sets the sample's loop (saved in the WAV's smpl chunk)").clicked() {
                 find_loop(app);
             }
             if let Some((s, e)) = app.meta.loop_points {
@@ -95,7 +96,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         let can = app.path.is_some() && !app.buf.is_empty();
         if ui
             .add_enabled(can, egui::Button::new("Quick export"))
-            .on_hover_text(format!("Save next to the source as {name}.wav (never overwrites)"))
+            .hint(format!("Save next to the source as {name}.wav (never overwrites)"))
             .clicked()
         {
             quick_export(app, &name);

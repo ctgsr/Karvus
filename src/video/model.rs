@@ -574,10 +574,26 @@ pub enum Transition {
     /// Like Morph, but cells that are new fly in from the nearest edge (and the ones that
     /// leave fly out).
     Land,
+    /// The new scene grows out of the middle.
+    Zoom,
+    /// A circle opens from the middle.
+    Iris,
+    /// A hand sweeps round from twelve o'clock.
+    Clock,
+    /// Vertical slats turn over.
+    Blinds,
+    /// Pixel by pixel, in random order.
+    Dissolve,
+    /// Torn, shifted bands, switching half way.
+    Glitch,
+    /// A wipe from the top left corner.
+    Diagonal,
+    /// Like Morph, but new cells grow out of their middles (and leaving ones shrink away).
+    Grow,
 }
 
 impl Transition {
-    pub const ALL: [Transition; 8] = [Self::Cut, Self::Crossfade, Self::Morph, Self::Land, Self::PushLeft, Self::PushUp, Self::Wipe, Self::Flash];
+    pub const ALL: [Transition; 16] = [Self::Cut, Self::Crossfade, Self::Morph, Self::Land, Self::Grow, Self::PushLeft, Self::PushUp, Self::Wipe, Self::Diagonal, Self::Clock, Self::Iris, Self::Zoom, Self::Blinds, Self::Dissolve, Self::Glitch, Self::Flash];
     pub fn label(self) -> &'static str {
         match self {
             Self::Cut => "Cut",
@@ -588,6 +604,97 @@ impl Transition {
             Self::Wipe => "Wipe",
             Self::Flash => "Flash",
             Self::Land => "Land (cells fly in)",
+            Self::Zoom => "Zoom in",
+            Self::Iris => "Iris",
+            Self::Clock => "Clock wipe",
+            Self::Blinds => "Blinds",
+            Self::Dissolve => "Dissolve",
+            Self::Glitch => "Glitch",
+            Self::Diagonal => "Diagonal wipe",
+            Self::Grow => "Grow (cells grow in)",
+        }
+    }
+}
+
+/// How a transition moves over its length.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Ease {
+    /// Smooth for moves and wipes, even for fades (as before there was a choice).
+    #[default]
+    Auto,
+    Linear,
+    /// Slow start.
+    In,
+    /// Slow end.
+    Out,
+    InOut,
+    /// Goes a little past the end and settles back.
+    Back,
+    Bounce,
+    Elastic,
+    /// Four jumps, no in-between.
+    Steps,
+}
+
+impl Ease {
+    pub const ALL: [Ease; 9] = [Self::Auto, Self::Linear, Self::In, Self::Out, Self::InOut, Self::Back, Self::Bounce, Self::Elastic, Self::Steps];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Linear => "Linear",
+            Self::In => "Ease in",
+            Self::Out => "Ease out",
+            Self::InOut => "Ease in-out",
+            Self::Back => "Overshoot",
+            Self::Bounce => "Bounce",
+            Self::Elastic => "Elastic",
+            Self::Steps => "Steps",
+        }
+    }
+    /// Progress `p` (0..1) through the curve. Back and Elastic go past 1 on the way.
+    /// `fade`: the transition blends (Auto is linear there).
+    pub fn apply(self, p: f64, fade: bool) -> f64 {
+        let p = p.clamp(0.0, 1.0);
+        match self {
+            Self::Auto if fade => p,
+            Self::Auto => p * p * (3.0 - 2.0 * p),
+            Self::Linear => p,
+            Self::In => p * p * p,
+            Self::Out => 1.0 - (1.0 - p).powi(3),
+            Self::InOut => {
+                if p < 0.5 {
+                    4.0 * p * p * p
+                } else {
+                    1.0 - (-2.0 * p + 2.0).powi(3) / 2.0
+                }
+            }
+            Self::Back => {
+                let (c1, c3) = (1.70158, 2.70158);
+                1.0 + c3 * (p - 1.0).powi(3) + c1 * (p - 1.0).powi(2)
+            }
+            Self::Bounce => {
+                let (n, d) = (7.5625, 2.75);
+                if p < 1.0 / d {
+                    n * p * p
+                } else if p < 2.0 / d {
+                    let q = p - 1.5 / d;
+                    n * q * q + 0.75
+                } else if p < 2.5 / d {
+                    let q = p - 2.25 / d;
+                    n * q * q + 0.9375
+                } else {
+                    let q = p - 2.625 / d;
+                    n * q * q + 0.984375
+                }
+            }
+            Self::Elastic => {
+                if p <= 0.0 || p >= 1.0 {
+                    p
+                } else {
+                    2f64.powf(-10.0 * p) * ((p * 10.0 - 0.75) * std::f64::consts::TAU / 3.0).sin() + 1.0
+                }
+            }
+            Self::Steps => (p * 4.0).floor().min(4.0) / 4.0,
         }
     }
 }
@@ -600,6 +707,11 @@ pub struct Cue {
     pub scene: u64,
     pub transition: Transition,
     pub len: f64,
+    #[serde(default)]
+    pub ease: Ease,
+    /// The transition runs before the beat and lands on it (a lead-in), instead of after.
+    #[serde(default)]
+    pub lead: bool,
 }
 
 /// Video settings of the project.

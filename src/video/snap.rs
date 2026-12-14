@@ -191,6 +191,7 @@ pub struct CueSnap {
     pub len: f64,
     pub scene: usize,
     pub transition: Transition,
+    pub ease: Ease,
 }
 
 #[derive(Clone, Debug)]
@@ -432,7 +433,12 @@ impl VideoSnap {
         let mut cues: Vec<CueSnap> = vs
             .cues
             .iter()
-            .filter_map(|c| Some(CueSnap { start: tm.secs(c.beat), len: tm.dur(c.beat, c.beat + c.len.max(0.0)), scene: scenes.iter().position(|s| s.id == c.scene)?, transition: c.transition }))
+            .filter_map(|c| {
+                // a lead-in starts its length before the beat and lands on it
+                let from = if c.lead && c.transition != Transition::Cut { (c.beat - c.len.max(0.0)).max(0.0) } else { c.beat };
+                let to = if c.lead { c.beat } else { c.beat + c.len.max(0.0) };
+                Some(CueSnap { start: tm.secs(from), len: tm.dur(from, to), scene: scenes.iter().position(|s| s.id == c.scene)?, transition: c.transition, ease: c.ease })
+            })
             .collect();
         cues.sort_by(|a, b| a.start.total_cmp(&b.start));
         let auto = VideoAuto::build(p, &layers);
@@ -442,12 +448,18 @@ impl VideoSnap {
     /// Scenes showing at `t`: (previous scene, current scene, transition, progress 0..1).
     /// Progress is 1 when no transition is running.
     pub fn scene_at(&self, t: f64) -> (usize, usize, Transition, f64) {
+        let (a, b, tr, p, _) = self.transition_at(t);
+        (a, b, tr, p)
+    }
+
+    /// `scene_at` and the cue's easing.
+    pub fn transition_at(&self, t: f64) -> (usize, usize, Transition, f64, Ease) {
         let n = self.cues.partition_point(|c| c.start <= t);
-        let Some(i) = n.checked_sub(1) else { return (0, 0, Transition::Cut, 1.0) };
+        let Some(i) = n.checked_sub(1) else { return (0, 0, Transition::Cut, 1.0, Ease::Auto) };
         let c = self.cues[i];
         let prev = if i == 0 { 0 } else { self.cues[i - 1].scene };
         let p = if c.len <= 0.0 { 1.0 } else { ((t - c.start) / c.len).clamp(0.0, 1.0) };
-        (prev, c.scene, c.transition, p)
+        (prev, c.scene, c.transition, p, c.ease)
     }
 }
 
@@ -487,6 +499,9 @@ mod tests {
         assert!(VideoSnap::build(&p).layer(t).unwrap().active(2.8).is_none());
         p.track_mut(t).unwrap().video.end = NoteEnd::Play;
         assert_eq!(VideoSnap::build(&p).layer(t).unwrap().active(2.8).map(|(_, at)| at), Some(2.8));
+        // video-only tracks (no sound) still show
+        p.track_mut(t).unwrap().video_only = true;
+        assert!(VideoSnap::build(&p).layer(t).is_some());
         // muted tracks show nothing
         p.track_mut(t).unwrap().mute = true;
         assert!(VideoSnap::build(&p).layer(t).is_none());
@@ -534,7 +549,7 @@ mod tests {
         let b = p.video.new_id();
         p.video.scenes.push(Scene::auto(a, "A", &[t]));
         p.video.scenes.push(Scene { id: b, name: "B".into(), grid: Grid { cols: 2, rows: 2, gap: 0.1, slots: vec![] }, bg: [0; 3], layers: vec![] });
-        p.video.cues.push(Cue { id: 5, beat: 8.0, scene: b, transition: Transition::Crossfade, len: 2.0 });
+        p.video.cues.push(Cue { id: 5, beat: 8.0, scene: b, transition: Transition::Crossfade, len: 2.0, ease: Default::default(), lead: false });
         let s = VideoSnap::build(&p);
         assert_eq!(s.scene_at(1.0), (0, 0, Transition::Cut, 1.0));
         // beat 8 = 4 s, two beats = 1 s
@@ -542,6 +557,14 @@ mod tests {
         assert_eq!((from, to, tr), (0, 1, Transition::Crossfade));
         assert!((prog - 0.5).abs() < 1e-9);
         assert_eq!(s.scene_at(9.0).3, 1.0);
+        // a lead-in lands on the beat: half way at 3.5 s, done at 4 s
+        p.video.cues[0].lead = true;
+        let s = VideoSnap::build(&p);
+        let (from, to, _, prog) = s.scene_at(3.5);
+        assert_eq!((from, to), (0, 1));
+        assert!((prog - 0.5).abs() < 1e-9, "{prog}");
+        assert_eq!(s.scene_at(4.0).3, 1.0);
+        assert_eq!(s.scene_at(2.9).1, 0, "before the lead-in, the old scene");
     }
 
     #[test]

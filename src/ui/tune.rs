@@ -1,5 +1,6 @@
 //! Tune tab: detect a sample's pitch and retune it to C5 (or anything) with full control.
 
+use crate::ui::HintExt as _;
 use super::layout::preview_apply;
 use super::theme::*;
 use super::widgets::{card, combo, section};
@@ -224,7 +225,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
             }
         });
         ui.horizontal(|ui| {
-            if ui.toggle_value(&mut t.ref_tone, "Reference tone").on_hover_text("Plays a sine at the target pitch so you can tune by ear").changed() {}
+            if ui.toggle_value(&mut t.ref_tone, "Reference tone").hint("Plays a sine at the target pitch so you can tune by ear").changed() {}
             if let Some(p) = &app.player {
                 let mut v = p.state.lock().tone_volume;
                 if ui.add(egui::Slider::new(&mut v, 0.0..=0.5).show_value(false)).changed() {
@@ -239,10 +240,10 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
     card(ui, |ui| {
         let s = &mut app.tune.settings;
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut s.correction, Correction::Static, "Static shift").on_hover_text("One fixed transposition: keeps slides/vibrato, like a sampler's pitch knob");
-            ui.selectable_value(&mut s.correction, Correction::Flatten, "Flatten (autotune)").on_hover_text("Correct every frame toward the target: robotic/T-Pain at fast retune");
-            ui.selectable_value(&mut s.correction, Correction::Vocoder, "Vocoder").on_hover_text("Analyse with the WORLD vocoder and resynthesise at the target pitch: very clean on voices and held notes");
-            ui.selectable_value(&mut s.correction, Correction::RootNoteOnly, "Root note only").on_hover_text("Don't change audio, just store the detected root note in the WAV");
+            ui.selectable_value(&mut s.correction, Correction::Static, "Static shift").hint("One fixed transposition: keeps slides/vibrato, like a sampler's pitch knob");
+            ui.selectable_value(&mut s.correction, Correction::Flatten, "Flatten (autotune)").hint("Correct every frame toward the target: robotic/T-Pain at fast retune");
+            ui.selectable_value(&mut s.correction, Correction::Vocoder, "Vocoder").hint("Analyse with the WORLD vocoder and resynthesise at the target pitch: very clean on voices and held notes");
+            ui.selectable_value(&mut s.correction, Correction::RootNoteOnly, "Root note only").hint("Don't change audio, just store the detected root note in the WAV");
         });
         if s.correction == Correction::Flatten {
             ui.add(egui::Slider::new(&mut s.strength, 0.0..=1.0).text("Strength"));
@@ -317,15 +318,15 @@ fn vocoder_ui(ui: &mut Ui, s: &mut crate::dsp::tune::TuneSettings) {
     let v = &mut s.vocoder;
     match v.engine {
         Engine::Hard | Engine::Soft => {
-            ui.add(egui::Slider::new(&mut v.formant_cents, -1200.0..=1200.0).text("Formant shift").suffix(" c")).on_hover_text("0 keeps the formants where they are (no chipmunk)");
+            ui.add(egui::Slider::new(&mut v.formant_cents, -1200.0..=1200.0).text("Formant shift").suffix(" c")).hint("0 keeps the formants where they are (no chipmunk)");
         }
         Engine::VocalTract => {
-            ui.add(egui::Slider::new(&mut v.beta, 0.0..=1.0).text("Warp")).on_hover_text("How much the formants below 3 kHz follow the pitch change");
+            ui.add(egui::Slider::new(&mut v.beta, 0.0..=1.0).text("Warp")).hint("How much the formants below 3 kHz follow the pitch change");
         }
         Engine::Hnm => {}
     }
-    ui.add(egui::Slider::new(&mut v.breath, 0.0..=5.0).text("Breathiness")).on_hover_text("1 = unchanged, 0 = fully periodic (no air), above 1 more air");
-    ui.add(egui::Slider::new(&mut v.hf_bias, 0.0..=1.0).text("Breath: highs only")).on_hover_text("0 changes the air at every frequency, 1 only above about 1.5 kHz");
+    ui.add(egui::Slider::new(&mut v.breath, 0.0..=5.0).text("Breathiness")).hint("1 = unchanged, 0 = fully periodic (no air), above 1 more air");
+    ui.add(egui::Slider::new(&mut v.hf_bias, 0.0..=1.0).text("Breath: highs only")).hint("0 changes the air at every frequency, 1 only above about 1.5 kHz");
 }
 
 /// Shared pitch-algorithm editor (used by Tune and Stretch/Pitch tabs).
@@ -451,8 +452,8 @@ pub fn rb_ui(ui: &mut Ui, o: &mut crate::dsp::rubberband::RbOptions, id: &str) {
     }
     ui.horizontal(|ui| {
         ui.label("Engine");
-        ui.selectable_value(&mut o.finer, true, "R3 finer").on_hover_text("Best quality, slower");
-        ui.selectable_value(&mut o.finer, false, "R2 faster").on_hover_text("Classic engine; the transient/detector/phase options apply here");
+        ui.selectable_value(&mut o.finer, true, "R3 finer").hint("Best quality, slower");
+        ui.selectable_value(&mut o.finer, false, "R2 faster").hint("Classic engine; the transient/detector/phase options apply here");
     });
     let mut pm = o.pitch_mode;
     ui.horizontal(|ui| {

@@ -2080,6 +2080,11 @@ fn gcurve(x: f64) -> f64 {
     }
 }
 
+/// Longest delay line any effect may allocate, in seconds.
+const MAX_FX_SECS: f64 = 20.0;
+/// Most chorus voices (per side).
+const MAX_CHORUS_VOICES: i32 = 64;
+
 #[derive(Clone, Copy, Default)]
 struct DelayRec {
     fb: i32,
@@ -2112,9 +2117,11 @@ struct Delay {
 impl Delay {
     fn build(rec: &DelayRec, fxrate: f64, block: usize, bpm: f64, start_on_target: bool) -> Self {
         let d = if rec.tempo != 0 { rnd(rec.time as f64 * fxrate * 0.3125 / bpm) } else { rnd(rec.time as f64 * fxrate / 384.0) };
-        let d = d.max(1) as usize;
-        let a = (1001f64.powf(rec.off.abs() as f64 / 512.0) - 1.0) * 50.0;
-        let o = rnd(a * fxrate / 100000.0).max(0) as usize;
+        // (saved states come from project files: keep the lines to MAX_FX_SECS)
+        let max = (fxrate * MAX_FX_SECS) as i64;
+        let d = d.clamp(1, max) as usize;
+        let a = (1001f64.powf(rec.off.abs().min(512) as f64 / 512.0) - 1.0) * 50.0;
+        let o = rnd(a * fxrate / 100000.0).clamp(0, max) as usize;
         let fb = rec.fb as f64 / 128.0;
         let v = rec.vol as f64 / 128.0;
         let gain = if v != 0.0 { copysign(gcurve(v.abs()), v) } else { 0.0 };
@@ -2206,7 +2213,15 @@ impl Chorus {
     const TABLE: [f64; 20] = [0.967, 1.039, 1.021, 0.1013, 0.977, 1.033, 0.997, 0.971, 1.061, 0.947, 1.031, 0.1009, 1.063, 0.953, 0.991, 1.049, 0.983, 1.051, 1.019, 1.069];
 
     fn build(p: &[i32; 7], fxrate: f64, max_block: usize) -> Self {
-        let n = p[0].max(1);
+        // (saved states come from project files: keep every value in its knob's range, so
+        // nothing below turns infinite or sizes a huge buffer)
+        let mut p = *p;
+        p[1] = p[1].clamp(0, 1024);
+        p[2] = p[2].clamp(0, 1024);
+        for v in &mut p[3..] {
+            *v = (*v).clamp(-128, 128);
+        }
+        let n = p[0].clamp(1, MAX_CHORUS_VOICES);
         let depth = ff(p[1] as f64 * 0.0009765625);
         let speed = ff(p[2] as f64 * 0.0009765625);
         let dly = ff(p[3] as f64 / 128.0);
@@ -2262,7 +2277,8 @@ impl Chorus {
             t.gl *= norm;
             t.gr *= norm;
         }
-        let maxdelay = rnd(mx as f64) as i32 + 8;
+        let mx = if mx.is_finite() { (mx as f64).clamp(0.0, fxrate * MAX_FX_SECS) } else { 0.0 };
+        let maxdelay = rnd(mx) as i32 + 8;
         let mut size = 1usize;
         while size < maxdelay as usize + 8 + max_block {
             size <<= 1;
@@ -2450,7 +2466,10 @@ impl Reverb {
         let lc = if lc_i == 19 { 0.0 } else { lc_i as f64 };
         let hc = if hc_i == 221 { 0.0 } else { hc_i as f64 };
         let damp = if damp_i == 221 { 0.0 } else { damp_i as f64 };
+        // (saved states come from project files: bound the room and pre-delay sizes)
+        let room = room.clamp(0, 1000);
         let pre_s = if tempo != 0 { rnd(pre_i as f64 * rate as f64 * 0.3125 / bpm) } else { rnd(pre_i as f64 * rate as f64 / 384.0) };
+        let pre_s = pre_s.clamp(0, (fxrate * MAX_FX_SECS) as i64);
         let decay = fd(dec as f64 * rate as f64 / 10.0);
         r.wet = fd(wet_i as f64 * 0.00390625);
         let f17 = fd(1.0 / rate as f64);
@@ -4917,6 +4936,32 @@ impl Engine {
             let hb = (n - pos).min(self.max_block);
             self.render_block(&mut left[pos..pos + hb], &mut right[pos..pos + hb], final_vol, final_pan);
             pos += hb;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Saved states come from project files: extreme values must neither allocate huge
+    /// buffers nor hang.
+    #[test]
+    fn hostile_state_stays_bounded() {
+        let fxrate = 4.0 * 44100.0;
+        let limit = (fxrate * MAX_FX_SECS) as usize + 4096;
+        for v in [i32::MAX, i32::MIN, -1, 0, 1 << 20] {
+            let rec = DelayRec { fb: v, time: v, off: v, vol: v, mode: 0, tempo: 0, serial: 0, on: 1 };
+            for tempo in [0, 1] {
+                let d = Delay::build(&DelayRec { tempo, ..rec }, fxrate, 512, 140.0, false);
+                assert!(d.bl.len() <= 2 * limit, "delay {v}: {}", d.bl.len());
+            }
+            let c = Chorus::build(&[v; 7], fxrate, 512);
+            assert!(c.hl.len() <= 2 * limit && c.taps.len() <= 2 * MAX_CHORUS_VOICES as usize, "chorus {v}");
+            for tempo in [0, 1] {
+                let r = Reverb::build(&[v; 9], tempo, fxrate, 140.0);
+                assert!(r.pre.len() <= limit && r.buf.iter().all(|b| b.len() <= limit), "reverb {v}");
+            }
         }
     }
 }

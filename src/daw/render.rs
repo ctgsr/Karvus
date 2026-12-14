@@ -147,11 +147,109 @@ pub struct RenderSettings {
     pub folder: Option<PathBuf>,
     /// File name without extension (empty: the project's name).
     pub name: String,
+    /// Audio renders: one file per track in a folder instead of the mixdown.
+    pub stems: bool,
+    pub stem_content: StemContent,
+    /// Group tracks get stems of their own too.
+    pub stem_groups: bool,
+    /// Bring the mixdown to a loudness before writing it.
+    pub loudness: LoudnessTarget,
 }
+
+/// Loudness normalisation of the mixdown (EBU R128 integrated loudness, true-peak ceiling).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoudnessTarget {
+    pub on: bool,
+    pub lufs: f32,
+    /// The true peak never goes above this (dBTP): the gain stops short of the target if needed.
+    pub ceiling: f32,
+}
+
+impl Default for LoudnessTarget {
+    fn default() -> Self {
+        Self { on: false, lufs: -14.0, ceiling: -1.0 }
+    }
+}
+
+/// Measure `buf`, bring it to `t` when on, and say what was done.
+pub fn apply_loudness(buf: &mut AudioBuf, t: &LoudnessTarget) -> String {
+    use crate::dsp::loudness::{measure, normalize_gain, SILENT};
+    let (i, tp, lra) = measure(&buf.channels, buf.sample_rate);
+    if i <= SILENT + 1.0 {
+        return "Silent: no loudness to measure".into();
+    }
+    let read = format!("{i:.1} LUFS, true peak {tp:.1} dBTP, range {lra:.1} LU");
+    if !t.on {
+        return read;
+    }
+    let g = normalize_gain(i, tp, t.lufs, t.ceiling);
+    let k = 10f32.powf(g / 20.0);
+    for c in buf.channels.iter_mut() {
+        for x in c.iter_mut() {
+            *x *= k;
+        }
+    }
+    let short = if g < t.lufs - i - 0.05 { format!(" (stopped {:.1} LU short: true-peak ceiling)", t.lufs - i - g) } else { String::new() };
+    format!("Was {read}; gain {g:+.1} dB to {:.1} LUFS{short}", i + g)
+}
+
+/// What one stem holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StemContent {
+    /// The track soloed through its groups and the master effects: the stems add up to the song.
+    #[default]
+    Mix,
+    /// The track's own output after its fader, without group or master effects.
+    TrackOnly,
+}
+
+impl StemContent {
+    pub const ALL: [StemContent; 2] = [StemContent::Mix, StemContent::TrackOnly];
+    pub fn label(self) -> &'static str {
+        match self {
+            StemContent::Mix => "Through the mix",
+            StemContent::TrackOnly => "Track only",
+        }
+    }
+}
+
+/// A name made safe for a file name (Windows also refuses \ : * ? " < > | and control characters).
+pub fn safe_name(name: &str) -> String {
+    let bad = |c: char| c == '/' || c == '\0' || (cfg!(windows) && (c.is_control() || r#"\:*?"<>|"#.contains(c)));
+    name.chars().map(|c| if bad(c) { '_' } else { c }).collect()
+}
+
+/// `01 Track name.ext`
+pub fn stem_file_name(i: usize, track: &str, ext: &str) -> String {
+    format!("{:02} {}.{ext}", i + 1, safe_name(track.trim()))
+}
+
+/// Cut the trailing silence of all the stems at the same point, so they keep one length.
+pub fn trim_together(bufs: &mut [AudioBuf]) {
+    let len = bufs.iter().map(|b| b.len()).max().unwrap_or(0);
+    let mut end = 0;
+    for b in bufs.iter() {
+        let mut e = b.len();
+        while e > end && b.channels.iter().all(|c| c[e - 1].abs() < 1e-5) {
+            e -= 1;
+        }
+        end = end.max(e);
+    }
+    let keep = (end + 2000).min(len);
+    for b in bufs.iter_mut() {
+        for c in b.channels.iter_mut() {
+            c.resize(keep, 0.0);
+        }
+    }
+}
+
+/// A stem's render: the closure renders its audio (reporting 0..1).
+pub type StemFn = Box<dyn FnOnce(&dyn Fn(f32)) -> AudioBuf + Send>;
 
 impl Default for RenderSettings {
     fn default() -> Self {
-        Self { what: What::Video, video: VideoFormat::Mp4H264, quality: Quality::High, audio: AudioFormat::Wav24, kbps: 320, range: Range::Song, folder: None, name: String::new() }
+        Self { what: What::Video, video: VideoFormat::Mp4H264, quality: Quality::High, audio: AudioFormat::Wav24, kbps: 320, range: Range::Song, folder: None, name: String::new(), stems: false, stem_content: StemContent::Mix, stem_groups: false, loudness: LoudnessTarget::default() }
     }
 }
 
@@ -172,13 +270,21 @@ impl RenderSettings {
             .or_else(|| Some(crate::platform::home()).filter(|h| !h.as_os_str().is_empty()))
             .unwrap_or_else(|| PathBuf::from("."))
     }
+    fn base_name(&self, project_name: &str) -> String {
+        safe_name(if self.name.trim().is_empty() { project_name } else { self.name.trim() })
+    }
     pub fn out_path(&self, project_name: &str, project_path: Option<&Path>) -> PathBuf {
         let folder = self.folder.clone().unwrap_or_else(|| Self::default_folder(project_path));
-        let name = if self.name.trim().is_empty() { project_name } else { self.name.trim() };
-        // (Windows also refuses \ : * ? " < > | and control characters in file names)
-        let bad = |c: char| c == '/' || c == '\0' || (cfg!(windows) && (c.is_control() || r#"\:*?"<>|"#.contains(c)));
-        let name: String = name.chars().map(|c| if bad(c) { '_' } else { c }).collect();
-        folder.join(format!("{name}.{}", self.ext()))
+        folder.join(format!("{}.{}", self.base_name(project_name), self.ext()))
+    }
+    /// The folder stems go in: `<folder>/<name> stems`.
+    pub fn stem_dir(&self, project_name: &str, project_path: Option<&Path>) -> PathBuf {
+        let folder = self.folder.clone().unwrap_or_else(|| Self::default_folder(project_path));
+        folder.join(format!("{} stems", self.base_name(project_name)))
+    }
+    /// Stems apply (audio renders only).
+    pub fn stem_render(&self) -> bool {
+        self.stems && self.what == What::Audio
     }
 }
 
@@ -221,6 +327,8 @@ pub struct Job {
     pub cancel: Arc<AtomicBool>,
     pub rx: Receiver<Result<PathBuf, String>>,
     pub out: PathBuf,
+    /// The mixdown's loudness (and the gain applied), once measured.
+    pub report: Arc<parking_lot::Mutex<Option<String>>>,
 }
 
 /// What a render needs besides its settings.
@@ -241,19 +349,41 @@ pub fn start<A: FnOnce(&dyn Fn(f32)) -> AudioBuf + Send + 'static>(s: &RenderSet
     let (p, st, c) = (progress.clone(), stage.clone(), cancel.clone());
     let s = s.clone();
     let o = out.clone();
+    let report = Arc::new(parking_lot::Mutex::new(None));
+    let rep = report.clone();
     std::thread::spawn(move || {
         let audio_part = if input.video.is_some() { 250.0 } else { 900.0 };
-        let buf = (input.audio)(&|f| p.store((f * audio_part) as u32, Ordering::Relaxed));
+        let mut buf = (input.audio)(&|f| p.store((f * audio_part) as u32, Ordering::Relaxed));
+        if !c.load(Ordering::Relaxed) {
+            *st.lock() = "Measuring loudness".into();
+            *rep.lock() = Some(apply_loudness(&mut buf, &s.loudness));
+        }
         let r = if c.load(Ordering::Relaxed) {
             Err(anyhow!("cancelled"))
         } else {
             match input.video {
                 Some((snap, cache, t0)) => {
                     let secs = buf.duration_secs().max(input.min_secs).max(0.1);
-                    let r = crate::video::export::render_to_file(&snap, &buf, &o, &cache, &c, t0, secs, &s.video.args(s.quality, s.kbps), &|f, stg| {
+                    let report = |f: f32, stg: &str| {
                         p.store(250 + (f * 750.0) as u32, Ordering::Relaxed);
                         *st.lock() = stg.to_string();
-                    });
+                    };
+                    let sw = s.video.args(s.quality, s.kbps);
+                    let r = match crate::video::hwenc::for_format(s.video) {
+                        Some(hw) => {
+                            let hw_args = crate::video::hwenc::args(s.video, hw, s.quality, s.kbps);
+                            let tag = |f: f32, stg: &str| report(f, &format!("{stg} ({})", hw.label()));
+                            match crate::video::export::render_to_file(&snap, &buf, &o, &cache, &c, t0, secs, &hw_args, &tag) {
+                                // the hardware encoder failed mid-way: the software one starts over
+                                Err(e) if !c.load(Ordering::Relaxed) => {
+                                    eprintln!("karvus: {} failed ({e:#}); encoding in software", hw.label());
+                                    crate::video::export::render_to_file(&snap, &buf, &o, &cache, &c, t0, secs, &sw, &report)
+                                }
+                                r => r,
+                            }
+                        }
+                        None => crate::video::export::render_to_file(&snap, &buf, &o, &cache, &c, t0, secs, &sw, &report),
+                    };
                     cache.drop_export_sizes();
                     r
                 }
@@ -270,7 +400,54 @@ pub fn start<A: FnOnce(&dyn Fn(f32)) -> AudioBuf + Send + 'static>(s: &RenderSet
         p.store(1000, Ordering::Relaxed);
         let _ = tx.send(r.map(|_| o).map_err(|e| format!("{e:#}")));
     });
-    Job { progress, stage, cancel, rx, out }
+    Job { progress, stage, cancel, rx, out, report }
+}
+
+/// Render stems one after another into `dir`, trimmed together, as `01 Name.ext`…
+pub fn start_stems(s: &RenderSettings, stems: Vec<(String, StemFn)>, dir: PathBuf) -> Job {
+    let progress = Arc::new(AtomicU32::new(0));
+    let stage = Arc::new(parking_lot::Mutex::new("Rendering stems".to_string()));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = channel();
+    let (p, st, c) = (progress.clone(), stage.clone(), cancel.clone());
+    let (fmt, kbps, out) = (s.audio, s.kbps, dir.clone());
+    std::thread::spawn(move || {
+        let n = stems.len().max(1);
+        let mut names = Vec::new();
+        let mut bufs = Vec::new();
+        let mut r: Result<()> = Ok(());
+        for (i, (name, f)) in stems.into_iter().enumerate() {
+            if c.load(Ordering::Relaxed) {
+                r = Err(anyhow!("cancelled"));
+                break;
+            }
+            *st.lock() = format!("Stem {} of {n}: {name}", i + 1);
+            bufs.push(f(&|x| p.store(((i as f32 + x) / n as f32 * 900.0) as u32, Ordering::Relaxed)));
+            names.push(name);
+        }
+        if r.is_ok() && c.load(Ordering::Relaxed) {
+            r = Err(anyhow!("cancelled"));
+        }
+        if r.is_ok() {
+            trim_together(&mut bufs);
+            r = std::fs::create_dir_all(&out).with_context(|| format!("making {}", out.display()));
+        }
+        if r.is_ok() {
+            for (i, (name, buf)) in names.iter().zip(&bufs).enumerate() {
+                *st.lock() = format!("Writing stem {} of {n}: {name}", i + 1);
+                let path = out.join(stem_file_name(i, name, fmt.ext()));
+                if let Err(e) = write_audio(buf, fmt, kbps, &path) {
+                    let _ = std::fs::remove_file(&path);
+                    r = Err(e.context(format!("stem {}: {name}", i + 1)));
+                    break;
+                }
+                p.store(900 + ((i + 1) as f32 / n as f32 * 100.0) as u32, Ordering::Relaxed);
+            }
+        }
+        p.store(1000, Ordering::Relaxed);
+        let _ = tx.send(r.map(|_| out).map_err(|e| format!("{e:#}")));
+    });
+    Job { progress, stage, cancel, rx, out: dir, report: Default::default() }
 }
 
 #[cfg(test)]
@@ -279,6 +456,27 @@ mod tests {
 
     /// A project can't send a render to a URL: the output must be a file in an existing
     /// local folder, and temporary files are new private files.
+    #[test]
+    fn loudness_normalisation() {
+        let sr = 48000;
+        let x: Vec<f32> = (0..sr * 6).map(|i| 0.05 * (std::f32::consts::TAU * 1000.0 * i as f32 / sr as f32).sin()).collect();
+        let mut b = AudioBuf::from_channels(vec![x.clone(), x], sr as u32);
+        let t = LoudnessTarget { on: true, lufs: -14.0, ceiling: -1.0 };
+        let msg = apply_loudness(&mut b, &t);
+        let (i, tp, _) = crate::dsp::loudness::measure(&b.channels, b.sample_rate);
+        assert!((i + 14.0).abs() < 0.15, "{i}: {msg}");
+        assert!(tp < -1.0 + 0.1);
+        // a hot target stops at the ceiling
+        let mut b2 = b.clone();
+        let msg = apply_loudness(&mut b2, &LoudnessTarget { lufs: 0.0, ..t });
+        let (_, tp, _) = crate::dsp::loudness::measure(&b2.channels, b2.sample_rate);
+        assert!((tp + 1.0).abs() < 0.15 && msg.contains("ceiling"), "{tp}: {msg}");
+        // off: measured, untouched
+        let mut b3 = b.clone();
+        assert!(apply_loudness(&mut b3, &LoudnessTarget::default()).contains("LUFS"));
+        assert_eq!(b3.channels, b.channels);
+    }
+
     #[test]
     fn output_is_local() {
         use crate::video::{local_output, TempFile};
@@ -303,6 +501,20 @@ mod tests {
         let p = a.0.clone();
         drop(a);
         assert!(!p.exists());
+    }
+
+    #[test]
+    fn stem_names() {
+        assert_eq!(stem_file_name(0, "Bass/Lead", "wav"), "01 Bass_Lead.wav");
+        assert_eq!(stem_file_name(11, "Kick", "flac"), "12 Kick.flac");
+        let s = RenderSettings { what: What::Audio, folder: Some("/out".into()), ..Default::default() };
+        assert_eq!(s.stem_dir("Song", None), PathBuf::from("/out/Song stems"));
+        // stems trimmed together keep one length
+        let mut bufs = vec![AudioBuf::from_channels(vec![vec![0.0; 10000]; 2], 48000), AudioBuf::from_channels(vec![vec![0.0; 10000]; 2], 48000)];
+        bufs[1].channels[0][3000] = 0.5;
+        trim_together(&mut bufs);
+        assert_eq!(bufs[0].len(), bufs[1].len());
+        assert_eq!(bufs[0].len(), 5001);
     }
 
     #[test]

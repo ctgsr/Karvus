@@ -4,7 +4,7 @@
 //! track in its cell, work out the cell's motion and colour effects for the active note,
 //! then rasterise all cells in horizontal bands on several threads.
 
-use super::fx::{VideoFx, VideoFxType};
+use super::fx::{BlendMode, VideoFx, VideoFxType};
 use super::media::{Image, Source};
 use super::model::{Cell, Fit, Lens, Roam, Scene, Transition};
 use super::snap::{Layer, VideoSnap};
@@ -15,7 +15,7 @@ use std::sync::Arc;
 pub type Frames<'a> = &'a (dyn Fn(&Path) -> Option<Arc<Source>> + Sync);
 
 #[derive(Clone, Copy)]
-struct Placement<'a> {
+pub(super) struct Placement<'a> {
     /// The track's video, or None for a colour fill.
     layer: Option<&'a Layer>,
     fill: [u8; 3],
@@ -41,13 +41,15 @@ impl<'a> Placement<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum Op {
+pub(super) enum Op {
     /// rgb' = m * rgb + off
     Matrix([f32; 9], [f32; 3]),
     Tint([f32; 3], f32),
     Invert(f32),
     Posterize(f32),
     Scanlines(f32, f32),
+    /// The cell's LUT (`Prepared::lut`), mixed in by this much.
+    Lut(f32),
     Key { cb: f32, cr: f32, tol: f32, soft: f32, spill: f32 },
     /// Colour grade: exposure gain, contrast, white balance gains, saturation, vibrance,
     /// lift, 1 / gamma, gain.
@@ -56,37 +58,37 @@ enum Op {
 
 /// Vibrato swirl: the picture turns by up to `angle` radians at its centre, less further out.
 #[derive(Clone, Copy)]
-struct Swirl {
-    angle: f32,
-    radius: f32,
+pub(super) struct Swirl {
+    pub(super) angle: f32,
+    pub(super) radius: f32,
     /// Centre, relative to the picture's centre, in output pixels.
-    c: [f32; 2],
+    pub(super) c: [f32; 2],
 }
 
 /// Scratch wave: a sideways ripple (in source pixels) and a smear along it.
 #[derive(Clone, Copy)]
-struct Wave {
-    amp: f32,
-    freq: f32,
-    phase: f32,
-    smear: f32,
+pub(super) struct Wave {
+    pub(super) amp: f32,
+    pub(super) freq: f32,
+    pub(super) phase: f32,
+    pub(super) smear: f32,
 }
 
 /// Outline and drop shadow of what a cell draws, from a coarse mask of its alpha.
-struct Mask {
+pub(super) struct Mask {
     /// Screen position of mask pixel (0, 0) and screen pixels per mask pixel.
-    x0: f32,
-    y0: f32,
-    f: f32,
-    w: usize,
-    h: usize,
+    pub(super) x0: f32,
+    pub(super) y0: f32,
+    pub(super) f: f32,
+    pub(super) w: usize,
+    pub(super) h: usize,
     /// Distance from the drawn shape, in screen pixels (0 inside).
-    dist: Vec<f32>,
+    pub(super) dist: Vec<f32>,
     /// Blurred alpha (shadow).
-    soft: Vec<f32>,
-    outline: Option<([f32; 3], f32, f32, f32)>,
+    pub(super) soft: Vec<f32>,
+    pub(super) outline: Option<([f32; 3], f32, f32, f32)>,
     /// (colour, offset x, offset y, opacity)
-    shadow: Option<([f32; 3], f32, f32, f32)>,
+    pub(super) shadow: Option<([f32; 3], f32, f32, f32)>,
 }
 
 impl Mask {
@@ -111,49 +113,92 @@ impl Mask {
     }
 }
 
-struct Prepared {
-    img: Arc<Image>,
-    clip: [i32; 4],
-    cx: f32,
-    cy: f32,
-    cos: f32,
-    sin: f32,
-    inv_sx: f32,
-    inv_sy: f32,
-    flip_h: bool,
-    flip_v: bool,
-    mirror: Option<u8>,
-    pix: f32,
-    ops: Vec<Op>,
-    alpha: f32,
+pub(super) struct Prepared {
+    pub(super) img: Arc<Image>,
+    pub(super) clip: [i32; 4],
+    pub(super) cx: f32,
+    pub(super) cy: f32,
+    pub(super) cos: f32,
+    pub(super) sin: f32,
+    pub(super) inv_sx: f32,
+    pub(super) inv_sy: f32,
+    pub(super) flip_h: bool,
+    pub(super) flip_v: bool,
+    pub(super) mirror: Option<u8>,
+    pub(super) pix: f32,
+    pub(super) ops: Vec<Op>,
+    pub(super) alpha: f32,
     /// Source region drawn (crop): x, y, width, height in pixels.
-    src: [f32; 4],
+    pub(super) src: [f32; 4],
     /// A turned cell: (cx, cy, cos, sin, half width, half height); pixels outside are skipped.
-    cell: Option<[f32; 6]>,
-    tv: Option<Tv>,
+    pub(super) cell: Option<[f32; 6]>,
+    pub(super) tv: Option<Tv>,
     /// The cell's own rectangle (the picture stays inside it; `clip` may be larger for an
     /// outline or shadow).
-    inner: [i32; 4],
-    swirl: Option<Swirl>,
-    wave: Option<Wave>,
-    mask: Option<Mask>,
+    pub(super) inner: [i32; 4],
+    pub(super) swirl: Option<Swirl>,
+    pub(super) wave: Option<Wave>,
+    pub(super) mask: Option<Mask>,
+    pub(super) blend: BlendMode,
+    pub(super) look: Look,
+    pub(super) lut: Option<Arc<super::lut::Lut>>,
+    /// The picture has transparency (text): its alpha is used.
+    pub(super) src_alpha: bool,
+}
+
+/// Blur, glow, sharpen, RGB split, vignette, grain and kaleidoscope of a cell (lengths in
+/// output pixels; 0 = off).
+#[derive(Clone, Copy, Default)]
+pub(super) struct Look {
+    pub(super) blur: f32,
+    pub(super) sharpen: f32,
+    pub(super) split: [f32; 2],
+    /// radius, amount, threshold
+    pub(super) glow: [f32; 3],
+    pub(super) grain: f32,
+    /// amount, size, softness
+    pub(super) vignette: [f32; 3],
+    /// slices (0: off), turn (radians)
+    pub(super) kaleido: [f32; 2],
+    pub(super) frame: u32,
+    /// half the cell's size (vignette, mask)
+    pub(super) half: [f32; 2],
+    /// shape + 1 (0: no mask), centre x, y (−1..1 of the cell), invert
+    pub(super) mask: [f32; 4],
+    /// half width, half height (fractions of the cell's), feather
+    pub(super) mask2: [f32; 3],
+}
+
+/// Coverage of a Mask effect at cell-centred position (vx, vy) (`mask_cover` in cell.wgsl).
+fn mask_cover(lk: &Look, vx: f32, vy: f32) -> f32 {
+    let [shape, mx, my, inv] = lk.mask;
+    let [sw, sh, f] = lk.mask2;
+    let nx = (vx / lk.half[0] - mx) / sw.max(1e-4);
+    let ny = (vy / lk.half[1] - my) / sh.max(1e-4);
+    let d = match shape as i32 {
+        1 => nx.abs().max(ny.abs()),
+        2 => (nx * nx + ny * ny).sqrt(),
+        _ => nx.abs() + ny.abs(),
+    };
+    let m = 1.0 - smoothstep(1.0 - f, 1.0, d);
+    if inv > 0.5 { 1.0 - m } else { m }
 }
 
 /// The old TV effect, resolved for one frame.
 #[derive(Clone, Copy)]
-struct Tv {
-    noise: f32,
+pub(super) struct Tv {
+    pub(super) noise: f32,
     /// Line wobble, in output pixels.
-    jitter: f32,
+    pub(super) jitter: f32,
     /// Colour bleed, in output pixels.
-    bleed: f32,
-    vignette: f32,
+    pub(super) bleed: f32,
+    pub(super) vignette: f32,
     /// Picture roll, as a fraction of the height.
-    roll: f32,
+    pub(super) roll: f32,
     /// Changes 30 times a second (noise and wobble).
-    frame: u32,
+    pub(super) frame: u32,
     /// Half the cell size (vignette).
-    half: [f32; 2],
+    pub(super) half: [f32; 2],
 }
 
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
@@ -164,10 +209,6 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn ease(p: f64) -> f32 {
-    let p = p.clamp(0.0, 1.0) as f32;
-    p * p * (3.0 - 2.0 * p)
-}
 
 pub fn hue_rgb(deg: f32) -> [f32; 3] {
     let h = (deg.rem_euclid(360.0)) / 60.0;
@@ -251,7 +292,7 @@ fn scene_placements<'a>(snap: &'a VideoSnap, sc: &Scene, w: f32, h: f32, alpha: 
     out.extend(sc.cells(w, h).iter().filter_map(|c| Placement::of(snap, c, alpha)));
 }
 
-fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
+pub(super) fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
     let [x0, y0, x1, y1] = p.rect;
     let (w, h) = (x1 - x0, y1 - y0);
     if w < 1.0 || h < 1.0 || p.alpha <= 0.001 {
@@ -284,6 +325,10 @@ fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
             swirl: None,
             wave: None,
             mask: None,
+            blend: BlendMode::Normal,
+            look: Look::default(),
+            lut: None,
+            src_alpha: false,
         });
     };
     // a trail cell shows the track as it was `delay` seconds ago
@@ -334,6 +379,9 @@ fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
     let mut swirl = None;
     let mut wave = None;
     let (mut outline, mut shadow) = (None, None);
+    let mut blend_mode = BlendMode::Normal;
+    let mut lut = None;
+    let mut look = Look { frame: (t * 30.0).max(0.0) as u32, half: [w * 0.5, h * 0.5], ..Default::default() };
     // the track's effects, then those of the clip the event comes from
     for fx in layer.fx.iter().chain(ev.fx.iter().flat_map(|v| v.iter())).filter(|f| f.enabled) {
         let v = |i: usize| VideoFx::p(fx, i);
@@ -414,6 +462,28 @@ fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
                 }
             }
             VideoFxType::Echo => {}
+            VideoFxType::Blend => blend_mode = BlendMode::from_param(v(0)),
+            VideoFxType::Lut => {
+                // one table per cell: a later LUT effect replaces an earlier one
+                if let Some(Ok(l)) = fx.file.as_deref().map(super::lut::load) {
+                    lut = Some(l);
+                    ops.push(Op::Lut(v(0)));
+                }
+            }
+            VideoFxType::Blur => look.blur += v(0) * k,
+            VideoFxType::Glow => look.glow = [v(0) * k, v(1), v(2).min(0.95)],
+            VideoFxType::Sharpen => look.sharpen += v(0),
+            VideoFxType::RgbSplit => {
+                let (s, c) = v(1).to_radians().sin_cos();
+                look.split = [v(0) * k * c, v(0) * k * s];
+            }
+            VideoFxType::Vignette => look.vignette = [v(0), v(1), v(2)],
+            VideoFxType::Grain => look.grain += v(0),
+            VideoFxType::Mask => {
+                look.mask = [v(0).round() + 1.0, v(1), v(2), v(6).round()];
+                look.mask2 = [v(3) * 0.5, v(4) * 0.5, v(5).clamp(0.0, 0.999)];
+            }
+            VideoFxType::Kaleidoscope => look.kaleido = [v(0).round().max(2.0), v(1).to_radians()],
             VideoFxType::NoteFade => {
                 let tf = t as f32;
                 let fin = v(0) / 1000.0;
@@ -459,6 +529,10 @@ fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
         swirl,
         wave,
         mask: None,
+        blend: blend_mode,
+        look,
+        lut,
+        src_alpha: super::text::is_text(path),
     };
     if outline.is_some() || shadow.is_some() {
         pr.mask = Some(build_mask(&pr, outline, shadow));
@@ -559,6 +633,41 @@ fn build_mask(p: &Prepared, outline: Option<([f32; 3], f32, f32, f32)>, shadow: 
 }
 
 #[inline]
+/// A 5 × 5 Gaussian of the cell's picture around (u, v) (crop pixels), `r` output pixels wide
+/// (`gauss` in cell.wgsl).
+fn gauss(p: &Prepared, u: f32, v: f32, r: f32) -> [f32; 3] {
+    const W: [f32; 5] = [1.0, 4.0, 6.0, 4.0, 1.0];
+    let (sw, sh) = (p.src[2], p.src[3]);
+    let (rx, ry) = (r * p.inv_sx.abs() * 0.5, r * p.inv_sy.abs() * 0.5);
+    let mut acc = [0.0f32; 3];
+    for j in 0..5 {
+        for i in 0..5 {
+            let w = W[i] * W[j] / 256.0;
+            let s = sample(&p.img, (u + (i as f32 - 2.0) * rx).clamp(0.0, sw - 0.01) + p.src[0], (v + (j as f32 - 2.0) * ry).clamp(0.0, sh - 0.01) + p.src[1]);
+            for k in 0..3 {
+                acc[k] += s[k] * w;
+            }
+        }
+    }
+    acc
+}
+
+/// The alpha of `img` at (u, v), bilinear like `sample`.
+fn sample_alpha(img: &Image, u: f32, v: f32) -> f32 {
+    let (w, h) = (img.w as i32, img.h as i32);
+    let fx = (u - 0.5).max(0.0);
+    let fy = (v - 0.5).max(0.0);
+    let x0 = (fx as i32).min(w - 1);
+    let y0 = (fy as i32).min(h - 1);
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let (ax, ay) = (fx - x0 as f32, fy - y0 as f32);
+    let a = |x: i32, y: i32| img.px[((y * w + x) * 4 + 3) as usize] as f32;
+    let top = a(x0, y0) + (a(x1, y0) - a(x0, y0)) * ax;
+    let bot = a(x0, y1) + (a(x1, y1) - a(x0, y1)) * ax;
+    (top + (bot - top) * ay) / 255.0
+}
+
 fn sample(img: &Image, u: f32, v: f32) -> [f32; 3] {
     let (w, h) = (img.w as i32, img.h as i32);
     let fx = (u - 0.5).max(0.0);
@@ -617,6 +726,18 @@ fn shade(p: &Prepared, x: i32, y: i32, fx: f32, fy: f32) -> Option<([f32; 3], f3
             lx = sw.c[0] + c * dx - s * dy;
             ly = sw.c[1] + s * dx + c * dy;
         }
+    }
+    if p.look.kaleido[0] > 0.0 {
+        let seg = std::f32::consts::TAU / p.look.kaleido[0];
+        let turn = p.look.kaleido[1];
+        let r = (lx * lx + ly * ly).sqrt();
+        let mut a = (ly.atan2(lx) - turn).rem_euclid(seg);
+        if a > seg * 0.5 {
+            a = seg - a;
+        }
+        let (s, c) = (a + turn).sin_cos();
+        lx = r * c;
+        ly = r * s;
     }
     if p.pix > 1.0 {
         lx = ((lx / p.pix).floor() + 0.5) * p.pix;
@@ -692,7 +813,45 @@ fn shade(p: &Prepared, x: i32, y: i32, fx: f32, fy: f32) -> Option<([f32; 3], f3
         }
         None => sample(&p.img, u + p.src[0], v + p.src[1]),
     };
+    let lk = &p.look;
+    if lk.blur > 0.0 {
+        c = gauss(p, u, v, lk.blur);
+    }
+    if lk.split != [0.0, 0.0] {
+        let (dx, dy) = (lk.split[0] * p.inv_sx, lk.split[1] * p.inv_sy);
+        c[0] = sample(&p.img, (u + dx).clamp(0.0, sw - 0.01) + p.src[0], (v + dy).clamp(0.0, sh - 0.01) + p.src[1])[0];
+        c[2] = sample(&p.img, (u - dx).clamp(0.0, sw - 0.01) + p.src[0], (v - dy).clamp(0.0, sh - 0.01) + p.src[1])[2];
+    }
+    if lk.sharpen > 0.0 {
+        let b = gauss(p, u, v, 1.5);
+        for i in 0..3 {
+            c[i] += lk.sharpen * (c[i] - b[i]);
+        }
+    }
+    if lk.glow[1] > 0.0 {
+        let b = gauss(p, u, v, lk.glow[0]);
+        for i in 0..3 {
+            c[i] += (b[i] - lk.glow[2]).max(0.0) / (1.0 - lk.glow[2]) * lk.glow[1];
+        }
+    }
+    if lk.vignette[0] > 0.0 {
+        let d = ((vx / lk.half[0]).powi(2) + (vy / lk.half[1]).powi(2)).sqrt();
+        let [amt, size, soft] = lk.vignette;
+        let g = 1.0 - amt * smoothstep(size * (1.0 - soft), size + soft * 0.5, d);
+        for ch in c.iter_mut() {
+            *ch *= g;
+        }
+    }
+    if lk.grain > 0.0 {
+        let n = noise(lk.frame.wrapping_mul(131).wrapping_add(x as u32), (y as u32) ^ lk.frame.wrapping_mul(17)) * 0.3 * lk.grain;
+        for ch in c.iter_mut() {
+            *ch += n;
+        }
+    }
     let mut a = p.alpha;
+    if p.src_alpha {
+        a *= sample_alpha(&p.img, u + p.src[0], v + p.src[1]);
+    }
     for op in &p.ops {
         match *op {
             Op::Matrix(m, off) => {
@@ -716,6 +875,14 @@ fn shade(p: &Prepared, x: i32, y: i32, fx: f32, fy: f32) -> Option<([f32; 3], f3
             Op::Posterize(l) => {
                 for ch in c.iter_mut() {
                     *ch = (ch.clamp(0.0, 1.0) * (l - 1.0)).round() / (l - 1.0);
+                }
+            }
+            Op::Lut(amt) => {
+                if let Some(l) = &p.lut {
+                    let o = l.apply(c);
+                    for i in 0..3 {
+                        c[i] = c[i].clamp(0.0, 1.0) + (o[i] - c[i].clamp(0.0, 1.0)) * amt;
+                    }
                 }
             }
             Op::Scanlines(amt, sp) => {
@@ -754,13 +921,24 @@ fn shade(p: &Prepared, x: i32, y: i32, fx: f32, fy: f32) -> Option<([f32; 3], f3
             }
         }
     }
+    if p.look.mask[0] > 0.0 {
+        a *= mask_cover(&p.look, vx, vy);
+    }
     if a <= 0.0 { None } else { Some((c, a)) }
 }
 
-fn blend(d: &mut [u8], c: [f32; 3], a: f32) {
+/// `o` (premultiplied colour, coverage) with `c` drawn over it at `a`, as `over` in cell.wgsl.
+fn over(o: &mut [f32; 4], c: [f32; 3], a: f32) {
     for k in 0..3 {
-        let s = c[k].clamp(0.0, 1.0) * 255.0;
-        d[k] = (s * a + d[k] as f32 * (1.0 - a)).round() as u8;
+        o[k] = c[k].clamp(0.0, 1.0) * a + o[k] * (1.0 - a);
+    }
+    o[3] = a + o[3] * (1.0 - a);
+}
+
+/// A cell's pixel `o` (shadow, outline and picture together) mixed into `d` by `mode`.
+fn put(d: &mut [u8], o: [f32; 4], mode: BlendMode) {
+    for k in 0..3 {
+        d[k] = (mode.apply(d[k] as f32 / 255.0, o[k], o[3]).clamp(0.0, 1.0) * 255.0).round() as u8;
     }
     d[3] = 255;
 }
@@ -776,24 +954,27 @@ fn raster(p: &Prepared, band: &mut [u8], y_start: i32, width: i32) {
         for x in xa..xb {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
             let i = row + x as usize * 4;
-            let d = &mut band[i..i + 4];
+            let mut o = [0.0f32; 4];
             if let Some(m) = &p.mask {
                 if let Some((col, dx, dy, op)) = m.shadow {
                     let a = m.at(&m.soft, fx - dx, fy - dy, 0.0) * op * p.alpha;
                     if a > 0.002 {
-                        blend(d, col, a);
+                        over(&mut o, col, a);
                     }
                 }
                 if let Some((col, th, soft, op)) = m.outline {
                     let dist = m.at(&m.dist, fx, fy, 1e6);
                     let a = (1.0 - smoothstep(th * (1.0 - soft), th + 0.5, dist)) * op * p.alpha;
                     if a > 0.002 {
-                        blend(d, col, a);
+                        over(&mut o, col, a);
                     }
                 }
             }
             if let Some((c, a)) = shade(p, x, y, fx, fy) {
-                blend(d, c, a);
+                over(&mut o, c, a);
+            }
+            if o[3] > 0.0 {
+                put(&mut band[i..i + 4], o, p.blend);
             }
         }
     }
@@ -842,12 +1023,12 @@ fn with_echoes<'a>(list: &[Placement<'a>]) -> Vec<Placement<'a>> {
     out
 }
 
-/// Rasterise placements (in z order) on top of `out`.
-fn draw(out: &mut Image, list: &[Placement], t: f64, k: f32, frames: Frames) {
+/// The cells of `list` (with their echoes) ready to draw, in z order. Frames are fetched (and
+/// JPEG-decoded) in parallel.
+pub(super) fn prepare_list(list: &[Placement], t: f64, k: f32, frames: Frames) -> Vec<Prepared> {
     let echoed = with_echoes(list);
     let list = &echoed[..];
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 12);
-    // fetch (and JPEG-decode) the frames in parallel
     let mut prepared: Vec<Option<Prepared>> = Vec::new();
     std::thread::scope(|s| {
         let hs: Vec<_> = list.chunks(list.len().div_ceil(threads).max(1)).map(|ch| s.spawn(move || ch.iter().map(|p| prepare(p, t, k, frames)).collect::<Vec<_>>())).collect();
@@ -855,7 +1036,13 @@ fn draw(out: &mut Image, list: &[Placement], t: f64, k: f32, frames: Frames) {
             prepared.extend(h.join().unwrap_or_default());
         }
     });
-    let prepared: Vec<Prepared> = prepared.into_iter().flatten().collect();
+    prepared.into_iter().flatten().collect()
+}
+
+/// Rasterise placements (in z order) on top of `out`.
+fn draw(out: &mut Image, list: &[Placement], t: f64, k: f32, frames: Frames) {
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 12);
+    let prepared = prepare_list(list, t, k, frames);
     if prepared.is_empty() {
         return;
     }
@@ -902,67 +1089,152 @@ pub fn render(snap: &VideoSnap, t: f64, out: &mut Image, frames: Frames) {
     }
 }
 
+/// What a frame is made of: one scene, a flash over one, a list of moving cells (morph and
+/// land transitions), or two scenes combined (`Two`: crossfade, wipe, pushes). Both the CPU
+/// and the GPU compositor draw from it, so they agree on what is shown.
+pub(super) enum Plan<'a> {
+    Scene(usize),
+    /// The scene, whitened by the amount (1 at the cue, 0 at the end).
+    Flash(usize, f32),
+    Cells([u8; 3], Vec<Placement<'a>>),
+    /// prev, cur, the transition and its eased progress (0..1).
+    Two(usize, usize, Transition, f64),
+}
+
+/// The plan of the frame at time `t`, `w` × `h` pixels (`snap` is already `at(t)`).
+pub(super) fn plan<'a>(snap: &'a VideoSnap, t: f64, w: f32, h: f32) -> Plan<'a> {
+    let (prev, cur, tr, p, curve) = snap.transition_at(t);
+    if p >= 1.0 || prev == cur && tr != Transition::Flash {
+        return Plan::Scene(cur);
+    }
+    let fade = matches!(tr, Transition::Crossfade | Transition::Dissolve | Transition::Flash);
+    // cells may overshoot their places; pictures are only shown between the two scenes
+    let e = curve.apply(p, fade);
+    let e01 = e.clamp(0.0, 1.0);
+    match tr {
+        Transition::Cut => Plan::Scene(cur),
+        Transition::Flash => Plan::Flash(cur, 1.0 - e01 as f32),
+        Transition::Morph | Transition::Land | Transition::Grow => {
+            let e = e as f32;
+            let (a, b) = (&snap.scenes[prev], &snap.scenes[cur]);
+            let eb = e.clamp(0.0, 1.0);
+            let bg = [0, 1, 2].map(|i| (a.bg[i] as f32 + (b.bg[i] as f32 - a.bg[i] as f32) * eb) as u8);
+            let (ca, cb) = (a.cells(w, h), b.cells(w, h));
+            // the same track and voice on the same layer is the same cell
+            let same = |x: &Cell, y: &Cell| x.layer == y.layer && x.slot.zip(y.slot).is_some_and(|(s, t)| s.track == t.track && s.voice == t.voice);
+            let mut list = Vec::new();
+            // cells only in the old scene leave (fade, or fly out), below the rest
+            let dot = |r: [f32; 4]| {
+                let (x, y) = ((r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5);
+                [x, y, x, y]
+            };
+            for c in ca.iter().filter(|c| !cb.iter().any(|x| same(c, x))) {
+                if tr == Transition::Grow && c.slot.is_some() {
+                    list.extend(Placement::of(snap, &Cell { rect: lerp_rect(c.rect, dot(c.rect), e), ..*c }, 1.0));
+                } else if tr == Transition::Land && c.slot.is_some() {
+                    let rect = lerp_rect(c.rect, off_screen(c.rect, w, h), e);
+                    list.extend(Placement::of(snap, &Cell { rect, ..*c }, 1.0));
+                } else {
+                    list.extend(Placement::of(snap, c, 1.0 - eb));
+                }
+            }
+            for c in &cb {
+                match ca.iter().find(|x| same(x, c)) {
+                    Some(o) => list.extend(Placement::of(snap, &Cell { rect: lerp_rect(o.rect, c.rect, e), alpha: o.alpha + (c.alpha - o.alpha) * eb, ..*c }, 1.0)),
+                    // new cells fade in, or land from the nearest edge
+                    None if tr == Transition::Grow && c.slot.is_some() => list.extend(Placement::of(snap, &Cell { rect: lerp_rect(dot(c.rect), c.rect, e), ..*c }, 1.0)),
+                    None if tr == Transition::Land && c.slot.is_some() => list.extend(Placement::of(snap, &Cell { rect: lerp_rect(off_screen(c.rect, w, h), c.rect, e), ..*c }, 1.0)),
+                    None => list.extend(Placement::of(snap, c, eb)),
+                }
+            }
+            Plan::Cells(bg, list)
+        }
+        _ => Plan::Two(prev, cur, tr, e01),
+    }
+}
+
+/// For the per-pixel transitions (Zoom, Iris, Clock, Blinds, Dissolve, Glitch, Diagonal): at
+/// output pixel (x, y) of a `w` × `h` frame and eased progress `e`, whether the new scene
+/// shows, and which of its pixels (`pick` in post.wgsl).
+pub(super) fn pick(tr: Transition, e: f32, x: i32, y: i32, w: i32, h: i32) -> (bool, i32, i32) {
+    let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+    let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
+    let (dx, dy) = (fx - cx, fy - cy);
+    match tr {
+        Transition::Zoom => {
+            if dx.abs() < cx * e && dy.abs() < cy * e {
+                let s = e.max(1e-4);
+                (true, ((cx + dx / s) as i32).clamp(0, w - 1), ((cy + dy / s) as i32).clamp(0, h - 1))
+            } else {
+                (false, x, y)
+            }
+        }
+        Transition::Iris => ((dx * dx + dy * dy).sqrt() < e * 0.5 * ((w * w + h * h) as f32).sqrt(), x, y),
+        Transition::Clock => {
+            let mut a = dx.atan2(-dy);
+            if a < 0.0 {
+                a += std::f32::consts::TAU;
+            }
+            (a / std::f32::consts::TAU < e, x, y)
+        }
+        Transition::Blinds => {
+            let slat = (w as f32 / 10.0).max(1.0);
+            (fx.rem_euclid(slat) / slat < e, x, y)
+        }
+        Transition::Dissolve => ((noise(x as u32, y as u32) + 1.0) * 0.5 < e, x, y),
+        Transition::Glitch => {
+            let step = (e * 24.0).floor() as u32;
+            let band = (y / 10) as u32;
+            let amp = (std::f32::consts::PI * e).sin() * 0.12 * w as f32;
+            let off = noise(band, step) * amp;
+            let sx = ((fx + off) as i32).clamp(0, w - 1);
+            // most bands switch half way; a few jump early or late
+            let early = noise(band, step.wrapping_add(97)) * 0.15;
+            (e >= 0.5 + early, sx, y)
+        }
+        _ => ((fx / w as f32 + fy / h as f32) * 0.5 < e, x, y),
+    }
+}
+
+/// The scene's placements, for drawing it on its own.
+pub(super) fn scene_list<'a>(snap: &'a VideoSnap, sc: usize, w: f32, h: f32) -> Vec<Placement<'a>> {
+    let mut list = Vec::new();
+    scene_placements(snap, &snap.scenes[sc], w, h, 1.0, &mut list);
+    list
+}
+
 fn render_at(snap: &VideoSnap, t: f64, out: &mut Image, frames: Frames) {
     let snap = &*snap.at(t);
     let k = out.h as f32 / snap.height.max(1) as f32;
-    let (prev, cur, tr, p) = snap.scene_at(t);
-    if p >= 1.0 || prev == cur && tr != Transition::Flash {
-        return render_scene(snap, cur, t, out, k, frames);
-    }
     let (w, h) = (out.w as f32, out.h as f32);
-    match tr {
-        Transition::Cut => render_scene(snap, cur, t, out, k, frames),
-        Transition::Flash => {
-            render_scene(snap, cur, t, out, k, frames);
-            let a = 1.0 - p as f32;
+    match plan(snap, t, w, h) {
+        Plan::Scene(sc) => render_scene(snap, sc, t, out, k, frames),
+        Plan::Flash(sc, a) => {
+            render_scene(snap, sc, t, out, k, frames);
             for px in out.px.chunks_exact_mut(4) {
                 for c in px.iter_mut().take(3) {
                     *c = (*c as f32 + (255.0 - *c as f32) * a) as u8;
                 }
             }
         }
-        Transition::Morph | Transition::Land => {
-            let e = ease(p);
-            let (a, b) = (&snap.scenes[prev], &snap.scenes[cur]);
-            let bg = [0, 1, 2].map(|i| (a.bg[i] as f32 + (b.bg[i] as f32 - a.bg[i] as f32) * e) as u8);
+        Plan::Cells(bg, list) => {
             fill(out, bg);
-            let (ca, cb) = (a.cells(w, h), b.cells(w, h));
-            // the same track and voice on the same layer is the same cell
-            let same = |x: &Cell, y: &Cell| x.layer == y.layer && x.slot.zip(y.slot).is_some_and(|(s, t)| s.track == t.track && s.voice == t.voice);
-            let mut list = Vec::new();
-            // cells only in the old scene leave (fade, or fly out), below the rest
-            for c in ca.iter().filter(|c| !cb.iter().any(|x| same(c, x))) {
-                if tr == Transition::Land && c.slot.is_some() {
-                    let rect = lerp_rect(c.rect, off_screen(c.rect, w, h), e);
-                    list.extend(Placement::of(snap, &Cell { rect, ..*c }, 1.0));
-                } else {
-                    list.extend(Placement::of(snap, c, 1.0 - e));
-                }
-            }
-            for c in &cb {
-                match ca.iter().find(|x| same(x, c)) {
-                    Some(o) => list.extend(Placement::of(snap, &Cell { rect: lerp_rect(o.rect, c.rect, e), alpha: o.alpha + (c.alpha - o.alpha) * e, ..*c }, 1.0)),
-                    // new cells fade in, or land from the nearest edge
-                    None if tr == Transition::Land && c.slot.is_some() => list.extend(Placement::of(snap, &Cell { rect: lerp_rect(off_screen(c.rect, w, h), c.rect, e), ..*c }, 1.0)),
-                    None => list.extend(Placement::of(snap, c, e)),
-                }
-            }
             draw(out, &list, t, k, frames);
         }
-        Transition::Crossfade | Transition::PushLeft | Transition::PushUp | Transition::Wipe => {
+        Plan::Two(prev, cur, tr, e) => {
             let mut a = Image::new(out.w, out.h);
             render_scene(snap, prev, t, &mut a, k, frames);
             render_scene(snap, cur, t, out, k, frames);
             let (ow, oh) = (out.w as usize, out.h as usize);
             match tr {
                 Transition::Crossfade => {
-                    let e = p as f32;
+                    let e = e as f32;
                     for (o, s) in out.px.iter_mut().zip(a.px.iter()) {
                         *o = (*s as f32 + (*o as f32 - *s as f32) * e) as u8;
                     }
                 }
                 Transition::Wipe => {
-                    let edge = (ease(p) * ow as f32) as usize;
+                    let edge = (e as f32 * ow as f32) as usize;
                     for y in 0..oh {
                         let r = y * ow * 4;
                         out.px[r + edge * 4..r + ow * 4].copy_from_slice(&a.px[r + edge * 4..r + ow * 4]);
@@ -970,7 +1242,7 @@ fn render_at(snap: &VideoSnap, t: f64, out: &mut Image, frames: Frames) {
                 }
                 Transition::PushLeft => {
                     // old scene slides out to the left, new one comes in from the right
-                    let sh = (ease(p) * ow as f32) as usize;
+                    let sh = (e as f32 * ow as f32) as usize;
                     let b = std::mem::replace(&mut out.px, a.px);
                     for y in 0..oh {
                         let r = y * ow * 4;
@@ -978,12 +1250,24 @@ fn render_at(snap: &VideoSnap, t: f64, out: &mut Image, frames: Frames) {
                         out.px[r + (ow - sh) * 4..r + ow * 4].copy_from_slice(&b[r..r + sh * 4]);
                     }
                 }
-                _ => {
-                    let sh = (ease(p) * oh as f32) as usize;
+                Transition::PushUp => {
+                    let sh = (e as f32 * oh as f32) as usize;
                     let b = std::mem::replace(&mut out.px, a.px);
                     let row = ow * 4;
                     out.px.copy_within(sh * row.., 0);
                     out.px[(oh - sh) * row..].copy_from_slice(&b[..sh * row]);
+                }
+                _ => {
+                    let (w, h) = (ow as i32, oh as i32);
+                    let new = out.px.clone();
+                    for y in 0..h {
+                        for x in 0..w {
+                            let (cur, sx, sy) = pick(tr, e as f32, x, y, w, h);
+                            let src = if cur { &new } else { &a.px };
+                            let (i, j) = (((y * w + x) * 4) as usize, ((sy * w + sx) * 4) as usize);
+                            out.px[i..i + 4].copy_from_slice(&src[j..j + 4]);
+                        }
+                    }
                 }
             }
         }
@@ -1286,6 +1570,192 @@ mod tests {
         let wv = with_fx(&[(VideoFxType::Wave, &[(0, 1.0), (1, 0.3), (2, 1.0), (3, 0.0)])], 1.0);
         assert!(blue(px(&wv, 50, 28)), "{:?}", px(&wv, 50, 28));
         assert!(!blue(px(&wv, 70, 88)), "{:?}", px(&wv, 70, 88));
+    }
+
+    /// A grey cell over red, half of it (top) at full strength, in each mode.
+    #[test]
+    fn blend_modes() {
+        use crate::video::fx::BlendMode;
+        let on = vec![ev(0.0, 10.0, 60)];
+        let grey = Source::still(8, 8, [128, 128, 128]);
+        let red = Source::still(8, 8, [200, 40, 0]);
+        let frames = move |p: &Path| match p.to_str()? {
+            "grey" => Some(grey.clone()),
+            "red" => Some(red.clone()),
+            _ => None,
+        };
+        let at = |mode: BlendMode, opacity: f32| {
+            let mut top = layer(2, "grey", on.clone(), NoteEnd::Hold);
+            let mut f = crate::video::fx::VideoFx::new(VideoFxType::Blend);
+            f.params = vec![mode as u8 as f32];
+            top.fx.push(f);
+            let mut o = crate::video::fx::VideoFx::new(VideoFxType::Opacity);
+            o.params = vec![opacity];
+            top.fx.push(o);
+            let mut sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+            sc.layers.push(sub(5, 1, 1, vec![Slot::new(2, 0, 0, 1, 1)], [0.0, 0.0, 1.0, 1.0]));
+            let s = snap(sc, vec![layer(1, "red", on.clone(), NoteEnd::Hold), top]);
+            let mut out = Image::new(40, 40);
+            render(&s, 1.0, &mut out, &frames);
+            px(&out, 20, 20)
+        };
+        let g = 128.0 / 255.0;
+        let expect = |f: &dyn Fn(f32, f32) -> f32| [200.0, 40.0, 0.0].map(|d: f32| (f(d / 255.0, g).clamp(0.0, 1.0) * 255.0).round() as u8);
+        assert!(near(at(BlendMode::Normal, 1.0), [128, 128, 128]));
+        assert!(near(at(BlendMode::Add, 1.0), expect(&|d, s| d + s)));
+        assert!(near(at(BlendMode::Screen, 1.0), expect(&|d, s| 1.0 - (1.0 - d) * (1.0 - s))));
+        assert!(near(at(BlendMode::Multiply, 1.0), expect(&|d, s| d * s)));
+        assert!(near(at(BlendMode::Subtract, 1.0), expect(&|d, s| d - s)));
+        assert!(near(at(BlendMode::Lighten, 1.0), expect(&|d, s| d.max(s))));
+        assert!(near(at(BlendMode::Darken, 1.0), expect(&|d, s| d.min(s))));
+        // half strength is half way from the red to the full-strength result (in the modes
+        // that don't clip)
+        for m in [BlendMode::Normal, BlendMode::Screen, BlendMode::Multiply] {
+            let (full, half) = (at(m, 1.0), at(m, 0.5));
+            let want = [0, 1, 2].map(|k| ((full[k] as f32 + [200.0, 40.0, 0.0][k]) / 2.0) as u8);
+            assert!(near(half, want), "{m:?}: {half:?} vs {want:?}");
+        }
+        // Add at half strength adds half the grey
+        assert!(near(at(BlendMode::Add, 0.5), expect(&|d, s| d + s * 0.5)));
+    }
+
+    /// Blur, sharpen, glow, RGB split, vignette, grain and kaleidoscope on the red / blue halves.
+    #[test]
+    fn look_effects() {
+        let plain = with_fx(&[], 1.0);
+        let red = |p: [u8; 3]| p[0] > 200 && p[2] < 50;
+        // blur mixes the halves near the edge, leaves the far sides alone
+        let b = with_fx(&[(VideoFxType::Blur, &[(0, 20.0)])], 1.0);
+        let mid = px(&b, 58, 60);
+        assert!(mid[0] > 60 && mid[2] > 60, "{mid:?}");
+        assert!(red(px(&b, 10, 60)));
+        // sharpen: no change on flat colour, an overshoot at the edge
+        let s = with_fx(&[(VideoFxType::Sharpen, &[(0, 3.0)])], 1.0);
+        assert_eq!(px(&s, 10, 60), px(&plain, 10, 60));
+        // glow: the bright red bleeds into the blue next to it
+        let g = with_fx(&[(VideoFxType::Glow, &[(0, 30.0), (1, 2.0), (2, 0.3)])], 1.0);
+        assert!(px(&g, 64, 60)[0] > px(&plain, 64, 60)[0] + 20, "{:?}", px(&g, 64, 60));
+        // RGB split sideways: red comes from the right and blue from the left, so each half
+        // loses its own colour near the edge and keeps it further out
+        let r = with_fx(&[(VideoFxType::RgbSplit, &[(0, 10.0), (1, 0.0)])], 1.0);
+        assert!(px(&r, 54, 60)[0] < 150 && px(&r, 66, 60)[2] < 100, "{:?} {:?}", px(&r, 54, 60), px(&r, 66, 60));
+        assert!(red(px(&r, 20, 60)));
+        // vignette: corners darker, the middle as it was
+        let v = with_fx(&[(VideoFxType::Vignette, &[(0, 1.0), (1, 0.5), (2, 0.2)])], 1.0);
+        assert!(px(&v, 3, 3)[0] < 40 && near(px(&v, 50, 60), px(&plain, 50, 60)), "{:?}", px(&v, 3, 3));
+        // grain changes from frame to frame
+        let g1 = with_fx(&[(VideoFxType::Grain, &[(0, 1.0)])], 1.0);
+        let g2 = with_fx(&[(VideoFxType::Grain, &[(0, 1.0)])], 1.1);
+        assert_ne!(g1.px, g2.px);
+        assert_ne!(g1.px, plain.px);
+        // two slices: the right half folds onto the left (a mirror through the middle)
+        let k = with_fx(&[(VideoFxType::Kaleidoscope, &[(0, 2.0), (1, 90.0)])], 1.0);
+        assert_eq!(px(&k, 20, 60), px(&k, 99, 60));
+    }
+
+    /// A LUT from a .cube file: an inverting table turns red into cyan, half way at Amount 0.5;
+    /// a missing file leaves the picture alone.
+    #[test]
+    fn lut_effect() {
+        let cube = crate::video::TempFile::new("karvus_lut_test", "cube").unwrap();
+        std::fs::write(&cube.0, crate::video::lut::invert_cube(9)).unwrap();
+        let draw = |file: &Path, amount: f32| {
+            let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+            let mut l = layer(1, "halves", vec![ev(0.0, 10.0, 60)], NoteEnd::Hold);
+            let mut f = crate::video::fx::VideoFx::new(VideoFxType::Lut);
+            f.params = vec![amount];
+            f.file = Some(file.to_path_buf());
+            l.fx.push(f);
+            let s = snap(sc, vec![l]);
+            let src = halves();
+            let mut out = Image::new(60, 60);
+            render(&s, 1.0, &mut out, &move |_: &Path| Some(src.clone()));
+            px(&out, 10, 30)
+        };
+        assert!(near(draw(&cube.0, 1.0), [0, 255, 255]), "{:?}", draw(&cube.0, 1.0));
+        assert!(near(draw(&cube.0, 0.5), [128, 128, 128]), "{:?}", draw(&cube.0, 0.5));
+        assert!(near(draw(Path::new("/nonexistent/x.cube"), 1.0), [255, 0, 0]));
+    }
+
+    /// Mask: an ellipse in the middle keeps the middle and drops the corners; inverted, the
+    /// other way round; moved right, the left side goes.
+    #[test]
+    fn mask_effect() {
+        let shown = |o: &Image, x, y| px(o, x, y) != [0, 0, 0];
+        let m = with_fx(&[(VideoFxType::Mask, &[(0, 1.0), (5, 0.0)])], 1.0);
+        assert!(shown(&m, 60, 60) && !shown(&m, 3, 3) && !shown(&m, 116, 116));
+        let inv = with_fx(&[(VideoFxType::Mask, &[(0, 1.0), (5, 0.0), (6, 1.0)])], 1.0);
+        assert!(!shown(&inv, 60, 60) && shown(&inv, 3, 3));
+        let r = with_fx(&[(VideoFxType::Mask, &[(0, 0.0), (1, 0.5), (3, 1.0), (4, 2.0), (5, 0.0)])], 1.0);
+        assert!(!shown(&r, 20, 60) && shown(&r, 100, 60), "{:?} {:?}", px(&r, 20, 60), px(&r, 100, 60));
+        // feathered: the edge fades
+        let f = with_fx(&[(VideoFxType::Mask, &[(0, 1.0), (5, 0.8)])], 1.0);
+        let edge = px(&f, 60, 50)[0];
+        assert!(edge > 10 && edge < 245, "{edge}");
+    }
+
+    /// A text source: its letters show over what is under them, the rest is see-through.
+    #[test]
+    fn text_cells_are_transparent() {
+        use crate::video::text::{render as draw_text, text_source, TextSpec};
+        let spec = TextSpec { text: "O".into(), size: 0.8, color: [255, 255, 0], outline_w: 0.0, ..Default::default() };
+        let path = text_source(&spec);
+        let txt = Source::image(draw_text(&spec, 90), path.clone());
+        let red = Source::still(8, 8, [255, 0, 0]);
+        let frames = move |p: &Path| if crate::video::text::is_text(p) { Some(txt.clone()) } else { Some(red.clone()) };
+        let on = vec![ev(0.0, 10.0, 60)];
+        let mut top = layer(2, "x", on.clone(), NoteEnd::Hold);
+        top.sources = vec![path];
+        let mut sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+        sc.layers.push(sub(5, 1, 1, vec![Slot::new(2, 0, 0, 1, 1)], [0.0, 0.0, 1.0, 1.0]));
+        let s = VideoSnap { width: 160, height: 90, ..snap(sc, vec![layer(1, "red", on, NoteEnd::Hold), top]) };
+        let mut out = Image::new(160, 90);
+        render(&s, 1.0, &mut out, &frames);
+        assert_eq!(px(&out, 3, 3), [255, 0, 0], "red shows through around the letter");
+        let yellow = (0..160).flat_map(|x| (0..90).map(move |y| (x, y))).filter(|&(x, y)| near(px(&out, x, y), [255, 255, 0])).count();
+        assert!(yellow > 100, "{yellow}");
+    }
+
+    /// The new transitions, half way: what shows where.
+    #[test]
+    fn per_pixel_transitions() {
+        use crate::video::model::{Ease, Transition as T};
+        let (w, h) = (100, 60);
+        let at = |tr, x, y| pick(tr, 0.5, x, y, w, h).0;
+        assert!(at(T::Iris, 50, 30) && !at(T::Iris, 1, 1));
+        assert!(at(T::Clock, 70, 10) && !at(T::Clock, 30, 10), "a hand from twelve, clockwise");
+        assert!(at(T::Zoom, 50, 30) && !at(T::Zoom, 2, 2));
+        assert_eq!(pick(T::Zoom, 0.5, 26, 30, w, h).1, 3, "the new scene at half size: 26.5 is 23.5 left of the middle, 47 in the source");
+        assert!(at(T::Diagonal, 5, 5) && !at(T::Diagonal, 95, 55));
+        assert!(at(T::Blinds, 2, 30) && !at(T::Blinds, 8, 30));
+        let n = (0..w).flat_map(|x| (0..h).map(move |y| (x, y))).filter(|&(x, y)| at(T::Dissolve, x, y)).count();
+        assert!((n as f32 / (w * h) as f32 - 0.5).abs() < 0.05, "{n}");
+        assert!((0..h).all(|y| !pick(T::Glitch, 0.0, 10, y, w, h).0) && (0..h).all(|y| pick(T::Glitch, 1.0, 10, y, w, h).0));
+        // easing curves end where they should
+        for e in Ease::ALL {
+            assert!(e.apply(0.0, false).abs() < 1e-9 && (e.apply(1.0, false) - 1.0).abs() < 1e-9, "{e:?}");
+        }
+        assert!(Ease::Back.apply(0.8, false) > 1.0, "overshoots");
+        assert_eq!(Ease::Steps.apply(0.3, false), 0.25);
+        // Grow: a new cell starts as a point in its middle and grows to its place
+        let red = Source::still(8, 8, [255, 0, 0]);
+        let frames = move |_: &Path| Some(red.clone());
+        let on = vec![ev(0.0, 10.0, 60)];
+        let a = Scene { id: 1, name: "A".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![] }, bg: [0; 3], layers: vec![] };
+        let b = Scene { id: 2, name: "B".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+        let mut s = snap(a, vec![layer(1, "red", on, NoteEnd::Hold)]);
+        s.scenes.push(b);
+        s.cues = vec![crate::video::snap::CueSnap { start: 1.0, len: 2.0, scene: 1, transition: T::Grow, ease: Ease::Linear }];
+        let mut out = Image::new(120, 120);
+        render(&s, 2.0, &mut out, &frames);
+        assert!(near(px(&out, 60, 60), [255, 0, 0]) && near(px(&out, 5, 5), [0, 0, 0]), "half grown");
+        render(&s, 3.5, &mut out, &frames);
+        assert!(near(px(&out, 5, 5), [255, 0, 0]));
+        assert_eq!(Ease::Auto.apply(0.25, true), 0.25, "fades stay linear");
+        assert!(Ease::In.apply(0.5, false) < 0.2 && Ease::Out.apply(0.5, false) > 0.8);
+        // cues saved before easing load as Auto
+        let c: crate::video::model::Cue = serde_json::from_str(r#"{"id":1,"beat":4.0,"scene":2,"transition":"Wipe","len":1.0}"#).unwrap();
+        assert_eq!(c.ease, Ease::Auto);
     }
 
     #[test]

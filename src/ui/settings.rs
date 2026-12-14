@@ -1,3 +1,4 @@
+use crate::ui::HintExt as _;
 use super::theme::*;
 use super::widgets::{card, combo, section};
 use crate::app::App;
@@ -14,6 +15,7 @@ pub fn window(app: &mut App, ui: &mut Ui) {
     }
     egui::Window::new("Settings")
         .id(egui::Id::NULL.with("karvus_settings"))
+        .constrain_to(crate::ui::window_bounds(ui.ctx(), egui::Id::NULL.with("karvus_settings")))
         .open(&mut open)
         .default_size([520.0, 640.0])
         .pivot(egui::Align2::CENTER_CENTER)
@@ -75,8 +77,8 @@ fn appearance(app: &mut App, ui: &mut Ui) {
                 ("Dim text", &mut c.text_dim, "Secondary text"),
             ];
             for (i, (name, rgb, help)) in rows.into_iter().enumerate() {
-                ui.label(name).on_hover_text(help);
-                egui::color_picker::color_edit_button_srgb(ui, rgb).on_hover_text(help);
+                ui.label(name).hint(help);
+                egui::color_picker::color_edit_button_srgb(ui, rgb).hint(help);
                 if i % 2 == 1 {
                     ui.end_row();
                 }
@@ -90,7 +92,7 @@ fn appearance(app: &mut App, ui: &mut Ui) {
             crate::ui::theme::set(ui.ctx(), p.palette);
         }
         ui.horizontal(|ui| {
-            if ui.button("Export theme…").on_hover_text("Save these colours to a .json file").clicked() {
+            if ui.button("Export theme…").hint("Save these colours to a .json file").clicked() {
                 let name = p.theme.clone();
                 if let Some(f) = rfd::FileDialog::new().add_filter("Karvus theme", &["json"]).set_file_name(format!("{name}.json")).save_file() {
                     let t = crate::ui::theme::ThemeFile { name, palette: p.palette };
@@ -100,7 +102,7 @@ fn appearance(app: &mut App, ui: &mut Ui) {
                     };
                 }
             }
-            if ui.button("Import theme…").on_hover_text("Load colours from a theme file").clicked() {
+            if ui.button("Import theme…").hint("Load colours from a theme file").clicked() {
                 if let Some(f) = rfd::FileDialog::new().add_filter("Karvus theme", &["json"]).pick_file() {
                     match crate::ui::theme::ThemeFile::load(&f) {
                         Ok(t) => {
@@ -116,7 +118,7 @@ fn appearance(app: &mut App, ui: &mut Ui) {
         let p = &mut app.prefs;
         ui.horizontal(|ui| {
             ui.label("Interface size");
-            ui.add(egui::Slider::new(&mut p.ui_scale, 0.6..=2.0).step_by(0.05).custom_formatter(|v, _| format!("{:.0} %", v * 100.0))).on_hover_text("Scales the whole window (applied when you let go)");
+            ui.add(egui::Slider::new(&mut p.ui_scale, 0.6..=2.0).step_by(0.05).custom_formatter(|v, _| format!("{:.0} %", v * 100.0))).hint("Scales the whole window (applied when you let go)");
             if (p.ui_scale - 1.0).abs() > 1e-3 && ui.small_button("100 %").clicked() {
                 p.ui_scale = 1.0;
             }
@@ -128,7 +130,7 @@ fn appearance(app: &mut App, ui: &mut Ui) {
             }
         })
         .response
-        .on_hover_text("How Karvus opens next time. Shift+F11 switches fullscreen at any time.");
+        .hint("How Karvus opens next time. Shift+F11 switches fullscreen at any time.");
     });
 }
 
@@ -144,12 +146,12 @@ fn transcription(app: &mut App, ui: &mut Ui) {
         });
         ui.add_enabled_ui(!busy, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("Choose folder…").on_hover_text("Keep the models somewhere else (another disk, a shared folder)").clicked() {
+                if ui.button("Choose folder…").hint("Keep the models somewhere else (another disk, a shared folder)").clicked() {
                     if let Some(dir) = rfd::FileDialog::new().set_directory(&cur).pick_folder() {
                         app.models_change = Some(dir);
                     }
                 }
-                if app.prefs.models_dir.is_some() && ui.button("Default folder").on_hover_text(crate::models::default_dir().display().to_string()).clicked() {
+                if app.prefs.models_dir.is_some() && ui.button("Default folder").hint(crate::models::default_dir().display().to_string()).clicked() {
                     app.models_change = Some(crate::models::default_dir());
                 }
                 if ui.button("Open folder").clicked() {
@@ -213,7 +215,7 @@ fn transcription(app: &mut App, ui: &mut Ui) {
         crate::ui::daw::transcribe::model_rows(ui, &mut app.daw.transcribe.downloads, None);
         ui.label(RichText::new(crate::models::LICENSE_NOTE).small().color(pal::text_dim()));
         ui.add_space(4.0);
-        ui.checkbox(&mut app.prefs.transcribe_gpu, "Use the GPU (Vulkan) when there is one").on_hover_text("The default in the Convert to MIDI window; the CPU works too, more slowly");
+        ui.checkbox(&mut app.prefs.transcribe_gpu, "Use the GPU (Vulkan) when there is one").hint("The default in the Convert to MIDI window; the CPU works too, more slowly");
         ui.horizontal(|ui| {
             ui.label("Helper");
             match crate::models::helper() {
@@ -222,12 +224,12 @@ fn transcription(app: &mut App, ui: &mut Ui) {
             };
         });
         ui.horizontal(|ui| {
-            if ui.button("Choose helper…").on_hover_text("Use a separate karvus-muscriptor program instead of the built-in one").clicked() {
+            if ui.button("Choose helper…").hint("Use a separate karvus-muscriptor program instead of the built-in one").clicked() {
                 if let Some(f) = rfd::FileDialog::new().pick_file() {
                     app.prefs.helper = Some(f);
                 }
             }
-            if app.prefs.helper.is_some() && ui.button("Use the built-in one").on_hover_text("The helper built into karvus (or a karvus-muscriptor next to it or on the PATH)").clicked() {
+            if app.prefs.helper.is_some() && ui.button("Use the built-in one").hint("The helper built into karvus (or a karvus-muscriptor next to it or on the PATH)").clicked() {
                 app.prefs.helper = None;
             }
         });
@@ -239,11 +241,11 @@ fn projects(app: &mut App, ui: &mut Ui) {
     card(ui, |ui| {
         let p = &mut app.prefs;
         ui.horizontal(|ui| {
-            ui.checkbox(&mut p.autosave, "Autosave every").on_hover_text("While a project has unsaved changes, keep a copy for crash recovery");
+            ui.checkbox(&mut p.autosave, "Autosave every").hint("While a project has unsaved changes, keep a copy for crash recovery");
             ui.add_enabled(p.autosave, egui::DragValue::new(&mut p.autosave_secs).range(10..=3600).speed(1.0).suffix(" s"));
         });
         ui.label(RichText::new(format!("Copies go to {}", crate::daw::file::autosave_dir().display())).small().color(pal::text_dim()));
-        ui.checkbox(&mut p.follow, "Follow the playhead (at start)").on_hover_text("The Follow button's setting when Karvus starts");
+        ui.checkbox(&mut p.follow, "Follow the playhead (at start)").hint("The Follow button's setting when Karvus starts");
     });
 }
 
@@ -280,7 +282,7 @@ fn plugins(app: &mut App, ui: &mut Ui) {
                 changed = true;
             }
             let defaults: Vec<String> = crate::plugins::default_search_paths(fmt).iter().map(|p| p.display().to_string()).collect();
-            ui.label(RichText::new("Also searched: standard folders").small().color(pal::text_dim())).on_hover_text(defaults.join("\n"));
+            ui.label(RichText::new("Also searched: standard folders").small().color(pal::text_dim())).hint(defaults.join("\n"));
         }
         if ui.button("Rescan plugins").clicked() || changed {
             // the scan reads the folders from the saved settings
@@ -290,7 +292,7 @@ fn plugins(app: &mut App, ui: &mut Ui) {
         }
         ui.separator();
         ui.checkbox(&mut app.prefs.load_any_plugin, "Projects may load any plugin file")
-            .on_hover_text("Off: a project only loads plugins in the folders above, the standard folders, scanned ones, or ones you loaded yourself. On: it loads whatever file it names.");
+            .hint("Off: a project only loads plugins in the folders above, the standard folders, scanned ones, or ones you loaded yourself. On: it loads whatever file it names.");
         if app.prefs.load_any_plugin {
             ui.label(RichText::new("Only open projects you trust: loading a plugin runs its code, and a project from someone else could name any program.").small().color(pal::warn()));
         }
@@ -314,7 +316,7 @@ fn audio_devices(app: &mut App, ui: &mut Ui) {
         let hosts = crate::audio_dev::hosts();
         let id = egui::Id::NULL.with("audio_dev_lists");
         let mut lists: DevLists = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-        let refresh = ui.button("Refresh devices").on_hover_text("Look for devices again (after plugging one in, or starting JACK)").clicked();
+        let refresh = ui.button("Refresh devices").hint("Look for devices again (after plugging one in, or starting JACK)").clicked();
         if refresh || lists.host != a.host || (lists.outputs.is_empty() && lists.inputs.is_empty() && lists.host.is_empty()) {
             lists = DevLists { host: a.host.clone(), outputs: crate::audio_dev::outputs(&a.host), inputs: crate::audio_dev::inputs(&a.host) };
             ui.data_mut(|d| d.insert_temp(id, lists.clone()));
@@ -360,7 +362,7 @@ fn audio_devices(app: &mut App, ui: &mut Ui) {
             ui.label(RichText::new(err).small().color(pal::warn()));
         }
         let changed = app.prefs.audio != app.daw.audio_applied;
-        if ui.add_enabled(changed, egui::Button::new("Apply")).on_hover_text("Open the chosen devices now (a different sample rate applies when Karvus starts again)").clicked() {
+        if ui.add_enabled(changed, egui::Button::new("Apply")).hint("Open the chosen devices now (a different sample rate applies when Karvus starts again)").clicked() {
             app.daw.audio_applied = app.prefs.audio.clone();
             crate::settings::set(app.prefs.clone());
             let _ = crate::settings::save(&app.prefs);
@@ -378,12 +380,99 @@ fn audio_devices(app: &mut App, ui: &mut Ui) {
     });
 }
 
+/// MIDI inputs: all of them, or the ones ticked; a light on each while it sends.
+fn midi_inputs(app: &mut App, ui: &mut Ui) {
+    section(ui, "MIDI inputs");
+    card(ui, |ui| {
+        let id = egui::Id::NULL.with("midi_ports");
+        let mut ports: Option<Vec<String>> = ui.data(|d| d.get_temp(id));
+        let refresh = ui.button("Refresh").hint("Look for MIDI devices again (Karvus also checks every few seconds)").clicked();
+        if refresh || ports.is_none() {
+            if let Some(m) = &mut app.midi {
+                m.refresh();
+            }
+            ports = Some(crate::midi_in::ports());
+            ui.data_mut(|d| d.insert_temp(id, ports.clone()));
+        }
+        let ports = ports.unwrap_or_default();
+        let m = &mut app.prefs.midi;
+        ui.checkbox(&mut m.all, "All inputs").hint("Use every MIDI input, also ones plugged in later");
+        if ports.is_empty() {
+            ui.label(RichText::new("No MIDI inputs found.").small().color(pal::text_dim()));
+        }
+        let open = app.midi.as_ref().map(|x| x.connected()).unwrap_or_default();
+        for p in &ports {
+            ui.horizontal(|ui| {
+                let lit = app.midi.as_ref().is_some_and(|x| x.active(p));
+                let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 4.0, if lit { pal::accent() } else if open.contains(p) { pal::bg_raised() } else { pal::bg() });
+                ui.add_enabled_ui(!m.all, |ui| {
+                    let mut on = m.all || m.inputs.contains(p);
+                    if ui.checkbox(&mut on, p).changed() {
+                        m.inputs.retain(|x| x != p);
+                        if on {
+                            m.inputs.push(p.clone());
+                        }
+                    }
+                });
+            });
+        }
+        ui.label(RichText::new("Notes play the selected track, or the armed instrument tracks (R) and record into them. The sustain pedal works on every instrument.").small().color(pal::text_dim()));
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    });
+}
+
 pub fn panel(app: &mut App, ui: &mut Ui) {
     audio_devices(app, ui);
+    midi_inputs(app, ui);
     appearance(app, ui);
     transcription(app, ui);
     projects(app, ui);
     plugins(app, ui);
+
+    section(ui, "Video preview");
+    card(ui, |ui| {
+        let q = app.prefs.video_preview;
+        ui.horizontal(|ui| {
+            ui.label("Preset");
+            for (name, p) in crate::settings::VideoPreview::PRESETS {
+                ui.selectable_value(&mut app.prefs.video_preview, p, name);
+            }
+        });
+        if let Some(n) = crate::ui::daw::video::quality_controls(ui, &q) {
+            app.prefs.video_preview = n;
+        }
+        ui.label(RichText::new("Only the live preview: renders always decode and draw at the full size.").small().color(pal::text_dim()));
+        ui.checkbox(&mut app.prefs.video_gpu, "Draw the video on the GPU").hint("The preview and video renders are composited on the graphics card (much faster with many cells and effects). Off: on the CPU");
+        let gpu = if !app.prefs.video_gpu {
+            "Drawing on the CPU.".to_string()
+        } else if crate::video::gpu_in_use() {
+            format!("Drawing on {}.", crate::video::gpu::adapter_name().unwrap_or_default())
+        } else {
+            "No usable GPU: drawing on the CPU.".to_string()
+        };
+        ui.label(RichText::new(gpu).small().color(pal::text_dim()));
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut app.prefs.video_proxies, "Keep preview copies (proxies)").hint("The preview's small frames of each video are kept in the cache folder, so the next time a project opens its videos show at once. Renders always read the originals");
+            let mb = crate::video::media::proxy_bytes() as f64 / 1e6;
+            if mb > 0.0 && ui.small_button(format!("Clear ({mb:.0} MB)")).clicked() {
+                let _ = std::fs::remove_dir_all(crate::video::media::proxy_dir());
+            }
+        });
+        ui.checkbox(&mut app.prefs.video_hw_encode, "Encode MP4 renders on the graphics card").hint("H.264 / H.265 through NVENC, Quick Sync, AMF or VA-API when ffmpeg can use one here; software otherwise");
+    });
+
+    section(ui, "Assistants (MCP)");
+    card(ui, |ui| {
+        ui.checkbox(&mut app.prefs.mcp_live, "Let assistants work on the open project").hint("MCP clients (Claude Code, Claude Desktop…) started with `karvus --mcp` reach this window: they can read and change the project, and each change is one undo step");
+        let state = match (&app.mcp, app.prefs.mcp_live) {
+            (Some(_), _) => "On: `karvus --mcp` works on this window's project. Only programs run as you can connect.",
+            (None, true) => "Starting…",
+            (None, false) => "Off: `karvus --mcp` works headless on a project file instead.",
+        };
+        ui.label(RichText::new(state).small().color(pal::text_dim()));
+        ui.label(RichText::new("Add Karvus to Claude Code with:  claude mcp add karvus -- karvus --mcp").small().monospace().color(pal::text_dim()));
+    });
 
     section(ui, "Note naming");
     card(ui, |ui| {
@@ -473,6 +562,10 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                 ui.label(d);
             });
         }
+    });
+    section(ui, "Keyboard shortcuts");
+    card(ui, |ui| {
+        egui::CollapsingHeader::new(format!("{} commands", crate::ui::shortcuts::Cmd::ALL.len())).id_salt("set_shortcuts").show(ui, |ui| crate::ui::shortcuts::editor(ui, &mut app.prefs));
     });
     commit(app, ui);
 }

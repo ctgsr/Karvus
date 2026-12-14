@@ -2,6 +2,7 @@
 //! sends, fader and comment, and the selected clip with its number key and its own audio
 //! and video effects.
 
+use crate::ui::HintExt as _;
 use super::strip::{balance, chips, db_text, fader, peak_box, vmeter_peak, Chip, ChipKind};
 use super::track_color;
 use crate::app::App;
@@ -70,7 +71,7 @@ fn track(app: &mut App, ui: &mut Ui, tid: u64) {
                 if t.color % super::TRACK_COLOR_COUNT == i {
                     ui.painter().rect_stroke(r, 3.0, egui::Stroke::new(2.0, pal::text()), egui::StrokeKind::Outside);
                 }
-                if resp.on_hover_text("Track colour").clicked() {
+                if resp.hint("Track colour").clicked() {
                     t.color = i;
                 }
             }
@@ -87,25 +88,41 @@ fn track(app: &mut App, ui: &mut Ui, tid: u64) {
             });
         });
         ui.horizontal(|ui| {
-            let audio = t.kind == TrackKind::Audio;
-            let mut list = vec![Chip("M", t.mute, ChipKind::Mute, "Mute"), Chip("S", t.solo, ChipKind::Solo, "Solo"), Chip("Ø", t.invert, ChipKind::Ghost, "Flip the polarity")];
-            if audio {
-                list.push(Chip("R", t.armed, ChipKind::Record, "Arm for recording: Record puts the audio input on this track"));
+            let armable = t.kind != TrackKind::Group;
+            let mut list = vec![Chip("M", t.mute, ChipKind::Mute, "Mute"), Chip("S", t.solo, ChipKind::Solo, "Solo"), Chip("Ø", t.invert, ChipKind::Ghost, "Flip the polarity"), Chip("V", t.video_only, ChipKind::Accent, "Video only: no sound, only the track's video shows")];
+            if armable {
+                list.push(Chip("R", t.armed, ChipKind::Record, if t.kind == TrackKind::Audio { "Arm for recording: Record puts the audio input on this track" } else { "Arm for recording: MIDI inputs play this track, and Record puts their notes on it" }));
             }
             match chips(ui, &list) {
                 Some(0) => t.mute = !t.mute,
                 Some(1) => t.solo = !t.solo,
                 Some(2) => t.invert = !t.invert,
+                Some(3) => t.video_only = !t.video_only,
                 Some(_) => t.armed = !t.armed,
                 None => {}
             }
-            dirty |= (t.mute, t.solo, t.invert) != (list[0].1, list[1].1, list[2].1);
+            dirty |= (t.mute, t.solo, t.invert, t.video_only) != (list[0].1, list[1].1, list[2].1, list[3].1);
             ui.add_space(6.0);
             if chips(ui, &[Chip("A", t.show_auto, ChipKind::Accent, "Show the track's automation lanes under it")]).is_some() {
                 t.show_auto = !t.show_auto;
             }
         });
     });
+
+    // freeze (not groups)
+    let frozen = d.project.track(tid).filter(|t| t.kind != TrackKind::Group).map(|t| t.frozen.is_some());
+    if let Some(frozen) = frozen {
+        let busy = d.freeze.is_some() || d.bounce.is_some();
+        ui.horizontal(|ui| {
+            if frozen {
+                if ui.button("Unfreeze").hint("Play the instruments and effects live again, to edit them").clicked() {
+                    d.unfreeze_track(tid);
+                }
+            } else if ui.add_enabled(!busy, egui::Button::new("Freeze")).hint("Render the track (after its effects) and play that instead, to save CPU. The video still follows its notes.").clicked() {
+                d.freeze_track(tid);
+            }
+        });
+    }
 
     heading("FADER").show(ui, |ui| {
         let Some(t) = d.project.track_mut(tid) else { return };
@@ -128,19 +145,22 @@ fn track(app: &mut App, ui: &mut Ui, tid: u64) {
     let mut open_fx = None;
     let mut remove_fx = None;
     heading("INSERTS").show(ui, |ui| {
+        if super::frozen_banner(&mut app.daw, ui, tid) {
+            ui.disable();
+        }
         let Some(t) = app.daw.project.track_mut(tid) else { return };
         if t.fx.is_empty() {
             ui.label(RichText::new("No effects").small().color(pal::text_dim()));
         }
         for slot in t.fx.iter_mut() {
             ui.horizontal(|ui| {
-                dirty |= ui.checkbox(&mut slot.enabled, "").on_hover_text("On / bypassed").changed();
+                dirty |= ui.checkbox(&mut slot.enabled, "").hint("On / bypassed").changed();
                 // the × first, from the right, so a long name can't push it out
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("×").on_hover_text("Remove").clicked() {
+                    if ui.small_button("×").hint("Remove").clicked() {
                         remove_fx = Some(slot.id);
                     }
-                    if ui.add_sized([ui.available_width().max(30.0), 18.0], egui::Button::new(RichText::new(&slot.name).small()).truncate()).on_hover_text("Show its parameters in the mixer").clicked() {
+                    if ui.add_sized([ui.available_width().max(30.0), 18.0], egui::Button::new(RichText::new(&slot.name).small()).truncate()).hint("Show its parameters in the mixer").clicked() {
                         open_fx = Some(slot.id);
                     }
                 });
@@ -168,15 +188,15 @@ fn track(app: &mut App, ui: &mut Ui, tid: u64) {
             ui.horizontal(|ui| {
                 dirty |= ui.checkbox(&mut s.enabled, "").changed();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("×").on_hover_text("Remove").clicked() {
+                    if ui.small_button("×").hint("Remove").clicked() {
                         remove = Some(s.id);
                     }
-                    dirty |= ui.add(egui::Button::new(RichText::new("pre").small()).selected(s.pre)).on_hover_text("Before the fader: the send ignores the track's fader and pan").clicked() && {
+                    dirty |= ui.add(egui::Button::new(RichText::new("pre").small()).selected(s.pre)).hint("Before the fader: the send ignores the track's fader and pan").clicked() && {
                         s.pre = !s.pre;
                         true
                     };
                     ui.spacing_mut().slider_width = (ui.available_width() - 60.0).clamp(30.0, 90.0);
-                    dirty |= ui.add(egui::Slider::new(&mut s.amount, 0.0..=1.5).show_value(false)).on_hover_text(format!("{} dB", db_text(s.amount))).changed();
+                    dirty |= ui.add(egui::Slider::new(&mut s.amount, 0.0..=1.5).show_value(false)).hint(format!("{} dB", db_text(s.amount))).changed();
                     ui.add(egui::Label::new(RichText::new(names.get(&s.to).cloned().unwrap_or_default()).small()).truncate());
                 });
             });
@@ -253,7 +273,7 @@ fn clip(app: &mut App, ui: &mut Ui, cid: u64) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
             for k in 1..=9u8 {
-                if ui.add(egui::Button::new(RichText::new(k.to_string()).monospace().strong()).selected(key == k).min_size(vec2(20.0, 20.0))).on_hover_text(format!("Key {k} (Alt+{k} on the selected clip)")).clicked() {
+                if ui.add(egui::Button::new(RichText::new(k.to_string()).monospace().strong()).selected(key == k).min_size(vec2(20.0, 20.0))).hint(format!("Key {k} (Alt+{k} on the selected clip)")).clicked() {
                     set_key = Some(if key == k { 0 } else { k });
                 }
             }
@@ -318,7 +338,7 @@ fn clip(app: &mut App, ui: &mut Ui, cid: u64) {
                         if p.editor_open() {
                             p.close_editor();
                         } else {
-                            let _ = p.open_editor();
+                            let _ = crate::plugins::open_editor(&mut **p);
                         }
                     }
                 });
@@ -350,7 +370,7 @@ fn clip(app: &mut App, ui: &mut Ui, cid: u64) {
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
                 .show_header(ui, |ui| {
                     dirty |= ui.checkbox(&mut f.enabled, "").changed();
-                    ui.label(RichText::new(f.kind.name()).small()).on_hover_text(f.kind.help());
+                    ui.label(RichText::new(f.kind.name()).small()).hint(f.kind.help());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("×").clicked() {
                             act = Some((i, 0));
@@ -365,6 +385,7 @@ fn clip(app: &mut App, ui: &mut Ui, cid: u64) {
                 })
                 .body(|ui| {
                     f.params.resize(f.kind.params().len(), 0.0);
+                    dirty |= super::video::fx_file(ui, f);
                     for (j, pd) in f.kind.params().iter().enumerate() {
                         dirty |= crate::ui::widgets::param(ui, ("cvp", cid, i, j), pd, &mut f.params[j]);
                     }
@@ -383,7 +404,7 @@ fn clip(app: &mut App, ui: &mut Ui, cid: u64) {
         }
         ui.menu_button("+ Video effect", |ui| {
             for k in VideoFxType::ALL {
-                if ui.button(k.name()).on_hover_text(k.help()).clicked() {
+                if ui.button(k.name()).hint(k.help()).clicked() {
                     fx.push(VideoFx::new(k));
                     dirty = true;
                     ui.close();

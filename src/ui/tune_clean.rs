@@ -1,6 +1,7 @@
 //! Tune tab: time stretch after tuning, and the clean-up stage (smart low cut, cleanliness,
 //! a per-harmonic limiter drawn as a graph of the sound's harmonics, normalize).
 
+use crate::ui::HintExt as _;
 use super::theme::*;
 use super::widgets::{card, section};
 use crate::app::App;
@@ -34,9 +35,9 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         ui.separator();
         let c = &mut s.cleanup;
         ui.add(egui::Slider::new(&mut c.low_cut, 0.0..=100.0).text("Smart low cut").suffix(" %"))
-            .on_hover_text("High-pass under the lowest fundamental: 0 = off, 100 = just under it");
+            .hint("High-pass under the lowest fundamental: 0 = off, 100 = just under it");
         ui.add(egui::Slider::new(&mut c.cleanliness, 0.0..=100.0).text("Cleanliness").suffix(" %"))
-            .on_hover_text("Keeps narrow bands around each harmonic and lets the noise between them fall away. The top of the spectrum is spared more at low settings.");
+            .hint("Keeps narrow bands around each harmonic and lets the noise between them fall away. The top of the spectrum is spared more at low settings.");
         ui.checkbox(&mut c.normalize, "Normalize to -0.1 dBFS");
         ui.checkbox(&mut c.limiter, "Harmonic limiter");
     });

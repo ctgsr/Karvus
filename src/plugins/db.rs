@@ -29,6 +29,10 @@ struct CachedFile {
     mtime: u64,
     entries: Vec<Entry>,
     error: Option<String>,
+    /// Karvus went down while loading the plugin or opening its editor: kept out of the
+    /// browser until Retry (or until the file changes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quarantine: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -78,8 +82,42 @@ fn mtime(p: &Path) -> u64 {
 impl PluginDb {
     pub fn new() -> Self {
         let cache: CacheFile = std::fs::read_to_string(cache_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        let shared = Arc::new(Mutex::new(Shared { files: cache.files, ..Default::default() }));
-        Self { shared, favorites: cache.favorites.into_iter().collect(), recent: cache.recent, entries: Vec::new(), seen_generation: u64::MAX }
+        let mut files = cache.files;
+        let caught = take_crash_markers(&mut files);
+        let shared = Arc::new(Mutex::new(Shared { files, ..Default::default() }));
+        let db = Self { shared, favorites: cache.favorites.into_iter().collect(), recent: cache.recent, entries: Vec::new(), seen_generation: u64::MAX };
+        if caught {
+            db.save();
+        }
+        db
+    }
+
+    /// Describe one file again (a quarantined or failed plugin), in the background.
+    pub fn retry(&mut self, path: &str) {
+        let shared = self.shared.clone();
+        let Some(r) = shared.lock().found.iter().find(|r| r.path.display().to_string() == path).cloned() else {
+            // not found by the last scan: forget it, the next scan describes it
+            let mut s = self.shared.lock();
+            s.files.remove(path);
+            s.generation += 1;
+            drop(s);
+            self.save();
+            return;
+        };
+        let favs: Vec<String> = self.favorites.iter().cloned().collect();
+        let recent = self.recent.clone();
+        std::thread::spawn(move || {
+            let cf = match describe_in_child(&r) {
+                Ok(entries) => CachedFile { mtime: mtime(&r.path), entries, error: None, quarantine: None },
+                Err(e) => CachedFile { mtime: mtime(&r.path), entries: Vec::new(), error: Some(e), quarantine: None },
+            };
+            let mut s = shared.lock();
+            s.files.insert(r.path.display().to_string(), cf);
+            s.generation += 1;
+            let cache = CacheFile { files: s.files.clone(), favorites: favs, recent };
+            drop(s);
+            save_cache(&cache);
+        });
     }
 
     /// Find plugin files and describe new/changed ones in the background.
@@ -123,8 +161,8 @@ impl PluginDb {
                             let Some(r) = queue.lock().pop() else { break };
                             let res = describe_in_child(&r);
                             let cf = match res {
-                                Ok(entries) => CachedFile { mtime: mtime(&r.path), entries, error: None },
-                                Err(e) => CachedFile { mtime: mtime(&r.path), entries: Vec::new(), error: Some(e) },
+                                Ok(entries) => CachedFile { mtime: mtime(&r.path), entries, error: None, quarantine: None },
+                                Err(e) => CachedFile { mtime: mtime(&r.path), entries: Vec::new(), error: Some(e), quarantine: None },
                             };
                             let mut s = shared.lock();
                             s.files.insert(r.path.display().to_string(), cf);
@@ -160,6 +198,7 @@ impl PluginDb {
             let mut v = Vec::new();
             for r in &s.found {
                 match s.files.get(&r.path.display().to_string()) {
+                    Some(c) if c.quarantine.is_some() => {} // crashed Karvus: hide until Retry
                     Some(c) if !c.entries.is_empty() => v.extend(c.entries.iter().cloned()),
                     Some(c) if c.error.is_some() => {} // not loadable: hide
                     _ => v.push(Entry { r: r.clone(), vendor: String::new(), category: String::new(), instrument: None }),
@@ -176,9 +215,12 @@ impl PluginDb {
         &self.entries
     }
 
+    /// Plugin files that can't be used: (path, why), quarantined ones first.
     pub fn failed(&self) -> Vec<(String, String)> {
         let s = self.shared.lock();
-        s.files.iter().filter_map(|(p, c)| c.error.clone().map(|e| (p.clone(), e))).collect()
+        let mut v: Vec<(bool, String, String)> = s.files.iter().filter_map(|(p, c)| c.quarantine.clone().map(|q| (false, p.clone(), q)).or_else(|| c.error.clone().map(|e| (true, p.clone(), e)))).collect();
+        v.sort();
+        v.into_iter().map(|(_, p, e)| (p, e)).collect()
     }
 
     pub fn toggle_favorite(&mut self, key: &str) {
@@ -212,6 +254,72 @@ fn save_cache(c: &CacheFile) {
     if let Ok(s) = serde_json::to_string(c) {
         let _ = std::fs::write(p, s);
     }
+}
+
+// ------------------------------------------------------------ crash guard
+
+fn marker_dir() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("karvus-test-inflight-{}", std::process::id()));
+    }
+    crate::platform::cache_base().join("karvus").join("inflight")
+}
+
+#[derive(Serialize, Deserialize)]
+struct Marker {
+    pid: u32,
+    path: String,
+    what: String,
+}
+
+/// While alive, says on disk that this process is `what` ("loading", "opening the editor
+/// of") the plugin in `path`. If Karvus crashes or hangs and gets killed meanwhile, the next
+/// start quarantines the plugin.
+pub struct Guard(Option<PathBuf>);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+pub fn guard(what: &str, plugin: &Path) -> Guard {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let dir = marker_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return Guard(None);
+    }
+    let pid = std::process::id();
+    let f = dir.join(format!("{pid}-{}.json", N.fetch_add(1, Ordering::Relaxed)));
+    let m = Marker { pid, path: plugin.display().to_string(), what: what.to_string() };
+    match serde_json::to_string(&m).ok().map(|s| std::fs::write(&f, s)) {
+        Some(Ok(())) => Guard(Some(f)),
+        _ => Guard(None),
+    }
+}
+
+/// Markers left by Karvus processes that are gone: quarantine their plugins. True if any.
+fn take_crash_markers(files: &mut HashMap<String, CachedFile>) -> bool {
+    let Ok(rd) = std::fs::read_dir(marker_dir()) else { return false };
+    let mut any = false;
+    for e in rd.flatten() {
+        let Some(m) = std::fs::read_to_string(e.path()).ok().and_then(|s| serde_json::from_str::<Marker>(&s).ok()) else {
+            let _ = std::fs::remove_file(e.path());
+            continue;
+        };
+        if m.pid == std::process::id() || crate::platform::karvus_running(m.pid) {
+            continue;
+        }
+        let path = PathBuf::from(&m.path);
+        let c = files.entry(m.path.clone()).or_insert_with(|| CachedFile { mtime: mtime(&path), ..Default::default() });
+        c.quarantine = Some(format!("Karvus closed unexpectedly while {} it", m.what));
+        let _ = std::fs::remove_file(e.path());
+        any = true;
+    }
+    any
 }
 
 const MARK: &str = "KARVUS_DESCRIBE:";
@@ -311,5 +419,32 @@ pub fn format_rank(f: Format) -> u8 {
         Format::Clap => 1,
         Format::Vst3 => 2,
         Format::Vst2 => 3,
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn crash_guard_quarantines() {
+        let dir = marker_dir();
+        {
+            let _g = guard("loading", Path::new("/plugins/alive.so"));
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "a marker while loading");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "gone after");
+        // a marker of a process that's gone: its plugin is quarantined, the marker removed
+        let m = Marker { pid: u32::MAX - 7, path: "/plugins/crashy.so".into(), what: "opening the editor of".into() };
+        std::fs::write(dir.join("dead.json"), serde_json::to_string(&m).unwrap()).unwrap();
+        // our own live marker stays
+        let _live = guard("loading", Path::new("/plugins/alive.so"));
+        let mut files = HashMap::new();
+        assert!(take_crash_markers(&mut files));
+        assert_eq!(files.len(), 1);
+        assert!(files["/plugins/crashy.so"].quarantine.as_deref().unwrap().contains("editor"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        drop(_live);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

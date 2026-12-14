@@ -6,19 +6,52 @@
 //! - `model`: per-track video settings, scenes, cues (saved with the project).
 //! - `fx`: the video effect table (the UI is generated from it).
 //! - `snap`: a plain-data snapshot of everything the compositor needs (Send, cheap).
-//! - `compose`: the CPU compositor.
+//! - `compose`: the CPU compositor (the reference), and the plan both compositors draw from.
+//! - `gpu`: the GPU compositor (wgpu), used when Settings allow it and an adapter works.
+//! - `hwenc`: hardware H.264 / H.265 encoders (NVENC, QSV, AMF, VA-API), probed once.
 //! - `export`: offline render to a video file.
 //! - `timemap`: sample-editor edits applied to the picture (cut / reverse / stretch).
 
 pub mod compose;
 pub mod export;
 pub mod fx;
+pub mod gpu;
+pub mod hwenc;
 pub mod media;
+pub mod lut;
 pub mod model;
+pub mod scopes;
 pub mod snap;
+pub mod text;
 pub mod timemap;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The GPU compositor failed once: the CPU draws from then on (until the next start).
+static GPU_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Whether frames are drawn on the GPU now.
+pub fn gpu_in_use() -> bool {
+    crate::settings::get().video_gpu && !GPU_FAILED.load(Ordering::Relaxed) && gpu::get().is_some()
+}
+
+/// Draw the frame at song time `t` (seconds) into `out` (any size): on the GPU when Settings
+/// allow it and it works, else with the CPU compositor.
+pub fn render(snap: &snap::VideoSnap, t: f64, out: &mut media::Image, frames: compose::Frames) {
+    if gpu_in_use() {
+        if let Some(g) = gpu::get() {
+            match g.lock().render(snap, t, out, frames) {
+                Ok(()) => return,
+                Err(e) => {
+                    eprintln!("karvus: GPU video failed ({e:#}); drawing on the CPU from now on");
+                    GPU_FAILED.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    compose::render(snap, t, out, frames);
+}
 
 pub const VIDEO_EXT: [&str; 10] = ["mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "mpg", "mpeg"];
 
@@ -53,8 +86,17 @@ pub fn source_color(p: &Path) -> Option<[u8; 3]> {
     Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
 }
 
+/// A source made by Karvus (a colour or text), not a file.
+pub fn is_generated(p: &Path) -> bool {
+    source_color(p).is_some() || text::is_text(p)
+}
+
 /// Short name of a source for the UI.
 pub fn source_label(p: &Path) -> String {
+    if let Some(t) = text::source_text(p) {
+        let first = t.text.lines().next().unwrap_or_default();
+        return format!("Text: {}", if first.chars().count() > 24 { format!("{}…", first.chars().take(24).collect::<String>()) } else { first.to_string() });
+    }
     match source_color(p) {
         Some(c) => format!("Colour #{:02x}{:02x}{:02x}", c[0], c[1], c[2]),
         None => p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),

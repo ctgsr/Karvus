@@ -324,6 +324,27 @@ pub struct Track {
     pub invert: bool,
     /// Notes about the track (the inspector's comment box).
     pub comment: String,
+    /// Frozen: the engine plays this audio in place of the instruments, clips and inserts.
+    pub frozen: Option<Frozen>,
+    /// No sound, only its video (after a bounce to an audio track).
+    pub video_only: bool,
+    /// Session clip slots, one per scene row (None: empty).
+    pub slots: Vec<Option<super::session::SlotClip>>,
+}
+
+/// A frozen track's sound (after its inserts, before the fader) from the song start, and
+/// the `Project::freeze_key` it was rendered from.
+#[derive(Clone)]
+pub struct Frozen {
+    pub audio: Arc<AudioBuf>,
+    pub key: u64,
+}
+
+impl Track {
+    /// Frozen, but what it was rendered from has changed since.
+    pub fn freeze_stale(&self, p: &Project, sample_rate: u32) -> bool {
+        self.frozen.as_ref().is_some_and(|f| f.key != p.freeze_key(self.id, sample_rate))
+    }
 }
 
 /// A send: part of a track's sound into a group track (a bus), like an aux send.
@@ -341,6 +362,8 @@ pub struct TrackSend {
 
 #[derive(Clone)]
 pub struct Project {
+    /// MIDI controllers mapped to knobs (MIDI learn).
+    pub midi_map: Vec<MidiMap>,
     pub name: String,
     pub path: Option<PathBuf>,
     pub bpm: f64,
@@ -365,6 +388,8 @@ pub struct Project {
     pub bin: Vec<BinItem>,
     /// Named places on the timeline.
     pub markers: Vec<Marker>,
+    /// The Session page: scene rows, launch quantum, follow on / off (slots are on the tracks).
+    pub session: super::session::Session,
 }
 
 /// A file in the project bin.
@@ -451,6 +476,8 @@ impl Default for Project {
             tempo_map: Default::default(),
             bin: Vec::new(),
             markers: Vec::new(),
+            session: Default::default(),
+            midi_map: Vec::new(),
         }
     }
 }
@@ -493,6 +520,9 @@ impl Project {
             armed: false,
             invert: false,
             comment: String::new(),
+            frozen: None,
+            video_only: false,
+            slots: Vec::new(),
         });
         id
     }
@@ -583,8 +613,21 @@ impl Project {
         None
     }
 
+    /// A clip by id: in the arrangement, else in a session slot.
     pub fn clip(&self, clip: u64) -> Option<(&Track, &Clip)> {
-        self.tracks.iter().find_map(|t| t.clips.iter().find(|c| c.id == clip).map(|c| (t, c)))
+        self.tracks
+            .iter()
+            .find_map(|t| t.clips.iter().find(|c| c.id == clip).map(|c| (t, c)))
+            .or_else(|| self.tracks.iter().find_map(|t| t.slots.iter().flatten().find(|s| s.clip.id == clip).map(|s| (t, &s.clip))))
+    }
+
+    /// A clip by id to change: in the arrangement or a session slot.
+    pub fn clip_mut(&mut self, clip: u64) -> Option<&mut Clip> {
+        let in_arrangement = self.tracks.iter().any(|t| t.clips.iter().any(|c| c.id == clip));
+        if in_arrangement {
+            return self.tracks.iter_mut().find_map(|t| t.clips.iter_mut().find(|c| c.id == clip));
+        }
+        self.tracks.iter_mut().find_map(|t| t.slots.iter_mut().flatten().find(|s| s.clip.id == clip).map(|s| &mut s.clip))
     }
 
     /// End of the last clip, in beats.
@@ -624,6 +667,145 @@ impl Project {
         }
     }
 
+    /// A plugin slot by its id: an instrument, insert or clip effect of `track`, or a master
+    /// effect (`track` None).
+    pub fn plugin_slot(&self, track: Option<u64>, id: u64) -> Option<&PluginSlot> {
+        match track {
+            None => self.master_fx.iter().find(|s| s.id == id),
+            Some(t) => {
+                let t = self.track(t)?;
+                t.instruments
+                    .iter()
+                    .find(|s| s.id == id)
+                    .and_then(|s| if let InstKind::Plugin(p) = &s.kind { Some(p) } else { None })
+                    .or_else(|| t.fx.iter().find(|s| s.id == id))
+                    .or_else(|| t.clips.iter().flat_map(|c| c.fx.iter()).find(|s| s.id == id))
+            }
+        }
+    }
+
+    /// The current 0..1 value of a target (plugin parameters too: with a short lock, or
+    /// from a built-in's shared values).
+    pub fn target_value(&self, t: super::automation::Target) -> Option<f32> {
+        use super::automation::Target;
+        match t {
+            Target::Param { track, plugin, index } => {
+                let s = self.plugin_slot(track, plugin)?;
+                match &s.builtin {
+                    Some(b) => Some(b.norm(index as usize) as f32),
+                    None => s.plugin.lock().param_info(index as usize).map(|p| p.value as f32),
+                }
+            }
+            _ => self.target_base(t),
+        }
+    }
+
+    /// Set a target's own value (0..1), as a hand edit would. False if it's gone.
+    pub fn set_target_base(&mut self, t: super::automation::Target, v: f32) -> bool {
+        use super::automation::*;
+        let v = v.clamp(0.0, 1.0);
+        match t {
+            Target::MasterVolume => self.master_volume = norm_to_vol(v),
+            Target::TrackVolume(tr) => match self.track_mut(tr) {
+                Some(t) => t.volume = norm_to_vol(v),
+                None => return false,
+            },
+            Target::TrackPan(tr) => match self.track_mut(tr) {
+                Some(t) => t.pan = norm_to_pan(v),
+                None => return false,
+            },
+            Target::SlotVolume(tr, s) | Target::SlotPan(tr, s) => {
+                let Some(x) = self.track_mut(tr).and_then(|t| t.instruments.iter_mut().find(|x| x.id == s)) else { return false };
+                if matches!(t, Target::SlotVolume(..)) {
+                    x.volume = norm_to_vol(v);
+                } else {
+                    x.pan = norm_to_pan(v);
+                }
+            }
+            Target::Param { track, plugin, index } => {
+                let Some(s) = self.plugin_slot(track, plugin) else { return false };
+                match &s.builtin {
+                    Some(b) => b.set_norm(index as usize, v as f64),
+                    None => s.plugin.lock().set_param(index as usize, v as f64),
+                }
+            }
+            Target::VideoFx { track, fx, param } => {
+                let Some(f) = self.track_mut(track).and_then(|t| t.video.fx.iter_mut().find(|f| f.id == fx)) else { return false };
+                let Some(d) = f.kind.params().get(param as usize).cloned() else { return false };
+                let defaults = f.kind.defaults();
+                if f.params.len() <= param as usize {
+                    f.params.extend_from_slice(&defaults[f.params.len().min(defaults.len())..]);
+                }
+                if let Some(x) = f.params.get_mut(param as usize) {
+                    *x = crate::plugins::builtin::from_norm(&d, v as f64) as f32;
+                }
+            }
+            Target::Sampler { track, slot, param } => {
+                let Some(p) = SParam::of(param) else { return false };
+                let Some(x) = self.track_mut(track).and_then(|t| t.instruments.iter_mut().find(|x| x.id == slot)).and_then(|x| x.sampler_mut()) else { return false };
+                p.set_base(&mut x.settings, p.from_norm(v));
+            }
+        }
+        true
+    }
+
+    /// A hash of what a freeze of track `id` renders from: its clips, instruments and
+    /// inserts (plugins by identity), the tempo and the sample rate. Not its fader, pan or
+    /// sends, which stay live.
+    pub fn freeze_key(&self, id: u64, sample_rate: u32) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let json = |h: &mut std::collections::hash_map::DefaultHasher, v: &dyn erased::Json| v.json().hash(h);
+        sample_rate.hash(&mut h);
+        self.bpm.to_bits().hash(&mut h);
+        self.beats_per_bar.hash(&mut h);
+        json(&mut h, &self.tempo_map);
+        let Some(t) = self.track(id) else { return h.finish() };
+        let plug = |h: &mut std::collections::hash_map::DefaultHasher, s: &PluginSlot| {
+            (Arc::as_ptr(&s.plugin) as *const () as usize, s.enabled, s.mix.to_bits(), s.sidechain).hash(h);
+        };
+        for c in &t.clips {
+            (c.start.to_bits(), c.len.to_bits(), c.muted).hash(&mut h);
+            match &c.data {
+                ClipData::Midi(n) => json(&mut h, n),
+                ClipData::Audio(a) => {
+                    (Arc::as_ptr(&a.buf) as usize, a.offset, a.gain.to_bits()).hash(&mut h);
+                    json(&mut h, &a.fade_in);
+                    json(&mut h, &a.fade_out);
+                }
+            }
+            c.fx.iter().for_each(|s| plug(&mut h, s));
+        }
+        for sl in &t.instruments {
+            (sl.id, sl.enabled, sl.volume.to_bits(), sl.pan.to_bits(), sl.transpose, sl.key_lo, sl.key_hi, sl.bend_range).hash(&mut h);
+            match &sl.kind {
+                InstKind::Sampler(x) => {
+                    for u in 0..=x.subs.len() {
+                        if let Some(u) = x.unit(u) {
+                            u.sample.as_ref().map(|b| Arc::as_ptr(b) as usize).hash(&mut h);
+                            json(&mut h, &u.settings);
+                        }
+                    }
+                }
+                InstKind::Plugin(p) => plug(&mut h, p),
+            }
+        }
+        t.fx.iter().for_each(|s| plug(&mut h, s));
+        h.finish()
+    }
+
+    /// A snapshot with only `track` soloed and unmuted (other tracks keep their mutes).
+    pub fn snapshot_soloed(&self, track: u64) -> Snap {
+        let mut p = self.clone();
+        for t in p.tracks.iter_mut() {
+            t.solo = t.id == track;
+            if t.id == track {
+                t.mute = false;
+            }
+        }
+        p.snapshot()
+    }
+
     pub fn snapshot(&self) -> Snap {
         let any_solo = self.tracks.iter().any(|t| t.solo);
         // solo reaches the tracks inside a soloed group, and the groups a soloed track plays
@@ -631,6 +813,7 @@ impl Project {
         let sends_to = |from: u64, to: u64| self.track(from).is_some_and(|t| t.sends.iter().any(|x| x.enabled && self.contains(x.to, to)));
         let soloed = |id: u64| self.tracks.iter().any(|o| o.solo && (self.contains(o.id, id) || self.contains(id, o.id) || sends_to(o.id, id)));
         let mut s = Snap {
+            session_only: false,
             auto: super::automation::AutoSnap::build(&self.automation, self.automation.out.0.clone(), |t| self.target_base(t), |_| true),
             beats_per_bar: self.beats_per_bar,
             tempo: Arc::new(self.tempo()),
@@ -650,20 +833,8 @@ impl Project {
                     delay: 0,
                     audible: !t.mute && (!any_solo || soloed(t.id)),
                     parent: self.parent_of(t.id),
-                    clips: t
-                        .clips
-                        .iter()
-                        .filter(|c| !c.muted)
-                        .map(|c| ClipSnap {
-                            start: c.start,
-                            len: c.len,
-                            fx: c.fx.iter().map(FxSnap::from).collect(),
-                            data: match &c.data {
-                                ClipData::Audio(a) => ClipSnapData::Audio { buf: a.buf.clone(), offset: a.offset, gain: a.gain, fade_in: a.fade_in, fade_out: a.fade_out },
-                                ClipData::Midi(n) => ClipSnapData::Midi(Arc::new(n.clone())),
-                            },
-                        })
-                        .collect(),
+                    clips: t.clips.iter().filter(|c| !c.muted).map(clip_snap).collect(),
+                    launch: Vec::new(),
                     insts: t
                         .instruments
                         .iter()
@@ -691,10 +862,13 @@ impl Project {
                         })
                         .collect(),
                     fx: t.fx.iter().map(FxSnap::from).collect(),
+                    frozen: t.frozen.as_ref().map(|f| f.audio.clone()),
+                    silent: t.video_only,
                 })
                 .collect(),
             order: Vec::new(),
             latency: 0,
+            tap: None,
         };
         s.order = track_order(&s.tracks);
         compensate(&mut s);
@@ -801,6 +975,19 @@ pub enum ClipSnapData {
     Midi(Arc<Vec<Note>>),
 }
 
+/// What the engine needs of a clip.
+pub fn clip_snap(c: &Clip) -> ClipSnap {
+    ClipSnap {
+        start: c.start,
+        len: c.len,
+        fx: c.fx.iter().map(FxSnap::from).collect(),
+        data: match &c.data {
+            ClipData::Audio(a) => ClipSnapData::Audio { buf: a.buf.clone(), offset: a.offset, gain: a.gain, fade_in: a.fade_in, fade_out: a.fade_out },
+            ClipData::Midi(n) => ClipSnapData::Midi(Arc::new(n.clone())),
+        },
+    }
+}
+
 pub struct ClipSnap {
     pub start: f64,
     pub len: f64,
@@ -846,11 +1033,20 @@ pub struct TrackSnap {
     pub delay: usize,
     pub audible: bool,
     pub clips: Vec<ClipSnap>,
+    /// Session clips launched on this track (playing, then queued): while one plays, the
+    /// arrangement's clips are silent.
+    pub launch: Vec<super::session::LaunchSnap>,
     pub insts: Vec<InstSlotSnap>,
     pub fx: Vec<FxSnap>,
+    /// Frozen audio played in place of the instruments, clips and inserts.
+    pub frozen: Option<Arc<AudioBuf>>,
+    /// Video only: not processed at all, no output (not even as a sidechain key).
+    pub silent: bool,
 }
 
 pub struct Snap {
+    /// The Session is in charge: every track's arrangement is silent, only launched clips play.
+    pub session_only: bool,
     pub auto: super::automation::AutoSnap,
     pub beats_per_bar: u32,
     pub tempo: Arc<super::tempo::Tempo>,
@@ -863,11 +1059,36 @@ pub struct Snap {
     pub order: Vec<usize>,
     /// How late the master output is, after delay compensation (samples).
     pub latency: usize,
+    /// Render only this track's signal at a point (stems, freeze, bounce) instead of the master.
+    pub tap: Option<(u64, TapPoint)>,
+}
+
+/// A MIDI controller mapped to a knob. `cc` 255 is pitch bend (`midi_in::BEND_CC`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MidiMap {
+    pub ch: u8,
+    pub cc: u8,
+    pub target: super::automation::Target,
+    /// Soft takeover (not saved): the controller has reached the knob's value and moves it.
+    pub picked: bool,
+    /// The value it last set (a different value means the knob was moved another way).
+    pub last: Option<f32>,
+    /// The controller's previous value (to see it cross the knob's).
+    pub prev_in: Option<f32>,
+}
+
+/// Where a tap takes a track's signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapPoint {
+    /// After the instruments, clips and inserts, before the fader.
+    PreFader,
+    /// After the fader, pan and polarity, before its group.
+    PostFader,
 }
 
 impl Default for Snap {
     fn default() -> Self {
-        Self { auto: Default::default(), beats_per_bar: 4, tempo: Default::default(), loop_range: None, metronome: false, master_volume: 0.8, master_fx: Vec::new(), tracks: Vec::new(), order: Vec::new(), latency: 0 }
+        Self { session_only: false, auto: Default::default(), beats_per_bar: 4, tempo: Default::default(), loop_range: None, metronome: false, master_volume: 0.8, master_fx: Vec::new(), tracks: Vec::new(), order: Vec::new(), latency: 0, tap: None }
     }
 }
 
@@ -893,5 +1114,17 @@ mod slide_tests {
         // a slide before the note started doesn't bend it
         let late = n(5.0, 2.0, 64, false);
         assert_eq!(slide_bend(&notes, &late, 5.5), 0.0);
+    }
+}
+
+/// Serialisable values hashed through their JSON (`freeze_key`).
+mod erased {
+    pub trait Json {
+        fn json(&self) -> String;
+    }
+    impl<T: serde::Serialize> Json for T {
+        fn json(&self) -> String {
+            serde_json::to_string(self).unwrap_or_default()
+        }
     }
 }

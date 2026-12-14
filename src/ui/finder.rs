@@ -2,6 +2,7 @@
 //! noises), tune how strict each category is, listen, and send a sound to a sampler, an audio
 //! clip or the sample editor (with its video). Rows can also be dragged onto the arrangement.
 
+use crate::ui::HintExt as _;
 use crate::app::App;
 use crate::audio::AudioBuf;
 use crate::daw::project::TrackKind;
@@ -206,6 +207,7 @@ pub fn window(app: &mut App, ui: &mut Ui) {
     let mut open = true;
     egui::Window::new("Find sounds")
         .id(egui::Id::NULL.with("karvus_finder"))
+        .constrain_to(crate::ui::window_bounds(ui.ctx(), egui::Id::NULL.with("karvus_finder")))
         .open(&mut open)
         .default_size([1000.0, 640.0])
         .min_size([700.0, 360.0])
@@ -311,7 +313,7 @@ fn role_color(r: Option<Role>) -> Color32 {
 fn body(app: &mut App, ui: &mut Ui) {
     // header: the source and the scan
     ui.horizontal(|ui| {
-        if ui.button("Open…").on_hover_text("Pick a video or a recording to look through").clicked() {
+        if ui.button("Open…").hint("Pick a video or a recording to look through").clicked() {
             pick_file(app);
         }
         let f = &app.finder;
@@ -319,7 +321,7 @@ fn body(app: &mut App, ui: &mut Ui) {
             (Some(p), _) => {
                 let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let dur = f.scan.as_ref().filter(|s| &s.path == p).map(|s| format!("  ·  {}", finder::clock(s.duration))).unwrap_or_default();
-                ui.label(RichText::new(format!("{name}{dur}")).strong()).on_hover_text(p.display().to_string());
+                ui.label(RichText::new(format!("{name}{dur}")).strong()).hint(p.display().to_string());
             }
             _ => {
                 ui.label(RichText::new("No file yet").color(pal::text_dim()));
@@ -338,7 +340,7 @@ fn body(app: &mut App, ui: &mut Ui) {
                 let label = if f.scan.is_none() { "Scan" } else { "Scan again" };
                 let b = egui::Button::new(RichText::new(label).strong().color(if stale { Color32::BLACK } else { ui.visuals().text_color() }));
                 let b = if stale { b.fill(pal::target()) } else { b };
-                if ui.add(b).on_hover_text(if stale { "The detection settings changed: scan again to use them" } else { "Listen through the file again" }).clicked() {
+                if ui.add(b).hint(if stale { "The detection settings changed: scan again to use them" } else { "Listen through the file again" }).clicked() {
                     start_scan(app);
                 }
             }
@@ -361,7 +363,7 @@ fn body(app: &mut App, ui: &mut Ui) {
 /// Small label + widget row.
 fn row(ui: &mut Ui, label: &str, tip: &str, add: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
-        ui.add_sized([118.0, 18.0], egui::Label::new(RichText::new(label).small().color(pal::text_dim()))).on_hover_text(tip);
+        ui.add_sized([118.0, 18.0], egui::Label::new(RichText::new(label).small().color(pal::text_dim()))).hint(tip);
         add(ui);
     });
 }
@@ -375,7 +377,7 @@ fn side(app: &mut App, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("All:").small().color(pal::text_dim()));
             for (l, v, tip) in [("Loose", 0.2, "Find more (and less certain) sounds"), ("Default", 0.5, "Every threshold met"), ("Strict", 0.8, "Only the clearest examples")] {
-                if ui.small_button(l).on_hover_text(tip).clicked() {
+                if ui.small_button(l).hint(tip).clicked() {
                     app.prefs.finder_filter.roles.iter_mut().for_each(|r| r.strict = v);
                 }
             }
@@ -385,10 +387,10 @@ fn side(app: &mut App, ui: &mut Ui) {
             let o = f.role_mut(*r);
             ui.horizontal(|ui| {
                 ui.checkbox(&mut o.on, "");
-                ui.add_sized([70.0, 18.0], egui::Label::new(RichText::new(r.label()).color(if o.on { role_color(Some(*r)) } else { pal::text_dim() }))).on_hover_text(r.hint());
-                ui.add_enabled(o.on, egui::Slider::new(&mut o.strict, 0.0..=1.0).show_value(false)).on_hover_text("Left: loose. Right: strict.");
+                ui.add_sized([70.0, 18.0], egui::Label::new(RichText::new(r.label()).color(if o.on { role_color(Some(*r)) } else { pal::text_dim() }))).hint(r.hint());
+                ui.add_enabled(o.on, egui::Slider::new(&mut o.strict, 0.0..=1.0).show_value(false)).hint("Left: loose. Right: strict.");
                 if let Some(n) = counts.get(i) {
-                    ui.label(RichText::new(n.to_string()).small().color(pal::text_dim())).on_hover_text("Sounds that fit (before the number per category)");
+                    ui.label(RichText::new(n.to_string()).small().color(pal::text_dim())).hint("Sounds that fit (before the number per category)");
                 }
             });
         }
@@ -425,7 +427,7 @@ fn side(app: &mut App, ui: &mut Ui) {
         row(ui, "Spacing", "No two picks from closer together than this (so the results spread over the whole file)", |ui| {
             ui.add(egui::DragValue::new(&mut f.spacing).range(0.0..=60.0).speed(0.05).suffix(" s"));
         });
-        ui.checkbox(&mut f.share, "A sound may be in several categories").on_hover_text("Off: each sound only shows in the category it fits best");
+        ui.checkbox(&mut f.share, "A sound may be in several categories").hint("Off: each sound only shows in the category it fits best");
         if ui.small_button("Reset filters").clicked() {
             let roles = f.roles.clone();
             *f = Filter { roles, ..Default::default() };
@@ -476,7 +478,7 @@ fn side(app: &mut App, ui: &mut Ui) {
         row(ui, "Pitch certainty", "How sure the tracker must be that there's a pitch (lower: stricter)", |ui| {
             ui.add(egui::Slider::new(&mut d.voicing, 0.01..=0.6));
         });
-        ui.checkbox(&mut d.held, "Look for held notes everywhere").on_hover_text("Also find steady notes that don't start with a clear hit (inside music, singing, hums). Slower");
+        ui.checkbox(&mut d.held, "Look for held notes everywhere").hint("Also find steady notes that don't start with a clear hit (inside music, singing, hums). Slower");
         ui.add_enabled_ui(d.held, |ui| {
             row(ui, "Held: steadiness", "How far a held note may wander from its pitch", |ui| {
                 ui.add(egui::Slider::new(&mut d.held_cents, 5.0..=150.0).suffix(" c"));
@@ -545,7 +547,7 @@ fn results(app: &mut App, ui: &mut Ui) {
     // view chips
     ui.horizontal_wrapped(|ui| {
         let n_all = scan.cands.len();
-        if ui.selectable_label(f.view == View::Picks, format!("Best ({})", f.picks.len())).on_hover_text("The best sounds of every category").clicked() {
+        if ui.selectable_label(f.view == View::Picks, format!("Best ({})", f.picks.len())).hint("The best sounds of every category").clicked() {
             f.view = View::Picks;
         }
         for r in Role::ALL {
@@ -553,11 +555,11 @@ fn results(app: &mut App, ui: &mut Ui) {
             if n == 0 {
                 continue;
             }
-            if ui.selectable_label(f.view == View::Role(r), RichText::new(format!("{} {n}", r.label())).color(role_color(Some(r)))).on_hover_text(r.hint()).clicked() {
+            if ui.selectable_label(f.view == View::Role(r), RichText::new(format!("{} {n}", r.label())).color(role_color(Some(r)))).hint(r.hint()).clicked() {
                 f.view = View::Role(r);
             }
         }
-        if ui.selectable_label(f.view == View::Everything, format!("Everything ({n_all})")).on_hover_text("Every sound the scan found (only the length and clean filters apply)").clicked() {
+        if ui.selectable_label(f.view == View::Everything, format!("Everything ({n_all})")).hint("Every sound the scan found (only the length and clean filters apply)").clicked() {
             f.view = View::Everything;
         }
     });
@@ -575,7 +577,7 @@ fn results(app: &mut App, ui: &mut Ui) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if f.export.is_some() {
                 ui.spinner();
-            } else if ui.add_enabled(!rows.is_empty(), egui::Button::new("Export…")).on_hover_text("Save these sounds as WAV files in a folder (pitched ones with their root note)").clicked() {
+            } else if ui.add_enabled(!rows.is_empty(), egui::Button::new("Export…")).hint("Save these sounds as WAV files in a folder (pitched ones with their root note)").clicked() {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     let list: Vec<(String, Found)> = rows
                         .iter()
@@ -652,15 +654,15 @@ fn results(app: &mut App, ui: &mut Ui) {
                         });
                     })
                     .response;
-                r.on_hover_text("Drag onto an instrument track: load it into the sampler. Onto an audio track or empty space: an audio clip there.");
+                r.hint("Drag onto an instrument track: load it into the sampler. Onto an audio track or empty space: an audio clip there.");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Editor").on_hover_text("Open it in the sample editor").clicked() {
+                    if ui.small_button("Editor").hint("Open it in the sample editor").clicked() {
                         action = Some((s.clone(), 3));
                     }
-                    if ui.small_button("Clip").on_hover_text("Put it on an audio track at the playhead").clicked() {
+                    if ui.small_button("Clip").hint("Put it on an audio track at the playhead").clicked() {
                         action = Some((s.clone(), 2));
                     }
-                    if ui.small_button("Sampler").on_hover_text("A new instrument track with a sampler playing it (tuned to its note)").clicked() {
+                    if ui.small_button("Sampler").hint("A new instrument track with a sampler playing it (tuned to its note)").clicked() {
                         action = Some((s.clone(), 1));
                     }
                     if ui.button("Play").clicked() {

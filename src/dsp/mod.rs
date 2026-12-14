@@ -3,6 +3,7 @@ pub mod clean;
 pub mod effects;
 pub mod fft;
 pub mod harmonic;
+pub mod loudness;
 pub mod notes;
 pub mod pitch;
 pub mod pitch_detect;

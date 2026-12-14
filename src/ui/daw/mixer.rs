@@ -3,6 +3,7 @@
 //! section), balance, a fader with a meter, level and peak readouts, and state chips.
 //! Sections fold together and keep the same height in every strip, so the faders line up.
 
+use crate::ui::HintExt as _;
 use super::track_color;
 use crate::app::App;
 use crate::plugins::PluginRef;
@@ -188,7 +189,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 let mut p = slot.plugin.lock();
                 if p.editor_open() {
                     p.close_editor();
-                } else if let Err(e) = p.open_editor() {
+                } else if let Err(e) = crate::plugins::open_editor(&mut **p) {
                     app.daw.status = Some(format!("{}: {e:#}", slot.name));
                 }
             }
@@ -210,7 +211,7 @@ fn section(ui: &mut Ui, title: &str, count: usize, open: &mut bool, extra: impl 
         p.add(egui::Shape::convex_polygon(tri, c, egui::Stroke::NONE));
         let t = if count > 0 && !*open { format!("{title} ({count})") } else { title.to_string() };
         p.text(egui::pos2(rect.left() + 12.0, y), egui::Align2::LEFT_CENTER, t, egui::FontId::proportional(10.0), c);
-        if r.on_hover_text("Fold or unfold this section in every strip").clicked() {
+        if r.hint("Fold or unfold this section in every strip").clicked() {
             *open = !*open;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -230,9 +231,9 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
     use crate::daw::engine::{MON_DIM, MON_MONO, MON_MUTE};
     let selected = track.is_some() && app.daw.selected_track == track;
     let index = track.and_then(|id| app.daw.project.tracks.iter().position(|t| t.id == id));
-    let (name, col, muted) = match track.and_then(|id| app.daw.project.track(id)) {
-        Some(t) => (t.name.clone(), track_color(t.color), t.mute),
-        None => ("Master".to_string(), pal::accent(), false),
+    let (name, col, muted, frozen) = match track.and_then(|id| app.daw.project.track(id)) {
+        Some(t) => (t.name.clone(), track_color(t.color), t.mute, t.frozen.is_some()),
+        None => ("Master".to_string(), pal::accent(), false, false),
     };
     let meter_v = match track {
         Some(id) => app.daw.meters.get(&id).copied().unwrap_or([0.0; 2]),
@@ -273,8 +274,9 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
             // header: a colour bar and the name (dimmed when muted)
             let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), egui::Sense::hover());
             ui.painter().rect_filled(bar.expand2(vec2(5.0, 0.0)), egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, if muted { col.gamma_multiply(0.4) } else { col });
-            let ink = if muted { pal::text_dim() } else { pal::text() };
+            let ink = if muted { pal::text_dim() } else if frozen { pal::accent() } else { pal::text() };
             let r = ui.add(egui::Label::new(RichText::new(&name).strong().color(ink)).sense(egui::Sense::click()).truncate());
+            let r = if frozen { r.hint("Frozen: its instruments and inserts are rendered. Unfreeze it (right-click its header in the arrangement) to edit them.") } else { r };
             if r.clicked() {
                 *select = track;
             }
@@ -295,7 +297,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                         }
                     })
                     .response
-                    .on_hover_text("Output: where this track's sound goes (the master, or a group track)");
+                    .hint("Output: where this track's sound goes (the master, or a group track)");
                 } else {
                     let dev = app.daw.engine.device_name.clone();
                     ui.add(egui::Label::new(RichText::new(format!("> {}", if dev.is_empty() { "no device".into() } else { dev })).small().color(pal::text_dim())).truncate());
@@ -309,7 +311,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
             };
             section(ui, "Inserts", n_fx, &mut open.0, |ui| {
                 let paste = ui.add_enabled(!clip_names.is_empty(), egui::Button::new(RichText::new("P").size(9.0)).small());
-                let paste = paste.on_hover_text(format!("Paste the copied effects into this chain: {}. Right-click to replace the chain.", clip_names.join(", ")));
+                let paste = paste.hint(format!("Paste the copied effects into this chain: {}. Right-click to replace the chain.", clip_names.join(", ")));
                 if paste.clicked() {
                     *action = Some(Action::Paste(track, false));
                 }
@@ -323,7 +325,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                         ui.close();
                     }
                 });
-                let copy = ui.add(egui::Button::new(RichText::new("C").size(9.0)).small()).on_hover_text("Copy this whole chain (right-click: copy to a track)");
+                let copy = ui.add(egui::Button::new(RichText::new("C").size(9.0)).small()).hint("Copy this whole chain (right-click: copy to a track)");
                 if copy.clicked() {
                     *action = Some(Action::Copy(track, None));
                 }
@@ -334,6 +336,9 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
             if open.0 {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 egui::ScrollArea::vertical().id_salt(("mixer_inserts", track)).max_height(rows_h(lay.inserts_shown)).auto_shrink([false, true]).show(ui, |ui| {
+                if frozen {
+                    ui.disable();
+                }
                 let list = match track {
                     Some(id) => app.daw.project.track_mut(id).map(|t| &mut t.fx),
                     None => Some(&mut app.daw.project.master_fx),
@@ -346,7 +351,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                             // power dot
                             let (dot, dr) = ui.allocate_exact_size(vec2(10.0, ROW), egui::Sense::click());
                             ui.painter().circle_filled(dot.center(), 3.5, if slot.enabled { pal::accent() } else { pal::bg_deep() });
-                            if dr.on_hover_text("On / bypassed").clicked() {
+                            if dr.hint("On / bypassed").clicked() {
                                 slot.enabled = !slot.enabled;
                                 dirty = true;
                             }
@@ -354,7 +359,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                             let sel = fx_sel == Some((track, slot.id));
                             let name = RichText::new(&slot.name).size(10.0).color(if slot.enabled { pal::text() } else { pal::text_dim() });
                             let r = ui.add_sized([ui.available_width(), ROW], egui::Button::new(name).selected(sel).truncate().corner_radius(4));
-                            let r = r.on_hover_text(format!("{}: click for its parameters, double-click for its window; right-click for more", slot.name));
+                            let r = r.hint(format!("{}: click for its parameters, double-click for its window; right-click for more", slot.name));
                             if r.double_clicked() && has_ed {
                                 *action = Some(Action::Edit(track, slot.id));
                             } else if r.clicked() {
@@ -377,7 +382,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                                     *action = Some(Action::Move(track, i, 1));
                                     ui.close();
                                 }
-                                if ui.button("Copy").on_hover_text("Then Paste on any FX chain").clicked() {
+                                if ui.button("Copy").hint("Then Paste on any FX chain").clicked() {
                                     *action = Some(Action::Copy(track, Some(slot.id)));
                                     ui.close();
                                 }
@@ -424,15 +429,15 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                                 ui.spacing_mut().slider_width = 44.0;
                                 let (dot, dr) = ui.allocate_exact_size(vec2(10.0, ROW), egui::Sense::click());
                                 ui.painter().circle_filled(dot.center(), 3.5, if s.enabled { pal::accent() } else { pal::bg_deep() });
-                                if dr.on_hover_text("On / off").clicked() {
+                                if dr.hint("On / off").clicked() {
                                     s.enabled = !s.enabled;
                                     dirty = true;
                                 }
                                 let n = group_names.get(&s.to).cloned().unwrap_or_default();
                                 let r = ui.add(egui::Label::new(RichText::new(n).size(10.0)).truncate().sense(egui::Sense::click()));
-                                dirty |= ui.add(egui::Slider::new(&mut s.amount, 0.0..=1.5).show_value(false)).on_hover_text(format!("{} dB{}", db_text(s.amount), if s.pre { " (before the fader)" } else { "" })).changed();
+                                dirty |= ui.add(egui::Slider::new(&mut s.amount, 0.0..=1.5).show_value(false)).hint(format!("{} dB{}", db_text(s.amount), if s.pre { " (before the fader)" } else { "" })).changed();
                                 r.context_menu(|ui| {
-                                    if ui.checkbox(&mut s.pre, "Before the fader").on_hover_text("The send doesn't follow the track's fader and pan").changed() {
+                                    if ui.checkbox(&mut s.pre, "Before the fader").hint("The send doesn't follow the track's fader and pan").changed() {
                                         dirty = true;
                                     }
                                     if ui.button("Remove send").clicked() {
@@ -457,7 +462,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                                 }
                             })
                             .response
-                            .on_hover_text("Send part of this track to a group track too (a reverb bus…)")
+                            .hint("Send part of this track to a group track too (a reverb bus…)")
                             .on_disabled_hover_text("Add a group track to send to");
                         });
                         for _ in n_sends + 1..lay.sends {
@@ -486,7 +491,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                         });
                         ui.horizontal(|ui| {
                             ui.set_height(ROW);
-                            if ui.add_enabled(f != 0, egui::Button::new(RichText::new("Reset").size(10.0)).small()).on_hover_text("Monitor back to normal").clicked() {
+                            if ui.add_enabled(f != 0, egui::Button::new(RichText::new("Reset").size(10.0)).small()).hint("Monitor back to normal").clicked() {
                                 sh.monitor.store(0, std::sync::atomic::Ordering::Relaxed);
                             }
                         });
@@ -528,14 +533,15 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
             // ---- state chips
             if let Some(t) = track.and_then(|id| d.project.track_mut(id)) {
                 ui.vertical_centered(|ui| {
-                    let mut list = vec![Chip("M", t.mute, ChipKind::Mute, "Mute"), Chip("S", t.solo, ChipKind::Solo, "Solo"), Chip("Ø", t.invert, ChipKind::Ghost, "Flip the polarity")];
-                    if t.kind == crate::daw::project::TrackKind::Audio {
+                    let mut list = vec![Chip("M", t.mute, ChipKind::Mute, "Mute"), Chip("S", t.solo, ChipKind::Solo, "Solo"), Chip("Ø", t.invert, ChipKind::Ghost, "Flip the polarity"), Chip("V", t.video_only, ChipKind::Accent, "Video only: no sound, only its video")];
+                    if t.kind != crate::daw::project::TrackKind::Group {
                         list.push(Chip("R", t.armed, ChipKind::Record, "Arm for recording"));
                     }
                     match chips(ui, &list) {
                         Some(0) => t.mute = !t.mute,
                         Some(1) => t.solo = !t.solo,
                         Some(2) => t.invert = !t.invert,
+                        Some(3) => t.video_only = !t.video_only,
                         Some(_) => t.armed = !t.armed,
                         None => return,
                     }
@@ -546,7 +552,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                 let txt = if lat > 0 { format!("PDC {:.1} ms", lat as f64 * 1000.0 / d.sr()) } else { String::new() };
                 ui.horizontal(|ui| {
                     ui.set_height(18.0);
-                    ui.label(RichText::new(txt).small().color(pal::text_dim())).on_hover_text("Plugin delay compensation: the plugins' look-ahead, lined up across tracks");
+                    ui.label(RichText::new(txt).small().color(pal::text_dim())).hint("Plugin delay compensation: the plugins' look-ahead, lined up across tracks");
                 });
             }
             if changed || dirty {
@@ -593,9 +599,9 @@ fn fx_panel(app: &mut App, ui: &mut Ui, action: &mut Option<Action>) {
     let mut dirty = false;
     ui.horizontal(|ui| {
         ui.label(RichText::new(&slot.name).strong().size(15.0).color(pal::wave()));
-        ui.label(RichText::new(format!("{} · on {where_}", slot.r.format.label())).small().color(pal::text_dim())).on_hover_text(slot.r.path.display().to_string());
+        ui.label(RichText::new(format!("{} · on {where_}", slot.r.format.label())).small().color(pal::text_dim())).hint(slot.r.path.display().to_string());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("Close").on_hover_text("Close this panel").clicked() {
+            if ui.small_button("Close").hint("Close this panel").clicked() {
                 d.fx_sel = None;
             }
             if ui.small_button("Remove").clicked() {
@@ -604,7 +610,7 @@ fn fx_panel(app: &mut App, ui: &mut Ui, action: &mut Option<Action>) {
         });
     });
     ui.horizontal(|ui| {
-        dirty |= ui.checkbox(&mut slot.enabled, "On").on_hover_text("Off = bypassed").changed();
+        dirty |= ui.checkbox(&mut slot.enabled, "On").hint("Off = bypassed").changed();
         ui.label(RichText::new("Dry / wet").small().color(pal::text_dim()));
         ui.spacing_mut().slider_width = 140.0;
         dirty |= ui.add(egui::Slider::new(&mut slot.mix, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).changed();
@@ -624,7 +630,7 @@ fn fx_panel(app: &mut App, ui: &mut Ui, action: &mut Option<Action>) {
         };
         if let Some(slot) = slot {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Sidechain").small().color(pal::text_dim())).on_hover_text("Another track's output (after its effects and fader, heard even when muted) drives this effect: ducking, keyed gating, a vocoder's carrier");
+                ui.label(RichText::new("Sidechain").small().color(pal::text_dim())).hint("Another track's output (after its effects and fader, heard even when muted) drives this effect: ducking, keyed gating, a vocoder's carrier");
                 let name = slot.sidechain.and_then(|s| tracks.iter().find(|t| t.0 == s)).map(|t| t.1.clone()).unwrap_or("None (own input)".into());
                 egui::ComboBox::from_id_salt(("sc", id)).width(150.0).selected_text(name).show_ui(ui, |ui| {
                     dirty |= ui.selectable_value(&mut slot.sidechain, None, "None (own input)").changed();

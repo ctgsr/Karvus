@@ -1,3 +1,4 @@
+use crate::ui::HintExt as _;
 use super::theme::*;
 use super::widgets::{card, section};
 use crate::app::{App, Tab};
@@ -28,13 +29,13 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                 ("Reverse", "Reverse", EffectType::Reverse, None),
             ];
             for (l, tip, ty, v) in fixes {
-                if ui.button(l).on_hover_text(tip).clicked() {
+                if ui.button(l).hint(tip).clicked() {
                     app.quick_effect(ty, v);
                 }
             }
         });
         ui.horizontal(|ui| {
-            if ui.button("Tune this drum…").on_hover_text("Drums: use Harmonic Product Spectrum and the most common note").clicked() {
+            if ui.button("Tune this drum…").hint("Drums: use Harmonic Product Spectrum and the most common note").clicked() {
                 app.tune.settings.detect.algo = crate::dsp::pitch_detect::DetectAlgo::Hps;
                 app.tune.settings.summary = crate::dsp::pitch_detect::Summary::MostCommonNote;
                 app.tune.settings.detect.min_hz = 30.0;
@@ -65,7 +66,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
             ui.horizontal_wrapped(|ui| {
                 let n = app.drums.onsets.len();
                 for i in 0..n {
-                    if ui.small_button(format!("{}", i + 1)).on_hover_text("Select this hit").clicked() {
+                    if ui.small_button(format!("{}", i + 1)).hint("Select this hit").clicked() {
                         let s = app.drums.onsets[i];
                         let e = app.drums.onsets.get(i + 1).copied().unwrap_or(app.buf.len());
                         app.selection = Some((s, e));

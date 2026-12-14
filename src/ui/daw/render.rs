@@ -1,8 +1,9 @@
 //! Render window: one place to render the song to a file, as video with its audio or as
 //! audio only, with the format, quality, range and output file.
 
+use crate::ui::HintExt as _;
 use crate::app::App;
-use crate::daw::render::{AudioFormat, Quality, Range, RenderSettings, VideoFormat, What, BITRATES};
+use crate::daw::render::{AudioFormat, Quality, Range, RenderSettings, StemContent, VideoFormat, What, BITRATES};
 use crate::ui::theme::*;
 use egui::{RichText, Ui};
 use std::sync::atomic::Ordering;
@@ -94,6 +95,19 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     ui.label(RichText::new("Nothing sends video yet, so the picture will be the background only. Load a video into an instrument first.").small().color(pal::warn()));
                 }
                 row(ui, "Format", |ui| combo(ui, "r_vfmt", &mut s.video, &VideoFormat::ALL, |v| v.label().into()));
+                if matches!(s.video, VideoFormat::Mp4H264 | VideoFormat::Mp4H265) && crate::settings::get().video_hw_encode {
+                    crate::video::hwenc::probe_soon();
+                    let note = match crate::video::hwenc::found_now() {
+                        None => "Looking for a hardware encoder…".to_string(),
+                        Some(f) => match if s.video == VideoFormat::Mp4H265 { f.hevc } else { f.h264 } {
+                            Some(hw) => format!("Encoded on the graphics card ({})", hw.label()),
+                            None => "No hardware encoder: encoded in software".to_string(),
+                        },
+                    };
+                    row(ui, "", |ui| {
+                        ui.label(RichText::new(note).small().color(pal::text_dim()));
+                    });
+                }
                 let v = &mut d.project.video;
                 let cur = SIZES.iter().find(|x| x.0 == v.width && x.1 == v.height).map(|x| x.2.to_string()).unwrap_or(format!("{}×{}", v.width, v.height));
                 row(ui, "Size", |ui| {
@@ -121,10 +135,10 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                         }
                     })
                     .response
-                    .on_hover_text("Blend several moments into each frame, so fast moves smear like a camera's. Rendering takes that many times longer.");
+                    .hint("Blend several moments into each frame, so fast moves smear like a camera's. Rendering takes that many times longer.");
                     if v.motion_blur >= 2 {
                         ui.label(RichText::new("shutter").color(pal::text_dim()));
-                        ui.add(egui::Slider::new(&mut v.shutter, 0.05..=1.0).show_value(false)).on_hover_text("How much of each frame's time is blended");
+                        ui.add(egui::Slider::new(&mut v.shutter, 0.05..=1.0).show_value(false)).hint("How much of each frame's time is blended");
                     }
                 });
                 let s = &mut d.project.render;
@@ -147,9 +161,49 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 if s.audio.lossy() {
                     row(ui, "Bitrate", |ui| combo(ui, "r_kbps", &mut s.kbps, &BITRATES, |k| format!("{k} kbps")));
                 }
+                row(ui, "Stems", |ui| {
+                    ui.checkbox(&mut s.stems, "One file per track").hint("Render every track that plays into its own file, all the same length, in a folder");
+                });
+                if s.stems {
+                    row(ui, "", |ui| {
+                        combo(ui, "r_stem", &mut s.stem_content, &StemContent::ALL, |c| c.label().into());
+                    });
+                    row(ui, "", |ui| {
+                        ui.label(
+                            RichText::new(match s.stem_content {
+                                StemContent::Mix => "Each track through its groups and the master effects: the stems add up to the song.",
+                                StemContent::TrackOnly => "Each track's own output after its fader, without group or master effects.",
+                            })
+                            .small()
+                            .color(pal::text_dim()),
+                        );
+                    });
+                    row(ui, "", |ui| {
+                        ui.checkbox(&mut s.stem_groups, "Group stems").hint("Group tracks get a stem of their own too");
+                    });
+                }
             }
 
             let s = &mut d.project.render;
+            if !s.stem_render() {
+                heading(ui, "Loudness");
+                row(ui, "Normalise", |ui| {
+                    ui.checkbox(&mut s.loudness.on, "To a loudness").hint("Measure the mixdown (EBU R128) and bring it to this integrated loudness, keeping the true peak under the ceiling");
+                });
+                if s.loudness.on {
+                    row(ui, "Target", |ui| {
+                        ui.add(egui::DragValue::new(&mut s.loudness.lufs).range(-40.0..=-5.0).speed(0.1).suffix(" LUFS"));
+                        for (v, name) in [(-14.0, "Streaming"), (-16.0, "Podcast"), (-23.0, "EBU")] {
+                            if ui.small_button(name).hint(format!("{v} LUFS")).clicked() {
+                                s.loudness.lufs = v;
+                            }
+                        }
+                    });
+                    row(ui, "Ceiling", |ui| {
+                        ui.add(egui::DragValue::new(&mut s.loudness.ceiling).range(-12.0..=0.0).speed(0.1).suffix(" dBTP"));
+                    });
+                }
+            }
             heading(ui, "File");
             let folder = s.folder.clone().unwrap_or_else(|| RenderSettings::default_folder(project_path.as_deref()));
             row(ui, "Folder", |ui| {
@@ -158,17 +212,20 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                         s.folder = Some(p);
                     }
                 }
-                ui.add(egui::Label::new(RichText::new(folder.display().to_string()).small().color(pal::text_dim())).truncate()).on_hover_text(folder.display().to_string());
+                ui.add(egui::Label::new(RichText::new(folder.display().to_string()).small().color(pal::text_dim())).truncate()).hint(folder.display().to_string());
             });
+            let stems = s.stem_render();
             row(ui, "Name", |ui| {
                 ui.add(egui::TextEdit::singleline(&mut s.name).hint_text(&project_name).desired_width(170.0));
-                ui.label(RichText::new(format!(".{}", s.ext())).color(pal::text_dim()));
+                let ext = if stems { " stems/".to_string() } else { format!(".{}", s.ext()) };
+                ui.label(RichText::new(ext).color(pal::text_dim()));
             });
         });
-        let out = d.project.render.out_path(&project_name, project_path.as_deref());
+        let s = &d.project.render;
+        let (out, what) = if s.stem_render() { (s.stem_dir(&project_name, project_path.as_deref()), "A folder with this name exists: stems in it with the same names will be replaced.") } else { (s.out_path(&project_name, project_path.as_deref()), "A file with this name exists and will be replaced.") };
         if !running && out.exists() {
             row(ui, "", |ui| {
-                ui.label(RichText::new("A file with this name exists and will be replaced.").small().color(pal::warn()));
+                ui.label(RichText::new(what).small().color(pal::warn()));
             });
         }
 
@@ -193,13 +250,13 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         match &d.last_render {
             Some(Ok(p)) => {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Saved {}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())).color(pal::good())).on_hover_text(p.display().to_string());
+                    ui.label(RichText::new(format!("Saved {}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())).color(pal::good())).hint(p.display().to_string());
                     if ui.small_button("Open folder").clicked() {
-                        if let Some(dir) = p.parent() {
+                        if let Some(dir) = if p.is_dir() { Some(p.as_path()) } else { p.parent() } {
                             let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
                         }
                     }
-                    if ui.small_button("Share on Nostr…").on_hover_text("Upload this render and post it on Nostr").clicked() {
+                    if !p.is_dir() && ui.small_button("Share on Nostr…").hint("Upload this render and post it on Nostr").clicked() {
                         share = Some(p.clone());
                     }
                 });
@@ -208,6 +265,9 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 ui.label(RichText::new(format!("Render failed: {e}")).color(pal::warn()));
             }
             None => {}
+        }
+        if let (Some(Ok(_)), Some(r)) = (&d.last_render, &d.last_render_report) {
+            ui.label(RichText::new(format!("Loudness: {r}")).small().color(pal::text_dim()));
         }
     });
     if let Some(p) = share {

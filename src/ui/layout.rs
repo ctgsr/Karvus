@@ -1,15 +1,17 @@
 //! Top-level layout: menu + transport, side panel tabs, waveform, keyboard, status bar.
 
+use crate::ui::HintExt as _;
+use super::shortcuts::{on, Cmd};
 use super::theme::*;
 use crate::app::{App, JobTarget, Mode, Tab};
 use crate::dsp::effects::EffectType;
-use egui::{Key, KeyboardShortcut, Modifiers, RichText, Ui};
+use egui::{RichText, Ui};
 
 pub fn draw(app: &mut App, ui: &mut Ui) {
     egui::Panel::top("menubar").frame(egui::Frame::new().fill(pal::bg_deep()).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
             let logo = ui.add(egui::Label::new(RichText::new("KARVUS").strong().color(pal::accent())).sense(egui::Sense::click()));
-            if logo.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("About Karvus").clicked() {
+            if logo.on_hover_cursor(egui::CursorIcon::PointingHand).hint("About Karvus").clicked() {
                 app.about_open = !app.about_open;
             }
             ui.add_space(6.0);
@@ -23,20 +25,21 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
                 Mode::Daw => super::daw::menus(app, ui),
                 Mode::Editor => menus(app, ui),
             }
-            if ui.add(egui::Button::new("Find sounds").selected(app.finder.open)).on_hover_text("Look through a long video or recording for drums, notes and noises to sample").clicked() {
+            if ui.add(egui::Button::new("Find sounds").selected(app.finder.open)).hint("Look through a long video or recording for drums, notes and noises to sample").clicked() {
                 app.finder.open = !app.finder.open;
             }
-            if ui.add(egui::Button::new("Settings").selected(app.settings_open)).on_hover_text("Theme, transcription models, autosave, note names… (Ctrl+,)").clicked() {
+            if ui.add(egui::Button::new("Settings").selected(app.settings_open)).hint(format!("Theme, transcription models, autosave, note names… ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Settings))).clicked() {
                 app.settings_open = !app.settings_open;
             }
         });
     });
-    if ui.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma))) {
+    if on(ui, Cmd::Settings) {
         app.settings_open = !app.settings_open;
     }
     super::settings::window(app, ui);
     super::about::window(app, ui);
     super::finder::window(app, ui);
+    super::rawimport::window(app, ui);
     if app.mode == Mode::Daw {
         super::daw::draw(app, ui);
         return;
@@ -70,74 +73,69 @@ fn handle_drop(app: &mut App, ui: &mut Ui) {
 
 fn shortcuts(app: &mut App, ui: &mut Ui) {
     let typing = ui.memory(|m| m.focused().is_some());
-    let cmd = |k: Key| KeyboardShortcut::new(Modifiers::COMMAND, k);
-    let cmd_shift = |k: Key| KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, k);
-    if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::O))) {
+    if on(ui, Cmd::Open) {
         app.open_dialog();
     }
-    if ui.input_mut(|i| i.consume_shortcut(&cmd_shift(Key::S))) {
+    if on(ui, Cmd::SaveAs) {
         app.save(true);
     }
-    if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::S))) {
+    if on(ui, Cmd::Save) {
         app.save(false);
     }
     if typing {
         return;
     }
-    if ui.input_mut(|i| i.consume_shortcut(&cmd_shift(Key::Z)) || i.consume_shortcut(&cmd(Key::Y))) {
+    if on(ui, Cmd::Redo) {
         app.redo();
     }
-    if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::Z))) {
+    if on(ui, Cmd::Undo) {
         app.undo();
     }
-    if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::A))) {
+    if on(ui, Cmd::SelectAll) {
         app.selection = Some((0, app.buf.len()));
     }
-    if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::C))) {
+    if on(ui, Cmd::Copy) {
         app.copy();
     }
-    if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::X))) {
+    if on(ui, Cmd::Cut) {
         app.cut();
     }
-    if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::V))) {
+    if on(ui, Cmd::Paste) {
         app.paste();
     }
-    if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::T))) {
+    if on(ui, Cmd::Crop) {
         app.crop_to_selection();
     }
-    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete)) {
+    if on(ui, Cmd::Delete) {
         app.delete_selection();
     }
-    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
+    if on(ui, Cmd::Play) {
         if app.is_playing() { app.stop() } else { app.play() }
     }
-    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+    if on(ui, Cmd::Deselect) {
         app.selection = None;
         app.stop();
     }
-    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home)) {
+    if on(ui, Cmd::Home) {
         app.cursor = 0;
         app.view_start = 0.0;
     }
-    if app.preview.is_some() && !(app.tab == crate::app::Tab::Drums && !app.drums.kit.pads.is_empty()) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::A)) {
+    if app.preview.is_some() && !(app.tab == crate::app::Tab::Drums && !app.drums.kit.pads.is_empty()) && on(ui, Cmd::Compare) {
         app.ab_compare();
     }
     if app.tab == crate::app::Tab::Tune {
-        if ui.input_mut(|i| i.consume_shortcut(&cmd_shift(Key::E))) {
+        if on(ui, Cmd::QuickExport) {
             super::tune_export::quick_export_now(app);
         }
-        if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::E))) {
+        if on(ui, Cmd::Export) {
             app.save(true);
         }
-        if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::M))) {
+        if on(ui, Cmd::Multisample) {
             super::tune_export::start_multisample(app);
         }
-        for (key, dir) in [(Key::ArrowUp, 1), (Key::ArrowDown, -1)] {
-            if ui.input_mut(|i| i.consume_shortcut(&cmd_shift(key))) {
-                app.shift_tune_target(12 * dir);
-            }
-            if ui.input_mut(|i| i.consume_shortcut(&cmd(key))) {
-                app.shift_tune_target(dir);
+        for (c, d) in [(Cmd::TuneUp, 1), (Cmd::TuneDown, -1), (Cmd::TuneOctUp, 12), (Cmd::TuneOctDown, -12)] {
+            if on(ui, c) {
+                app.shift_tune_target(d);
             }
         }
     }
@@ -145,21 +143,24 @@ fn shortcuts(app: &mut App, ui: &mut Ui) {
 
 fn menus(app: &mut App, ui: &mut Ui) {
     ui.menu_button("File", |ui| {
-        if ui.button("Open…  (Ctrl+O)").clicked() {
+        if ui.button(crate::ui::shortcuts::with_key("Open…", crate::ui::shortcuts::Cmd::Open)).clicked() {
             app.open_dialog();
         }
-        if ui.button("Save  (Ctrl+S)").clicked() {
+        if ui.button(crate::ui::shortcuts::with_key("Save", crate::ui::shortcuts::Cmd::Save)).clicked() {
             app.save(false);
         }
-        if ui.button("Save as…  (Ctrl+Shift+S)").clicked() {
+        if ui.button(crate::ui::shortcuts::with_key("Save as…", crate::ui::shortcuts::Cmd::SaveAs)).clicked() {
             app.save(true);
         }
         if ui.button("Export selection…").clicked() {
             app.export_selection();
         }
+        if ui.button("Import raw / ROM…").hint("Open headerless sample data: ROM dumps, game sound banks").clicked() {
+            app.raw.open = true;
+        }
         ui.separator();
         if app.video_src.is_some() {
-            ui.checkbox(&mut app.send_video, "Send with the video").on_hover_text("Cut / reverse / stretch the video like the audio. Off: send the audio only");
+            ui.checkbox(&mut app.send_video, "Send with the video").hint("Cut / reverse / stretch the video like the audio. Off: send the audio only");
         }
         if let Some(l) = app.link_label() {
             if ui.button(format!("Send back to DAW ({l})")).clicked() {
@@ -188,23 +189,23 @@ fn menus(app: &mut App, ui: &mut Ui) {
     });
     ui.menu_button("Edit", |ui| {
         let undo_label = app.undo.last().map(|u| format!("Undo {}", u.2)).unwrap_or("Undo".into());
-        if ui.add_enabled(!app.undo.is_empty(), egui::Button::new(format!("{undo_label}  (Ctrl+Z)"))).clicked() {
+        if ui.add_enabled(!app.undo.is_empty(), egui::Button::new(crate::ui::shortcuts::with_key(&format!("{undo_label}"), crate::ui::shortcuts::Cmd::Undo))).clicked() {
             app.undo();
         }
         let redo_label = app.redo.last().map(|u| format!("Redo {}", u.2)).unwrap_or("Redo".into());
-        if ui.add_enabled(!app.redo.is_empty(), egui::Button::new(format!("{redo_label}  (Ctrl+Shift+Z)"))).clicked() {
+        if ui.add_enabled(!app.redo.is_empty(), egui::Button::new(crate::ui::shortcuts::with_key(&format!("{redo_label}"), crate::ui::shortcuts::Cmd::Redo))).clicked() {
             app.redo();
         }
         ui.separator();
         let sel = app.selection.is_some();
-        if ui.add_enabled(sel, egui::Button::new("Cut  (Ctrl+X)")).clicked() { app.cut(); }
-        if ui.add_enabled(sel, egui::Button::new("Copy  (Ctrl+C)")).clicked() { app.copy(); }
-        if ui.add_enabled(app.clipboard.is_some(), egui::Button::new("Paste  (Ctrl+V)")).clicked() { app.paste(); }
+        if ui.add_enabled(sel, egui::Button::new(crate::ui::shortcuts::with_key("Cut", crate::ui::shortcuts::Cmd::Cut))).clicked() { app.cut(); }
+        if ui.add_enabled(sel, egui::Button::new(crate::ui::shortcuts::with_key("Copy", crate::ui::shortcuts::Cmd::Copy))).clicked() { app.copy(); }
+        if ui.add_enabled(app.clipboard.is_some(), egui::Button::new(crate::ui::shortcuts::with_key("Paste", crate::ui::shortcuts::Cmd::Paste))).clicked() { app.paste(); }
         if ui.add_enabled(sel, egui::Button::new("Delete  (Del)")).clicked() { app.delete_selection(); }
-        if ui.add_enabled(sel, egui::Button::new("Crop to selection  (Ctrl+T)")).clicked() { app.crop_to_selection(); }
+        if ui.add_enabled(sel, egui::Button::new(crate::ui::shortcuts::with_key("Crop to selection", crate::ui::shortcuts::Cmd::Crop))).clicked() { app.crop_to_selection(); }
         if ui.add_enabled(sel, egui::Button::new("Silence selection")).clicked() { app.silence_selection(); }
         ui.separator();
-        if ui.button("Select all  (Ctrl+A)").clicked() { app.selection = Some((0, app.buf.len())); }
+        if ui.button(crate::ui::shortcuts::with_key("Select all", crate::ui::shortcuts::Cmd::SelectAll)).clicked() { app.selection = Some((0, app.buf.len())); }
         if ui.add_enabled(sel, egui::Button::new("Set loop points from selection")).clicked() {
             app.push_undo("Set loop");
             app.meta.loop_points = app.selection;
@@ -274,16 +275,16 @@ fn transport(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
         let playing = app.is_playing();
         let big = |t: &str| egui::Button::new(RichText::new(t).size(16.0)).min_size(egui::vec2(38.0, 28.0));
-        if ui.add(big(if playing { "Stop" } else { "Play" })).on_hover_text("Play / stop (Space)").clicked() {
+        if ui.add(big(if playing { "Stop" } else { "Play" })).hint(format!("Play / stop ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Play))).clicked() {
             if playing { app.stop() } else { app.play() }
         }
         let loop_btn = egui::Button::new(RichText::new("Loop").size(14.0)).selected(app.loop_play).min_size(egui::vec2(38.0, 28.0));
-        if ui.add(loop_btn).on_hover_text("Loop playback").clicked() {
+        if ui.add(loop_btn).hint("Loop playback").clicked() {
             app.loop_play = !app.loop_play;
         }
         if let Some(p) = &app.player {
             let mut vol = p.state.lock().volume;
-            if ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false)).on_hover_text("Volume").changed() {
+            if ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false)).hint("Volume").changed() {
                 p.state.lock().volume = vol;
             }
             let m = {
@@ -309,10 +310,10 @@ fn transport(app: &mut App, ui: &mut Ui) {
             let edited = !app.video_map.is_identity(app.buf.sample_rate);
             let tip = format!("This sample comes from {name}. With Video on, sending it to the DAW also sends the video, cut / reversed / stretched like the audio{}. Off: the audio only.", if edited { " (edited: a new video is cut when you send)" } else { "" });
             let col = if app.send_video { pal::target() } else { pal::text_dim() };
-            ui.checkbox(&mut app.send_video, RichText::new(if edited { "Video (edited)" } else { "Video" }).color(col)).on_hover_text(tip);
+            ui.checkbox(&mut app.send_video, RichText::new(if edited { "Video (edited)" } else { "Video" }).color(col)).hint(tip);
         }
         if let Some(l) = app.link_label() {
-            if ui.add(egui::Button::new(RichText::new("Send back to DAW").color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(150, 40, 95))).on_hover_text(format!("Replace the {l} with this edited sample{}", if app.send_video && app.video_src.is_some() { " and its video" } else { "" })).clicked() {
+            if ui.add(egui::Button::new(RichText::new("Send back to DAW").color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(150, 40, 95))).hint(format!("Replace the {l} with this edited sample{}", if app.send_video && app.video_src.is_some() { " and its video" } else { "" })).clicked() {
                 app.send_back_to_daw();
             }
         } else if !app.buf.is_empty() {
@@ -320,13 +321,13 @@ fn transport(app: &mut App, ui: &mut Ui) {
             let part = if sel { "the selection" } else { "this sample" };
             // like the Find sounds rows: where the sound goes, as small buttons
             ui.label(RichText::new(if sel { "Selection to DAW:" } else { "To DAW:" }).small().color(pal::text_dim()));
-            if ui.small_button("Sampler").on_hover_text(format!("A new instrument track with a sampler playing {part} (tuned to its note)")).clicked() {
+            if ui.small_button("Sampler").hint(format!("A new instrument track with a sampler playing {part} (tuned to its note)")).clicked() {
                 app.send_to_daw(true);
             }
-            if ui.small_button("Clip").on_hover_text(format!("Put {part} on an audio track at the playhead (the selected audio track, else a new one)")).clicked() {
+            if ui.small_button("Clip").hint(format!("Put {part} on an audio track at the playhead (the selected audio track, else a new one)")).clicked() {
                 app.send_to_daw(false);
             }
-            if ui.small_button("MIDI…").on_hover_text("Write this sample's notes out as MIDI in the DAW (a melody, or a whole mix with MuScriptor)").clicked() {
+            if ui.small_button("MIDI…").hint("Write this sample's notes out as MIDI in the DAW (a melody, or a whole mix with MuScriptor)").clicked() {
                 let name = app.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or("sample".into());
                 let buf = app.buf.clone();
                 app.mode = crate::app::Mode::Daw;
@@ -334,17 +335,17 @@ fn transport(app: &mut App, ui: &mut Ui) {
             }
             if let Some(p) = app.path.clone().filter(|_| !app.dirty) {
                 ui.separator();
-                if ui.button("Find sounds…").on_hover_text("Look through this file for drums, notes and noises to sample").clicked() {
+                if ui.button("Find sounds…").hint("Look through this file for drums, notes and noises to sample").clicked() {
                     super::finder::open_file(app, p);
                 }
             }
         }
         if app.preview.is_some() {
             ui.separator();
-            if ui.button("Preview").on_hover_text(format!("Play last preview: {}", app.preview_label)).clicked() {
+            if ui.button("Preview").hint(format!("Play last preview: {}", app.preview_label)).clicked() {
                 app.play_preview();
             }
-            if ui.button(if app.preview_playing { "A/B: hearing B" } else { "A/B: hearing A" }).on_hover_text("Switch between the original (A) and the last preview (B)  (A key)").clicked() {
+            if ui.button(if app.preview_playing { "A/B: hearing B" } else { "A/B: hearing A" }).hint("Switch between the original (A) and the last preview (B)  (A key)").clicked() {
                 app.ab_compare();
             }
         }
@@ -365,7 +366,7 @@ fn transport(app: &mut App, ui: &mut Ui) {
                 }
             }
             if let Some(r) = app.meta.root_note {
-                ui.label(RichText::new(format!("root {}", app.convention.midi_to_name(r as i32))).color(pal::target())).on_hover_text("Root note stored in the WAV smpl chunk");
+                ui.label(RichText::new(format!("root {}", app.convention.midi_to_name(r as i32))).color(pal::target())).hint("Root note stored in the WAV smpl chunk");
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -383,7 +384,7 @@ fn status_bar(app: &mut App, ui: &mut Ui) {
             ui.spinner();
             ui.label(format!("{}…", job.label));
         }
-        ui.label(RichText::new(&app.status).color(pal::text_dim()));
+        super::status_text(ui, &app.status);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if let Some(e) = &app.player_error {
                 ui.label(RichText::new(e).color(pal::warn()));
@@ -402,6 +403,7 @@ fn side_panel(app: &mut App, ui: &mut Ui) {
             (Tab::Effects, "Effects"),
             (Tab::Plugins, "Plugins"),
             (Tab::Drums, "Drums"),
+            (Tab::Sandbox, "Sandbox"),
             (Tab::Settings, "Settings"),
         ] {
             let text = if t == Tab::Effects && !app.chain.is_empty() { format!("{label} ({})", app.chain.len()) } else { label.to_string() };
@@ -424,6 +426,7 @@ fn side_panel(app: &mut App, ui: &mut Ui) {
         Tab::Effects => super::effects::panel(app, ui),
         Tab::Plugins => super::plugins::panel(app, ui),
         Tab::Drums => super::drums::panel(app, ui),
+        Tab::Sandbox => super::sandbox::panel(app, ui),
         Tab::Settings => super::settings::panel(app, ui),
     });
 }
@@ -433,10 +436,10 @@ pub fn preview_apply(ui: &mut Ui, busy: bool) -> Option<JobTarget> {
     let mut r = None;
     ui.horizontal(|ui| {
         ui.add_enabled_ui(!busy, |ui| {
-            if ui.add(egui::Button::new(RichText::new("Preview").size(15.0)).min_size(egui::vec2(110.0, 30.0))).on_hover_text("Render and listen without changing the sample").clicked() {
+            if ui.add(egui::Button::new(RichText::new("Preview").size(15.0)).min_size(egui::vec2(110.0, 30.0))).hint("Render and listen without changing the sample").clicked() {
                 r = Some(JobTarget::Preview);
             }
-            if ui.add(egui::Button::new(RichText::new("Apply").size(15.0).color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(150, 40, 95)).min_size(egui::vec2(110.0, 30.0))).on_hover_text("Replace the selection / sample (undoable)").clicked() {
+            if ui.add(egui::Button::new(RichText::new("Apply").size(15.0).color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(150, 40, 95)).min_size(egui::vec2(110.0, 30.0))).hint("Replace the selection / sample (undoable)").clicked() {
                 r = Some(JobTarget::Apply);
             }
         });

@@ -1,6 +1,7 @@
 //! The drum kit's UI: pads, layers with trim and node chains, the pad chain, the step loop,
 //! analysis and export. The model is in `kit.rs`.
 
+use crate::ui::HintExt as _;
 use super::curves::{self, Axes, Editor, FREQ_GRID};
 use super::kit::*;
 use super::theme::*;
@@ -10,7 +11,7 @@ use crate::audio::{load_file, save_wav, AudioBuf, SampleMeta, WavFormat};
 use crate::dsp::effects::EffectType;
 use crate::dsp::shaper::{self, Band, BandKind, EnvPoint, PitchPoint, ENV_MIN_DB, EQ_MAX_BANDS};
 use crate::multisample::safe_name;
-use egui::{pos2, vec2, Key, Modifiers, RichText, Sense, Stroke, Ui};
+use egui::{pos2, vec2, RichText, Sense, Stroke, Ui};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -150,15 +151,15 @@ fn keys(app: &mut App, ui: &mut Ui) {
     if ui.memory(|m| m.focused().is_some()) || app.drums.kit.pads.is_empty() {
         return;
     }
-    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::A)) {
+    if super::shortcuts::on(ui, super::shortcuts::Cmd::KitDry) {
         let dry = !app.drums.ui.heard_dry;
         app.drums.ui.heard_dry = dry;
         run(app, if dry { Action::Dry } else { Action::Play });
     }
-    if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::R)) {
+    if super::shortcuts::on(ui, super::shortcuts::Cmd::KitReference) {
         run(app, Action::Reference);
     }
-    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::K)) {
+    if super::shortcuts::on(ui, super::shortcuts::Cmd::KitLoop) {
         toggle_loop(app);
     }
 }
@@ -172,7 +173,7 @@ fn toolbar(app: &mut App, ui: &mut Ui) {
                 app.drums.kit.add_pad(&n, l);
             }
         }
-        if ui.add_enabled(!full, egui::Button::new("+ Pads from files…")).on_hover_text("One pad per file").clicked() {
+        if ui.add_enabled(!full, egui::Button::new("+ Pads from files…")).hint("One pad per file").clicked() {
             for (n, l) in file_layers() {
                 if app.drums.kit.add_pad(&n, l).is_none() {
                     app.status = "A kit holds 16 pads.".into();
@@ -203,7 +204,7 @@ fn toolbar(app: &mut App, ui: &mut Ui) {
         }
         ui.separator();
         let kit = &mut app.drums.kit;
-        if ui.add_enabled(kit.can_undo(), egui::Button::new("Undo")).on_hover_text("Undo the last kit change").clicked() {
+        if ui.add_enabled(kit.can_undo(), egui::Button::new("Undo")).hint("Undo the last kit change").clicked() {
             kit.undo();
         }
         if ui.add_enabled(kit.can_redo(), egui::Button::new("Redo")).clicked() {
@@ -227,7 +228,7 @@ fn pad_grid(app: &mut App, ui: &mut Ui) {
             }
             let col = if p.mute { pal::text_dim() } else { pal::text() };
             let b = egui::Button::new(RichText::new(text).size(11.0).color(col)).min_size(vec2(78.0, 40.0)).fill(if sel { pal::accent().gamma_multiply(0.35) } else { pal::bg() });
-            if ui.add(b).on_hover_text("Select and play").clicked() {
+            if ui.add(b).hint("Select and play").clicked() {
                 hit = Some(i);
             }
             if i % 4 == 3 {
@@ -256,12 +257,12 @@ fn selected_pad(app: &mut App, ui: &mut Ui) {
             ui.add(egui::TextEdit::singleline(&mut pad.name).desired_width(140.0));
             ui.label("Volume");
             ui.add(egui::DragValue::new(&mut pad.volume_db).range(-48.0..=12.0).speed(0.1).suffix(" dB"));
-            ui.toggle_value(&mut pad.mute, "M").on_hover_text("Mute this pad in the loop");
-            ui.toggle_value(&mut pad.solo, "S").on_hover_text("Solo: only soloed pads play in the loop");
-            if ui.add_enabled(si > 0, egui::Button::new("<").small()).on_hover_text("Move the pad left").clicked() {
+            ui.toggle_value(&mut pad.mute, "M").hint("Mute this pad in the loop");
+            ui.toggle_value(&mut pad.solo, "S").hint("Solo: only soloed pads play in the loop");
+            if ui.add_enabled(si > 0, egui::Button::new("<").small()).hint("Move the pad left").clicked() {
                 action = Some(Action::MovePad(-1));
             }
-            if ui.add_enabled(si + 1 < n, egui::Button::new(">").small()).on_hover_text("Move the pad right").clicked() {
+            if ui.add_enabled(si + 1 < n, egui::Button::new(">").small()).hint("Move the pad right").clicked() {
                 action = Some(Action::MovePad(1));
             }
         });
@@ -269,20 +270,20 @@ fn selected_pad(app: &mut App, ui: &mut Ui) {
             if ui.button("Play").clicked() {
                 action = Some(Action::Play);
             }
-            if ui.button("Dry").on_hover_text("The layers as they arrived  (A switches)").clicked() {
+            if ui.button("Dry").hint("The layers as they arrived  (A switches)").clicked() {
                 action = Some(Action::Dry);
             }
             match &has_ref {
                 Some(n) => {
-                    if ui.button("Reference").on_hover_text(format!("Play the reference hit: {n}  (Shift+R)")).clicked() {
+                    if ui.button("Reference").hint(format!("Play the reference hit: {n}  (Shift+R)")).clicked() {
                         action = Some(Action::Reference);
                     }
-                    if ui.small_button("×").on_hover_text("Forget the reference").clicked() {
+                    if ui.small_button("×").hint("Forget the reference").clicked() {
                         action = Some(Action::ClearReference);
                     }
                 }
                 None => {
-                    if ui.button("Load reference…").on_hover_text("A hit to compare with").clicked() {
+                    if ui.button("Load reference…").hint("A hit to compare with").clicked() {
                         action = Some(Action::LoadReference);
                     }
                 }
@@ -292,7 +293,7 @@ fn selected_pad(app: &mut App, ui: &mut Ui) {
                 action = Some(Action::ExportPad);
             }
             let can_quick = pad.layers.iter().any(|l| l.source.is_some());
-            if ui.add_enabled(can_quick, egui::Button::new("Quick export")).on_hover_text("SOURCE_shaped.wav next to the first layer's file: 24-bit, -1 dBFS, tail trimmed, mono").clicked() {
+            if ui.add_enabled(can_quick, egui::Button::new("Quick export")).hint("SOURCE_shaped.wav next to the first layer's file: 24-bit, -1 dBFS, tail trimmed, mono").clicked() {
                 action = Some(Action::QuickExport);
             }
             if ui.button("Remove pad").clicked() {
@@ -308,7 +309,7 @@ fn selected_pad(app: &mut App, ui: &mut Ui) {
             let here = editing == Some((si, li));
             ui.horizontal_wrapped(|ui| {
                 let arrow = if l.open { "[-]" } else { "[+]" };
-                if ui.add(egui::Label::new(RichText::new(format!("{arrow} {}", l.name)).color(if here { pal::accent() } else { pal::text() })).sense(Sense::click())).on_hover_text("Show the trim and the chain").clicked() {
+                if ui.add(egui::Label::new(RichText::new(format!("{arrow} {}", l.name)).color(if here { pal::accent() } else { pal::text() })).sense(Sense::click())).hint("Show the trim and the chain").clicked() {
                     l.open = !l.open;
                 }
                 if !l.chain.is_empty() {
@@ -316,16 +317,16 @@ fn selected_pad(app: &mut App, ui: &mut Ui) {
                 }
                 ui.toggle_value(&mut l.mute, "M");
                 ui.toggle_value(&mut l.solo, "S");
-                ui.add(egui::DragValue::new(&mut l.gain_db).range(-96.0..=24.0).speed(0.1).suffix(" dB")).on_hover_text("Gain");
-                ui.add(egui::DragValue::new(&mut l.offset_ms).range(-1000.0..=1000.0).speed(0.2).suffix(" ms")).on_hover_text("Start offset");
-                ui.add(egui::DragValue::new(&mut l.pitch).range(-48.0..=48.0).speed(0.05).suffix(" st")).on_hover_text("Pitch (tape style: the length changes too)");
-                if ui.small_button("Edit").on_hover_text("Open the trimmed sound in the editor").clicked() {
+                ui.add(egui::DragValue::new(&mut l.gain_db).range(-96.0..=24.0).speed(0.1).suffix(" dB")).hint("Gain");
+                ui.add(egui::DragValue::new(&mut l.offset_ms).range(-1000.0..=1000.0).speed(0.2).suffix(" ms")).hint("Start offset");
+                ui.add(egui::DragValue::new(&mut l.pitch).range(-48.0..=48.0).speed(0.05).suffix(" st")).hint("Pitch (tape style: the length changes too)");
+                if ui.small_button("Edit").hint("Open the trimmed sound in the editor").clicked() {
                     action = Some(Action::Edit(li));
                 }
-                if here && ui.small_button("Store").on_hover_text("Put the editor's sound back into this layer").clicked() {
+                if here && ui.small_button("Store").hint("Put the editor's sound back into this layer").clicked() {
                     action = Some(Action::Store(li));
                 }
-                if ui.small_button("Freeze").on_hover_text("Render the trim and chain into the layer's sound").clicked() {
+                if ui.small_button("Freeze").hint("Render the trim and chain into the layer's sound").clicked() {
                     action = Some(Action::Freeze(li));
                 }
                 if ui.small_button("Remove").clicked() {
@@ -340,7 +341,7 @@ fn selected_pad(app: &mut App, ui: &mut Ui) {
             if ui.button("+ Layers from files…").clicked() {
                 action = Some(Action::LayerFromFiles);
             }
-            if nl > 1 && ui.button("Merge layers").on_hover_text("Replace the layers with their mix, to shape the whole hit").clicked() {
+            if nl > 1 && ui.button("Merge layers").hint("Replace the layers with their mix, to shape the whole hit").clicked() {
                 action = Some(Action::Merge);
             }
         });
@@ -534,10 +535,10 @@ fn trim_view(app: &mut App, ui: &mut Ui, si: usize, li: usize) {
     if resp.drag_stopped() {
         st.trim_drag = None;
     }
-    resp.on_hover_text("Drag the handles to trim");
+    resp.hint("Drag the handles to trim");
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(format!("{:.1} – {:.1} ms", s as f32 / sr * 1000.0, e as f32 / sr * 1000.0)).small().color(pal::text_dim()));
-        if ui.small_button("Detect silence").on_hover_text("Trim the silence at both ends (-60 dB, 5 ms kept)").clicked() && !l.detect_silence() {
+        if ui.small_button("Detect silence").hint("Trim the silence at both ends (-60 dB, 5 ms kept)").clicked() && !l.detect_silence() {
             app.status = "That layer is silent.".into();
         }
         if ui.small_button("Reset trim").clicked() {
@@ -635,7 +636,7 @@ fn chain_cards(ui: &mut Ui, salt: (usize, i64), chain: &mut Vec<Node>, ios: &[Op
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let mut on = !node.bypass;
-                if ui.checkbox(&mut on, "").on_hover_text("On / bypass").changed() {
+                if ui.checkbox(&mut on, "").hint("On / bypass").changed() {
                     node.bypass = !on;
                 }
                 let arrow = if node.open { "[-]" } else { "[+]" };
@@ -643,16 +644,16 @@ fn chain_cards(ui: &mut Ui, salt: (usize, i64), chain: &mut Vec<Node>, ios: &[Op
                     node.open = !node.open;
                 }
                 ui.separator();
-                if ui.small_button("Listen").on_hover_text("Play the sound right after this node").clicked() {
+                if ui.small_button("Listen").hint("Play the sound right after this node").clicked() {
                     act = Some((i, NodeAct::Listen));
                 }
-                if i > 0 && ui.small_button("^").on_hover_text("Move up").clicked() {
+                if i > 0 && ui.small_button("^").hint("Move up").clicked() {
                     act = Some((i, NodeAct::Up));
                 }
-                if i + 1 < n && ui.small_button("v").on_hover_text("Move down").clicked() {
+                if i + 1 < n && ui.small_button("v").hint("Move down").clicked() {
                     act = Some((i, NodeAct::Down));
                 }
-                if ui.small_button("x").on_hover_text("Remove").clicked() {
+                if ui.small_button("x").hint("Remove").clicked() {
                     act = Some((i, NodeAct::Remove));
                 }
             });
@@ -867,7 +868,7 @@ fn node_body(ui: &mut Ui, salt: impl Hash + std::fmt::Debug + Copy, node: &mut N
                 ui.checkbox(&mut env.auto_end, "Fade to silence at the end");
             });
             if let Some(p) = sel.and_then(|i| env.points.get_mut(i)) {
-                ui.add(egui::Slider::new(&mut p.tension, -1.0..=1.0).text("Curve into this point")).on_hover_text("-1 drops fast, 0 straight, 1 holds then drops");
+                ui.add(egui::Slider::new(&mut p.tension, -1.0..=1.0).text("Curve into this point")).hint("-1 drops fast, 0 straight, 1 holds then drops");
             }
         }
         NodeKind::Pitch(pc) => {
@@ -925,7 +926,7 @@ fn node_body(ui: &mut Ui, salt: impl Hash + std::fmt::Debug + Copy, node: &mut N
                         ui.label(RichText::new("Generated noise").small().color(pal::text_dim()));
                     }
                 }
-                if ui.small_button("Load impulse response…").on_hover_text("Convolve with a recorded room or texture instead of the generated noise").clicked() {
+                if ui.small_button("Load impulse response…").hint("Convolve with a recorded room or texture instead of the generated noise").clicked() {
                     if let Some(p) = rfd::FileDialog::new().add_filter("Audio", &["wav", "flac", "aif", "aiff", "ogg", "mp3"]).pick_file() {
                         if let Ok((b, _)) = load_file(&p) {
                             *ir = Some(IrFile { path: p, buf: Arc::new(b) });
@@ -994,12 +995,12 @@ fn steps(app: &mut App, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label("Tempo");
             ui.add(egui::DragValue::new(&mut kit.bpm).range(20.0..=300.0).speed(0.2).suffix(" BPM"));
-            if ui.button(if kit.looping { "Stop loop" } else { "Play loop" }).on_hover_text("K").clicked() {
+            if ui.button(if kit.looping { "Stop loop" } else { "Play loop" }).hint("K").clicked() {
                 toggle = true;
             }
             ui.menu_button("Rhythm", |ui| {
                 for (i, p) in super::kit::PRESETS.iter().enumerate() {
-                    if ui.button(p.name).on_hover_text("Sets the rows of the first three pads (kick, snare, hat)").clicked() {
+                    if ui.button(p.name).hint("Sets the rows of the first three pads (kick, snare, hat)").clicked() {
                         kit.apply_preset(i);
                         ui.close();
                     }
@@ -1098,14 +1099,14 @@ fn analysis(app: &mut App, ui: &mut Ui) {
         }
         ui.separator();
         let crest = |c: Option<f64>| c.map(|c| format!("{c:.1} dB")).unwrap_or_else(|| "silent".into());
-        ui.label(format!("Crest factor {}", crest(a.crest))).on_hover_text("Peak over RMS: higher means a sharper transient");
+        ui.label(format!("Crest factor {}", crest(a.crest))).hint("Peak over RMS: higher means a sharper transient");
         if a.reference.is_some() {
             ui.label(format!("(reference {})", crest(a.ref_crest)));
         }
         if let Some(c) = a.correlation {
             let warn = c < 0.0;
             ui.label(RichText::new(format!("Layer phase {c:+.2}")).color(if warn { pal::warn() } else { pal::text() }))
-                .on_hover_text("The lowest correlation between the mix and a layer: near +1 the layers agree, below 0 one cancels the others (try Polarity or an offset)");
+                .hint("The lowest correlation between the mix and a layer: near +1 the layers agree, below 0 one cancels the others (try Polarity or an offset)");
         }
     });
 }
@@ -1127,8 +1128,8 @@ fn export(app: &mut App, ui: &mut Ui) {
                 ui.selectable_value(&mut e.normalize, n, n.label());
             }
         });
-        ui.checkbox(&mut e.trim_tail, "Trim silent tail").on_hover_text("Keeps 50 ms after the last sound");
-        ui.checkbox(&mut e.stereo, "Stereo").on_hover_text("Off: every file is mixed to mono");
+        ui.checkbox(&mut e.trim_tail, "Trim silent tail").hint("Keeps 50 ms after the last sound");
+        ui.checkbox(&mut e.stereo, "Stereo").hint("Off: every file is mixed to mono");
     });
     ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut e.sfz, "SFZ map");
@@ -1139,9 +1140,9 @@ fn export(app: &mut App, ui: &mut Ui) {
         }
         ui.label("File suffix");
         ui.add(egui::TextEdit::singleline(&mut e.suffix).desired_width(80.0));
-        ui.checkbox(&mut e.overwrite, "Replace files").on_hover_text("Off: existing files are kept and new ones numbered");
+        ui.checkbox(&mut e.overwrite, "Replace files").hint("Off: existing files are kept and new ones numbered");
     });
-    if ui.button("Export kit…").on_hover_text("One one-shot WAV per pad (muted pads too), named after the pads").clicked() {
+    if ui.button("Export kit…").hint("One one-shot WAV per pad (muted pads too), named after the pads").clicked() {
         if let Some(dir) = rfd::FileDialog::new().set_title("Folder for the kit").pick_folder() {
             app.status = match app.drums.kit.export(&dir) {
                 Ok(f) => format!("Exported {} pads to {}", f.len(), dir.display()),

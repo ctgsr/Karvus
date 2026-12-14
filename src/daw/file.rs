@@ -153,6 +153,81 @@ struct TrackFile {
     invert: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     comment: String,
+    /// Frozen audio (a WAV in the files folder); `stale` if it was out of date when saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frozen: Option<FrozenFile>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    video_only: bool,
+    /// Session clip slots by scene row (null: empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    slots: Vec<Option<SlotClipFile>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SlotClipFile {
+    clip: ClipFile,
+    #[serde(default)]
+    settings: super::session::SlotSettings,
+}
+
+fn clip_file(w: &mut Writer, c: &Clip) -> Result<ClipFile> {
+    let kind = match &c.data {
+        ClipData::Audio(a) => ClipKind::Audio { file: w.audio(&a.buf, &c.name)?, offset: a.offset, gain: a.gain, video: a.video.clone(), fade_in: a.fade_in, fade_out: a.fade_out },
+        ClipData::Midi(n) => ClipKind::Midi { notes: n.clone() },
+    };
+    let fx = c.fx.iter().map(|s| w.plugin(s)).collect::<Result<Vec<_>>>()?;
+    Ok(ClipFile { pattern: c.pattern, name: c.name.clone(), start: c.start, len: c.len, muted: c.muted, kind, key: c.key, fx, video_fx: c.video_fx.clone() })
+}
+
+/// Everything loading a clip needs besides the clip.
+struct ClipLoad<'a> {
+    dir: &'a Path,
+    sr: u32,
+    plugin: &'a dyn Fn(&mut DawState, &PluginFile, &mut Vec<String>) -> Option<PluginSlot>,
+    audio: &'a mut HashMap<String, Arc<AudioBuf>>,
+    patterns: &'a mut HashMap<u64, u64>,
+    warnings: &'a mut Vec<String>,
+}
+
+/// A clip from its file (None: its audio is missing), with the ids of its effects as saved.
+fn load_clip(d: &mut DawState, cf: &ClipFile, l: &mut ClipLoad) -> (Option<Clip>, Vec<Option<u64>>) {
+    let cfx: Vec<Option<PluginSlot>> = cf.fx.iter().map(|pf| (l.plugin)(d, pf, l.warnings)).collect();
+    let ids = cfx.iter().map(|s| s.as_ref().map(|s| s.id)).collect::<Vec<_>>();
+    let cfx: Vec<PluginSlot> = cfx.into_iter().flatten().collect();
+    let data = match &cf.kind {
+        ClipKind::Midi { notes } => ClipData::Midi(notes.clone()),
+        ClipKind::Audio { file, offset, gain, video, fade_in, fade_out } => {
+            let buf = match l.audio.get(file) {
+                Some(b) => b.clone(),
+                None => match project_file(l.dir, file).and_then(|f| DawState::load_audio(&f, l.sr).map_err(|e| anyhow!("{e}"))) {
+                    Ok((b, _)) => {
+                        l.audio.insert(file.clone(), b.clone());
+                        b
+                    }
+                    Err(e) => {
+                        l.warnings.push(format!("audio {file}: {e}"));
+                        return (None, ids);
+                    }
+                },
+            };
+            ClipData::Audio(AudioClip { buf, offset: *offset, gain: *gain, path: None, video: video.clone(), fade_in: *fade_in, fade_out: *fade_out })
+        }
+    };
+    let cid = d.project.new_id();
+    // patterns get fresh ids; MIDI clips of older projects become their own pattern
+    let pattern = match (&data, cf.pattern) {
+        (ClipData::Audio(_), _) => 0,
+        (_, 0) => d.project.new_id(),
+        (_, p) => *l.patterns.entry(p).or_insert_with(|| d.project.new_id()),
+    };
+    (Some(Clip { id: cid, name: cf.name.clone(), start: cf.start, len: cf.len, data, muted: cf.muted, pattern, key: cf.key.min(9), fx: cfx, video_fx: cf.video_fx.clone() }), ids)
+}
+
+#[derive(Serialize, Deserialize)]
+struct FrozenFile {
+    file: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    stale: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -197,6 +272,23 @@ struct ProjectFile {
     bin: Vec<super::project::BinItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     markers: Vec<super::project::Marker>,
+    /// MIDI learn: controllers mapped to knobs (targets stored like automation's).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    midi_map: Vec<MidiMapFile>,
+    /// The Session page's scenes and settings.
+    #[serde(default, skip_serializing_if = "is_default_session")]
+    session: super::session::Session,
+}
+
+fn is_default_session(s: &super::session::Session) -> bool {
+    *s == super::session::Session::default()
+}
+
+#[derive(Serialize, Deserialize)]
+struct MidiMapFile {
+    ch: u8,
+    cc: u8,
+    target: super::automation::Target,
 }
 
 /// A file inside `NAME_files/`, from a name in a project file. Project files are untrusted:
@@ -210,7 +302,7 @@ fn project_file(dir: &Path, name: &str) -> Result<PathBuf> {
     }
 }
 
-fn files_dir(path: &Path) -> PathBuf {
+pub fn files_dir(path: &Path) -> PathBuf {
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or("project".into());
     path.with_file_name(format!("{stem}_files"))
 }
@@ -387,38 +479,46 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
             instruments.push(SlotFile { inst, enabled: sl.enabled, volume: sl.volume, pan: sl.pan, transpose: sl.transpose, key_lo: sl.key_lo, key_hi: sl.key_hi, bend_range: sl.bend_range, video: sl.video.clone() });
         }
         let fx = t.fx.iter().map(|s| w.plugin(s)).collect::<Result<Vec<_>>>()?;
-        let mut clips = Vec::new();
-        for c in &t.clips {
-            let kind = match &c.data {
-                ClipData::Audio(a) => ClipKind::Audio { file: w.audio(&a.buf, &c.name)?, offset: a.offset, gain: a.gain, video: a.video.clone(), fade_in: a.fade_in, fade_out: a.fade_out },
-                ClipData::Midi(n) => ClipKind::Midi { notes: n.clone() },
-            };
-            let fx = c.fx.iter().map(|s| w.plugin(s)).collect::<Result<Vec<_>>>()?;
-            clips.push(ClipFile { pattern: c.pattern, name: c.name.clone(), start: c.start, len: c.len, muted: c.muted, kind, key: c.key, fx, video_fx: c.video_fx.clone() });
-        }
+        let clips = t.clips.iter().map(|c| clip_file(w, c)).collect::<Result<Vec<_>>>()?;
+        let slots = t
+            .slots
+            .iter()
+            .map(|s| match s {
+                Some(s) => Ok(Some(SlotClipFile { clip: clip_file(w, &s.clip)?, settings: s.s.clone() })),
+                None => Ok(None),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // trailing empty slots aren't worth saving
+        let slots = { let mut v = slots; while v.last().is_some_and(|s| s.is_none()) { v.pop(); } v };
         tracks.push(TrackFile { name: t.name.clone(), kind: t.kind, volume: t.volume, pan: t.pan, mute: t.mute, solo: t.solo, color: t.color, instrument: None, instruments, fx, clips, video: t.video.clone(), parent: p.parent_of(t.id).and_then(|g| w.tracks.get(&g).copied()), folded: t.folded, show_auto: t.show_auto,
             sends: t.sends.iter().filter_map(|s| Some(SendFile { to: *w.tracks.get(&s.to)?, amount: s.amount, pre: s.pre, enabled: s.enabled })).collect(),
             invert: t.invert,
             comment: t.comment.clone(),
+            frozen: match &t.frozen {
+                Some(fr) => Some(FrozenFile { file: w.audio(&fr.audio, &format!("frozen_{}", t.name))?, stale: t.freeze_stale(p, d.engine.sample_rate()) }),
+                None => None,
+            },
+            video_only: t.video_only,
+            slots,
         });
     }
     let master_fx = p.master_fx.iter().map(|s| w.plugin(s)).collect::<Result<Vec<_>>>()?;
     let mut video = p.video.clone();
     video.map_tracks(|id| p.tracks.iter().position(|t| t.id == id).map(|i| i as u64));
     let mut automation = p.automation.clone();
-    automation.map(
-        |id| p.tracks.iter().position(|t| t.id == id).map(|i| i as u64),
-        |track, pid| match track.and_then(|t| p.track(t)) {
-            Some(t) => t
-                .instruments
-                .iter()
-                .position(|s| s.id == pid)
-                .or_else(|| t.fx.iter().position(|s| s.id == pid).map(|i| 1000 + i))
-                .or_else(|| t.clips.iter().enumerate().find_map(|(ci, c)| c.fx.iter().position(|s| s.id == pid).map(|i| CLIP_FX + ci * 1000 + i)))
-                .map(|i| i as u64),
-            None => p.master_fx.iter().position(|s| s.id == pid).map(|i| i as u64),
-        },
-    );
+    let track_index = |id: u64| p.tracks.iter().position(|t| t.id == id).map(|i| i as u64);
+    let plugin_index = |track: Option<u64>, pid: u64| match track.and_then(|t| p.track(t)) {
+        Some(t) => t
+            .instruments
+            .iter()
+            .position(|s| s.id == pid)
+            .or_else(|| t.fx.iter().position(|s| s.id == pid).map(|i| 1000 + i))
+            .or_else(|| t.clips.iter().enumerate().find_map(|(ci, c)| c.fx.iter().position(|s| s.id == pid).map(|i| CLIP_FX + ci * 1000 + i)))
+            .map(|i| i as u64),
+        None => p.master_fx.iter().position(|s| s.id == pid).map(|i| i as u64),
+    };
+    automation.map(&track_index, &plugin_index);
+    let midi_map = p.midi_map.iter().filter_map(|m| Some(MidiMapFile { ch: m.ch, cc: m.cc, target: m.target.map(&track_index, &plugin_index)? })).collect();
     let f = ProjectFile {
         karvus_project: 1,
         bpm: p.bpm,
@@ -437,6 +537,8 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
         tempo_map: p.tempo_map.clone(),
         bin: p.bin.clone(),
         markers: p.markers.clone(),
+        midi_map,
+        session: p.session.clone(),
     };
     Ok(f)
 }
@@ -447,6 +549,20 @@ fn parse_format(s: &str) -> Format {
 
 /// Load a project into `d` (replacing the current one). Returns warnings.
 pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
+    read(d, path, false)
+}
+
+/// Add the tracks of the project at `path` (a track template) after the current project's
+/// tracks: instruments, effects, clips, groups and sends among them. The song's own settings
+/// (tempo, master, markers, automation, video scenes) stay as they are. Returns the new
+/// track ids and warnings.
+pub fn append_tracks(d: &mut DawState, path: &Path) -> Result<(Vec<u64>, Vec<String>)> {
+    let before: Vec<u64> = d.project.tracks.iter().map(|t| t.id).collect();
+    let w = read(d, path, true)?;
+    Ok((d.project.tracks.iter().map(|t| t.id).filter(|id| !before.contains(id)).collect(), w))
+}
+
+fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
     let text = std::fs::read_to_string(path)?;
     let f: ProjectFile = serde_json::from_str(&text).map_err(|e| anyhow!("not a Karvus project: {e}"))?;
     let dir = files_dir(path);
@@ -455,13 +571,17 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
     let mut audio_cache: HashMap<String, Arc<AudioBuf>> = HashMap::new();
     let mut native_cache: HashMap<String, Arc<AudioBuf>> = HashMap::new();
 
-    d.new_project();
-    let old = std::mem::take(&mut d.project);
-    d.bury_project(old);
-    let mut p = Project { bpm: f.bpm, beats_per_bar: f.beats_per_bar, master_volume: f.master_volume, loop_on: f.loop_on, loop_start: f.loop_start, loop_end: f.loop_end, metronome: f.metronome, ..Default::default() };
-    p.path = Some(path.to_path_buf());
-    p.name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    d.project = p;
+    if !append {
+        d.new_project();
+        let old = std::mem::take(&mut d.project);
+        d.bury_project(old);
+        let mut p = Project { bpm: f.bpm, beats_per_bar: f.beats_per_bar, master_volume: f.master_volume, loop_on: f.loop_on, loop_start: f.loop_start, loop_end: f.loop_end, metronome: f.metronome, ..Default::default() };
+        p.path = Some(path.to_path_buf());
+        p.name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        d.project = p;
+    }
+    // the file's tracks, in order
+    let mut ids: Vec<u64> = Vec::new();
 
     let load_plugin = |d: &mut DawState, pf: &PluginFile, warnings: &mut Vec<String>| -> Option<PluginSlot> {
         let r = PluginRef { format: parse_format(&pf.format), path: pf.path.clone(), sub_id: pf.sub_id.clone(), name: pf.name.clone() };
@@ -503,6 +623,7 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
     let mut pattern_ids: HashMap<u64, u64> = HashMap::new();
     for tf in &f.tracks {
         let id = d.project.add_track(tf.kind, &tf.name);
+        ids.push(id);
         let mut inst_ids = Vec::new();
         let legacy;
         let list: Vec<&SlotFile> = if let Some(old) = &tf.instrument {
@@ -573,37 +694,20 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
         let fx: Vec<PluginSlot> = fx.into_iter().flatten().collect();
         let mut clips = Vec::new();
         let mut cfx_ids = Vec::new();
-        for cf in &tf.clips {
-            let cfx: Vec<Option<PluginSlot>> = cf.fx.iter().map(|pf| load_plugin(d, pf, &mut warnings)).collect();
-            cfx_ids.push(cfx.iter().map(|s| s.as_ref().map(|s| s.id)).collect::<Vec<_>>());
-            let cfx: Vec<PluginSlot> = cfx.into_iter().flatten().collect();
-            let data = match &cf.kind {
-                ClipKind::Midi { notes } => ClipData::Midi(notes.clone()),
-                ClipKind::Audio { file, offset, gain, video, fade_in, fade_out } => {
-                    let buf = match audio_cache.get(file) {
-                        Some(b) => b.clone(),
-                        None => match project_file(&dir, file).and_then(|f| DawState::load_audio(&f, sr).map_err(|e| anyhow!("{e}"))) {
-                            Ok((b, _)) => {
-                                audio_cache.insert(file.clone(), b.clone());
-                                b
-                            }
-                            Err(e) => {
-                                warnings.push(format!("audio {file}: {e}"));
-                                continue;
-                            }
-                        },
-                    };
-                    ClipData::Audio(AudioClip { buf, offset: *offset, gain: *gain, path: None, video: video.clone(), fade_in: *fade_in, fade_out: *fade_out })
+        let mut slots = Vec::new();
+        {
+            let mut l = ClipLoad { dir: &dir, sr, plugin: &load_plugin, audio: &mut audio_cache, patterns: &mut pattern_ids, warnings: &mut warnings };
+            for cf in &tf.clips {
+                let (c, ids) = load_clip(d, cf, &mut l);
+                // effect ids by the clip's index in the file (automation maps by it)
+                cfx_ids.push(ids);
+                if let Some(c) = c {
+                    clips.push(c);
                 }
-            };
-            let cid = d.project.new_id();
-            // patterns get fresh ids; MIDI clips of older projects become their own pattern
-            let pattern = match (&data, cf.pattern) {
-                (ClipData::Audio(_), _) => 0,
-                (_, 0) => d.project.new_id(),
-                (_, p) => *pattern_ids.entry(p).or_insert_with(|| d.project.new_id()),
-            };
-            clips.push(Clip { id: cid, name: cf.name.clone(), start: cf.start, len: cf.len, data, muted: cf.muted, pattern, key: cf.key.min(9), fx: cfx, video_fx: cf.video_fx.clone() });
+            }
+            for sf in &tf.slots {
+                slots.push(sf.as_ref().and_then(|sf| load_clip(d, &sf.clip, &mut l).0.map(|clip| super::session::SlotClip { clip, s: sf.settings.clone() })));
+            }
         }
         clip_fx_ids.push(cfx_ids);
         if let Some(t) = d.project.track_mut(id) {
@@ -611,6 +715,7 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
             t.instruments = instruments;
             t.fx = fx;
             t.clips = clips;
+            t.slots = slots;
             t.volume = tf.volume;
             t.pan = tf.pan;
             t.mute = tf.mute;
@@ -631,17 +736,18 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
                 }
             }
             for s in &t.instruments {
-                if let Some(v) = s.video.as_ref().filter(|p| !p.exists()) {
+                if let Some(v) = s.video.as_ref().filter(|p| !crate::video::is_generated(p) && !p.exists()) {
                     warnings.push(format!("video {} is missing", v.display()));
                 }
             }
         }
     }
-    let mfx: Vec<Option<PluginSlot>> = f.master_fx.iter().map(|pf| load_plugin(d, pf, &mut warnings)).collect();
+    let mfx: Vec<Option<PluginSlot>> = if append { Vec::new() } else { f.master_fx.iter().map(|pf| load_plugin(d, pf, &mut warnings)).collect() };
     let master_ids: Vec<Option<u64>> = mfx.iter().map(|s| s.as_ref().map(|s| s.id)).collect();
     let mfx: Vec<PluginSlot> = mfx.into_iter().flatten().collect();
-    d.project.master_fx = mfx;
-    let ids: Vec<u64> = d.project.tracks.iter().map(|t| t.id).collect();
+    if !append {
+        d.project.master_fx = mfx;
+    }
     // groups (after every track exists; set_parent refuses loops and non-groups)
     for (tf, &id) in f.tracks.iter().zip(&ids) {
         let sends: Vec<_> = tf.sends.iter().filter_map(|s| Some((*ids.get(s.to)?, s))).map(|(to, s)| (to, s.amount.clamp(0.0, 4.0), s.pre, s.enabled)).collect();
@@ -652,15 +758,19 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
             t.sends = sends;
             t.invert = tf.invert;
             t.comment = tf.comment.clone();
+            t.video_only = tf.video_only;
         }
         if let Some(&g) = tf.parent.and_then(|i| ids.get(i)) {
             d.project.set_parent(id, Some(g));
         }
     }
-    for t in d.project.tracks.iter_mut() {
+    for t in d.project.tracks.iter_mut().filter(|t| ids.contains(&t.id)) {
         for f in t.fx.iter_mut() {
             f.sidechain = f.sidechain.and_then(|i| ids.get(i as usize).copied());
         }
+    }
+    if append {
+        return Ok(finish_append(d, &f, &ids, &dir, sr, warnings));
     }
     for f in d.project.master_fx.iter_mut() {
         f.sidechain = f.sidechain.and_then(|i| ids.get(i as usize).copied());
@@ -669,27 +779,27 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
     video.map_tracks(|i| ids.get(i as usize).copied());
     d.project.video = video;
     let mut automation = f.automation.clone();
-    automation.map(
-        |i| ids.get(i as usize).copied(),
-        |track, pos| {
-            let pos = pos as usize;
-            match track {
-                // the mapper sees the target's own (file) track index
-                Some(ti) => {
-                    let (inst, fx) = slot_ids.get(ti as usize)?;
-                    if pos >= CLIP_FX {
-                        let c = (pos - CLIP_FX) / 1000;
-                        clip_fx_ids.get(ti as usize)?.get(c)?.get((pos - CLIP_FX) % 1000).copied().flatten()
-                    } else if pos >= 1000 {
-                        fx.get(pos - 1000).copied().flatten()
-                    } else {
-                        inst.get(pos).copied().flatten()
-                    }
+    let track_id = |i: u64| ids.get(i as usize).copied();
+    let plugin_id = |track: Option<u64>, pos: u64| {
+        let pos = pos as usize;
+        match track {
+            // the mapper sees the target's own (file) track index
+            Some(ti) => {
+                let (inst, fx) = slot_ids.get(ti as usize)?;
+                if pos >= CLIP_FX {
+                    let c = (pos - CLIP_FX) / 1000;
+                    clip_fx_ids.get(ti as usize)?.get(c)?.get((pos - CLIP_FX) % 1000).copied().flatten()
+                } else if pos >= 1000 {
+                    fx.get(pos - 1000).copied().flatten()
+                } else {
+                    inst.get(pos).copied().flatten()
                 }
-                None => master_ids.get(pos).copied().flatten(),
             }
-        },
-    );
+            None => master_ids.get(pos).copied().flatten(),
+        }
+    };
+    automation.map(&track_id, &plugin_id);
+    d.project.midi_map = f.midi_map.iter().filter_map(|m| Some(super::project::MidiMap { ch: m.ch & 0x0F, cc: m.cc, target: m.target.map(&track_id, &plugin_id)?, picked: false, last: None, prev_in: None })).collect();
     d.project.automation = automation;
     d.project.render = f.render.clone();
     d.project.key_scale = f.key_scale;
@@ -700,9 +810,13 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
         d.project.bin[i].id = d.project.new_id();
     }
     d.project.markers = f.markers.iter().filter(|m| m.beat.is_finite()).cloned().collect();
+    d.project.session = f.session.clone();
+    d.launcher = Default::default();
+    d.fit_slots();
     for i in 0..d.project.markers.len() {
         d.project.markers[i].id = d.project.new_id();
     }
+    load_frozen(d, &f, &ids, &dir, sr, &mut warnings);
     d.video.scene = None;
     d.forget_unused_video();
     d.selected_track = d.project.tracks.first().map(|t| t.id);
@@ -710,6 +824,32 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
     d.snap_dirty = true;
     d.mark_saved();
     Ok(warnings)
+}
+
+/// Frozen tracks (after the tempo and every clip are in: the key is made from them).
+fn load_frozen(d: &mut DawState, f: &ProjectFile, ids: &[u64], dir: &Path, sr: u32, warnings: &mut Vec<String>) {
+    for (tf, &id) in f.tracks.iter().zip(ids) {
+        let Some(ff) = &tf.frozen else { continue };
+        match project_file(dir, &ff.file).and_then(|p| DawState::load_audio(&p, sr).map_err(|e| anyhow!("{e}"))) {
+            Ok((audio, _)) => {
+                let key = if ff.stale { 0 } else { d.project.freeze_key(id, sr) };
+                if let Some(t) = d.project.track_mut(id) {
+                    t.frozen = Some(super::project::Frozen { audio, key });
+                }
+            }
+            Err(e) => warnings.push(format!("frozen audio {}: {e} (the track plays live)", ff.file)),
+        }
+    }
+}
+
+/// The end of an append: frozen audio, the first new track selected.
+fn finish_append(d: &mut DawState, f: &ProjectFile, ids: &[u64], dir: &Path, sr: u32, mut warnings: Vec<String>) -> Vec<String> {
+    load_frozen(d, f, ids, dir, sr, &mut warnings);
+    if let Some(&id) = ids.first() {
+        d.selected_track = Some(id);
+    }
+    d.snap_dirty = true;
+    warnings
 }
 
 fn clone_inst(i: &InstrumentFile) -> InstrumentFile {

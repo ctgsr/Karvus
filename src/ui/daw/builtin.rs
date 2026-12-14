@@ -2,6 +2,7 @@
 //! device's parameter table, plus device-specific displays (meters, curves). Everything
 //! goes through the lock-free `Shared`, never the plugin mutex.
 
+use crate::ui::HintExt as _;
 use crate::dsp::effects::PK;
 use crate::dsp::rt::gain_to_db;
 use crate::dsp::rt::biquad_db;
@@ -36,7 +37,7 @@ pub fn preset_bar(ui: &mut Ui, sh: &Shared, id: &str) {
                         crate::presets::apply_device(sh, &p);
                         ui.data_mut(|d| d.insert_temp(key.with("cur"), p.name.clone()));
                     }
-                    if p.user && ui.small_button("×").on_hover_text("Delete this preset").clicked() {
+                    if p.user && ui.small_button("×").hint("Delete this preset").clicked() {
                         delete = Some(p.name.clone());
                     }
                 });
@@ -46,7 +47,7 @@ pub fn preset_bar(ui: &mut Ui, sh: &Shared, id: &str) {
             }
         });
         ui.add(egui::TextEdit::singleline(&mut name).hint_text("new preset name").desired_width(120.0));
-        if ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Save")).on_hover_text("Save these settings as a preset").clicked() {
+        if ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Save")).hint("Save these settings as a preset").clicked() {
             match crate::presets::save_device(sh, &name) {
                 Ok(()) => {
                     ui.data_mut(|d| d.insert_temp(key.with("cur"), name.trim().to_string()));
@@ -122,6 +123,9 @@ pub fn panel(ui: &mut Ui, sh: &Shared, id: &str) {
                     ui.vertical(|ui| params(ui, sh));
                 });
             }
+            "karvus.loudness" => super::devpanel::loudness_panel(ui, sh),
+            "karvus.correlation" => super::devpanel::correlation_panel(ui, sh),
+            _ if super::devpanel::wants(d) => super::devpanel::panel(ui, sh),
             _ => {
                 ui.horizontal_top(|ui| {
                     if d.id == "karvus.utility" {
@@ -155,42 +159,58 @@ pub fn params(ui: &mut Ui, sh: &Shared) {
         }
     });
     ui.horizontal_wrapped(|ui| {
-        for (i, p) in d.params.iter().enumerate() {
-            match p.kind {
-                PK::Toggle => {
-                    let on = sh.get(i) > 0.5;
-                    if ui.add(egui::Button::new(RichText::new(p.name).small()).selected(on)).clicked() {
-                        sh.set(i, if on { 0.0 } else { 1.0 });
-                    }
-                }
-                PK::Choice(opts) => {
-                    ui.label(RichText::new(p.name).small().color(pal::text_dim()));
-                    let mut c = sh.get(i).round() as usize;
-                    let before = c;
-                    egui::ComboBox::from_id_salt(("bi_choice", i)).selected_text(opts.get(c).copied().unwrap_or("?")).show_ui(ui, |ui| {
-                        for (k, o) in opts.iter().enumerate() {
-                            ui.selectable_value(&mut c, k, *o);
-                        }
-                    });
-                    if c != before {
-                        sh.set(i, c as f32);
-                    }
-                }
-                _ => {}
-            }
+        for i in 0..d.params.len() {
+            switch(ui, sh, i);
         }
     });
 }
 
+/// A toggle button or a choice combo for parameter `i` (nothing for numbers).
+pub fn switch(ui: &mut Ui, sh: &Shared, i: usize) {
+    switch_as(ui, sh, i, sh.desc.params[i].name)
+}
+
+/// `switch` with its own label.
+pub fn switch_as(ui: &mut Ui, sh: &Shared, i: usize, label: &str) {
+    let p = &sh.desc.params[i];
+    match p.kind {
+        PK::Toggle => {
+            let on = sh.get(i) > 0.5;
+            if ui.add(egui::Button::new(RichText::new(label).small()).selected(on)).clicked() {
+                sh.set(i, if on { 0.0 } else { 1.0 });
+            }
+        }
+        PK::Choice(opts) => {
+            ui.label(RichText::new(label).small().color(pal::text_dim()));
+            let mut c = sh.get(i).round() as usize;
+            let before = c;
+            egui::ComboBox::from_id_salt(("bi_choice", i)).selected_text(opts.get(c).copied().unwrap_or("?")).show_ui(ui, |ui| {
+                for (k, o) in opts.iter().enumerate() {
+                    ui.selectable_value(&mut c, k, *o);
+                }
+            });
+            if c != before {
+                sh.set(i, c as f32);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// One knob bound to parameter `i`.
 pub fn param_knob(ui: &mut Ui, sh: &Shared, i: usize) -> egui::Response {
+    param_knob_as(ui, sh, i, sh.desc.params[i].name)
+}
+
+/// `param_knob` with its own label (a short one inside a titled card).
+pub fn param_knob_as(ui: &mut Ui, sh: &Shared, i: usize, label: &str) -> egui::Response {
     let p = &sh.desc.params[i];
     let text = |v: f32| crate::plugins::builtin::value_text(p, v);
     match p.kind {
         // log over a range starting at 0 has no plain log knob: work in normalised units
         PK::Log(_) if p.min <= 0.0 => {
             let mut t = sh.norm(i);
-            let r = knob(ui, &mut t, 0.0, 1.0, to_norm(p, p.default), false, p.name, |t| text(from_norm(p, t)));
+            let r = knob(ui, &mut t, 0.0, 1.0, to_norm(p, p.default), false, label, |t| text(from_norm(p, t)));
             if r.changed() {
                 sh.set_norm(i, t);
             }
@@ -198,7 +218,7 @@ pub fn param_knob(ui: &mut Ui, sh: &Shared, i: usize) -> egui::Response {
         }
         _ => {
             let mut v = sh.get(i) as f64;
-            let r = knob(ui, &mut v, p.min as f64, p.max as f64, p.default as f64, matches!(p.kind, PK::Log(_)), p.name, |v| text(v as f32));
+            let r = knob(ui, &mut v, p.min as f64, p.max as f64, p.default as f64, matches!(p.kind, PK::Log(_)), label, |v| text(v as f32));
             if r.changed() {
                 sh.set(i, v as f32);
             }
@@ -232,15 +252,15 @@ pub fn level_meters(ui: &mut Ui, sh: &Shared, slots: &[(usize, &str)]) {
 const F_MIN: f32 = 20.0;
 const F_MAX: f32 = 20000.0;
 
-fn x_of_f(r: Rect, f: f32) -> f32 {
+pub(super) fn x_of_f(r: Rect, f: f32) -> f32 {
     r.left() + r.width() * ((f.max(F_MIN) / F_MIN).ln() / (F_MAX / F_MIN).ln())
 }
-fn f_of_x(r: Rect, x: f32) -> f32 {
+pub(super) fn f_of_x(r: Rect, x: f32) -> f32 {
     F_MIN * (F_MAX / F_MIN).powf(((x - r.left()) / r.width()).clamp(0.0, 1.0))
 }
 
 /// Frequency grid (100 Hz, 1 kHz, 10 kHz and the steps between) and dB lines.
-fn freq_grid(ui: &Ui, r: Rect, db_range: f32) {
+pub(super) fn freq_grid(ui: &Ui, r: Rect, db_range: f32) {
     let p = ui.painter_at(r);
     p.rect_filled(r, 4.0, pal::bg_deep());
     for dec in [10.0f32, 100.0, 1000.0, 10000.0] {
@@ -271,7 +291,7 @@ fn freq_grid(ui: &Ui, r: Rect, db_range: f32) {
 }
 
 /// A curve over frequency, `db_of(f)`, drawn across `r`.
-fn freq_curve(ui: &Ui, r: Rect, db_range: f32, col: Color32, w: f32, db_of: impl Fn(f32) -> f32) {
+pub(super) fn freq_curve(ui: &Ui, r: Rect, db_range: f32, col: Color32, w: f32, db_of: impl Fn(f32) -> f32) {
     let pts: Vec<Pos2> = (0..=r.width() as usize)
         .map(|i| {
             let x = r.left() + i as f32;
@@ -407,13 +427,6 @@ fn eq_panel(ui: &mut Ui, sh: &Shared) {
             sh.set(b * eq::PER_BAND + eq::ON, 0.0);
         }
     }
-    if let Some(b) = pointer.filter(|_| resp.hovered()).and_then(near) {
-        let wheel = ui.input(|i| i.smooth_scroll_delta.y);
-        if wheel != 0.0 {
-            let o = b * eq::PER_BAND + eq::Q;
-            sh.set(o, sh.get(o) * (wheel * 0.004).exp());
-        }
-    }
     let painter = ui.painter_at(r);
     for b in 0..eq::BANDS {
         if !on(b) {
@@ -431,7 +444,7 @@ fn eq_panel(ui: &mut Ui, sh: &Shared) {
     ui.horizontal(|ui| {
         for b in 0..eq::BANDS {
             let t = RichText::new(format!(" {} ", b + 1)).color(if on(b) { BAND_COLS[b] } else { pal::text_dim() });
-            if ui.add(egui::Button::new(t).selected(b == sel)).on_hover_text(format!("Band {}: {}", b + 1, eq::TYPES[p[b * eq::PER_BAND + eq::TYPE].round() as usize])).clicked() {
+            if ui.add(egui::Button::new(t).selected(b == sel)).hint(format!("Band {}: {}", b + 1, eq::TYPES[p[b * eq::PER_BAND + eq::TYPE].round() as usize])).clicked() {
                 sel = b;
             }
         }

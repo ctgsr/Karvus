@@ -3,6 +3,7 @@
 //! Drag a point to move it, double-click empty space to add one, double-click or right-click a
 //! point to remove it.
 
+use crate::ui::HintExt as _;
 use super::theme::*;
 use crate::audio::AudioBuf;
 use crate::dsp::shaper::{Band, EnvPoint, PitchPoint};
@@ -220,7 +221,7 @@ pub fn edit<P: CurvePoint>(ui: &mut Ui, e: &Editor, pts: &mut Vec<P>, sel: &mut 
         p.circle_filled(c, if on { 6.0 } else { 4.5 }, if on { pal::target() } else { pal::text() });
     }
     if resp.hovered() {
-        resp.on_hover_text("Drag a point · double-click to add · double-click or right-click a point to remove");
+        resp.hint("Drag a point · double-click to add · double-click or right-click a point to remove");
     }
     changed
 }
@@ -295,5 +296,5 @@ pub fn heatmap(ui: &mut Ui, map: &[Vec<f32>], size: egui::Vec2) {
             p.rect_filled(Rect::from_min_size(pos2(x, y), vec2((cw * step as f32).max(1.0), rh + 0.5)), 0.0, pal::accent().gamma_multiply(v));
         }
     }
-    resp.on_hover_text("Where and how much was cut: brighter = more (up to 24 dB); low frequencies at the bottom");
+    resp.hint("Where and how much was cut: brighter = more (up to 24 dB); low frequencies at the bottom");
 }

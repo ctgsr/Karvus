@@ -54,6 +54,7 @@ pub enum Tab {
     Effects,
     Plugins,
     Drums,
+    Sandbox,
     Settings,
 }
 
@@ -169,6 +170,8 @@ pub struct App {
     pub confirm: Option<Pending>,
     /// Autosaves left by a crash, offered at start.
     pub recover: Vec<crate::daw::file::AutosaveInfo>,
+    /// Assistants working on the open project (MCP), when allowed in Settings.
+    pub mcp: Option<crate::mcp::LiveServer>,
     /// Whether the project had changes when the question opened (computed once).
     pub confirm_project: Option<bool>,
     /// The window may close (nothing to save, or the user chose).
@@ -213,6 +216,8 @@ pub struct App {
     pub chain: Vec<Slot>,
     pub next_slot_id: u64,
     pub drums: DrumUi,
+    /// The Sandbox tab's stack.
+    pub sandbox: crate::sandbox::Sandbox,
     pub browser: PluginBrowser,
 
     pub convention: OctaveConvention,
@@ -224,6 +229,8 @@ pub struct App {
     pub job: Option<Job>,
     /// The settings as edited in the Settings window (saved when they change).
     pub prefs: crate::settings::Settings,
+    /// MIDI inputs (None until the app starts).
+    pub midi: Option<crate::midi_in::MidiIn>,
     pub settings_open: bool,
     /// The About window (click KARVUS in the top-left corner).
     pub about_open: bool,
@@ -234,6 +241,8 @@ pub struct App {
     pub models_moving: Option<(PathBuf, Arc<parking_lot::Mutex<Option<Result<usize, String>>>>)>,
     /// The Find sounds window.
     pub finder: ui::finder::FinderUi,
+    /// The Import raw / ROM window.
+    pub raw: ui::rawimport::RawUi,
     /// The project bin's Import… dialog while it is open.
     pub bin_import: Option<ui::dialog::Pending<Option<Vec<PathBuf>>>>,
 }
@@ -242,12 +251,17 @@ impl App {
     /// Apply the current settings to the running app.
     pub fn apply_settings(&mut self, ctx: &egui::Context) {
         let s = crate::settings::get();
+        ui::shortcuts::reload();
         ui::theme::set(ctx, s.palette);
         if (ctx.zoom_factor() - s.ui_scale).abs() > 1e-4 {
             ctx.set_zoom_factor(s.ui_scale);
         }
         self.convention = s.note_names;
         self.keyboard_enabled = s.computer_keyboard;
+        if let Some(m) = &mut self.midi {
+            m.apply(&s.midi);
+        }
+        self.daw.video_cache.set_preview(s.video_preview.height, s.video_preview.fps);
     }
 
     pub fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>) -> Self {
@@ -269,6 +283,7 @@ impl App {
             dirty: false,
             confirm: None,
             recover: Vec::new(),
+            mcp: None,
             confirm_project: None,
             allow_close: false,
             quit_requested: false,
@@ -327,6 +342,7 @@ impl App {
             },
             chain: Vec::new(),
             next_slot_id: 1,
+            sandbox: Default::default(),
             drums: DrumUi { sensitivity: 0.5, min_gap_ms: 60.0, onsets: Vec::new(), onsets_gen: u64::MAX, kit: Default::default(), ui: Default::default() },
             browser: PluginBrowser {
                 db: {
@@ -352,16 +368,19 @@ impl App {
             status: "Open a sample (Ctrl+O) or drop a file onto the window.".into(),
             job: None,
             prefs: prefs.clone(),
+            midi: None,
             settings_open: false,
             about_open: false,
             models_change: None,
             models_moving: None,
             finder: Default::default(),
+            raw: Default::default(),
             bin_import: None,
         };
         app.convention = prefs.note_names;
         app.keyboard_enabled = prefs.computer_keyboard;
         app.daw.follow = prefs.follow;
+        app.daw.video_cache.set_preview(prefs.video_preview.height, prefs.video_preview.fps);
         // GUI checks: KARVUS_WINDOWS with "Settings" opens the Settings window
         app.settings_open = std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("settings")).unwrap_or(false);
         // ... with "About", the About window
@@ -373,6 +392,18 @@ impl App {
                 ui::finder::open_file(&mut app, PathBuf::from(p));
             }
         }
+        // ... with "Raw", the Import raw / ROM window (on KARVUS_RAW, a file, and KARVUS_RAW2, a
+        // second chip, if set)
+        if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("raw")).unwrap_or(false) {
+            app.raw.open = true;
+            app.mode = Mode::Editor;
+            if let Some(p) = std::env::var_os("KARVUS_RAW") {
+                app.raw.load(PathBuf::from(p), false);
+            }
+            if let Some(p) = std::env::var_os("KARVUS_RAW2") {
+                app.raw.load(PathBuf::from(p), true);
+            }
+        }
         // ... with "Tune" or "Drums", the sample editor on that tab (KARVUS_KIT=FILE opens a kit)
         if let Ok(w) = std::env::var("KARVUS_WINDOWS") {
             let w = w.to_lowercase();
@@ -381,6 +412,9 @@ impl App {
             }
             if w.split(',').any(|x| x.trim() == "drums") {
                 app.tab = Tab::Drums;
+            }
+            if w.split(',').any(|x| x.trim() == "sandbox") {
+                app.tab = Tab::Sandbox;
             }
         }
         if let Some(p) = std::env::var_os("KARVUS_KIT") {
@@ -452,12 +486,48 @@ impl App {
                 app.open(f);
             }
         }
+        let mut midi = crate::midi_in::MidiIn::new(app.daw.engine.shared.clone());
+        midi.apply(&prefs.midi);
+        let ctx = cc.egui_ctx.clone();
+        midi.set_waker(Box::new(move || ctx.request_repaint()));
+        app.midi = Some(midi);
         if std::env::var_os("KARVUS_NO_AUTOSAVE").is_none() {
             let dir = crate::daw::file::autosave_dir();
             app.recover = crate::daw::file::find_recoverable(&dir);
             app.daw.autosave = Some(crate::daw::file::Autosave::new(&dir));
         }
         app
+    }
+
+    /// MIDI inputs, every frame: which tracks they play, new ports, and the notes that came in.
+    fn midi_input(&mut self) {
+        let Some(m) = &mut self.midi else { return };
+        m.tick();
+        let d = &mut self.daw;
+        let targets = d.midi_targets();
+        let shared = d.engine.shared.clone();
+        if *shared.midi_targets.lock() != targets {
+            m.release();
+            *shared.midi_targets.lock() = targets.clone();
+        }
+        shared.midi_sub.store(d.pr.sub, std::sync::atomic::Ordering::Relaxed);
+        // learned controllers go to the knobs, not the instruments
+        let learned: std::collections::HashSet<(u8, u8)> = d.project.midi_map.iter().map(|x| (x.ch, x.cc)).collect();
+        if *m.learned().lock() != learned {
+            *m.learned().lock() = learned;
+        }
+        let msgs = m.poll();
+        if msgs.is_empty() {
+            return;
+        }
+        for (_, msg) in &msgs {
+            if let crate::midi_in::MidiMsg::NoteOn { key, .. } = msg {
+                for &t in &targets {
+                    d.request_key(t, *key);
+                }
+            }
+        }
+        d.midi_in(&msgs);
     }
 
     // ------------------------------------------------------------------ DAW <-> editor
@@ -615,21 +685,36 @@ impl App {
 
     // ------------------------------------------------------------------ files
 
+    /// Replace the sample with `buf`, which has no file yet (raw imports): saving asks for a
+    /// name.
+    pub fn open_buffer(&mut self, buf: AudioBuf, meta: SampleMeta, name: &str) {
+        self.replace_sample(buf, meta, None);
+        self.dirty = true;
+        self.path = None;
+        self.status = format!("Opened {name} — {} ch, {} Hz, {:.3} s (not saved yet)", self.buf.num_channels(), self.buf.sample_rate, self.buf.duration_secs());
+        self.zoom_to_fit_next = true;
+        self.analyze_tune();
+    }
+
+    fn replace_sample(&mut self, buf: AudioBuf, meta: SampleMeta, video: Option<PathBuf>) {
+        self.stop();
+        self.video_map = TimeMap::identity(buf.len(), buf.sample_rate);
+        self.video_src = video;
+        self.buf = Arc::new(buf);
+        self.meta = meta;
+        self.generation += 1;
+        self.undo.clear();
+        self.redo.clear();
+        self.selection = None;
+        self.cursor = 0;
+        self.dirty = false;
+        self.tune.analysis = None;
+    }
+
     pub fn open(&mut self, path: PathBuf) {
         match load_file(&path) {
             Ok((buf, meta)) => {
-                self.stop();
-                self.video_map = TimeMap::identity(buf.len(), buf.sample_rate);
-                self.video_src = crate::video::is_video(&path).then(|| path.clone());
-                self.buf = Arc::new(buf);
-                self.meta = meta;
-                self.generation += 1;
-                self.undo.clear();
-                self.redo.clear();
-                self.selection = None;
-                self.cursor = 0;
-                self.dirty = false;
-                self.tune.analysis = None;
+                self.replace_sample(buf, meta, crate::video::is_video(&path).then(|| path.clone()));
                 self.status = format!(
                     "Opened {} — {} ch, {} Hz, {:.3} s",
                     path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
@@ -1187,12 +1272,39 @@ fn root_suffix(m: &SampleMeta, conv: OctaveConvention) -> String {
     }
 }
 
+impl App {
+    /// Start or stop the MCP link as Settings say, and answer what came in.
+    fn mcp_requests(&mut self, ctx: &egui::Context) {
+        let want = crate::settings::get().mcp_live;
+        if want != self.mcp.is_some() {
+            self.mcp = None;
+            if want {
+                let c = ctx.clone();
+                match crate::mcp::LiveServer::start(move || c.request_repaint()) {
+                    Ok(s) => self.mcp = Some(s),
+                    Err(e) => self.daw.status = Some(format!("Couldn't start the assistant link (MCP): {e:#}")),
+                }
+            }
+        }
+        let Some(server) = &self.mcp else { return };
+        let requests = server.poll();
+        for r in requests {
+            let (daw, db) = (&mut self.daw, &mut self.browser.db);
+            let reply = crate::mcp::handle(&r.msg, &mut |name, args| crate::mcp::tools::call(&mut crate::mcp::tools::Ctx { daw, db, headless: false }, name, args));
+            let _ = r.reply.send(reply);
+            ctx.request_repaint();
+        }
+    }
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         ui::dialog::set_parent(frame);
         self.poll_job();
+        self.midi_input();
+        self.mcp_requests(ctx);
         // Shift+F11: fullscreen on / off (F11 alone shows the Video window)
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F11)) {
+        if ctx.input_mut(|i| ui::shortcuts::pressed(i, ui::shortcuts::Cmd::Fullscreen)) {
             let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
         }

@@ -11,12 +11,12 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
-/// Decode height of the live preview.
+/// Decode height of the live preview by default (Settings > Video preview changes it).
 pub const PREVIEW_H: u32 = 360;
-/// Frame-rate cap of the live preview.
+/// Frame-rate cap of the live preview by default.
 pub const PREVIEW_FPS: f64 = 30.0;
 /// Decoded RGBA frames kept per source.
 const LRU_FRAMES: usize = 48;
@@ -177,6 +177,74 @@ impl Image {
     pub fn new(w: u32, h: u32) -> Self {
         Self { w, h, px: vec![0; (w * h * 4) as usize] }
     }
+}
+
+/// Complete JPEGs at the start of `buf` and how many bytes they took (resyncs on SOI).
+fn split_jpegs(buf: &[u8]) -> (Vec<Arc<[u8]>>, usize) {
+    let mut start = 0;
+    let mut out = Vec::new();
+    loop {
+        while start + 1 < buf.len() && !(buf[start] == 0xFF && buf[start + 1] == 0xD8) {
+            start += 1;
+        }
+        match jpeg_len(&buf[start..]) {
+            Some(len) => {
+                out.push(Arc::<[u8]>::from(&buf[start..start + len]));
+                start += len;
+            }
+            None => break,
+        }
+    }
+    (out, start)
+}
+
+/// Proxies are kept for preview-size decodes only (full-size renders decode the original).
+const PROXY_MAX_H: u32 = 720;
+
+pub fn proxy_dir() -> PathBuf {
+    // tests decode real videos: never into the user's cache
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("karvus-test-proxies-{}", std::process::id()));
+    }
+    crate::platform::cache_base().join("karvus").join("proxies")
+}
+
+/// Where the proxy of `path` at height `h` and `fps` lives: named by a hash of the file's
+/// path, size and date and the decode settings, so an edited file gets a new one.
+fn proxy_path(path: &Path, h: u32, fps: f64) -> Option<PathBuf> {
+    let m = std::fs::metadata(path).ok()?;
+    let mtime = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    // FNV-1a: stable across runs and builds
+    let mut x: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in format!("{}|{}|{}|{}|{}", path.display(), m.len(), mtime, h, (fps * 1000.0).round()).bytes() {
+        x = (x ^ b as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    Some(proxy_dir().join(format!("{x:016x}.mjpeg")))
+}
+
+fn save_proxy(p: &Path, frames: &[Arc<[u8]>]) {
+    let Some(dir) = p.parent() else { return };
+    if frames.is_empty() || std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let tmp = p.with_extension("part");
+    let ok = (|| -> std::io::Result<()> {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        for fr in frames {
+            std::io::Write::write_all(&mut f, fr)?;
+        }
+        std::io::Write::flush(&mut f)
+    })();
+    if ok.is_ok() {
+        let _ = std::fs::rename(&tmp, p);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Size of the proxy folder in bytes.
+pub fn proxy_bytes() -> u64 {
+    std::fs::read_dir(proxy_dir()).map(|d| d.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0)
 }
 
 fn decode_jpeg(data: &[u8]) -> Option<Image> {
@@ -358,6 +426,17 @@ impl Source {
             st.fps = fps;
             st.duration = info.duration;
         }
+        // a proxy made earlier: the same frames, read from disk without decoding the original
+        let proxy = (h <= PROXY_MAX_H && crate::settings::get().video_proxies).then(|| proxy_path(&self.path, h, fps)).flatten();
+        if let Some(bytes) = proxy.as_ref().and_then(|p| std::fs::read(p).ok()) {
+            let (frames, _) = split_jpegs(&bytes);
+            if !frames.is_empty() {
+                let mut st = self.state.write();
+                st.frames = frames;
+                st.done = true;
+                return;
+            }
+        }
         let input = match local_input(&self.path) {
             Ok(i) => i,
             Err(e) => return fail(&self, format!("{e:#}")),
@@ -387,21 +466,7 @@ impl Source {
                 Ok(n) => n,
             };
             buf.extend_from_slice(&chunk[..n]);
-            let mut start = 0;
-            let mut new = Vec::new();
-            loop {
-                // resync on the next SOI
-                while start + 1 < buf.len() && !(buf[start] == 0xFF && buf[start + 1] == 0xD8) {
-                    start += 1;
-                }
-                match jpeg_len(&buf[start..]) {
-                    Some(len) => {
-                        new.push(Arc::<[u8]>::from(&buf[start..start + len]));
-                        start += len;
-                    }
-                    None => break,
-                }
-            }
+            let (new, start) = split_jpegs(&buf);
             buf.drain(..start);
             if !new.is_empty() {
                 self.state.write().frames.extend(new);
@@ -412,6 +477,11 @@ impl Source {
             let _ = e.read_to_string(&mut err);
         }
         let status = child.wait();
+        let ok = status.as_ref().is_ok_and(|s| s.success()) && !self.cancel.load(Ordering::Relaxed);
+        if let (true, Some(p)) = (ok, &proxy) {
+            let frames = self.state.read().frames.clone();
+            save_proxy(p, &frames);
+        }
         let mut st = self.state.write();
         st.done = true;
         if st.frames.is_empty() && !self.cancel.load(Ordering::Relaxed) {
@@ -431,9 +501,17 @@ impl Source {
 type Key = (PathBuf, u32, u32);
 
 /// Every decoded source, shared by the preview and the export thread.
-#[derive(Default)]
 pub struct VideoCache {
     map: Mutex<HashMap<Key, Arc<Source>>>,
+    /// Decode height and frame-rate cap of the live preview.
+    preview_h: AtomicU32,
+    preview_fps: AtomicU32,
+}
+
+impl Default for VideoCache {
+    fn default() -> Self {
+        Self { map: Default::default(), preview_h: AtomicU32::new(PREVIEW_H), preview_fps: AtomicU32::new(PREVIEW_FPS as u32) }
+    }
 }
 
 impl VideoCache {
@@ -444,6 +522,11 @@ impl VideoCache {
         let mut map = self.map.lock();
         if let Some(s) = map.get(&key) {
             return s.clone();
+        }
+        if let Some(t) = super::text::source_text(path) {
+            let s = Source::image(super::text::render(&t, max_h.min(1080)), path.to_path_buf());
+            map.insert(key, s.clone());
+            return s;
         }
         if let Some(c) = super::source_color(path) {
             let mut img = Image::new(16, 16);
@@ -470,7 +553,33 @@ impl VideoCache {
 
     /// Preview-size source.
     pub fn preview(&self, path: &Path) -> Arc<Source> {
-        self.get(path, PREVIEW_H, PREVIEW_FPS)
+        let (h, fps) = self.preview_size();
+        self.get(path, h, fps as f64)
+    }
+
+    /// Decode height and frame-rate cap of the live preview.
+    pub fn preview_size(&self) -> (u32, u32) {
+        (self.preview_h.load(Ordering::Relaxed), self.preview_fps.load(Ordering::Relaxed))
+    }
+
+    /// Change the preview's decode size. Sources at the old size are forgotten (and stop
+    /// decoding unless an export still holds them); the next frames decode again.
+    pub fn set_preview(&self, h: u32, fps: u32) {
+        let (h, fps) = (h.max(2), fps.max(1));
+        let old = self.preview_size();
+        if old == (h, fps) {
+            return;
+        }
+        self.preview_h.store(h, Ordering::Relaxed);
+        self.preview_fps.store(fps, Ordering::Relaxed);
+        self.map.lock().retain(|k, s| {
+            let stale = (k.1, k.2) == old;
+            // held only by the map (and its decode thread): nobody else needs it
+            if stale && Arc::strong_count(s) <= 2 {
+                s.cancel.store(true, Ordering::Relaxed);
+            }
+            !stale
+        });
     }
 
     /// Forget sources whose file isn't in `keep` (stops their decoding).
@@ -486,8 +595,9 @@ impl VideoCache {
 
     /// Drop sources decoded at a size other than the preview's (after an export).
     pub fn drop_export_sizes(&self) {
+        let (h, fps) = self.preview_size();
         self.map.lock().retain(|k, s| {
-            let ok = k.1 == PREVIEW_H && k.2 == PREVIEW_FPS as u32;
+            let ok = k.1 == h && k.2 == fps;
             if !ok {
                 s.cancel.store(true, Ordering::Relaxed);
             }
@@ -510,6 +620,63 @@ mod tests {
         let i = local_input(&f).unwrap();
         let _ = std::fs::remove_file(&f);
         assert!(i.starts_with("file:") && std::path::Path::new(&i[5..]).is_absolute(), "{i}");
+    }
+
+    #[test]
+    fn proxies_are_reused() {
+        let tmp = crate::video::TempFile::new("karvus_proxy_src", "d").unwrap();
+        let dir = tmp.0.with_extension("dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("clip.mp4");
+        let ok = std::process::Command::new(crate::video::tool("ffmpeg"))
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=10:d=1", "-pix_fmt", "yuv420p"])
+            .arg(&src)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("no ffmpeg: skipped");
+            return;
+        }
+        let wait = |s: &Arc<Source>| {
+            for _ in 0..500 {
+                if s.done() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let a = VideoCache::default().get(&src, 120, 10.0);
+        wait(&a);
+        let n = a.frame_count();
+        assert!(n >= 9, "{n}");
+        let proxy = proxy_path(&src, 120, a.fps()).unwrap();
+        assert!(proxy.exists(), "the decode left a proxy");
+        // a fresh cache reads the proxy: the same frames
+        let b = VideoCache::default().get(&src, 120, 10.0);
+        wait(&b);
+        assert_eq!(b.frame_count(), n);
+        assert!(b.frame_at(0.5).is_some());
+        // a full-size decode makes none
+        assert!(proxy_path(&src, 1080, a.fps()).is_some_and(|p| !p.exists()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&proxy);
+    }
+
+    #[test]
+    fn preview_quality_changes_the_decode_size() {
+        let c = VideoCache::default();
+        let p = Path::new("color:#ff0000");
+        let a = c.preview(p);
+        assert_eq!(c.preview_size(), (PREVIEW_H, PREVIEW_FPS as u32));
+        assert!(Arc::ptr_eq(&a, &c.preview(p)), "same size: same source");
+        c.set_preview(720, 60);
+        assert_eq!(c.preview_size(), (720, 60));
+        assert!(!Arc::ptr_eq(&a, &c.preview(p)), "a new size decodes again");
+        assert_eq!(c.map.lock().len(), 1, "the old size is forgotten");
+        // export sizes are dropped, the preview's kept
+        let _e = c.get(p, 1080, 30.0);
+        c.drop_export_sizes();
+        assert_eq!(c.map.lock().keys().map(|k| k.1).collect::<Vec<_>>(), vec![720]);
     }
 
     #[test]

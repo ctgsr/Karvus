@@ -1,6 +1,7 @@
 //! The "Convert to MIDI" window: pick an engine (the built-in melody tracker, or MuScriptor
 //! with a model downloaded right here), convert, and get the notes as new tracks or a clip.
 
+use crate::ui::HintExt as _;
 use crate::app::App;
 use crate::audio::AudioBuf;
 use crate::daw::project::{ClipData, TrackKind};
@@ -101,8 +102,8 @@ fn body(app: &mut App, ui: &mut Ui) {
     ui.add_space(4.0);
     let busy = t.job.is_some();
     ui.add_enabled_ui(!busy, |ui| {
-        ui.radio_value(&mut t.muscriptor, false, "Melody: one voice (built in)").on_hover_text("Follows the pitch of a single voice or instrument: vocals, a lead, a bass line. Fast, and always there.");
-        ui.radio_value(&mut t.muscriptor, true, "MuScriptor: many instruments and drums").on_hover_text("A neural network that writes out a whole mix, instrument by instrument, drums included. Needs a model download, and takes a while.");
+        ui.radio_value(&mut t.muscriptor, false, "Melody: one voice (built in)").hint("Follows the pitch of a single voice or instrument: vocals, a lead, a bass line. Fast, and always there.");
+        ui.radio_value(&mut t.muscriptor, true, "MuScriptor: many instruments and drums").hint("A neural network that writes out a whole mix, instrument by instrument, drums included. Needs a model download, and takes a while.");
         ui.add_space(4.0);
         if t.muscriptor {
             muscriptor_options(t, ui);
@@ -171,7 +172,7 @@ fn muscriptor_options(t: &mut TranscribeUi, ui: &mut Ui) {
     ui.label(RichText::new(crate::models::LICENSE_NOTE).small().color(pal::text_dim()));
     ui.horizontal(|ui| {
         ui.label(RichText::new("Run on").small().color(pal::text_dim()));
-        ui.radio_value(&mut t.opts.device, Device::Auto, "GPU if there is one").on_hover_text("Vulkan; falls back to the CPU");
+        ui.radio_value(&mut t.opts.device, Device::Auto, "GPU if there is one").hint("Vulkan; falls back to the CPU");
         ui.radio_value(&mut t.opts.device, Device::Cpu, "CPU");
     });
     instrument_picker(t, ui);
@@ -186,7 +187,7 @@ pub fn model_rows(ui: &mut Ui, downloads: &mut crate::models::Downloads, mut pic
         ui.horizontal(|ui| {
             match pick.as_deref_mut() {
                 Some(cur) => {
-                    if ui.add_enabled(size.installed(), egui::RadioButton::new(*cur == size, size.label())).on_hover_text(size.help()).clicked() {
+                    if ui.add_enabled(size.installed(), egui::RadioButton::new(*cur == size, size.label())).hint(size.help()).clicked() {
                         *cur = size;
                     }
                 }
@@ -204,14 +205,14 @@ pub fn model_rows(ui: &mut Ui, downloads: &mut crate::models::Downloads, mut pic
                     ui.add(egui::ProgressBar::new(dl.progress()).desired_width(120.0).text(text));
                 }
                 _ if size.installed() => {
-                    if ui.small_button("Delete").on_hover_text("Remove the downloaded model").clicked() {
+                    if ui.small_button("Delete").hint("Remove the downloaded model").clicked() {
                         let _ = size.remove();
                     }
                     ui.label(RichText::new("installed").small().color(pal::wave()));
                 }
                 p => {
                     let resume = dl.done() > 0;
-                    if ui.small_button(if resume { "Resume download" } else { "Download" }).on_hover_text(format!("From huggingface.co ({mb:.0} MB), checked against its SHA-256")).clicked() {
+                    if ui.small_button(if resume { "Resume download" } else { "Download" }).hint(format!("From huggingface.co ({mb:.0} MB), checked against its SHA-256")).clicked() {
                         downloads.start(size);
                         if let Some(cur) = pick.as_deref_mut() {
                             if !cur.installed() {

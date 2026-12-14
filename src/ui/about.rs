@@ -1,6 +1,7 @@
 //! The About window (click KARVUS in the top-left corner): version, the commit it was built
 //! from, and the licence.
 
+use crate::ui::HintExt as _;
 use super::theme::*;
 use crate::app::App;
 use egui::{vec2, RichText, Ui};
@@ -53,6 +54,7 @@ pub fn window(app: &mut App, ui: &mut Ui) {
     }
     egui::Window::new("About Karvus")
         .id(egui::Id::NULL.with("karvus_about"))
+        .constrain_to(crate::ui::window_bounds(ui.ctx(), egui::Id::NULL.with("karvus_about")))
         .open(&mut open)
         .collapsible(false)
         .default_size([560.0, 520.0])
@@ -84,7 +86,7 @@ fn body(app: &mut App, ui: &mut Ui) {
             ui.end_row();
         }
     });
-    if ui.button("Copy build info").on_hover_text("For bug reports").clicked() {
+    if ui.button("Copy build info").hint("For bug reports").clicked() {
         ui.ctx().copy_text(build_line());
         app.status = "Build info copied.".into();
     }

@@ -7,6 +7,7 @@
 //! plugin's mutex, which the audio thread holds while processing.
 
 pub mod analysis;
+pub mod character;
 pub mod comp;
 pub mod delay;
 pub mod eq;
@@ -15,11 +16,17 @@ pub mod fl;
 pub mod gate;
 pub mod glitch;
 pub mod limiter;
+pub mod meters;
+pub mod mixtools;
+pub mod modal;
 pub mod modfx;
+pub mod pcm;
 pub mod repeat;
 pub mod reverb;
+pub mod synth;
 pub mod utility;
 pub mod voice;
+pub mod waverom;
 
 use super::{Format, MidiEvent, ParamInfo, Plugin, PluginRef, Transport};
 use crate::dsp::effects::{ParamDesc, PK};
@@ -47,12 +54,13 @@ pub struct Desc {
 
 /// Every built-in device, in picker order.
 pub static ALL: &[&Desc] = &[
-    &eq::DESC, &comp::DESC, &limiter::DESC, &gate::DESC, &filter::DESC, &utility::DESC,
-    &reverb::DESC, &delay::DESC,
+    &eq::DESC, &comp::DESC, &character::GLUE, &character::OPTO, &character::FET, &character::VARIMU, &limiter::DESC, &gate::DESC, &filter::DESC, &utility::DESC, &mixtools::BALANCER, &mixtools::WIDENER,
+    &reverb::DESC, &delay::DESC, &mixtools::REVERSE,
     &modfx::CHORUS, &modfx::FLANGER, &modfx::PHASER, &modfx::TREMOLO, &modfx::AUTOPAN,
-    &repeat::REPEAT, &repeat::TAPESTOP, &glitch::CRUSH, &glitch::DISTORTION, &glitch::RINGMOD, &glitch::FREQSHIFT,
+    &repeat::REPEAT, &repeat::TAPESTOP, &glitch::CRUSH, &pcm::DESC, &glitch::DISTORTION, &glitch::RINGMOD, &glitch::FREQSHIFT,
     &voice::PITCH, &voice::ROBOT, &voice::VOCODER,
-    &analysis::SPECTRUM, &analysis::OSCILLOSCOPE, &analysis::TUNER,
+    &analysis::SPECTRUM, &analysis::OSCILLOSCOPE, &analysis::TUNER, &meters::LOUDNESS, &meters::CORRELATION,
+    &waverom::DESC, &modal::DESC,
 ];
 
 /// Every device: Karvus's own, then the FL Studio-compatible engines.
@@ -270,7 +278,7 @@ pub struct BuiltinPlugin {
 /// Devices with a sidechain input: the key drives their detector (Compressor, Gate) or
 /// replaces the carrier (Vocoder).
 pub fn takes_sidechain(id: &str) -> bool {
-    matches!(id, "karvus.compressor" | "karvus.gate" | "karvus.vocoder" | "karvus.clampdown" | "karvus.pressbox" | "karvus.carrier")
+    matches!(id, "karvus.compressor" | "karvus.glue" | "karvus.opto" | "karvus.fet" | "karvus.varimu" | "karvus.gate" | "karvus.vocoder" | "karvus.clampdown" | "karvus.pressbox" | "karvus.carrier")
 }
 
 impl BuiltinPlugin {

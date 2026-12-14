@@ -180,6 +180,23 @@ impl SParam {
             SParam::Glide => s.glide_ms,
         }
     }
+    /// Set the sampler's own value (the inverse of `base`; Pitch and Start have none).
+    pub fn set_base(self, s: &mut super::sampler::SamplerSettings, v: f64) {
+        match self {
+            SParam::Volume => s.volume_db = v,
+            SParam::Pan => s.pan = v,
+            SParam::Pitch | SParam::Start => {}
+            SParam::Cutoff => s.filter.cutoff_hz = v,
+            SParam::Resonance => s.filter.reso = v,
+            SParam::Attack => s.attack_ms = v,
+            SParam::Decay => s.decay_ms = v,
+            SParam::Sustain => s.sustain = v,
+            SParam::Release => s.release_ms = v,
+            SParam::VibratoDepth => s.vibrato.depth_cents = v,
+            SParam::VibratoRate => s.vibrato.rate_hz = v,
+            SParam::Glide => s.glide_ms = v,
+        }
+    }
     pub fn text(self, v: f64) -> String {
         match self {
             SParam::Volume => format!("{v:+.1} dB"),
@@ -217,6 +234,13 @@ pub struct Point {
     /// Shape of the segment to the next point: 0 straight, >0 slow start, <0 fast start.
     #[serde(default)]
     pub curve: f32,
+    /// Easing of the segment to the next point (keyframe style); Auto uses `curve`.
+    #[serde(default, skip_serializing_if = "is_auto")]
+    pub ease: crate::video::model::Ease,
+}
+
+fn is_auto(e: &crate::video::model::Ease) -> bool {
+    *e == crate::video::model::Ease::Auto
 }
 
 /// Bend 0..1 by a curve amount in −1..1.
@@ -238,7 +262,11 @@ pub fn envelope(points: &[Point], beat: f64) -> Option<f32> {
     let (a, b) = (points[i - 1], points[i]);
     let span = b.beat - a.beat;
     let t = if span <= 0.0 { 1.0 } else { ((beat - a.beat) / span) as f32 };
-    Some(a.value + (b.value - a.value) * bend(t, a.curve))
+    let k = match a.ease {
+        crate::video::model::Ease::Auto => bend(t, a.curve),
+        e => e.apply(t as f64, false) as f32,
+    };
+    Some(a.value + (b.value - a.value) * k)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -824,13 +852,29 @@ mod tests {
 
     #[test]
     fn envelope_and_curves() {
-        let p = vec![Point { beat: 0.0, value: 0.0, curve: 0.0 }, Point { beat: 4.0, value: 1.0, curve: 0.5 }, Point { beat: 8.0, value: 0.5, curve: 0.0 }];
+        let p = vec![Point { beat: 0.0, value: 0.0, curve: 0.0, ease: Default::default() }, Point { beat: 4.0, value: 1.0, curve: 0.5, ease: Default::default() }, Point { beat: 8.0, value: 0.5, curve: 0.0, ease: Default::default() }];
         assert_eq!(envelope(&p, -1.0), Some(0.0));
         assert_eq!(envelope(&p, 2.0), Some(0.5));
         assert_eq!(envelope(&p, 6.0), Some(1.0 + (0.5 - 1.0) * bend(0.5, 0.5)));
         assert!(bend(0.5, 0.5) < 0.5 && bend(0.5, -0.5) > 0.5);
         assert_eq!(envelope(&p, 99.0), Some(0.5));
         assert_eq!(envelope(&[], 1.0), None);
+    }
+
+    /// Keyframe easing per segment: it shapes the segment, overshoots with Back, steps, and is
+    /// saved (left out of the file when it is the curve).
+    #[test]
+    fn keyframe_easing() {
+        use crate::video::model::Ease;
+        let mk = |e| vec![Point { beat: 0.0, value: 0.2, curve: 0.0, ease: e }, Point { beat: 4.0, value: 0.8, curve: 0.0, ease: Ease::Auto }];
+        assert!((envelope(&mk(Ease::Linear), 2.0).unwrap() - 0.5).abs() < 1e-6);
+        assert!(envelope(&mk(Ease::In), 2.0).unwrap() < 0.35);
+        assert!(envelope(&mk(Ease::Back), 3.2).unwrap() > 0.8, "past the next key");
+        assert!((envelope(&mk(Ease::Steps), 1.5).unwrap() - 0.35).abs() < 1e-6);
+        let j = serde_json::to_string(&mk(Ease::Bounce)).unwrap();
+        assert!(j.contains("Bounce") && j.matches("ease").count() == 1, "{j}");
+        let back: Vec<Point> = serde_json::from_str(&j).unwrap();
+        assert_eq!(back, mk(Ease::Bounce));
     }
 
     #[test]
@@ -856,7 +900,7 @@ mod tests {
     #[test]
     fn snap_combines_lane_and_lfo() {
         let mut a = Automation::default();
-        a.lanes.push(Lane { id: 1, target: Target::TrackVolume(7), enabled: true, points: vec![Point { beat: 0.0, value: 0.4, curve: 0.0 }] });
+        a.lanes.push(Lane { id: 1, target: Target::TrackVolume(7), enabled: true, points: vec![Point { beat: 0.0, value: 0.4, curve: 0.0, ease: Default::default() }] });
         let route = Route { target: Target::TrackVolume(7), amount: 0.5, base: 0.5 };
         a.lfos.push(Lfo { id: 2, shape: Shape::Square, skew: 0.5, routes: vec![route], ..Default::default() });
         let s = AutoSnap::build(&a, Default::default(), |_| Some(0.9), |_| true);

@@ -230,3 +230,22 @@ mod tests {
         assert!(!karvus_running(std::process::id()));
     }
 }
+
+/// Take stdout for a protocol (MCP): returns a writer to the real stdout and, on Unix, points
+/// file descriptor 1 at stderr, so anything else that prints (plugins, libraries) can't mix
+/// into the protocol stream. Call once, before other threads print.
+pub fn take_stdout() -> Box<dyn std::io::Write + Send> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::FromRawFd;
+        // SAFETY: dup / dup2 on the process's own standard descriptors; the new descriptor is
+        // owned by the returned File alone.
+        unsafe {
+            let fd = libc::dup(1);
+            if fd >= 0 && libc::dup2(2, 1) >= 0 {
+                return Box::new(std::fs::File::from_raw_fd(fd));
+            }
+        }
+    }
+    Box::new(std::io::stdout())
+}

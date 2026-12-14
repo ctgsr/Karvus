@@ -11,6 +11,7 @@
 //! a dB scale, a stereo meter with peak markers, a balance knob, channel-state chips, and
 //! a digital readout.
 
+use crate::ui::HintExt as _;
 use crate::ui::color;
 use crate::ui::theme::*;
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Response, Sense, Stroke, StrokeKind, Ui};
@@ -65,13 +66,7 @@ pub fn fader(ui: &mut Ui, v: &mut f32, height: f32, _col: Color32) -> Response {
         *v = 1.0;
         r.mark_changed();
     }
-    if r.hovered() {
-        let s = ui.input(|i| i.smooth_scroll_delta.y);
-        if s != 0.0 {
-            *v = from_pos((to_pos(*v) + s * 0.001).clamp(0.0, 1.0));
-            r.mark_changed();
-        }
-    }
+    // no mouse wheel: scrolling a panel past a fader must not move it
     let p = ui.painter();
     let ink = pal::text();
     p.rect(groove, 4.0, pal::bg_deep(), Stroke::new(1.0, ink.gamma_multiply(0.1)), StrokeKind::Inside);
@@ -92,7 +87,7 @@ pub fn fader(ui: &mut Ui, v: &mut f32, height: f32, _col: Color32) -> Response {
     p.rect_filled(cap.translate(vec2(0.0, 2.0)), 3.0, Color32::from_black_alpha(110));
     p.rect_filled(cap, 3.0, fill);
     p.rect_filled(Rect::from_center_size(cap.center(), vec2(16.0, 2.0)), 1.0, pal::bg());
-    r.on_hover_text(format!("{} dB (double-click: 0 dB, Shift: fine)", db_text(*v)))
+    r.hint(format!("{} dB (double-click: 0 dB, Shift: fine)", db_text(*v)))
 }
 
 /// The meter colour at a position along the bar (0 = bottom, 1 = full): green, through
@@ -155,7 +150,7 @@ pub fn peak_box(ui: &mut Ui, hold: f32, width: f32) -> bool {
     p.rect_filled(rect, 4.0, if over { Color32::from_rgb(0xFF, 0x47, 0x47) } else { pal::bg_deep() });
     let txt = if hold <= 1e-5 { "-inf".to_string() } else { format!("{:.1}", 20.0 * hold.log10()) };
     p.text(rect.center(), Align2::CENTER_CENTER, txt, FontId::monospace(9.5), if over { color::DARK_INK } else { pal::text().gamma_multiply(0.8) });
-    r.on_hover_text("Highest peak (click to reset)").clicked()
+    r.hint("Highest peak (click to reset)").clicked()
 }
 
 /// A knob for a value in `min..max` drawn as an arc from `zero` (the colour runs from the
@@ -210,7 +205,7 @@ pub fn balance(ui: &mut Ui, v: &mut f32) -> Response {
         let r = knob(ui, v, -1.0, 1.0, 0.0, 26.0);
         ui.label(egui::RichText::new("R").size(8.0).color(dim));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(egui::RichText::new(pan_text(*v)).size(10.0)));
-        r.on_hover_text("Balance (double-click: centre)")
+        r.hint("Balance (double-click: centre)")
     })
     .inner
 }
@@ -261,14 +256,16 @@ pub fn chips(ui: &mut Ui, chips: &[Chip]) -> Option<usize> {
     // letters are square; words get room
     let font = FontId::proportional(9.0);
     let widths: Vec<f32> = chips.iter().map(|c| if c.0.chars().count() <= 1 { S } else { (ui.fonts_mut(|f| f.layout_no_wrap(c.0.to_string(), font.clone(), Color32::WHITE).size().x) + 10.0).max(S) }).collect();
-    let (rect, _) = ui.allocate_exact_size(vec2(widths.iter().sum(), S), Sense::hover());
+    // the pill's own id (unique where it sits), so pills side by side in one scope (the
+    // mixer's strips) don't share chip ids and click each other
+    let (rect, pill) = ui.allocate_exact_size(vec2(widths.iter().sum(), S), Sense::hover());
     let mut x = rect.left();
     let mut clicked = None;
     let button = ui.visuals().widgets.inactive.bg_fill;
     for (i, Chip(label, on, kind, help)) in chips.iter().enumerate() {
         let r = Rect::from_min_size(pos2(x, rect.top()), vec2(widths[i], S));
         x += widths[i];
-        let resp = ui.interact(r, ui.scope_id().with(("chip", i, *label)), Sense::click());
+        let resp = ui.interact(r, pill.id.with(("chip", i)), Sense::click());
         let set_fill = match kind {
             ChipKind::Accent | ChipKind::Ghost => pal::accent(),
             ChipKind::Solo => SOLO_GREEN,
@@ -309,7 +306,7 @@ pub fn chips(ui: &mut Ui, chips: &[Chip]) -> Option<usize> {
         };
         ui.painter().rect_filled(r, cr, fill);
         ui.painter().text(r.center(), Align2::CENTER_CENTER, *label, font.clone(), ink);
-        if resp.on_hover_text(*help).clicked() {
+        if resp.hint(*help).clicked() {
             clicked = Some(i);
         }
     }
@@ -319,6 +316,47 @@ pub fn chips(ui: &mut Ui, chips: &[Chip]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two pills side by side in one scope (as the mixer's strips are): a click on one
+    /// strip's Solo must not reach the other's.
+    #[test]
+    fn chips_of_two_strips_are_separate() {
+        use egui::{Event, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        let mut hits: Vec<(usize, Option<usize>)> = Vec::new();
+        let mut rects: Vec<Rect> = Vec::new();
+        let frame = |t: f64, events: Vec<Event>, hits: &mut Vec<(usize, Option<usize>)>, rects: &mut Vec<Rect>| {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))), time: Some(t), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                ui.horizontal_top(|ui| {
+                    for strip in 0..2 {
+                        ui.vertical(|ui| {
+                            let list = [Chip("M", false, ChipKind::Mute, ""), Chip("S", false, ChipKind::Solo, "")];
+                            let r = chips(ui, &list);
+                            rects.push(ui.min_rect());
+                            hits.push((strip, r));
+                        });
+                    }
+                });
+            });
+        };
+        frame(0.0, vec![], &mut hits, &mut rects);
+        // the Solo chip of the second strip: its right half
+        let r = rects[1];
+        let p = pos2(r.left() + 27.0, r.top() + 9.0);
+        hits.clear();
+        let mut t = 0.0;
+        for ev in [
+            vec![Event::PointerMoved(p)],
+            vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }],
+            vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+        ] {
+            t += 1.0 / 60.0;
+            frame(t, ev, &mut hits, &mut rects);
+        }
+        let clicked: Vec<_> = hits.iter().filter(|h| h.1.is_some()).copied().collect();
+        assert_eq!(clicked, vec![(1, Some(1))], "only strip 2's Solo is clicked");
+    }
 
     /// The fader curve: +6 dB at the top, its inverse round-trips, 0 dB a bit under 0.9.
     #[test]

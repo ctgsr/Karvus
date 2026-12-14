@@ -43,8 +43,15 @@ unicode-normalization = "0.1.26"
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "__rustls-tls"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 webpki-roots = "1.0.12"
+midir = "0.11.2"
 base64 = "0.23.1"
 getrandom = "0.4"
+# GPU video compositor (the same wgpu eframe draws with)
+wgpu = "30"
+bytemuck = { version = "1", features = ["derive"] }
+ab_glyph = "0.2"
+epaint_default_fonts = "0.38"
+pollster = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

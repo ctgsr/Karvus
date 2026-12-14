@@ -8,7 +8,7 @@ To **build** Karvus you need:
 
 - Rust (with rustup)
 - a C and C++ compiler (the WORLD vocoder is compiled from C++ sources)
-- on Linux: `pkg-config`, the ALSA headers and the JACK headers (`jack.pc`: only checked for, nothing is linked; build with `--no-default-features` to leave the JACK backend out)
+- on Linux: `pkg-config`, the ALSA headers (audio and MIDI input) and the JACK headers (`jack.pc`: only checked for, nothing is linked; build with `--no-default-features` to leave the JACK backend out)
 
 To **run** it, you can also install:
 
@@ -131,7 +131,7 @@ system, install them if the window doesn't open:
 
 - the X11 libraries (`libX11`, `libXcursor`, `libXrandr`, `libXi`) or Wayland (`libwayland-client`)
 - `libxkbcommon`
-- OpenGL (Mesa) or Vulkan
+- OpenGL (Mesa) or Vulkan (the video is composited on the GPU through Vulkan or OpenGL; without a working driver it is drawn on the CPU)
 
 File dialogs go through the **XDG desktop portal**. GNOME and KDE ship one. On a bare
 window manager (sway, i3, niri, Hyprland…), install `xdg-desktop-portal` with a backend
@@ -312,3 +312,4 @@ The models download from inside the app.
 | Rubber Band panel says the library isn't installed | Install Rubber Band 3.0+, or set `KARVUS_RUBBERBAND` to the library file. |
 | Open / Save dialogs don't appear (Linux) | Install `xdg-desktop-portal` and a backend (see [above](#what-the-desktop-has-to-provide)). |
 | No sound | Karvus plays through the device picked in **Settings > Audio devices** (Ctrl+,): by default the system's default output, through ALSA (PipeWire or PulseAudio behind it) on Linux and WASAPI on Windows. Pick another backend (JACK), device or buffer size there and press **Apply**. `karvus --audio-devices` lists what it finds. |
+| A MIDI keyboard does nothing | Check **Settings > MIDI inputs**: "All inputs" uses every port (`karvus --midi-inputs` lists them). Notes play the selected instrument track, or the armed ones. |

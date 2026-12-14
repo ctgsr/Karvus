@@ -1,6 +1,7 @@
 //! Plugin browser / picker: fuzzy search over every plugin (sub-plugins included), grouped
 //! across formats, with instrument/effect filter, favorites, recents and keyboard control.
 
+use crate::ui::HintExt as _;
 use super::theme::*;
 use crate::app::{App, KindFilter};
 use crate::plugins::db::{format_rank, key_of, score, Entry};
@@ -86,7 +87,7 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
         ui.toggle_value(&mut b.show_clap, RichText::new("CLAP").small());
         ui.toggle_value(&mut b.show_vst3, RichText::new("VST3").small());
         ui.toggle_value(&mut b.show_vst2, RichText::new("VST2").small());
-        ui.toggle_value(&mut b.favorites_only, RichText::new("Favorites").small()).on_hover_text("Show favorites only");
+        ui.toggle_value(&mut b.favorites_only, RichText::new("Favorites").small()).hint("Show favorites only");
     });
     let kind = *kind;
     let (done, total, running) = b.db.progress();
@@ -203,7 +204,7 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
             egui::Frame::new().fill(if hl { pal::bg_raised() } else { Color32::TRANSPARENT }).corner_radius(4.0).inner_margin(egui::Margin::symmetric(4, 3)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    if star(ui, g.fav, if g.fav { pal::target() } else { pal::text_dim() }).on_hover_text("Favorite (favorites stay on top)").clicked() {
+                    if star(ui, g.fav, if g.fav { pal::target() } else { pal::text_dim() }).hint("Favorite (favorites stay on top)").clicked() {
                         toggle_fav = Some(key_of(&g.refs[0]));
                     }
                     let col = match g.instrument {
@@ -218,7 +219,7 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         for r in g.refs.iter().rev() {
                             let (c, t) = badge(r.format);
-                            if ui.add(egui::Button::new(RichText::new(t).small().monospace().color(c)).small().frame(false)).on_hover_text(format!("Load the {t} version\n{}", r.path.display())).clicked() {
+                            if ui.add(egui::Button::new(RichText::new(t).small().monospace().color(c)).small().frame(false)).hint(format!("Load the {t} version\n{}", r.path.display())).clicked() {
                                 chosen = Some(r.clone());
                             }
                         }
@@ -249,14 +250,15 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
         }
     });
     ui.horizontal(|ui| {
-        if ui.small_button("Rescan").on_hover_text("Look for new plugins").clicked() {
+        if ui.small_button("Rescan").hint("Look for new plugins").clicked() {
             rescan(app, false);
         }
-        if ui.small_button("Full rescan").on_hover_text("Describe every plugin again").clicked() {
+        if ui.small_button("Full rescan").hint("Describe every plugin again").clicked() {
             rescan(app, true);
         }
         ui.label(RichText::new("Up / Down + Enter to pick · click the star to favorite").small().color(pal::text_dim()));
     });
+    quarantine(app, ui, id);
     if let Some(k) = toggle_fav {
         app.browser.db.toggle_favorite(&k);
     }
@@ -265,6 +267,36 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
         app.browser.filter.clear();
     }
     pick
+}
+
+/// Plugins kept out of the list: ones that crashed Karvus (loading or opening their editor)
+/// and ones that couldn't be described, each with why and Retry.
+fn quarantine(app: &mut App, ui: &mut Ui, id: &str) {
+    let bad = app.browser.db.failed();
+    if bad.is_empty() {
+        return;
+    }
+    let mut retry = None;
+    egui::CollapsingHeader::new(RichText::new(format!("Not loadable ({})", bad.len())).small().color(pal::warn()))
+        .id_salt(ui.scope_id().with(id).with("quarantine"))
+        .show(ui, |ui| {
+            ui.label(RichText::new("Hidden from the list. Retry describes the plugin again (in a separate process, so a crash can't take Karvus down).").small().color(pal::text_dim()));
+            egui::ScrollArea::vertical().max_height(140.0).id_salt("quarantine_list").show(ui, |ui| {
+                for (path, why) in &bad {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Retry").clicked() {
+                            retry = Some(path.clone());
+                        }
+                        let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
+                        ui.label(RichText::new(name).small()).hint(path.as_str());
+                        ui.add(egui::Label::new(RichText::new(why).small().color(pal::text_dim())).truncate());
+                    });
+                }
+            });
+        });
+    if let Some(p) = retry {
+        app.browser.db.retry(&p);
+    }
 }
 
 /// Clickable star (painted: not every UI font has the glyph).

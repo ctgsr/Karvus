@@ -2,6 +2,7 @@
 //! VST2/VST3/CLAP instruments) layered together, each with level, pan, transpose and key
 //! range. The selected slot's editor is shown on the right.
 
+use crate::ui::HintExt as _;
 use super::track_color;
 use crate::app::App;
 use crate::daw::project::{InstKind, Sampler, TrackKind};
@@ -43,6 +44,10 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         ui.label(RichText::new("Group track: the tracks inside it play through its effects and fader (Mixer). Right-click a track > Group to put it in.").color(pal::text_dim()));
         return;
     }
+    if super::frozen_banner(&mut app.daw, ui, tid) {
+        ui.disable();
+    }
+    let Some(t) = app.daw.project.track(tid) else { return };
     // keep the selected slot valid
     if !t.instruments.iter().any(|s| Some(s.id) == t.sel_inst) {
         let first = t.instruments.first().map(|s| s.id);
@@ -121,7 +126,7 @@ fn rack_cards(d: &mut crate::daw::DawState, conv: OctaveConvention, ui: &mut Ui,
             .show(ui, |ui| {
                 ui.set_width(RACK_W - 22.0);
                 ui.horizontal(|ui| {
-                    if ui.checkbox(&mut slot.enabled, "").on_hover_text("On / off").changed() {
+                    if ui.checkbox(&mut slot.enabled, "").hint("On / off").changed() {
                         actions.push(RackAction::Changed);
                     }
                     ui.label(RichText::new(slot.tag()).monospace().small().color(if is_sampler { pal::accent() } else { pal::wave() }));
@@ -147,19 +152,19 @@ fn rack_cards(d: &mut crate::daw::DawState, conv: OctaveConvention, ui: &mut Ui,
                     let mut lo = slot.key_lo as i32;
                     let mut hi = slot.key_hi as i32;
                     let f = |v: f64, _: std::ops::RangeInclusive<usize>| conv.midi_to_name(v as i32);
-                    if ui.add(egui::DragValue::new(&mut lo).range(0..=127).custom_formatter(f)).on_hover_text("Lowest key this layer plays").changed() {
+                    if ui.add(egui::DragValue::new(&mut lo).range(0..=127).custom_formatter(f)).hint("Lowest key this layer plays").changed() {
                         slot.key_lo = lo as u8;
                         slot.key_hi = slot.key_hi.max(slot.key_lo);
                         actions.push(RackAction::Changed);
                     }
                     ui.label("–");
-                    if ui.add(egui::DragValue::new(&mut hi).range(0..=127).custom_formatter(f)).on_hover_text("Highest key this layer plays").changed() {
+                    if ui.add(egui::DragValue::new(&mut hi).range(0..=127).custom_formatter(f)).hint("Highest key this layer plays").changed() {
                         slot.key_hi = hi as u8;
                         slot.key_lo = slot.key_lo.min(slot.key_hi);
                         actions.push(RackAction::Changed);
                     }
                     ui.label(RichText::new("Tr").small().color(pal::text_dim()));
-                    if ui.add(egui::DragValue::new(&mut slot.transpose).range(-48..=48)).on_hover_text("Transpose this layer (semitones)").changed() {
+                    if ui.add(egui::DragValue::new(&mut slot.transpose).range(-48..=48)).hint("Transpose this layer (semitones)").changed() {
                         actions.push(RackAction::Changed);
                     }
                 });
@@ -168,7 +173,7 @@ fn rack_cards(d: &mut crate::daw::DawState, conv: OctaveConvention, ui: &mut Ui,
                         ui.label(RichText::new("Bend").small().color(pal::text_dim()));
                         if ui
                             .add(egui::DragValue::new(&mut slot.bend_range).range(1..=48).suffix(" st"))
-                            .on_hover_text("Pitch bend range of this plugin. Slide notes reach VST2 plugins as pitch bend: set this to the plugin's own bend range")
+                            .hint("Pitch bend range of this plugin. Slide notes reach VST2 plugins as pitch bend: set this to the plugin's own bend range")
                             .changed()
                         {
                             actions.push(RackAction::Changed);
@@ -180,14 +185,14 @@ fn rack_cards(d: &mut crate::daw::DawState, conv: OctaveConvention, ui: &mut Ui,
                     match &slot.video {
                         Some(v) => {
                             let file = crate::video::source_label(v);
-                            ui.add(egui::Label::new(RichText::new(&file).small().color(pal::target())).truncate()).on_hover_text(format!("{}\nThe notes this instrument plays show this video. Flip, effects and layout are in the Video window.", v.display()));
-                            if ui.small_button("×").on_hover_text("Stop sending the video (the sound stays)").clicked() {
+                            ui.add(egui::Label::new(RichText::new(&file).small().color(pal::target())).truncate()).hint(format!("{}\nThe notes this instrument plays show this video. Flip, effects and layout are in the Video window.", v.display()));
+                            if ui.small_button("×").hint("Stop sending the video (the sound stays)").clicked() {
                                 slot.video = None;
                                 actions.push(RackAction::Changed);
                             }
                         }
                         None => {
-                            if ui.small_button("Set…").on_hover_text("Pick a video, a picture or a GIF for the notes this instrument plays (handy for plugin samplers)").clicked() {
+                            if ui.small_button("Set…").hint("Pick a video, a picture or a GIF for the notes this instrument plays (handy for plugin samplers)").clicked() {
                                 if let Some(p) = rfd::FileDialog::new().add_filter("Video or picture", &crate::video::picture_ext()).pick_file() {
                                     slot.video = Some(p);
                                     actions.push(RackAction::Changed);
@@ -197,10 +202,10 @@ fn rack_cards(d: &mut crate::daw::DawState, conv: OctaveConvention, ui: &mut Ui,
                     }
                 });
                 ui.horizontal(|ui| {
-                    if i > 0 && ui.small_button("^").on_hover_text("Move up").clicked() {
+                    if i > 0 && ui.small_button("^").hint("Move up").clicked() {
                         actions.push(RackAction::Move(slot.id, -1));
                     }
-                    if i + 1 < n && ui.small_button("v").on_hover_text("Move down").clicked() {
+                    if i + 1 < n && ui.small_button("v").hint("Move down").clicked() {
                         actions.push(RackAction::Move(slot.id, 1));
                     }
                     if ui.small_button("Remove").clicked() {
@@ -252,7 +257,7 @@ fn plugin_panel(app: &mut App, ui: &mut Ui, tid: u64, sid: u64) {
     let path = p.r.path.display().to_string();
     ui.horizontal(|ui| {
         ui.label(RichText::new(&name).strong().size(16.0).color(pal::wave()));
-        ui.label(RichText::new(fmt).small().monospace().color(pal::text_dim())).on_hover_text(path);
+        ui.label(RichText::new(fmt).small().monospace().color(pal::text_dim())).hint(path);
     });
     plugin_controls(ui, &plugin, shared.as_deref(), &format!("inst{sid}"), &mut app.daw.plugin_filter);
 }
@@ -278,7 +283,7 @@ pub fn plugin_controls(ui: &mut Ui, plugin: &SharedPlugin, builtin: Option<&crat
             let mut p = plugin.lock();
             if open {
                 p.close_editor();
-            } else if let Err(e) = p.open_editor() {
+            } else if let Err(e) = crate::plugins::open_editor(&mut **p) {
                 ui.data_mut(|d| d.insert_temp(err_id, format!("Could not open the plugin window: {e:#}")));
             } else {
                 ui.data_mut(|d| d.remove::<String>(err_id));
@@ -317,7 +322,7 @@ pub fn plugin_controls(ui: &mut Ui, plugin: &SharedPlugin, builtin: Option<&crat
                     let w = ui.available_width();
                     let label_w = (w * 0.32).clamp(70.0, 140.0);
                     let value_w = (w * 0.24).clamp(56.0, 110.0);
-                    ui.add_sized([label_w, 18.0], egui::Label::new(RichText::new(name).color(pal::text_dim())).truncate()).on_hover_text(name);
+                    ui.add_sized([label_w, 18.0], egui::Label::new(RichText::new(name).color(pal::text_dim())).truncate()).hint(name);
                     let mut v = *value;
                     ui.spacing_mut().slider_width = (w - label_w - value_w - 16.0).max(50.0);
                     if ui.add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false)).changed() {
@@ -370,21 +375,25 @@ fn module<R>(ui: &mut Ui, title: &str, w: f32, add: impl FnOnce(&mut Ui) -> R) -
 
 /// A knob's context menu asked for automation: (parameter, with a modulator).
 #[derive(Clone, Copy)]
-struct AutoAsk(SParam, Option<crate::daw::automation::Kind>);
+struct AutoAsk(SParam, Option<crate::daw::automation::Kind>, bool);
 
 /// Right-click on a sampler knob: automate it, or modulate it.
 fn automatable(ui: &Ui, r: &egui::Response, p: SParam) {
     let id = egui::Id::NULL.with("sampler_auto_ask");
     r.context_menu(|ui| {
         ui.label(RichText::new(p.name()).small().strong().color(pal::accent()));
-        if ui.button("Automation lane").on_hover_text("Draw this parameter's changes along the song (the lane shows under the track)").clicked() {
-            ui.data_mut(|d| d.insert_temp(id, AutoAsk(p, None)));
+        if ui.button("Automation lane").hint("Draw this parameter's changes along the song (the lane shows under the track)").clicked() {
+            ui.data_mut(|d| d.insert_temp(id, AutoAsk(p, None, false)));
+            ui.close();
+        }
+        if ui.button("Learn MIDI controller").hint("Then move a knob, fader or the pitch wheel on your MIDI controller to control this").clicked() {
+            ui.data_mut(|d| d.insert_temp(id, AutoAsk(p, None, true)));
             ui.close();
         }
         use crate::daw::automation::Kind;
         for (k, name, help) in [(Kind::Lfo, "Modulate with an LFO", "A new LFO swings this parameter"), (Kind::Envelope, "Modulate with an envelope", "An ADSR opened by this track's notes"), (Kind::Steps, "Modulate with steps", "A tempo-synced step sequence")] {
-            if ui.button(name).on_hover_text(help).clicked() {
-                ui.data_mut(|d| d.insert_temp(id, AutoAsk(p, Some(k))));
+            if ui.button(name).hint(help).clicked() {
+                ui.data_mut(|d| d.insert_temp(id, AutoAsk(p, Some(k), false)));
                 ui.close();
             }
         }
@@ -405,6 +414,10 @@ fn take_auto_ask(ui: &Ui) -> Option<AutoAsk> {
 fn apply_auto_ask(d: &mut crate::daw::DawState, tid: u64, sid: u64, a: AutoAsk) {
     use crate::daw::automation::{Kind, Lfo, Route, Target, Trigger};
     let target = Target::Sampler { track: tid, slot: sid, param: a.0.index() };
+    if a.2 {
+        d.learn_midi(target, a.0.name());
+        return;
+    }
     let base = d.project.target_base(target).unwrap_or(0.5);
     d.push_undo();
     match a.1 {
@@ -444,7 +457,7 @@ fn sub_tabs(ui: &mut Ui, s: &mut Sampler, col: Color32) -> SubAct {
             let sel = s.sel_sub == i;
             let c = if i == 0 { col } else { super::pianoroll::sub_color(i as u8) };
             let label = RichText::new(format!("{} {}", if i == 0 { "·".to_string() } else { i.to_string() }, s.unit_name(i))).color(if sel { Color32::BLACK } else { c });
-            let r = ui.add(egui::Button::new(label).fill(if sel { c } else { pal::bg_raised() })).on_hover_text(if i == 0 { "The main sample: notes without a sub-sampler play it" } else { "A sub-sampler: notes pick it in the piano roll (Shift+number)" });
+            let r = ui.add(egui::Button::new(label).fill(if sel { c } else { pal::bg_raised() })).hint(if i == 0 { "The main sample: notes without a sub-sampler play it" } else { "A sub-sampler: notes pick it in the piano roll (Shift+number)" });
             if r.clicked() {
                 s.sel_sub = i;
             }
@@ -457,7 +470,7 @@ fn sub_tabs(ui: &mut Ui, s: &mut Sampler, col: Color32) -> SubAct {
                 });
             }
         }
-        if ui.small_button("+").on_hover_text("Add a sub-sampler").clicked() {
+        if ui.small_button("+").hint("Add a sub-sampler").clicked() {
             act = SubAct::Add;
         }
     });
@@ -559,7 +572,7 @@ fn sampler_panel(app: &mut App, ui: &mut Ui, tid: u64, sid: u64) {
 fn filter_module(ui: &mut Ui, st: &mut SamplerSettings) {
     module(ui, "FILTER", 200.0, |ui| {
         ui.horizontal(|ui| {
-            ui.toggle_value(&mut st.filter.on, "On").on_hover_text("A filter on every voice (it also runs while its cutoff is automated or modulated)");
+            ui.toggle_value(&mut st.filter.on, "On").hint("A filter on every voice (it also runs while its cutoff is automated or modulated)");
             egui::ComboBox::from_id_salt(ui.scope_id().with("fmode")).width(90.0).selected_text(st.filter.mode.label()).show_ui(ui, |ui| {
                 for m in FilterMode::ALL {
                     ui.selectable_value(&mut st.filter.mode, m, m.label());
@@ -582,7 +595,7 @@ fn header(ui: &mut Ui, s: &mut Sampler, col: Color32, df: &mut Deferred, sub: us
     // wraps: a narrow window keeps every button reachable
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(if sub == 0 { "KARVUS SAMPLER".to_string() } else { format!("SUB-SAMPLER {sub}") }).strong().color(col));
-        if n_subs == 0 && ui.button("+ Sub-sampler").on_hover_text("More samples in this instrument: notes pick one in the piano roll, so one track switches between sounds").clicked() {
+        if n_subs == 0 && ui.button("+ Sub-sampler").hint("More samples in this instrument: notes pick one in the piano roll, so one track switches between sounds").clicked() {
             add_sub = true;
         }
         if ui.button("Load…").clicked() {
@@ -590,16 +603,16 @@ fn header(ui: &mut Ui, s: &mut Sampler, col: Color32, df: &mut Deferred, sub: us
                 df.load_path = Some(p);
             }
         }
-        if ui.button("From editor").on_hover_text("Use the sample open in the sample editor (with its root note)").clicked() {
+        if ui.button("From editor").hint("Use the sample open in the sample editor (with its root note)").clicked() {
             df.from_editor = true;
         }
-        if sub == 0 && s.sample.is_some() && ui.button("Edit in editor").on_hover_text("Open the sample in the sample editor; 'Send back to DAW' when done").clicked() {
+        if sub == 0 && s.sample.is_some() && ui.button("Edit in editor").hint("Open the sample in the sample editor; 'Send back to DAW' when done").clicked() {
             df.to_editor = true;
         }
-        if s.sample.is_some() && ui.button("To MIDI…").on_hover_text("Write the sample's notes out as MIDI (a melody, or a whole mix with MuScriptor)").clicked() {
+        if s.sample.is_some() && ui.button("To MIDI…").hint("Write the sample's notes out as MIDI (a melody, or a whole mix with MuScriptor)").clicked() {
             df.to_midi = true;
         }
-        if s.sample.is_some() && ui.button("Send as clip").on_hover_text("Put the sample (with its video) on an audio track at the playhead: the selected audio track, else a new one").clicked() {
+        if s.sample.is_some() && ui.button("Send as clip").hint("Put the sample (with its video) on an audio track at the playhead: the selected audio track, else a new one").clicked() {
             df.to_clip = true;
         }
         if let Some(b) = &s.sample {
@@ -744,7 +757,7 @@ fn waveform(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention) 
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
-    resp.on_hover_text("Drag S / E to set the region the sampler plays, L handles for the loop. Double-click to add a syllable marker (drag it, right-click to remove). Drop a file to replace the sample.");
+    resp.hint("Drag S / E to set the region the sampler plays, L handles for the loop. Double-click to add a syllable marker (drag it, right-click to remove). Drop a file to replace the sample.");
     dropped
 }
 
@@ -775,7 +788,7 @@ fn tune_module(ui: &mut Ui, s: &mut Sampler, conv: OctaveConvention, sid: u64, d
                         st.root += 12.0;
                     }
                 });
-                if ui.add(egui::Button::new(RichText::new("Detect root").strong()).min_size(vec2(120.0, 24.0))).on_hover_text("Detect the pitch of the region and use it as the root").clicked() {
+                if ui.add(egui::Button::new(RichText::new("Detect root").strong()).min_size(vec2(120.0, 24.0))).hint("Detect the pitch of the region and use it as the root").clicked() {
                     df.detect = true;
                 }
                 if let Some(h) = detected {
@@ -805,7 +818,7 @@ fn tune_module(ui: &mut Ui, s: &mut Sampler, conv: OctaveConvention, sid: u64, d
             }
             knob(ui, &mut st.fine_cents, -100.0, 100.0, 0.0, false, "Fine", |v| format!("{v:+.0}c"));
         });
-        ui.checkbox(&mut st.keytrack, "Key tracking").on_hover_text("Off: every key plays the sample at its own pitch (drums)");
+        ui.checkbox(&mut st.keytrack, "Key tracking").hint("Off: every key plays the sample at its own pitch (drums)");
     });
 }
 
@@ -826,7 +839,7 @@ fn pitch_module(ui: &mut Ui, s: &mut Sampler, sid: u64) {
             let sel = st.pitch.algo == a;
             let r = ui.add(egui::Button::new(RichText::new(name).strong().color(if sel { pal::text() } else { pal::text_dim() })).selected(sel).min_size(vec2(284.0, 20.0)));
             let desc = if a == PitchAlgo::RubberBand && !crate::dsp::rubberband::available() { "the Rubber Band library isn't installed: uses the spectral shifter" } else { desc };
-            if r.on_hover_text(desc).clicked() {
+            if r.hint(desc).clicked() {
                 st.pitch.algo = a;
             }
         }
@@ -852,7 +865,7 @@ fn pitch_module(ui: &mut Ui, s: &mut Sampler, sid: u64) {
             }
         }
         ui.separator();
-        ui.checkbox(&mut st.flatten, RichText::new("Flatten (autotune) onto the root").strong()).on_hover_text("Removes drift/vibrato first so every key is dead on pitch");
+        ui.checkbox(&mut st.flatten, RichText::new("Flatten (autotune) onto the root").strong()).hint("Removes drift/vibrato first so every key is dead on pitch");
         if st.flatten {
             let mut e = st.prep.engine.min(4) as usize;
             if crate::ui::widgets::combo(ui, &format!("sprep{sid}"), &mut e, &crate::daw::sampler::Prep::ENGINES) {
@@ -865,11 +878,11 @@ fn pitch_module(ui: &mut Ui, s: &mut Sampler, sid: u64) {
             });
             if st.prep.engine > 0 {
                 ui.horizontal(|ui| {
-                    knob(ui, &mut st.prep.formant_cents, -1200.0, 1200.0, 0.0, false, "Formant", |v| format!("{v:+.0}c")).on_hover_text("Move the formants (the vowel colour) without changing the pitch");
+                    knob(ui, &mut st.prep.formant_cents, -1200.0, 1200.0, 0.0, false, "Formant", |v| format!("{v:+.0}c")).hint("Move the formants (the vowel colour) without changing the pitch");
                     if st.prep.breath <= 0.0 {
                         st.prep.breath = 1.0;
                     }
-                    knob(ui, &mut st.prep.breath, 0.0, 2.0, 1.0, false, "Breath", |v| format!("{:.0}%", v * 100.0)).on_hover_text("How much of the breath / noise is kept");
+                    knob(ui, &mut st.prep.breath, 0.0, 2.0, 1.0, false, "Breath", |v| format!("{:.0}%", v * 100.0)).hint("How much of the breath / noise is kept");
                 });
             }
         }
@@ -878,20 +891,20 @@ fn pitch_module(ui: &mut Ui, s: &mut Sampler, sid: u64) {
             ui.label(RichText::new("Like the sample editor's clean-up, before the sample is mapped to keys (with or without flatten).").small().color(pal::text_dim()));
             ui.horizontal(|ui| {
                 let mut lc = c.low_cut as f64;
-                if knob(ui, &mut lc, 0.0, 100.0, 0.0, false, "Low cut", |v| if v <= 0.0 { "Off".into() } else { format!("{v:.0}%") }).on_hover_text("A high-pass under the lowest fundamental (100%: right under it)").changed() {
+                if knob(ui, &mut lc, 0.0, 100.0, 0.0, false, "Low cut", |v| if v <= 0.0 { "Off".into() } else { format!("{v:.0}%") }).hint("A high-pass under the lowest fundamental (100%: right under it)").changed() {
                     c.low_cut = lc as f32;
                 }
                 let mut cl = c.cleanliness as f64;
-                if knob(ui, &mut cl, 0.0, 100.0, 0.0, false, "Clean", |v| if v <= 0.0 { "Off".into() } else { format!("{v:.0}%") }).on_hover_text("Keep narrow bands around the harmonics; the noise between them falls away").changed() {
+                if knob(ui, &mut cl, 0.0, 100.0, 0.0, false, "Clean", |v| if v <= 0.0 { "Off".into() } else { format!("{v:.0}%") }).hint("Keep narrow bands around the harmonics; the noise between them falls away").changed() {
                     c.cleanliness = cl as f32;
                 }
                 let mut la = c.limit_amount as f64;
-                if knob(ui, &mut la, 0.0, 100.0, 50.0, false, "Limit", |v| format!("{v:.0}")).on_hover_text("Harmonic limiter hardness (with the limiter on)").changed() {
+                if knob(ui, &mut la, 0.0, 100.0, 50.0, false, "Limit", |v| format!("{v:.0}")).hint("Harmonic limiter hardness (with the limiter on)").changed() {
                     c.limit_amount = la as f32;
                 }
             });
             ui.horizontal(|ui| {
-                ui.checkbox(&mut c.limiter, "Harmonic limiter").on_hover_text("Hold loud harmonics down: the first ones -3 dB under their peak, so the tone is steadier");
+                ui.checkbox(&mut c.limiter, "Harmonic limiter").hint("Hold loud harmonics down: the first ones -3 dB under their peak, so the tone is steadier");
                 if c.limiter && c.offsets.iter().all(|o| *o >= -0.01) {
                     for (i, o) in c.offsets.iter_mut().enumerate().take(6) {
                         *o = -3.0 + i as f32 * 0.5;
@@ -991,16 +1004,16 @@ fn adsr_graph(ui: &mut Ui, st: &mut SamplerSettings) {
             }
         }
     }
-    resp.on_hover_text("Drag the points: attack, decay / sustain, release");
+    resp.hint("Drag the points: attack, decay / sustain, release");
 }
 
 fn playback_module(ui: &mut Ui, st: &mut SamplerSettings) {
     module(ui, "PLAYBACK", 230.0, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.toggle_value(&mut st.reverse, "Reverse");
-            ui.toggle_value(&mut st.one_shot, "One-shot").on_hover_text("Ignore note length: always play to the end");
-            ui.toggle_value(&mut st.cut_itself, "Cut itself").on_hover_text("A new note cuts the previous one (stutters, YTPMV)");
-            ui.toggle_value(&mut st.mono, "Mono").on_hover_text("One voice at a time, with glide in resample mode");
+            ui.toggle_value(&mut st.one_shot, "One-shot").hint("Ignore note length: always play to the end");
+            ui.toggle_value(&mut st.cut_itself, "Cut itself").hint("A new note cuts the previous one (stutters, YTPMV)");
+            ui.toggle_value(&mut st.mono, "Mono").hint("One voice at a time, with glide in resample mode");
         });
         ui.add_space(4.0);
         ui.label(RichText::new("Loop").small().color(pal::text_dim()));
@@ -1032,7 +1045,7 @@ fn syllable_module(ui: &mut Ui, s: &mut Sampler, sid: u64) {
         ui.horizontal(|ui| {
             knob(ui, &mut sens, 0.0, 1.0, 0.5, false, "Sensitivity", |v| format!("{:.0}%", v * 100.0));
             ui.vertical(|ui| {
-                if ui.add_enabled(sample.is_some(), egui::Button::new("Auto-split")).on_hover_text("Put a marker where each word or syllable starts (the region's texts are kept by position)").clicked() {
+                if ui.add_enabled(sample.is_some(), egui::Button::new("Auto-split")).hint("Put a marker where each word or syllable starts (the region's texts are kept by position)").clicked() {
                     if let Some(b) = &sample {
                         let mono: Vec<f32> = if b.num_channels() > 1 { b.channels[0].iter().zip(&b.channels[1]).map(|(a, c)| 0.5 * (a + c)).collect() } else { b.channels[0].clone() };
                         let m = voicemod::detect_syllables(&mono, b.sample_rate, sens, 0.06);
@@ -1114,7 +1127,7 @@ fn scratch_module(ui: &mut Ui, st: &mut SamplerSettings, sid: u64) {
                 for e in Edge::ALL {
                     ui.selectable_value(&mut sc.edge, e, e.label());
                 }
-            }).response.on_hover_text("What plays when the scratch runs off the sample (or syllable)");
+            }).response.hint("What plays when the scratch runs off the sample (or syllable)");
         });
         ui.horizontal(|ui| {
             ui.label(RichText::new("Time").small().color(pal::text_dim()));
@@ -1132,7 +1145,7 @@ fn scratch_module(ui: &mut Ui, st: &mut SamplerSettings, sid: u64) {
                     ui.selectable_value(&mut beats, b, l);
                 }
             });
-            if ui.button("Baby").on_hover_text("Forward-back strokes over the chosen length").clicked() {
+            if ui.button("Baby").hint("Forward-back strokes over the chosen length").clicked() {
                 sc.on = true;
                 sc.time = TimeMode::Beats;
                 sc.points = voicemod::baby_scratch(n, beats);
@@ -1217,7 +1230,7 @@ fn key_strip(ui: &mut Ui, st: &SamplerSettings, cached: &[u8], held: &[u8], conv
             }
         }
     }
-    let resp = resp.on_hover_text("Click or drag to audition the whole rack. Orange = root, green dot = key rendered.");
+    let resp = resp.hint("Click or drag to audition the whole rack. Orange = root, green dot = key rendered.");
     if resp.is_pointer_button_down_on() { hit } else { None }
 }
 

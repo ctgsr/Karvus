@@ -1,3 +1,4 @@
+use crate::ui::HintExt as _;
 use super::theme::*;
 use crate::dsp::effects::{ParamDesc, PK};
 use egui::{RichText, Ui};
@@ -73,7 +74,7 @@ pub fn param(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, d: &ParamD
                 }
             }
         }
-        if ui.small_button("r").on_hover_text("Reset").clicked() {
+        if ui.small_button("r").hint("Reset").clicked() {
             *v = d.default;
             changed = true;
         }
@@ -120,13 +121,7 @@ pub fn knob(ui: &mut Ui, v: &mut f64, min: f64, max: f64, default: f64, log: boo
         pos += -resp.drag_delta().y as f64 / if fine { 900.0 } else { 180.0 };
         moved = true;
     }
-    if resp.hovered() {
-        let s = ui.input(|i| i.smooth_scroll_delta.y);
-        if s != 0.0 {
-            pos += s as f64 / 1500.0;
-            moved = true;
-        }
-    }
+    // no mouse wheel: scrolling a panel past a knob must not turn it
     if moved {
         pos = pos.clamp(0.0, 1.0);
         *v = from_t(pos);
@@ -165,7 +160,7 @@ pub fn knob(ui: &mut Ui, v: &mut f64, min: f64, max: f64, default: f64, log: boo
     p.line_segment([c + vec2(a.cos(), a.sin()) * 4.0, c + vec2(a.cos(), a.sin()) * (r - 5.0)], Stroke::new(2.0, egui::Color32::WHITE));
     p.text(pos2(c.x, rect.top() + 44.0), egui::Align2::CENTER_CENTER, fmt(*v), egui::FontId::monospace(10.0), egui::Color32::WHITE);
     p.text(pos2(c.x, rect.top() + 57.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.0), pal::text_dim());
-    resp.on_hover_text(format!("{label}: {}\nDrag up/down (Shift = fine), wheel, double-click = reset", fmt(*v)))
+    resp.hint(format!("{label}: {}\nDrag up/down (Shift = fine), double-click = reset", fmt(*v)))
 }
 
 /// Drag to reorder a row or column of items. Give each item's response (it must sense
