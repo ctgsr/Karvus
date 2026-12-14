@@ -159,7 +159,27 @@ fn proxy(conn: std::net::TcpStream, mut out: Box<dyn Write + Send>) -> Result<()
 
 /// Where a running Karvus says how to reach it.
 pub fn link_path() -> PathBuf {
-    crate::platform::runtime_dir().join("karvus-mcp.json")
+    crate::platform::private_runtime_dir().unwrap_or_else(|_| crate::platform::cache_base().join("karvus")).join("karvus-mcp.json")
+}
+
+/// Longest token line (the token is 48 characters).
+const MAX_TOKEN_LINE: u64 = 256;
+/// Longest message after the token.
+const MAX_MESSAGE: u64 = 64 << 20;
+/// Connections still sending their token, at most.
+const MAX_PENDING: usize = 8;
+
+/// One line of at most `cap` bytes (None at the end of the stream); longer is an error.
+fn read_line_capped<R: BufRead>(r: &mut R, cap: u64) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    let n = std::io::Read::take(&mut *r, cap + 1).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.last() != Some(&b'\n') && n as u64 > cap {
+        return Err(anyhow!("line too long"));
+    }
+    Ok(Some(String::from_utf8(buf).map_err(|_| anyhow!("not UTF-8"))?))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -171,7 +191,13 @@ struct Link {
 
 impl Link {
     fn read() -> Option<Link> {
-        let l: Link = serde_json::from_slice(&std::fs::read(link_path()).ok()?).ok()?;
+        // only a file this user made and nobody else can touch (else another account could
+        // point us at its own port and collect the token)
+        let path = link_path();
+        if !crate::platform::is_own_private_file(&path) {
+            return None;
+        }
+        let l: Link = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
         crate::platform::karvus_running(l.pid).then_some(l)
     }
 
@@ -217,15 +243,21 @@ impl LiveServer {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let wake = std::sync::Arc::new(wake);
         let stop2 = stop.clone();
+        let pending = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         std::thread::Builder::new().name("karvus-mcp".into()).spawn(move || {
             for conn in listener.incoming() {
                 if stop2.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
                 let Ok(conn) = conn else { continue };
-                let (tx, token, wake) = (tx.clone(), token.clone(), wake.clone());
+                // a few connections at a time may still be sending their token
+                if pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_PENDING {
+                    pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    continue;
+                }
+                let (tx, token, wake, pending) = (tx.clone(), token.clone(), wake.clone(), pending.clone());
                 std::thread::spawn(move || {
-                    let _ = serve_conn(conn, &token, &tx, &*wake);
+                    let _ = serve_conn(conn, &token, &tx, &*wake, &pending);
                 });
             }
         })?;
@@ -248,15 +280,19 @@ impl Drop for LiveServer {
     }
 }
 
-fn serve_conn(conn: std::net::TcpStream, token: &str, tx: &Sender<Request>, wake: &(dyn Fn() + Send + Sync)) -> Result<()> {
+fn serve_conn(conn: std::net::TcpStream, token: &str, tx: &Sender<Request>, wake: &(dyn Fn() + Send + Sync), pending: &std::sync::atomic::AtomicUsize) -> Result<()> {
     let mut out = conn.try_clone()?;
-    let mut lines = BufReader::new(conn).lines();
-    let first = lines.next().ok_or_else(|| anyhow!("closed"))??;
+    // the token must come at once, on one short line
+    conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    let mut r = BufReader::new(conn);
+    let first = read_line_capped(&mut r, MAX_TOKEN_LINE);
+    pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    let first = first?.ok_or_else(|| anyhow!("closed"))?;
     if !same(first.trim().as_bytes(), token.as_bytes()) {
         return Err(anyhow!("wrong token"));
     }
-    for line in lines {
-        let line = line?;
+    r.get_ref().set_read_timeout(None)?;
+    while let Some(line) = read_line_capped(&mut r, MAX_MESSAGE)? {
         if line.trim().is_empty() {
             continue;
         }
@@ -289,6 +325,31 @@ fn random_token() -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Over-long lines are refused (the token line before anything else), and the link file
+    /// is only trusted when it is ours alone.
+    #[test]
+    fn link_limits_and_file_checks() {
+        let mut r = std::io::Cursor::new(b"abc\nxyz".to_vec());
+        assert_eq!(read_line_capped(&mut r, 8).unwrap().as_deref(), Some("abc\n"));
+        assert_eq!(read_line_capped(&mut r, 8).unwrap().as_deref(), Some("xyz"));
+        assert!(read_line_capped(&mut r, 8).unwrap().is_none());
+        let mut long = std::io::Cursor::new(vec![b'a'; 1000]);
+        assert!(read_line_capped(&mut long, MAX_TOKEN_LINE).is_err());
+        let f = crate::video::TempFile::new("karvus_link_check", "json").unwrap();
+        assert!(crate::platform::is_own_private_file(f.0.as_path()), "a private file of ours");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(f.0.as_path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!crate::platform::is_own_private_file(f.0.as_path()), "others can read it");
+            let link = f.0.as_path().with_extension("lnk");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(f.0.as_path(), &link).unwrap();
+            assert!(!crate::platform::is_own_private_file(&link), "a link");
+            let _ = std::fs::remove_file(&link);
+        }
+    }
+
     use super::*;
     use crate::daw::project::ClipData;
 

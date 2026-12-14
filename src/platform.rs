@@ -159,6 +159,45 @@ pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
     o.open(path)
 }
 
+/// A folder only this user can use, for files other programs of theirs look for (the MCP
+/// link): `XDG_RUNTIME_DIR` when set, else `karvus/run` in the cache, made 0700 on Unix (on
+/// Windows the local app-data folder is the user's own). Never the shared temp folder.
+pub fn private_runtime_dir() -> std::io::Result<PathBuf> {
+    if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_absolute() && d.is_dir()) {
+        return Ok(d);
+    }
+    let d = cache_base().join("karvus").join("run");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !d.is_dir() {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&d)?;
+        }
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&d)?;
+    Ok(d)
+}
+
+/// Is `path` a plain file (not a link) of ours that nobody else can read or write? (Always
+/// true on Windows, where the folders it is used in are the user's own.)
+pub fn is_own_private_file(path: &Path) -> bool {
+    let Ok(m) = std::fs::symlink_metadata(path) else { return false };
+    if !m.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        m.uid() == unsafe { libc::getuid() } && m.mode() & 0o077 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 /// `std::fs::canonicalize`, without the `\\?\` prefix Windows adds to drive paths (which
 /// external programs such as ffmpeg don't all expect).
 pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
