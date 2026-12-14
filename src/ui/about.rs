@@ -96,33 +96,40 @@ fn body(app: &mut App, ui: &mut Ui) {
     ui.add_space(4.0);
     ui.label(
         "This program is free software: you can redistribute it and/or modify it under the terms of the \
-         GNU General Public License as published by the Free Software Foundation, either version 3 of the \
-         License, or (at your option) any later version.",
+         GNU Affero General Public License as published by the Free Software Foundation, either version 3 \
+         of the License, or (at your option) any later version.",
     );
     ui.add_space(4.0);
     ui.label(
         "This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without \
          even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU \
-         General Public License for more details.",
+         Affero General Public License for more details.",
     );
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        ui.label("You should have received a copy of the GNU General Public License along with this program. If not, see ");
+        ui.label("You should have received a copy of the GNU Affero General Public License along with this program. If not, see ");
         ui.hyperlink("https://www.gnu.org/licenses/");
         ui.label(".");
     });
     ui.add_space(4.0);
     ui.label(
         RichText::new(
-            "The FL Studio project reader is ported from DawVert (GPL-3.0-or-later). MuScriptor models, \
+            "Parts of the DAW interface (theme, mixer strips, faders, meters, clip colours, the monitor \
+             section) are ported from Zrythm by Alexandros Theodotou (AGPL-3.0-or-later; Zrythm is a \
+             trademark of Alexandros Theodotou, and Karvus is not affiliated with it). \
+             The FL Studio project reader is ported from DawVert (GPL-3.0-or-later). MuScriptor models, \
              downloaded separately, are CC BY-NC 4.0 (Kyutai and Mirelo). The vocoder uses WORLD \
              (Masanori Morise, modified BSD licence) through rsworld-sys (MIT).",
         )
         .color(pal::text_dim()),
     );
     ui.add_space(6.0);
-    egui::CollapsingHeader::new("GNU General Public License, version 3").id_salt(ui.scope_id().with("licence")).show(ui, |ui| {
+    ui.horizontal(|ui| {
+        ui.label("Source code:");
+        ui.hyperlink("https://github.com/ctgsr/Karvus");
+    });
+    egui::CollapsingHeader::new("GNU Affero General Public License, version 3").id_salt(ui.scope_id().with("licence")).show(ui, |ui| {
         egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
             ui.label(RichText::new(LICENCE).monospace().size(11.0));
         });
@@ -136,7 +143,7 @@ mod tests {
         let l = super::build_line();
         assert!(l.starts_with(&format!("Karvus {}", env!("CARGO_PKG_VERSION"))), "{l}");
         assert!(!env!("KARVUS_TARGET").is_empty());
-        assert!(super::LICENCE.contains("GNU GENERAL PUBLIC LICENSE"));
+        assert!(super::LICENCE.contains("GNU AFFERO GENERAL PUBLIC LICENSE"));
         let icon = eframe::icon_data::from_png_bytes(super::ICON_PNG).expect("icon PNG");
         assert_eq!((icon.width, icon.height), (256, 256));
     }

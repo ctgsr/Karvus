@@ -52,7 +52,7 @@ impl Dsp for Limiter {
         self.g = 1.0;
     }
 
-    fn latency(&self) -> usize {
+    fn latency(&self, _p: &[f32]) -> usize {
         self.la
     }
 

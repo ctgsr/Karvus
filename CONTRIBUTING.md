@@ -73,7 +73,7 @@ rules that matter most:
 
 ## Licence
 
-Karvus is licensed under the GNU GPL, version 3 or later. By contributing you agree that
+Karvus is licensed under the GNU AGPL, version 3 or later. By contributing you agree that
 your contribution is licensed under the same terms. Code ported from other projects must
 be under a compatible licence and credited (see `src/daw/flp/parse.rs` for an example).
 Don't add machine-learning model files to the repository: they're downloaded at run time.

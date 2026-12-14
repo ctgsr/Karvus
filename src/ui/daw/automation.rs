@@ -74,6 +74,7 @@ pub fn target_label(p: &Project, t: Target) -> String {
             Some((k, d)) => format!("{} · video {} · {}", tn(track), k.name(), d.name),
             None => format!("{} · video ? · #{param}", tn(track)),
         },
+        Target::Sampler { track, slot, param } => format!("{} · {} · {}", tn(track), sn(track, slot), SParam::of(param).map(|p| p.name()).unwrap_or("?")),
     }
 }
 
@@ -96,6 +97,10 @@ fn value_text(p: &Project, t: Target, v: f32) -> String {
         Target::Param { .. } => format!("{:.0}%", v * 100.0),
         Target::VideoFx { track, fx, param } => match video_param(p, track, fx, param) {
             Some((_, d)) => crate::plugins::builtin::value_text(&d, crate::plugins::builtin::from_norm(&d, v as f64)),
+            None => format!("{:.0}%", v * 100.0),
+        },
+        Target::Sampler { param, .. } => match SParam::of(param) {
+            Some(p) => p.text(p.from_norm(v)),
             None => format!("{:.0}%", v * 100.0),
         },
     }
@@ -175,6 +180,16 @@ pub fn track_targets(ui: &mut Ui, t: &crate::daw::project::Track, filter: &mut S
             if ui.button("Pan").clicked() {
                 out = Some(Target::SlotPan(t.id, s.id));
                 ui.close();
+            }
+            if s.sampler().is_some() {
+                ui.menu_button("Sampler", |ui| {
+                    for p in SParam::ALL {
+                        if ui.button(p.name()).clicked() {
+                            out = Some(Target::Sampler { track: t.id, slot: s.id, param: p.index() });
+                            ui.close();
+                        }
+                    }
+                });
             }
             if let InstKind::Plugin(pl) = &s.kind {
                 ui.menu_button("Parameters", |ui| {

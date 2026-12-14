@@ -138,7 +138,7 @@ impl Dsp for Robot {
         }
     }
 
-    fn latency(&self) -> usize {
+    fn latency(&self, _p: &[f32]) -> usize {
         self.n
     }
 

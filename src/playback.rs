@@ -4,7 +4,7 @@
 use crate::audio::AudioBuf;
 use crate::dsp::resample::{read, Interp};
 use anyhow::{anyhow, Result};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -46,13 +46,9 @@ pub struct Player {
 
 impl Player {
     pub fn new() -> Result<Self> {
-        let host = cpal::default_host();
-        let device = host.default_output_device().ok_or_else(|| anyhow!("no audio output device"))?;
-        let device_name = device.description().map(|d| d.name().to_string()).or_else(|_| device.id().map(|d| d.to_string())).unwrap_or_else(|_| "default".into());
-        let config = device.default_output_config()?;
+        let out = crate::audio_dev::open_output(&crate::settings::get().audio, None)?;
+        let (device, device_name, fmt, cfg) = (out.device, out.name, out.format, out.config);
         let state = Arc::new(Mutex::new(PlayState::default()));
-        let fmt = config.sample_format();
-        let cfg: cpal::StreamConfig = config.into();
         let device_rate = cfg.sample_rate as u32;
         let stream = match fmt {
             cpal::SampleFormat::F32 => build::<f32>(&device, cfg, state.clone())?,

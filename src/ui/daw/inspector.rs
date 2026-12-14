@@ -1,0 +1,397 @@
+//! The inspector (left of the arrangement): the selected track's properties, inserts,
+//! sends, fader and comment, and the selected clip with its number key and its own audio
+//! and video effects.
+
+use super::strip::{balance, chips, db_text, fader, peak_box, vmeter_peak, Chip, ChipKind};
+use super::track_color;
+use crate::app::App;
+use crate::daw::project::{ClipData, TrackKind, TrackSend};
+use crate::ui::theme::*;
+use crate::video::fx::{VideoFx, VideoFxType};
+use egui::{vec2, CollapsingHeader, RichText, Ui};
+
+pub fn view(app: &mut App, ui: &mut Ui) {
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        match app.daw.selected_track.filter(|t| app.daw.project.track(*t).is_some()) {
+            Some(tid) => track(app, ui, tid),
+            None => {
+                ui.label(RichText::new("INSPECTOR").small().strong().color(pal::accent()));
+                ui.label(RichText::new("Select a track or a clip to see its settings here.").small().color(pal::text_dim()));
+            }
+        }
+        if let Some(cid) = app.daw.selected_clip.filter(|c| app.daw.project.clip(*c).is_some()) {
+            ui.add_space(6.0);
+            clip(app, ui, cid);
+        }
+    });
+}
+
+fn heading(title: &str) -> CollapsingHeader<'_> {
+    CollapsingHeader::new(RichText::new(title).small().strong().color(pal::text_dim())).default_open(true)
+}
+
+fn track(app: &mut App, ui: &mut Ui, tid: u64) {
+    let d = &mut app.daw;
+    let p = &d.project;
+    let Some(t) = p.track(tid) else { return };
+    let col = track_color(t.color);
+    let kind = match t.kind {
+        TrackKind::Instrument => "Instrument track",
+        TrackKind::Audio => "Audio track",
+        TrackKind::Group => "Group track (bus)",
+    };
+    let outputs: Vec<(Option<u64>, String)> = std::iter::once((None, "Master".to_string())).chain(p.tracks.iter().filter(|g| g.kind == TrackKind::Group && !p.contains(tid, g.id)).map(|g| (Some(g.id), g.name.clone()))).collect();
+    let output = p.parent_of(tid);
+    let send_dests: Vec<(u64, String)> = p.tracks.iter().filter(|g| g.kind == TrackKind::Group && g.id != tid && !p.contains(tid, g.id)).map(|g| (g.id, g.name.clone())).collect();
+    let names: std::collections::HashMap<u64, String> = p.tracks.iter().map(|t| (t.id, t.name.clone())).collect();
+    let meter_v = d.meters.get(&tid).copied().unwrap_or([0.0; 2]);
+    let peak = d.peaks.get(&tid).copied().unwrap_or_default();
+    let mut reset_peak = false;
+    let mut dirty = false;
+    let mut new_output: Option<Option<u64>> = None;
+    let mut add_send = None;
+
+    // title bar in the track's colour
+    egui::Frame::new().fill(col.gamma_multiply(0.35)).corner_radius(4.0).inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let Some(t) = d.project.track_mut(tid) else { return };
+        ui.add(egui::TextEdit::singleline(&mut t.name).font(egui::TextStyle::Heading).desired_width(f32::INFINITY).frame(egui::Frame::NONE));
+        ui.label(RichText::new(kind).small().color(pal::text_dim()));
+    });
+
+    heading("TRACK").show(ui, |ui| {
+        let Some(t) = d.project.track_mut(tid) else { return };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+            for i in 0..super::TRACK_COLOR_COUNT {
+                let (r, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::click());
+                ui.painter().rect_filled(r, 3.0, track_color(i));
+                if t.color % super::TRACK_COLOR_COUNT == i {
+                    ui.painter().rect_stroke(r, 3.0, egui::Stroke::new(2.0, pal::text()), egui::StrokeKind::Outside);
+                }
+                if resp.on_hover_text("Track colour").clicked() {
+                    t.color = i;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Output").small().color(pal::text_dim()));
+            let cur = outputs.iter().find(|o| o.0 == output).map(|o| o.1.clone()).unwrap_or("Master".into());
+            egui::ComboBox::from_id_salt(ui.scope_id().with("out")).width(ui.available_width() - 8.0).selected_text(cur).show_ui(ui, |ui| {
+                for (g, n) in &outputs {
+                    if ui.selectable_label(*g == output, n).clicked() {
+                        new_output = Some(*g);
+                    }
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            let audio = t.kind == TrackKind::Audio;
+            let mut list = vec![Chip("M", t.mute, ChipKind::Mute, "Mute"), Chip("S", t.solo, ChipKind::Solo, "Solo"), Chip("Ø", t.invert, ChipKind::Ghost, "Flip the polarity")];
+            if audio {
+                list.push(Chip("R", t.armed, ChipKind::Record, "Arm for recording: Record puts the audio input on this track"));
+            }
+            match chips(ui, &list) {
+                Some(0) => t.mute = !t.mute,
+                Some(1) => t.solo = !t.solo,
+                Some(2) => t.invert = !t.invert,
+                Some(_) => t.armed = !t.armed,
+                None => {}
+            }
+            dirty |= (t.mute, t.solo, t.invert) != (list[0].1, list[1].1, list[2].1);
+            ui.add_space(6.0);
+            if chips(ui, &[Chip("A", t.show_auto, ChipKind::Accent, "Show the track's automation lanes under it")]).is_some() {
+                t.show_auto = !t.show_auto;
+            }
+        });
+    });
+
+    heading("FADER").show(ui, |ui| {
+        let Some(t) = d.project.track_mut(tid) else { return };
+        ui.scope(|ui| {
+            ui.set_max_width(150.0);
+            dirty |= balance(ui, &mut t.pan).changed();
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            dirty |= fader(ui, &mut t.volume, 150.0, col).changed();
+            vmeter_peak(ui, meter_v, peak.peak, 150.0);
+            ui.vertical(|ui| {
+                ui.label(RichText::new(format!("{} dB", db_text(t.volume))).monospace());
+                ui.add_space(4.0);
+                reset_peak = peak_box(ui, peak.hold, 54.0);
+            });
+        });
+    });
+
+    let mut open_fx = None;
+    let mut remove_fx = None;
+    heading("INSERTS").show(ui, |ui| {
+        let Some(t) = app.daw.project.track_mut(tid) else { return };
+        if t.fx.is_empty() {
+            ui.label(RichText::new("No effects").small().color(pal::text_dim()));
+        }
+        for slot in t.fx.iter_mut() {
+            ui.horizontal(|ui| {
+                dirty |= ui.checkbox(&mut slot.enabled, "").on_hover_text("On / bypassed").changed();
+                // the × first, from the right, so a long name can't push it out
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("×").on_hover_text("Remove").clicked() {
+                        remove_fx = Some(slot.id);
+                    }
+                    if ui.add_sized([ui.available_width().max(30.0), 18.0], egui::Button::new(RichText::new(&slot.name).small()).truncate()).on_hover_text("Show its parameters in the mixer").clicked() {
+                        open_fx = Some(slot.id);
+                    }
+                });
+            });
+        }
+        let r = ui.button("+ Insert");
+        egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_width(440.0);
+            ui.set_max_height(460.0);
+            if let Some(crate::ui::plugins::Pick::Plugin(r)) = crate::ui::plugins::picker(app, ui, crate::ui::plugins::PickerMode::Effects, "insp_fx") {
+                app.daw.add_fx(Some(tid), &r);
+                ui.close();
+            }
+        });
+    });
+    let d = &mut app.daw;
+
+    heading("SENDS").show(ui, |ui| {
+        let Some(t) = d.project.track_mut(tid) else { return };
+        if t.sends.is_empty() {
+            ui.label(RichText::new(if send_dests.is_empty() { "Add a group track to send to (a reverb bus…)" } else { "No sends" }).small().color(pal::text_dim()));
+        }
+        let mut remove = None;
+        for s in t.sends.iter_mut() {
+            ui.horizontal(|ui| {
+                dirty |= ui.checkbox(&mut s.enabled, "").changed();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("×").on_hover_text("Remove").clicked() {
+                        remove = Some(s.id);
+                    }
+                    dirty |= ui.add(egui::Button::new(RichText::new("pre").small()).selected(s.pre)).on_hover_text("Before the fader: the send ignores the track's fader and pan").clicked() && {
+                        s.pre = !s.pre;
+                        true
+                    };
+                    ui.spacing_mut().slider_width = (ui.available_width() - 60.0).clamp(30.0, 90.0);
+                    dirty |= ui.add(egui::Slider::new(&mut s.amount, 0.0..=1.5).show_value(false)).on_hover_text(format!("{} dB", db_text(s.amount))).changed();
+                    ui.add(egui::Label::new(RichText::new(names.get(&s.to).cloned().unwrap_or_default()).small()).truncate());
+                });
+            });
+        }
+        if let Some(id) = remove {
+            t.sends.retain(|s| s.id != id);
+            dirty = true;
+        }
+        if !send_dests.is_empty() {
+            ui.menu_button("+ Send", |ui| {
+                for (g, n) in &send_dests {
+                    if ui.button(n).clicked() {
+                        add_send = Some(*g);
+                        ui.close();
+                    }
+                }
+            });
+        }
+    });
+
+    CollapsingHeader::new(RichText::new("COMMENT").small().strong().color(pal::text_dim())).default_open(false).show(ui, |ui| {
+        if let Some(t) = d.project.track_mut(tid) {
+            ui.add(egui::TextEdit::multiline(&mut t.comment).hint_text("Notes about this track…").desired_rows(3).desired_width(f32::INFINITY));
+        }
+    });
+
+    if let Some(g) = new_output {
+        if !d.set_track_group(tid, g) {
+            d.status = Some("A group can't go inside itself".into());
+        }
+    }
+    if let Some(g) = add_send {
+        d.push_undo();
+        let id = d.project.new_id();
+        if let Some(t) = d.project.track_mut(tid) {
+            t.sends.push(TrackSend { id, to: g, amount: 0.5, pre: false, enabled: true });
+        }
+        dirty = true;
+    }
+    if let Some(id) = open_fx {
+        d.fx_sel = Some((Some(tid), id));
+        d.show(crate::daw::Win::Mixer);
+    }
+    if let Some(id) = remove_fx {
+        d.remove_fx(Some(tid), id);
+    }
+    if reset_peak {
+        d.peaks.entry(tid).or_default().reset_hold();
+    }
+    if dirty {
+        d.snap_dirty = true;
+    }
+}
+
+
+fn clip(app: &mut App, ui: &mut Ui, cid: u64) {
+    let d = &mut app.daw;
+    let Some((t, c)) = d.project.clip(cid) else { return };
+    let col = track_color(t.color);
+    let is_audio = !c.is_midi();
+    let key = c.key;
+    let mut dirty = false;
+    let mut set_key = None;
+    egui::Frame::new().fill(col.gamma_multiply(0.2)).corner_radius(4.0).inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(if is_audio { "AUDIO CLIP" } else { "PATTERN CLIP" }).small().strong().color(col));
+        if let Some((t, i)) = d.project.find_clip_mut(cid) {
+            ui.add(egui::TextEdit::singleline(&mut t.clips[i].name).desired_width(f32::INFINITY));
+        }
+    });
+    let open = d.inspector.show_clip;
+    let r = CollapsingHeader::new(RichText::new("CLIP").small().strong().color(pal::text_dim())).open(if open { Some(true) } else { None }).default_open(true).show(ui, |ui| {
+        ui.label(RichText::new("Number key: press it to put a copy at the playhead").small().color(pal::text_dim()));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+            for k in 1..=9u8 {
+                if ui.add(egui::Button::new(RichText::new(k.to_string()).monospace().strong()).selected(key == k).min_size(vec2(20.0, 20.0))).on_hover_text(format!("Key {k} (Alt+{k} on the selected clip)")).clicked() {
+                    set_key = Some(if key == k { 0 } else { k });
+                }
+            }
+        });
+        if let Some((t, i)) = d.project.find_clip_mut(cid) {
+            let c = &mut t.clips[i];
+            if let ClipData::Audio(a) = &mut c.data {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Gain").small().color(pal::text_dim()));
+                    dirty |= ui.add(egui::Slider::new(&mut a.gain, 0.0..=4.0).logarithmic(true).custom_formatter(|v, _| format!("{} dB", db_text(v as f32)))).changed();
+                });
+            }
+            dirty |= ui.checkbox(&mut c.muted, "Muted").changed();
+        }
+    });
+    if r.header_response.clicked() {
+        d.inspector.show_clip = !open;
+    }
+    if let Some(k) = set_key {
+        d.set_clip_key(cid, k);
+    }
+
+    // the clip's own audio effects
+    let mut remove = None;
+    let mut sel: Option<u64> = ui.data(|x| x.get_temp(egui::Id::NULL.with(("clip_fx_sel", cid))));
+    if is_audio {
+        heading("CLIP EFFECTS").show(ui, |ui| {
+            ui.label(RichText::new("Only this clip goes through them (its tail rings on after it ends).").small().color(pal::text_dim()));
+            if let Some(list) = app.daw.clip_fx_mut(cid) {
+                for slot in list.iter_mut() {
+                    ui.horizontal(|ui| {
+                        dirty |= ui.checkbox(&mut slot.enabled, "").changed();
+                        let w = ui.available_width() - 24.0;
+                        if ui.add_sized([w.max(30.0), 18.0], egui::Button::new(RichText::new(&slot.name).small()).selected(sel == Some(slot.id)).truncate()).clicked() {
+                            sel = if sel == Some(slot.id) { None } else { Some(slot.id) };
+                        }
+                        if ui.small_button("×").clicked() {
+                            remove = Some(slot.id);
+                        }
+                    });
+                }
+            }
+            let r = ui.button("+ Effect");
+            egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                ui.set_width(440.0);
+                ui.set_max_height(460.0);
+                if let Some(crate::ui::plugins::Pick::Plugin(r)) = crate::ui::plugins::picker(app, ui, crate::ui::plugins::PickerMode::Effects, "clip_fx") {
+                    sel = app.daw.add_clip_fx(cid, &r);
+                    ui.close();
+                }
+            });
+            let d = &mut app.daw;
+            // the selected effect's controls
+            let found = sel.and_then(|s| d.clip_fx_mut(cid).and_then(|l| l.iter_mut().find(|x| x.id == s)));
+            if let Some(slot) = found {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&slot.name).strong().color(pal::wave()));
+                    let has_ed = slot.plugin.lock().has_editor();
+                    if has_ed && ui.small_button("Window").clicked() {
+                        let mut p = slot.plugin.lock();
+                        if p.editor_open() {
+                            p.close_editor();
+                        } else {
+                            let _ = p.open_editor();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Dry / wet").small().color(pal::text_dim()));
+                    dirty |= ui.add(egui::Slider::new(&mut slot.mix, 0.0..=1.0).show_value(false)).changed();
+                });
+                let (plugin, shared) = (slot.plugin.clone(), slot.builtin.clone());
+                super::instrument::plugin_controls(ui, &plugin, shared.as_deref(), &format!("cfx{}", slot.id), &mut d.plugin_filter);
+            }
+        });
+    }
+    let d = &mut app.daw;
+    ui.data_mut(|x| x.insert_temp(egui::Id::NULL.with(("clip_fx_sel", cid)), sel));
+    if let Some(id) = remove {
+        d.push_undo();
+        d.remove_clip_fx(cid, id);
+    }
+
+    // video effects on the clip's picture
+    heading("CLIP VIDEO EFFECTS").show(ui, |ui| {
+        let Some((t, i)) = d.project.find_clip_mut(cid) else { return };
+        let fx = &mut t.clips[i].video_fx;
+        ui.label(RichText::new("On top of the track's video effects, for this clip's notes / picture only.").small().color(pal::text_dim()));
+        let mut act: Option<(usize, i32)> = None;
+        let n = fx.len();
+        for (i, f) in fx.iter_mut().enumerate() {
+            let id = ui.scope_id().with(("cvfx", cid, i));
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
+                .show_header(ui, |ui| {
+                    dirty |= ui.checkbox(&mut f.enabled, "").changed();
+                    ui.label(RichText::new(f.kind.name()).small()).on_hover_text(f.kind.help());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").clicked() {
+                            act = Some((i, 0));
+                        }
+                        if i + 1 < n && ui.small_button("v").clicked() {
+                            act = Some((i, 1));
+                        }
+                        if i > 0 && ui.small_button("^").clicked() {
+                            act = Some((i, -1));
+                        }
+                    });
+                })
+                .body(|ui| {
+                    f.params.resize(f.kind.params().len(), 0.0);
+                    for (j, pd) in f.kind.params().iter().enumerate() {
+                        dirty |= crate::ui::widgets::param(ui, ("cvp", cid, i, j), pd, &mut f.params[j]);
+                    }
+                });
+        }
+        match act {
+            Some((i, 0)) => {
+                fx.remove(i);
+                dirty = true;
+            }
+            Some((i, dir)) => {
+                fx.swap(i, (i as i32 + dir) as usize);
+                dirty = true;
+            }
+            None => {}
+        }
+        ui.menu_button("+ Video effect", |ui| {
+            for k in VideoFxType::ALL {
+                if ui.button(k.name()).on_hover_text(k.help()).clicked() {
+                    fx.push(VideoFx::new(k));
+                    dirty = true;
+                    ui.close();
+                }
+            }
+        });
+    });
+    if dirty {
+        d.snap_dirty = true;
+    }
+}

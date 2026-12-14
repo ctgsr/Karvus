@@ -72,7 +72,12 @@ build_linux() {
         have pkg-config || have pkgconf || die "pkg-config isn't installed (BUILDING.md)"
         pkg-config --exists alsa 2>/dev/null || die "the ALSA development files are missing (alsa-lib-devel / libasound2-dev, BUILDING.md)"
         have cmake || warn "CMake isn't installed: building without MuScriptor (audio to MIDI)"
-        env "${CLEAN_ENV[@]}" cargo build --release || return 1
+        local features=()
+        if ! pkg-config --exists jack 2>/dev/null; then
+            warn "the JACK development files are missing (libjack-jackd2-dev / pipewire-jack-audio-connection-kit-devel): building without the JACK backend"
+            features=(--no-default-features)
+        fi
+        env "${CLEAN_ENV[@]}" cargo build --release "${features[@]}" || return 1
     fi
     linux_out=$TARGET_DIR/release/karvus
 }

@@ -1,13 +1,17 @@
 //! DAW mode: transport, file browser, arrangement, piano roll, instrument & mixer panels.
 
 pub mod arrange;
+pub mod bin;
 pub mod automation;
 pub mod builtin;
+pub mod inspector;
 pub mod instrument;
 pub mod mixer;
 pub mod patterns;
 pub mod pianoroll;
 pub mod render;
+pub mod share;
+pub mod strip;
 pub mod transcribe;
 pub mod video;
 
@@ -17,19 +21,17 @@ use crate::daw::Win;
 use egui::{Color32, Id, Key, KeyboardShortcut, Modifiers, RichText, Ui};
 use std::path::PathBuf;
 
-pub const TRACK_COLORS: [Color32; 8] = [
-    Color32::from_rgb(255, 79, 154),
-    Color32::from_rgb(86, 214, 255),
-    Color32::from_rgb(170, 255, 120),
-    Color32::from_rgb(255, 190, 90),
-    Color32::from_rgb(180, 140, 255),
-    Color32::from_rgb(255, 120, 90),
-    Color32::from_rgb(90, 230, 200),
-    Color32::from_rgb(240, 240, 120),
-];
+/// How many track colours there are (`Track::color` indexes them, wrapping).
+pub const TRACK_COLOR_COUNT: usize = 12;
 
+/// A track colour: hues spread around the circle at one lightness and chroma (OKLCH, see
+/// `ui::color::track_hue_color`), in an order that keeps neighbouring tracks apart.
 pub fn track_color(i: usize) -> Color32 {
-    TRACK_COLORS[i % TRACK_COLORS.len()]
+    use std::sync::OnceLock;
+    const ORDER: [usize; TRACK_COLOR_COUNT] = [0, 6, 3, 9, 1, 7, 4, 10, 2, 8, 5, 11];
+    static CACHE: OnceLock<[[Color32; TRACK_COLOR_COUNT]; 2]> = OnceLock::new();
+    let c = CACHE.get_or_init(|| [true, false].map(|dark| std::array::from_fn(|k| crate::ui::color::track_hue_color(crate::ui::color::TRACK_HUES[ORDER[k]], dark))));
+    c[pal::is_light() as usize][i % TRACK_COLOR_COUNT]
 }
 
 /// Audio files and videos (whose sound is used, and whose picture shows in the video).
@@ -71,15 +73,26 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     computer_keyboard(app, ui);
     egui::Panel::top("daw_transport").frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::symmetric(10, 6))).show(ui, |ui| transport(app, ui));
     egui::Panel::bottom("daw_status").frame(egui::Frame::new().fill(pal::bg_deep()).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| status(app, ui));
-    egui::Panel::left("daw_browser")
-        .resizable(true)
-        .default_size(220.0)
-        .size_range(150.0..=480.0)
-        .frame(egui::Frame::new().fill(pal::bg_deep()).inner_margin(egui::Margin::same(6)))
-        .show(ui, |ui| browser(app, ui));
+    if app.daw.inspector.open {
+        egui::Panel::left("daw_inspector")
+            .resizable(true)
+            .default_size(250.0)
+            .size_range(200.0..=420.0)
+            .frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::same(6)))
+            .show(ui, |ui| inspector::view(app, ui));
+    }
+    if app.daw.inspector.browser {
+        egui::Panel::right("daw_browser")
+            .resizable(true)
+            .default_size(240.0)
+            .size_range(160.0..=480.0)
+            .frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::same(6)))
+            .show(ui, |ui| side_browser(app, ui));
+    }
     egui::CentralPanel::default().frame(egui::Frame::new().fill(pal::bg_deep())).show(ui, |ui| arrange::view(app, ui));
     windows(app, ui);
     transcribe::window(app, ui);
+    share::window(app, ui);
 }
 
 /// Where a window first appears, inside `area` (the screen).
@@ -335,6 +348,19 @@ fn shortcuts(app: &mut App, ui: &mut Ui) {
     if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
         app.daw.toggle_play();
     }
+    if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::R))) {
+        app.daw.record();
+    }
+    if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::I))) {
+        app.daw.inspector.open = !app.daw.inspector.open;
+    }
+    if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::B))) {
+        app.daw.inspector.browser = !app.daw.inspector.browser;
+    }
+    if ui.input_mut(|i| i.consume_shortcut(&cmd(Key::M))) {
+        let at = app.daw.position_beats();
+        app.daw.add_marker(at);
+    }
     let pr_focus = app.daw.is_open(Win::PianoRoll) && app.daw.windows.focus == Win::PianoRoll;
     let note_dup = pr_focus && pianoroll::keys(app, ui);
     if !pr_focus {
@@ -361,6 +387,7 @@ fn shortcuts(app: &mut App, ui: &mut Ui) {
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             app.daw.select_clips(Vec::new());
         }
+        clip_keys(app, ui);
     }
     if !note_dup && ui.input_mut(|i| i.consume_shortcut(&cmd(Key::D))) {
         app.daw.duplicate_clips();
@@ -381,6 +408,31 @@ fn shortcuts(app: &mut App, ui: &mut Ui) {
         if let Some(n) = app.daw.selected_notes_mut() {
             for n in n.iter_mut() {
                 n.selected = true;
+            }
+        }
+    }
+}
+
+pub const DIGIT_KEYS: [Key; 10] = [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+
+/// Number keys in the arrangement: 1–9 put a copy of the clip on that key at the playhead
+/// (and move the playhead to its end); Alt+1–9 gives the selected clip the key, Alt+0 takes
+/// it away. A digit with no clip on it still plays its note on the computer keyboard.
+fn clip_keys(app: &mut App, ui: &mut Ui) {
+    for (n, k) in DIGIT_KEYS.iter().enumerate() {
+        let n = n as u8;
+        if let Some(cid) = app.daw.selected_clip {
+            if ui.input_mut(|i| i.consume_key(Modifiers::ALT, *k)) {
+                app.daw.set_clip_key(cid, n);
+                let name = app.daw.project.clip(cid).map(|(_, c)| c.name.clone()).unwrap_or_default();
+                app.daw.status = Some(if n == 0 { format!("{name}: no number key") } else { format!("{name} is on key {n}: press {n} to place it at the playhead") });
+                continue;
+            }
+        }
+        if n > 0 && app.daw.clip_on_key(n).is_some() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, *k)) {
+            if let Some(c) = app.daw.place_clip_key(n) {
+                let name = app.daw.project.clip(c).map(|(_, c)| c.name.clone()).unwrap_or_default();
+                app.daw.status = Some(format!("{n}: {name}"));
             }
         }
     }
@@ -420,9 +472,10 @@ fn transport(app: &mut App, ui: &mut Ui) {
     let d = &mut app.daw;
     ui.horizontal_wrapped(|ui| {
         let playing = d.engine.shared.is_playing();
-        let big = |t: &str| egui::Button::new(RichText::new(t).size(16.0)).min_size(egui::vec2(52.0, 28.0));
+        let big = |t: &str| egui::Button::new(RichText::new(t).size(16.0)).min_size(egui::vec2(52.0, 34.0));
         if ui.add(big(if playing { "Pause" } else { "Play" }).selected(playing)).on_hover_text("Play / pause (Space)").clicked() {
             if playing {
+                d.finish_recording();
                 d.engine.shared.stop();
             } else {
                 d.play();
@@ -430,6 +483,11 @@ fn transport(app: &mut App, ui: &mut Ui) {
         }
         if ui.add(big("Stop")).on_hover_text("Stop: back to where playback started; again: back to the start").clicked() {
             d.stop();
+        }
+        let rec = d.recording.is_some();
+        let rb = egui::Button::new(RichText::new("Rec").size(16.0).color(if rec { Color32::WHITE } else { Color32::from_rgb(230, 80, 80) })).fill(if rec { Color32::from_rgb(200, 40, 40) } else { pal::bg_raised() }).min_size(egui::vec2(46.0, 34.0));
+        if ui.add(rb).on_hover_text("Record the audio input onto the armed audio track (R in the inspector), else the selected audio track or a new one (Ctrl+R)").clicked() {
+            d.record();
         }
         // position
         let beats = d.position_beats();
@@ -440,18 +498,52 @@ fn transport(app: &mut App, ui: &mut Ui) {
         let beat = ((beats - bar_start) / unit + 1e-9).floor() as i64 + 1;
         let tick = ((((beats - bar_start) / unit).fract()) * 96.0) as i64;
         let secs = d.project.beats_to_secs(beats);
-        ui.label(RichText::new(format!("{bar:>3}.{beat}.{tick:02}")).monospace().size(18.0).color(pal::accent()));
-        ui.label(RichText::new(format!("{}:{:06.3}", (secs / 60.0) as i64, secs % 60.0)).monospace().color(pal::text_dim()));
-        ui.separator();
+        super::daw::strip::lcd(ui, "BAR . BEAT . TICK", &format!("{bar:>3}.{beat}.{tick:02}"), 128.0, pal::accent()).on_hover_text("The playhead");
+        super::daw::strip::lcd(ui, "TIME", &format!("{}:{:06.3}", (secs / 60.0) as i64, secs % 60.0), 104.0, pal::text());
         let changes = !d.project.tempo_map.points.is_empty();
-        ui.label("BPM");
-        let r = ui.add(egui::DragValue::new(&mut d.project.bpm).range(20.0..=999.0).speed(0.2).fixed_decimals(2));
-        if r.changed() {
-            d.snap_dirty = true;
+        // the start tempo: drag up / down, or click and type
+        let edit_id = ui.scope_id().with("bpm_edit");
+        let te_id = edit_id.with("field");
+        let editing: Option<String> = ui.data(|m| m.get_temp(edit_id));
+        if let Some(mut text) = editing {
+            let shown = format!("{:.2}", d.project.bpm);
+            let field = egui::TextEdit::singleline(&mut text).id(te_id).font(egui::FontId::monospace(17.0)).hint_text(shown).align(egui::Align2::RIGHT_CENTER);
+            let r = ui.add_sized(egui::vec2(84.0, 34.0), field).on_hover_text("Type the tempo, Enter to apply, Esc to cancel");
+            if r.lost_focus() {
+                let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                if let (false, Ok(v)) = (cancel, text.trim().replace(',', ".").parse::<f64>()) {
+                    if v.is_finite() {
+                        d.project.bpm = v.clamp(20.0, 999.0);
+                        d.snap_dirty = true;
+                    }
+                }
+                ui.data_mut(|m| m.remove::<String>(edit_id));
+            } else {
+                if !r.has_focus() {
+                    r.request_focus();
+                }
+                ui.data_mut(|m| m.insert_temp(edit_id, text));
+            }
+        } else {
+            let r = super::daw::strip::lcd(ui, "BPM", &format!("{:.2}", if changes { tempo.bpm(beats) } else { d.project.bpm }), 84.0, pal::wave());
+            let r = r.interact(egui::Sense::click_and_drag());
+            if r.dragged() {
+                let fine = ui.input(|i| i.modifiers.shift);
+                d.project.bpm = (d.project.bpm - r.drag_delta().y as f64 * if fine { 0.01 } else { 0.2 }).clamp(20.0, 999.0);
+                if !fine {
+                    d.project.bpm = (d.project.bpm * 100.0).round() / 100.0;
+                }
+                d.snap_dirty = true;
+            }
+            if r.clicked() {
+                ui.data_mut(|m| m.insert_temp(edit_id, String::new()));
+                ui.memory_mut(|m| m.request_focus(te_id));
+            }
+            r.on_hover_text(if changes { format!("Tempo at the playhead; {:.2} at the start (click to type the start tempo, drag up / down to change it, Shift: fine)", d.project.bpm) } else { "Click to type, drag up / down to change (Shift: fine)".into() });
         }
-        if changes {
-            r.on_hover_text(format!("Tempo at the start; {:.2} at the playhead (the tempo lane has the changes)", tempo.bpm(beats)));
-        }
+        let sig = tempo.sig(beats);
+        super::daw::strip::lcd(ui, "SIG", &format!("{}/{}", sig.0, sig.1), 52.0, pal::text());
+        ui.separator();
         ui.label("Bar");
         // the signature at the start: a 6/8 start is kept in the tempo map
         let s0 = d.project.tempo_map.sigs.iter().position(|s| s.beat <= 1e-9);
@@ -509,6 +601,10 @@ fn transport(app: &mut App, ui: &mut Ui) {
         }
     });
     ui.horizontal_wrapped(|ui| {
+        let d = &mut app.daw;
+        ui.toggle_value(&mut d.inspector.open, "Inspector").on_hover_text("The selected track's and clip's settings, on the left (Ctrl+I)");
+        ui.toggle_value(&mut d.inspector.browser, "Browser").on_hover_text("Files, the project bin and plugins, on the right (Ctrl+B)");
+        ui.separator();
         ui.label(RichText::new("Windows").small().color(pal::text_dim()));
         window_buttons(app, ui);
     });
@@ -553,18 +649,88 @@ pub fn meter(ui: &mut Ui, m: [f32; 2], w: f32) {
 }
 
 fn status(app: &mut App, ui: &mut Ui) {
+    // DSP load: rises at once, falls slowly
+    let load = app.daw.engine.shared.take_load();
+    let d = &mut app.daw;
+    d.dsp_load = if load > d.dsp_load { load } else { d.dsp_load * 0.97 + load * 0.03 };
+    let msg = d.status.clone().unwrap_or_else(|| app.status.clone());
     ui.horizontal(|ui| {
-        let msg = app.daw.status.clone().unwrap_or_else(|| app.status.clone());
         ui.label(RichText::new(msg).color(pal::text_dim()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let e = &app.daw.engine;
+            let d = &app.daw;
+            let e = &d.engine;
+            let chip = |ui: &mut Ui, t: String, c: Color32, help: &str| {
+                egui::Frame::new().fill(pal::bg()).corner_radius(3.0).inner_margin(egui::Margin::symmetric(6, 1)).show(ui, |ui| ui.label(RichText::new(t).small().monospace().color(c))).response.on_hover_text(help);
+            };
             if let Some(err) = &e.error {
                 ui.label(RichText::new(format!("Audio: {err}")).color(pal::warn()));
-            } else {
-                ui.label(RichText::new(format!("{} @ {} Hz", e.device_name, e.sample_rate())).color(pal::text_dim()).small());
+            }
+            let sr = e.sample_rate() as f64;
+            let l = d.dsp_load;
+            chip(ui, format!("DSP {:>3.0}%", l * 100.0), if l > 0.9 { pal::warn() } else { pal::text_dim() }, "How much of each audio callback's time the engine needs (near 100%: crackles)");
+            let lat = e.shared.latency();
+            if lat > 0 {
+                chip(ui, format!("PDC {:.1} ms", lat as f64 * 1000.0 / sr), pal::text_dim(), "Plugin delay compensation: tracks are lined up with the slowest plugin's look-ahead");
+            }
+            chip(ui, format!("{} Hz", e.sample_rate()), pal::text_dim(), "Sample rate (Settings > Audio devices)");
+            if e.buffer > 0 {
+                chip(ui, format!("{} · {:.1} ms", e.buffer, e.buffer as f64 * 1000.0 / sr), pal::text_dim(), "Buffer size and its latency");
+            }
+            if !e.device_name.is_empty() {
+                chip(ui, format!("{} · {}", e.host, e.device_name), pal::text_dim(), "Audio backend and device (Settings > Audio devices)");
             }
         });
     });
+}
+
+/// The browser panel (right): files on disk, the project bin, and plugins.
+fn side_browser(app: &mut App, ui: &mut Ui) {
+    use crate::daw::BrowserTab;
+    ui.horizontal(|ui| {
+        for (t, name, help) in [(BrowserTab::Files, "Files", "Samples, videos and projects on disk"), (BrowserTab::Bin, "Project bin", "Media gathered for this project"), (BrowserTab::Plugins, "Plugins", "Instruments and effects")] {
+            if ui.add(egui::Button::new(RichText::new(name).small()).selected(app.daw.browser_tab == t)).on_hover_text(help).clicked() {
+                app.daw.browser_tab = t;
+            }
+        }
+    });
+    ui.separator();
+    match app.daw.browser_tab {
+        BrowserTab::Files => browser(app, ui),
+        BrowserTab::Bin => bin::view(app, ui),
+        BrowserTab::Plugins => plugin_browser(app, ui),
+    }
+}
+
+/// Plugins tab: pick a plugin, then add it as an effect on the selected track or as a new
+/// instrument track.
+fn plugin_browser(app: &mut App, ui: &mut Ui) {
+    let id = egui::Id::NULL.with("browser_plugin_mode");
+    let mut inst: bool = ui.data(|d| d.get_temp(id)).unwrap_or(true);
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut inst, true, "Instruments");
+        ui.selectable_value(&mut inst, false, "Effects");
+    });
+    ui.data_mut(|d| d.insert_temp(id, inst));
+    let target = app.daw.selected_track.and_then(|t| app.daw.project.track(t)).map(|t| t.name.clone());
+    ui.label(RichText::new(if inst { "Click: a new instrument track with it.".to_string() } else { format!("Click: add it to {}.", target.as_deref().unwrap_or("the master")) }).small().color(pal::text_dim()));
+    let mode = if inst { crate::ui::plugins::PickerMode::Instruments } else { crate::ui::plugins::PickerMode::Effects };
+    match crate::ui::plugins::picker(app, ui, mode, "side_browser") {
+        Some(crate::ui::plugins::Pick::Plugin(r)) if inst => {
+            let t = app.daw.add_track(crate::daw::project::TrackKind::Instrument);
+            app.daw.add_instrument_plugin(t, &r);
+            if let Some(tr) = app.daw.project.track_mut(t) {
+                tr.name = r.name.clone();
+            }
+        }
+        Some(crate::ui::plugins::Pick::Plugin(r)) => {
+            let t = app.daw.selected_track;
+            app.daw.add_fx(t, &r);
+        }
+        Some(crate::ui::plugins::Pick::Sampler) => {
+            app.daw.add_track(crate::daw::project::TrackKind::Instrument);
+        }
+        None => {}
+    }
 }
 
 // ---------------------------------------------------------------- browser
@@ -620,6 +786,7 @@ fn browser(app: &mut App, ui: &mut Ui) {
     let mut go: Option<PathBuf> = None;
     let mut open_project: Option<PathBuf> = None;
     let mut find_in: Option<PathBuf> = None;
+    let mut to_bin: Option<PathBuf> = None;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         for (name, path, dir) in entries.iter() {
             if !f.is_empty() && !name.to_lowercase().contains(&f) {
@@ -641,6 +808,12 @@ fn browser(app: &mut App, ui: &mut Ui) {
                     })
                     .response;
                 if crate::video::is_image(path) {
+                    r.context_menu(|ui| {
+                        if ui.button("Add to the project bin").clicked() {
+                            to_bin = Some(path.clone());
+                            ui.close();
+                        }
+                    });
                     r.on_hover_text("A picture: drag it onto an instrument track to show it for that track's notes.");
                     continue;
                 }
@@ -650,6 +823,10 @@ fn browser(app: &mut App, ui: &mut Ui) {
                     }
                 }
                 r.context_menu(|ui| {
+                    if ui.button("Add to the project bin").clicked() {
+                        to_bin = Some(path.clone());
+                        ui.close();
+                    }
                     if ui.button("Find sounds in this file…").on_hover_text("Look through it for drums, notes and noises to sample").clicked() {
                         find_in = Some(path.clone());
                         ui.close();
@@ -667,6 +844,11 @@ fn browser(app: &mut App, ui: &mut Ui) {
     }
     if let Some(p) = find_in {
         crate::ui::finder::open_file(app, p);
+    }
+    if let Some(p) = to_bin {
+        if bin::add(app, &[p], "") > 0 {
+            app.daw.status = Some("Added to the project bin".into());
+        }
     }
 }
 

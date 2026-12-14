@@ -7,11 +7,11 @@ use super::sampler::SamplerVoices;
 use crate::audio::AudioBuf;
 use crate::plugins::{MidiEvent, BLOCK};
 use anyhow::{anyhow, Result};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -38,6 +38,39 @@ pub struct Shared {
     pub suspended: AtomicBool,
     preview: Mutex<Option<Preview>>,
     pub sample_rate: u32,
+    /// DSP load: the share of each callback's time spent rendering (f32 bits, the peak
+    /// since the UI last read it).
+    load: AtomicU32,
+    /// Recording: the input stream adds its frames (stereo, interleaved) here while `rec_on`;
+    /// the UI drains it every frame.
+    pub rec_on: AtomicBool,
+    pub rec_buf: Mutex<Vec<f32>>,
+    /// The monitor section (`MON_MONO` | `MON_DIM` | `MON_MUTE`): what reaches the speakers
+    /// only, never renders.
+    pub monitor: AtomicU32,
+}
+
+pub const MON_MONO: u32 = 1;
+pub const MON_DIM: u32 = 2;
+pub const MON_MUTE: u32 = 4;
+/// The dimmed level (-20 dB) and the muted level of the monitor section, as in Zrythm's
+/// control room (`engine/session/control_room.cpp`, AGPL-3.0-or-later).
+pub const DIM_AMP: f32 = 0.1;
+pub const MUTE_AMP: f32 = 0.0;
+
+/// Apply the monitor section to the device output.
+pub fn monitor(flags: u32, l: &mut [f32], r: &mut [f32]) {
+    if flags & MON_MONO != 0 {
+        for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+            let m = (*a + *b) * 0.5;
+            *a = m;
+            *b = m;
+        }
+    }
+    let g = if flags & MON_MUTE != 0 { MUTE_AMP } else if flags & MON_DIM != 0 { DIM_AMP } else { 1.0 };
+    if g != 1.0 {
+        l.iter_mut().chain(r.iter_mut()).for_each(|v| *v *= g);
+    }
 }
 
 #[derive(Default)]
@@ -64,7 +97,43 @@ struct TrackRt {
     /// Groups: the sum of the tracks inside, this block.
     gl: Vec<f32>,
     gr: Vec<f32>,
+    /// A clip with its own effects plays here first (cl / cr), through them (ctl / ctr).
+    cl: Vec<f32>,
+    cr: Vec<f32>,
+    ctl: Vec<f32>,
+    ctr: Vec<f32>,
     peak: [f32; 2],
+    /// Delay compensation of the track's output, and of each rack slot.
+    delay: Delay,
+    slot_delay: HashMap<u64, Delay>,
+}
+
+/// A stereo delay line for plugin delay compensation (`MAX_PDC` long, allocated the first
+/// time it is needed).
+#[derive(Default)]
+struct Delay {
+    buf: [Vec<f32>; 2],
+    w: usize,
+}
+
+impl Delay {
+    fn run(&mut self, l: &mut [f32], r: &mut [f32], d: usize) {
+        use super::project::MAX_PDC;
+        if self.buf[0].len() != MAX_PDC {
+            self.buf = [vec![0.0; MAX_PDC], vec![0.0; MAX_PDC]];
+            self.w = 0;
+        }
+        let m = MAX_PDC - 1;
+        let d = d.min(m);
+        for i in 0..l.len() {
+            self.buf[0][self.w] = l[i];
+            self.buf[1][self.w] = r[i];
+            let rd = (self.w + MAX_PDC - d) & m;
+            l[i] = self.buf[0][rd];
+            r[i] = self.buf[1][rd];
+            self.w = (self.w + 1) & m;
+        }
+    }
 }
 
 /// Sidechain keys copied for one track's effects (at most this many keyed effects).
@@ -244,6 +313,10 @@ impl Rt {
                 trt.or = vec![0.0; BLOCK];
                 trt.gl = vec![0.0; BLOCK];
                 trt.gr = vec![0.0; BLOCK];
+                trt.cl = vec![0.0; BLOCK];
+                trt.cr = vec![0.0; BLOCK];
+                trt.ctl = vec![0.0; BLOCK];
+                trt.ctr = vec![0.0; BLOCK];
             }
             trt.gl[..n].fill(0.0);
             trt.gr[..n].fill(0.0);
@@ -290,6 +363,9 @@ impl Rt {
                         }
                         if on >= p && on < p_end && off > on {
                             trt.held.push(note.key);
+                            if note.sub > 0 {
+                                trt.events.push(MidiEvent::sub((on - p) as u32, note.key, note.sub));
+                            }
                             if note.syl > 0 || note.syl_off > 0.0 {
                                 let len = tm.secs(c.start + (note.start + note.len).min(c.len)) - tm.secs(c.start + note.start);
                                 trt.events.push(MidiEvent::slice((on - p) as u32, note.key, note.syl, note.syl_off, len));
@@ -371,11 +447,11 @@ impl Rt {
             trt.r[..n].copy_from_slice(&trt.gr[..n]);
             // instrument rack: every slot gets the notes in its key range (transposed)
             {
-                let TrackRt { voices, events, ev2, il, ir, l, r, bend_sent, .. } = &mut *trt;
+                let TrackRt { voices, events, ev2, il, ir, l, r, bend_sent, slot_delay, .. } = &mut *trt;
                 for slot in &t.insts {
                     ev2.clear();
                     for e in events.iter() {
-                        if e.is_note_on() || e.is_note_off() || e.is_tuning() || e.is_slice() {
+                        if e.is_note_on() || e.is_note_off() || e.is_tuning() || e.is_sampler_only() {
                             if e.d1 < slot.key_lo || e.d1 > slot.key_hi {
                                 continue;
                             }
@@ -393,18 +469,27 @@ impl Rt {
                     match &slot.inst {
                         InstSnap::Sampler(s) => {
                             let v = voices.entry(slot.id).or_default();
+                            // the sampler's automated / modulated parameters (block-end values; the
+                            // sampler smooths them)
+                            let sampled = snap.auto.targets.iter().any(|x| matches!(x.target, Target::Sampler { slot: sl, .. } if sl == slot.id));
+                            for (i, m) in v.mods.iter_mut().enumerate() {
+                                *m = if sampled { auto_val(&snap.auto, &av, Target::Sampler { track: t.id, slot: slot.id, param: i as u8 }).map(|x| x[1]) } else { None };
+                            }
                             v.offline = self.offline;
                             v.spb = 60.0 / bpm.max(1.0);
-                            v.render(s, ev2, [&mut il[..n], &mut ir[..n]], sr)
+                            v.render_with(&|i| s.get(i as usize).and_then(|x| x.as_deref()), ev2, [&mut il[..n], &mut ir[..n]], sr)
                         }
                         InstSnap::Plugin(pl) => {
                             // syllable choices are for samplers only
-                            ev2.retain(|e| !e.is_slice());
+                            ev2.retain(|e| !e.is_sampler_only());
                             let mut g = pl.lock();
                             apply_params(&snap.auto, &av, &mut self.sent, slot.id, &mut **g);
                             g.set_transport(&tp);
                             g.process_block([&self.zeros[..n], &self.zeros[..n]], [&mut il[..n], &mut ir[..n]], ev2);
                         }
+                    }
+                    if slot.delay > 0 {
+                        slot_delay.entry(slot.id).or_default().run(&mut il[..n], &mut ir[..n], slot.delay);
                     }
                     let g = ramp_gains(slot.volume, slot.pan, auto_val(&snap.auto, &av, Target::SlotVolume(t.id, slot.id)), auto_val(&snap.auto, &av, Target::SlotPan(t.id, slot.id)));
                     for i in 0..n {
@@ -419,11 +504,20 @@ impl Rt {
                     let ClipSnapData::Audio { buf, offset, gain, fade_in, fade_out } = &c.data else { continue };
                     let cs = smp(c.start) as i64;
                     let ce = smp(c.start + c.len) as i64;
-                    let a = (p as i64).max(cs);
-                    let b = (p_end as i64).min(ce);
-                    if a >= b || buf.is_empty() {
+                    let has_fx = c.fx.iter().any(|f| f.enabled);
+                    // a clip's effects run on past its end for their tails
+                    let tail_end = if has_fx { ce + (super::project::CLIP_FX_TAIL_SECS * sr) as i64 } else { ce };
+                    if (p as i64) >= tail_end || (p_end as i64) <= cs || buf.is_empty() {
                         continue;
                     }
+                    let a = (p as i64).max(cs);
+                    let b = (p_end as i64).min(ce);
+                    let TrackRt { l: tl_, r: tr_, cl, cr, ctl, ctr, .. } = &mut *trt;
+                    if has_fx {
+                        cl[..n].fill(0.0);
+                        cr[..n].fill(0.0);
+                    }
+                    let (dl, dr): (&mut [f32], &mut [f32]) = if has_fx { (&mut cl[..], &mut cr[..]) } else { (&mut tl_[..], &mut tr_[..]) };
                     let ratio = buf.sample_rate as f64 / sr;
                     let ch0 = &buf.channels[0];
                     let ch1 = &buf.channels[(buf.num_channels() - 1).min(1)];
@@ -443,8 +537,28 @@ impl Rt {
                         let f = (src - k as f64) as f32;
                         let o = (i - p as i64) as usize;
                         let g = if fading { gain * super::project::clip_fade_gain((i - cs) as f64, clip_n, (fi, *fade_in), (fo, *fade_out), declick, cut_in, cut_out) } else { *gain };
-                        trt.l[o] += (ch0[k] + (ch0[k + 1] - ch0[k]) * f) * g;
-                        trt.r[o] += (ch1[k] + (ch1[k + 1] - ch1[k]) * f) * g;
+                        dl[o] += (ch0[k] + (ch0[k + 1] - ch0[k]) * f) * g;
+                        dr[o] += (ch1[k] + (ch1[k + 1] - ch1[k]) * f) * g;
+                    }
+                    if has_fx {
+                        for fx in c.fx.iter().filter(|f| f.enabled) {
+                            {
+                                let mut g = fx.plugin.lock();
+                                apply_params(&snap.auto, &av, &mut self.sent, fx.id, &mut **g);
+                                g.set_transport(&tp);
+                                g.set_sidechain(None);
+                                g.process_block([&cl[..n], &cr[..n]], [&mut ctl[..n], &mut ctr[..n]], &[]);
+                            }
+                            let m = fx.mix;
+                            for i in 0..n {
+                                cl[i] = cl[i] * (1.0 - m) + ctl[i] * m;
+                                cr[i] = cr[i] * (1.0 - m) + ctr[i] * m;
+                            }
+                        }
+                        for i in 0..n {
+                            tl_[i] += cl[i];
+                            tr_[i] += cr[i];
+                        }
                     }
                 }
             }
@@ -476,10 +590,15 @@ impl Rt {
                 }
             }
             let g = ramp_gains(t.volume, t.pan, auto_val(&snap.auto, &av, Target::TrackVolume(t.id)), auto_val(&snap.auto, &av, Target::TrackPan(t.id)));
+            let sign = if t.invert { -1.0 } else { 1.0 };
             let mut pk = [0.0f32; 2];
             for i in 0..n {
-                trt.ol[i] = trt.l[i] * ramp(i, g, 0);
-                trt.or[i] = trt.r[i] * ramp(i, g, 1);
+                trt.ol[i] = trt.l[i] * ramp(i, g, 0) * sign;
+                trt.or[i] = trt.r[i] * ramp(i, g, 1) * sign;
+            }
+            if t.delay > 0 {
+                let TrackRt { ol, or, delay, .. } = &mut *trt;
+                delay.run(&mut ol[..n], &mut or[..n], t.delay);
             }
             if t.audible {
                 for i in 0..n {
@@ -489,8 +608,20 @@ impl Rt {
             }
             trt.peak = [trt.peak[0].max(pk[0]), trt.peak[1].max(pk[1])];
             if t.audible {
-                // into its group, else the master
+                // sends into groups (before the fader: after the effects)
                 let (ol, or) = (std::mem::take(&mut trt.ol), std::mem::take(&mut trt.or));
+                let (pl, pr) = (std::mem::take(&mut trt.l), std::mem::take(&mut trt.r));
+                for &(to, amount, pre) in &t.sends {
+                    let Some(g) = self.tracks.get_mut(&to).filter(|g| g.gl.len() >= n) else { continue };
+                    let (sl, sr) = if pre { (&pl, &pr) } else { (&ol, &or) };
+                    for i in 0..n {
+                        g.gl[i] += sl[i] * amount;
+                        g.gr[i] += sr[i] * amount;
+                    }
+                }
+                let trt = self.tracks.get_mut(&t.id).expect("added above");
+                (trt.l, trt.r) = (pl, pr);
+                // into its group, else the master
                 let (dl, dr) = match t.parent.and_then(|g| self.tracks.get_mut(&g)).filter(|g| g.gl.len() >= n) {
                     Some(g) => (&mut g.gl, &mut g.gr),
                     None => (&mut self.ml, &mut self.mr),
@@ -557,7 +688,13 @@ impl Rt {
 pub struct Engine {
     pub shared: Arc<Shared>,
     _stream: Option<cpal::Stream>,
+    /// The audio input (opened for the first recording): (stream, its sample rate).
+    input: Option<(cpal::Stream, u32)>,
     pub device_name: String,
+    /// The audio backend in use ("ALSA", "JACK"…).
+    pub host: String,
+    /// Frames per callback when the device was given a fixed size (0: its default).
+    pub buffer: u32,
     pub error: Option<String>,
 }
 
@@ -567,33 +704,110 @@ impl Engine {
             Ok(e) => e,
             Err(e) => {
                 let shared = Arc::new(Shared::new(48000));
-                Engine { shared, _stream: None, device_name: String::new(), error: Some(format!("{e:#}")) }
+                Engine { shared, _stream: None, input: None, device_name: String::new(), host: String::new(), buffer: 0, error: Some(format!("{e:#}")) }
             }
         }
     }
 
     fn try_new() -> Result<Self> {
-        let host = cpal::default_host();
-        let device = host.default_output_device().ok_or_else(|| anyhow!("no audio output device"))?;
-        let device_name = device.description().map(|d| d.name().to_string()).or_else(|_| device.id().map(|d| d.to_string())).unwrap_or_else(|_| "default".into());
-        let config = device.default_output_config()?;
-        let fmt = config.sample_format();
-        let cfg: cpal::StreamConfig = config.into();
-        let shared = Arc::new(Shared::new(cfg.sample_rate as u32));
-        let stream = match fmt {
-            cpal::SampleFormat::F32 => build::<f32>(&device, cfg, shared.clone())?,
-            cpal::SampleFormat::I16 => build::<i16>(&device, cfg, shared.clone())?,
-            cpal::SampleFormat::I32 => build::<i32>(&device, cfg, shared.clone())?,
-            cpal::SampleFormat::F64 => build::<f64>(&device, cfg, shared.clone())?,
+        let out = crate::audio_dev::open_output(&crate::settings::get().audio, None)?;
+        let shared = Arc::new(Shared::new(out.config.sample_rate as u32));
+        let mut e = Engine { shared, _stream: None, input: None, device_name: String::new(), host: String::new(), buffer: 0, error: None };
+        e.start(out)?;
+        Ok(e)
+    }
+
+    fn start(&mut self, out: crate::audio_dev::Output) -> Result<()> {
+        let crate::audio_dev::Output { device, config: cfg, format, name, host } = out;
+        let buffer = match cfg.buffer_size {
+            cpal::BufferSize::Fixed(n) => n,
+            cpal::BufferSize::Default => 0,
+        };
+        let shared = self.shared.clone();
+        let stream = match format {
+            cpal::SampleFormat::F32 => build::<f32>(&device, cfg, shared)?,
+            cpal::SampleFormat::I16 => build::<i16>(&device, cfg, shared)?,
+            cpal::SampleFormat::I32 => build::<i32>(&device, cfg, shared)?,
+            cpal::SampleFormat::F64 => build::<f64>(&device, cfg, shared)?,
             other => return Err(anyhow!("unsupported output sample format {other}")),
         };
         stream.play()?;
-        Ok(Engine { shared, _stream: Some(stream), device_name, error: None })
+        (self._stream, self.device_name, self.host, self.buffer, self.error) = (Some(stream), name, host, buffer, None);
+        Ok(())
+    }
+
+    /// Open the audio device again with the current Settings (after they changed). The
+    /// engine keeps its sample rate: a device that can't run at it is refused, and a new
+    /// rate applies at the next start.
+    pub fn reopen(&mut self) -> Result<()> {
+        self._stream = None;
+        self.input = None;
+        let sr = self.sample_rate();
+        let r = crate::audio_dev::open_output(&crate::settings::get().audio, Some(sr)).and_then(|out| {
+            if out.config.sample_rate as u32 != sr {
+                return Err(anyhow!("{} can't run at {sr} Hz: the new rate applies when Karvus starts again", out.name));
+            }
+            self.start(out)
+        });
+        if let Err(e) = &r {
+            self.error = Some(format!("{e:#}"));
+        }
+        r
     }
 
     pub fn sample_rate(&self) -> u32 {
         self.shared.sample_rate
     }
+
+    /// Open the audio input from Settings (once). Returns its sample rate.
+    pub fn open_input(&mut self) -> Result<u32> {
+        if let Some((_, sr)) = &self.input {
+            return Ok(*sr);
+        }
+        let (device, cfg) = crate::audio_dev::open_input(&crate::settings::get().audio).ok_or_else(|| anyhow!("no audio input device"))?;
+        let sr = cfg.sample_rate() as u32;
+        let fmt = cfg.sample_format();
+        let cfg: cpal::StreamConfig = cfg.into();
+        let stream = match fmt {
+            cpal::SampleFormat::F32 => build_input::<f32>(&device, cfg, self.shared.clone())?,
+            cpal::SampleFormat::I16 => build_input::<i16>(&device, cfg, self.shared.clone())?,
+            cpal::SampleFormat::I32 => build_input::<i32>(&device, cfg, self.shared.clone())?,
+            cpal::SampleFormat::F64 => build_input::<f64>(&device, cfg, self.shared.clone())?,
+            other => return Err(anyhow!("unsupported input sample format {other}")),
+        };
+        stream.play()?;
+        self.input = Some((stream, sr));
+        Ok(sr)
+    }
+}
+
+/// The input stream: while recording, frames go to `Shared::rec_buf` as stereo (a mono
+/// input on both sides). The UI drains the buffer every frame, so it rarely grows.
+fn build_input<T>(device: &cpal::Device, cfg: cpal::StreamConfig, shared: Arc<Shared>) -> Result<cpal::Stream>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let channels = (cfg.channels as usize).max(1);
+    shared.rec_buf.lock().reserve(1 << 18);
+    let stream = device.build_input_stream(
+        cfg,
+        move |data: &[T], _: &cpal::InputCallbackInfo| {
+            if !shared.rec_on.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut b = shared.rec_buf.lock();
+            for f in data.chunks(channels) {
+                let l = <f32 as FromSample<T>>::from_sample_(f[0]);
+                let r = if channels > 1 { <f32 as FromSample<T>>::from_sample_(f[1]) } else { l };
+                b.push(l);
+                b.push(r);
+            }
+        },
+        |e| eprintln!("audio input error: {e}"),
+        None,
+    )?;
+    Ok(stream)
 }
 
 impl Shared {
@@ -609,9 +823,23 @@ impl Shared {
             live: Mutex::new(Vec::new()),
             rt: Mutex::new(Rt::new(sr as f64)),
             suspended: AtomicBool::new(false),
+            monitor: AtomicU32::new(0),
             preview: Mutex::new(None),
             sample_rate: sr,
+            load: std::sync::atomic::AtomicU32::new(0),
+            rec_on: AtomicBool::new(false),
+            rec_buf: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The DSP load since the last call (0..1, can go above 1 when it can't keep up).
+    pub fn take_load(&self) -> f32 {
+        f32::from_bits(self.load.swap(0, Ordering::Relaxed))
+    }
+
+    /// How late the master output is after plugin delay compensation (samples).
+    pub fn latency(&self) -> usize {
+        self.snap.lock().latency
     }
 
     pub fn set_snap(&self, s: Snap) {
@@ -716,6 +944,7 @@ where
     let stream = device.build_output_stream(
         cfg,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+            let t0 = std::time::Instant::now();
             let frames = data.len() / channels.max(1);
             if l.len() < frames {
                 l.resize(frames, 0.0);
@@ -770,12 +999,15 @@ where
                     }
                 }
             }
+            monitor(shared.monitor.load(Ordering::Relaxed), &mut l[..frames], &mut r[..frames]);
             for (i, frame) in data.chunks_mut(channels).enumerate() {
                 for (c, o) in frame.iter_mut().enumerate() {
                     let v = if c == 0 { l[i] } else if c == 1 { r[i] } else { 0.0 };
                     *o = T::from_sample(v.clamp(-1.0, 1.0));
                 }
             }
+            let load = t0.elapsed().as_secs_f32() * shared.sample_rate as f32 / frames.max(1) as f32;
+            let _ = shared.load.fetch_max(load.to_bits(), Ordering::Relaxed);
         },
         |e| eprintln!("audio stream error: {e}"),
         None,
@@ -849,5 +1081,25 @@ mod tests {
         assert_eq!(bends, vec![(10, 8192 + 4096), (30, 8192)]);
         assert_eq!(sent, 0.0);
         assert!(ev.iter().all(|e| !e.is_tuning()));
+    }
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    use super::*;
+
+    /// Mono folds both sides together; dim is -20 dB; mute wins over dim.
+    #[test]
+    fn monitor_section() {
+        let (mut l, mut r) = (vec![1.0f32, 0.0], vec![0.0f32, 1.0]);
+        monitor(MON_MONO, &mut l, &mut r);
+        assert_eq!((l.clone(), r.clone()), (vec![0.5, 0.5], vec![0.5, 0.5]));
+        monitor(MON_DIM, &mut l, &mut r);
+        assert!((l[0] - 0.05).abs() < 1e-6);
+        monitor(MON_DIM | MON_MUTE, &mut l, &mut r);
+        assert_eq!(l[0], 0.0);
+        let (mut l, mut r) = (vec![0.3f32], vec![-0.2f32]);
+        monitor(0, &mut l, &mut r);
+        assert_eq!((l[0], r[0]), (0.3, -0.2));
     }
 }

@@ -270,7 +270,7 @@ pub fn import_tracks(d: &mut DawState, f: &MidiFile, name: &str, beat: f64) -> V
         let id = d.project.new_id();
         let pattern = d.project.new_id();
         if let Some(t) = d.project.track_mut(tid) {
-            t.clips.push(Clip { id, name: format!("{name}: {}", p.name), start: beat, len, data: ClipData::Midi(p.notes.clone()), muted: false, pattern });
+            t.clips.push(Clip { id, name: format!("{name}: {}", p.name), start: beat, len, data: ClipData::Midi(p.notes.clone()), muted: false, pattern, ..Default::default() });
         }
         ids.push(tid);
     }

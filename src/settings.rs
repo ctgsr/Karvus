@@ -19,6 +19,8 @@ pub struct Settings {
     pub palette: Palette,
     /// Size of the whole interface (1 = normal).
     pub ui_scale: f32,
+    /// How the window opens (Shift+F11 switches fullscreen while running).
+    pub window: WindowMode,
     /// Where transcription models are kept (None: `~/.local/share/karvus/models`).
     pub models_dir: Option<PathBuf>,
     /// A MuScriptor helper to use instead of the one Karvus finds by itself.
@@ -43,6 +45,29 @@ pub struct Settings {
     pub load_any_plugin: bool,
     /// Extra plugin folders, searched before the standard ones.
     pub plugin_paths: PluginPaths,
+    /// Audio backend, devices, sample rate and buffer size.
+    pub audio: crate::audio_dev::AudioSettings,
+    /// Sharing renders on Nostr: relays, media servers, the public key and the last post's
+    /// choices (the secret key is kept apart, encrypted: `nostr::key_path`).
+    pub nostr: NostrSettings,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NostrSettings {
+    pub relays: Vec<String>,
+    /// Blossom servers, tried in order.
+    pub servers: Vec<String>,
+    /// `npub1…` of the saved key (shown while it is locked).
+    pub npub: String,
+    pub post_kind: crate::nostr::PostKind,
+    pub hashtags: String,
+}
+
+impl Default for NostrSettings {
+    fn default() -> Self {
+        Self { relays: crate::nostr::DEFAULT_RELAYS.iter().map(|s| s.to_string()).collect(), servers: crate::nostr::DEFAULT_SERVERS.iter().map(|s| s.to_string()).collect(), npub: String::new(), post_kind: Default::default(), hashtags: "karvus".into() }
+    }
 }
 
 /// Plugin folders per format, set in Settings.
@@ -75,12 +100,26 @@ impl PluginPaths {
     }
 }
 
+/// How the main window opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowMode {
+    #[default]
+    Fullscreen,
+    Maximized,
+    Window,
+}
+
+impl WindowMode {
+    pub const ALL: [(WindowMode, &'static str); 3] = [(WindowMode::Fullscreen, "Fullscreen"), (WindowMode::Maximized, "Maximized"), (WindowMode::Window, "Window")];
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: crate::ui::theme::PRESETS[0].0.into(),
             palette: Palette::default(),
             ui_scale: 1.0,
+            window: WindowMode::default(),
             models_dir: None,
             helper: None,
             transcribe_gpu: true,
@@ -94,6 +133,8 @@ impl Default for Settings {
             finder_filter: Default::default(),
             load_any_plugin: false,
             plugin_paths: Default::default(),
+            audio: Default::default(),
+            nostr: Default::default(),
         }
     }
 }
@@ -158,6 +199,14 @@ impl Settings {
         for v in [&mut self.plugin_paths.vst2, &mut self.plugin_paths.vst3, &mut self.plugin_paths.clap] {
             v.retain(|p| !p.as_os_str().is_empty());
             v.dedup();
+        }
+        for v in [&mut self.nostr.relays, &mut self.nostr.servers] {
+            for u in v.iter_mut() {
+                *u = u.trim().trim_end_matches('/').to_string();
+            }
+            v.retain(|u| !u.is_empty());
+            let mut seen = Vec::new();
+            v.retain(|u| if seen.contains(u) { false } else { seen.push(u.clone()); true });
         }
         self.finder_detect.sanitize();
         self.finder_filter.sanitize();

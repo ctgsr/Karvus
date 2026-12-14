@@ -11,6 +11,7 @@ pub mod comp;
 pub mod delay;
 pub mod eq;
 pub mod filter;
+pub mod fl;
 pub mod gate;
 pub mod glitch;
 pub mod limiter;
@@ -54,8 +55,13 @@ pub static ALL: &[&Desc] = &[
     &analysis::SPECTRUM, &analysis::OSCILLOSCOPE, &analysis::TUNER,
 ];
 
+/// Every device: Karvus's own, then the FL Studio-compatible engines.
+pub fn all() -> impl Iterator<Item = &'static Desc> {
+    ALL.iter().chain(fl::ALL.iter()).copied()
+}
+
 pub fn find(id: &str) -> Option<&'static Desc> {
-    ALL.iter().copied().find(|d| d.id == id)
+    all().find(|d| d.id == id)
 }
 
 pub fn plugin_ref(d: &&'static Desc) -> PluginRef {
@@ -74,7 +80,11 @@ pub trait Dsp: Send {
     /// Process `output[0].len()` frames. `cx.p` holds the parameter values (plain units,
     /// as in the `Desc` table).
     fn process(&mut self, cx: &Cx, input: [&[f32]; 2], output: [&mut [f32]; 2], events: &[MidiEvent]);
-    fn latency(&self) -> usize {
+    /// Data beyond the parameters (a drawn curve, envelopes, an impulse), from a saved state or
+    /// an import. Called on the UI thread with the plugin locked, so it may allocate.
+    fn load_data(&mut self, _data: &[u8]) {}
+    /// The delay the device adds, for these parameter values (UI thread).
+    fn latency(&self, _p: &[f32]) -> usize {
         0
     }
 }
@@ -173,7 +183,7 @@ impl Shared {
 fn clamp_plain(d: &ParamDesc, v: f32) -> f32 {
     let v = if v.is_finite() { v.clamp(d.min, d.max) } else { d.default };
     match d.kind {
-        PK::Int | PK::Choice(_) => v.round(),
+        PK::Int | PK::Choice(_) | PK::Text(_) => v.round(),
         PK::Toggle => {
             if v > 0.5 {
                 1.0
@@ -236,6 +246,7 @@ pub fn value_text(d: &ParamDesc, v: f32) -> String {
         // MIDI note numbers read as names (FL Studio naming, C5 = 60, as in the rest of Karvus)
         PK::Int if d.name == "Note" => crate::dsp::notes::OctaveConvention::FlStudio.midi_to_name(v.round() as i32),
         PK::Int => format!("{}", v.round() as i32),
+        PK::Text(f) => f(v.round()),
         PK::Choice(opts) => opts.get(v.round().max(0.0) as usize).copied().unwrap_or("?").to_string(),
         PK::Toggle => if v > 0.5 { "On" } else { "Off" }.to_string(),
     }
@@ -252,12 +263,14 @@ pub struct BuiltinPlugin {
     transport: Transport,
     key: [Vec<f32>; 2],
     has_key: bool,
+    /// The device's data block (see `Dsp::load_data`), saved with its state.
+    data: Vec<u8>,
 }
 
 /// Devices with a sidechain input: the key drives their detector (Compressor, Gate) or
 /// replaces the carrier (Vocoder).
 pub fn takes_sidechain(id: &str) -> bool {
-    matches!(id, "karvus.compressor" | "karvus.gate" | "karvus.vocoder")
+    matches!(id, "karvus.compressor" | "karvus.gate" | "karvus.vocoder" | "karvus.clampdown" | "karvus.pressbox" | "karvus.carrier")
 }
 
 impl BuiltinPlugin {
@@ -266,7 +279,7 @@ impl BuiltinPlugin {
         dsp.reset(sample_rate as f32);
         let shared = Arc::new(Shared::new(desc));
         store_f32(&shared.sr, sample_rate as f32);
-        Self { desc, shared, dsp, sr: sample_rate, active: false, params: vec![0.0; desc.params.len()], transport: Transport::default(), key: [vec![0.0; super::BLOCK], vec![0.0; super::BLOCK]], has_key: false }
+        Self { desc, shared, dsp, sr: sample_rate, active: false, params: vec![0.0; desc.params.len()], transport: Transport::default(), key: [vec![0.0; super::BLOCK], vec![0.0; super::BLOCK]], has_key: false, data: Vec::new() }
     }
 }
 
@@ -275,6 +288,27 @@ struct State {
     id: String,
     version: u32,
     params: Vec<(String, f32)>,
+    /// The data block, as hex.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    data: String,
+}
+
+fn to_hex(d: &[u8]) -> String {
+    d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// A built-in device's saved state with its data block replaced (an import's raw data).
+pub fn state_with_data(state: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    let mut st: State = serde_json::from_slice(state).ok()?;
+    st.data = to_hex(data);
+    serde_json::to_vec(&st).ok()
 }
 
 impl Plugin for BuiltinPlugin {
@@ -290,7 +324,7 @@ impl Plugin for BuiltinPlugin {
     fn param_info(&mut self, index: usize) -> Option<ParamInfo> {
         let d = self.desc.params.get(index)?;
         let steps = match d.kind {
-            PK::Int | PK::Choice(_) => (d.max - d.min).round().max(0.0) as u32,
+            PK::Int | PK::Choice(_) | PK::Text(_) => (d.max - d.min).round().max(0.0) as u32,
             PK::Toggle => 1,
             _ => 0,
         };
@@ -357,7 +391,8 @@ impl Plugin for BuiltinPlugin {
         self.dsp.process(&cx, inp, output, events);
     }
     fn latency(&mut self) -> usize {
-        self.dsp.latency()
+        let p: Vec<f32> = (0..self.desc.params.len()).map(|i| self.shared.get(i)).collect();
+        self.dsp.latency(&p)
     }
     fn has_editor(&mut self) -> bool {
         false
@@ -371,7 +406,7 @@ impl Plugin for BuiltinPlugin {
     }
     fn idle(&mut self) {}
     fn save_state(&mut self) -> Option<Vec<u8>> {
-        let st = State { id: self.desc.id.to_string(), version: 1, params: self.desc.params.iter().enumerate().map(|(i, d)| (d.name.to_string(), self.shared.get(i))).collect() };
+        let st = State { id: self.desc.id.to_string(), version: 1, params: self.desc.params.iter().enumerate().map(|(i, d)| (d.name.to_string(), self.shared.get(i))).collect(), data: to_hex(&self.data) };
         serde_json::to_vec(&st).ok()
     }
     fn load_state(&mut self, data: &[u8]) -> bool {
@@ -384,6 +419,11 @@ impl Plugin for BuiltinPlugin {
             if let Some(i) = self.desc.params.iter().position(|d| d.name == name) {
                 self.shared.set(i, v);
             }
+        }
+        let data = from_hex(&st.data).unwrap_or_default();
+        if data != self.data {
+            self.dsp.load_data(&data);
+            self.data = data;
         }
         true
     }

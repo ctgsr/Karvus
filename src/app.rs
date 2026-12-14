@@ -234,6 +234,8 @@ pub struct App {
     pub models_moving: Option<(PathBuf, Arc<parking_lot::Mutex<Option<Result<usize, String>>>>)>,
     /// The Find sounds window.
     pub finder: ui::finder::FinderUi,
+    /// The project bin's Import… dialog while it is open.
+    pub bin_import: Option<ui::dialog::Pending<Option<Vec<PathBuf>>>>,
 }
 
 impl App {
@@ -355,6 +357,7 @@ impl App {
             models_change: None,
             models_moving: None,
             finder: Default::default(),
+            bin_import: None,
         };
         app.convention = prefs.note_names;
         app.keyboard_enabled = prefs.computer_keyboard;
@@ -386,10 +389,25 @@ impl App {
                 Err(e) => app.status = format!("Couldn't open the kit: {e:#}"),
             }
         }
+        // GUI checks: "Share" opens Share on Nostr on the file in KARVUS_SHARE
+        if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("share")).unwrap_or(false) {
+            if let Some(f) = std::env::var_os("KARVUS_SHARE") {
+                let p = std::path::PathBuf::from(f);
+                let v = &app.daw.project.video;
+                let dim = crate::nostr::is_video(&p).then_some((v.width, v.height));
+                let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                app.mode = Mode::Daw;
+                app.daw.share.open(p, dim, &name);
+            }
+        }
         if let Some(f) = file {
             if ui::daw::is_project(&f) {
                 app.mode = Mode::Daw;
                 ui::daw::open_project_path(&mut app, &f);
+                // GUI checks: KARVUS_TRACK=N selects track N (from 1), for the Instrument window
+                if let Some(t) = std::env::var("KARVUS_TRACK").ok().and_then(|v| v.parse::<usize>().ok()).and_then(|i| app.daw.project.tracks.get(i.wrapping_sub(1))) {
+                    app.daw.selected_track = Some(t.id);
+                }
                 // GUI checks: with the piano roll open, show the first pattern in it
                 if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("pianoroll")).unwrap_or(false) {
                     app.daw.selected_clip = app.daw.patterns().first().map(|p| p.first_clip);
@@ -1170,8 +1188,14 @@ fn root_suffix(m: &SampleMeta, conv: OctaveConvention) -> String {
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        ui::dialog::set_parent(frame);
         self.poll_job();
+        // Shift+F11: fullscreen on / off (F11 alone shows the Video window)
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F11)) {
+            let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+        }
         // the window's close button (and Quit): ask to save unsaved work first
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             if self.confirm.is_none() && !self.needs_save(&Pending::Quit) {

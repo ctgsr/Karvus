@@ -32,6 +32,8 @@ pub struct Event {
     pub voice: u32,
     /// The sampler's vibrato and scratch, when this note plays through them.
     pub mods: Option<Arc<VoiceMods>>,
+    /// The video effects of the clip this event comes from (after the track's).
+    pub fx: Option<Arc<Vec<VideoFx>>>,
 }
 
 /// A sampler's per-voice shaping, as the video sees it.
@@ -301,6 +303,8 @@ impl VideoSnap {
     }
 
     pub fn build(p: &Project) -> Self {
+        // a clip's own video effects, shared by its events
+        let clip_fx = |c: &crate::daw::project::Clip| if c.video_fx.iter().any(|f| f.enabled) { Some(Arc::new(c.video_fx.clone())) } else { None };
         let spb = 60.0 / p.bpm.max(1.0);
         let tempo = Arc::new(p.tempo());
         let tm = &*tempo;
@@ -317,64 +321,75 @@ impl VideoSnap {
                 TrackKind::Instrument => {
                     // every instrument layer sends its own video, for the notes in its key range
                     for slot in t.instruments.iter().filter(|s| s.enabled) {
-                        let Some(src) = &slot.video else { continue };
-                        let si = match sources.iter().position(|x| x == src) {
-                            Some(i) => i,
-                            None => {
-                                sources.push(src.clone());
-                                sources.len() - 1
-                            }
+                        // the main sampler, then its sub-samplers: each sends its own video
+                        let nsubs = slot.sampler().map(|s| s.subs.len()).unwrap_or(0);
+                        // the sub-sampler a note plays (one without a sample: the main one)
+                        let unit_of = |n: &crate::daw::project::Note| match slot.sampler().and_then(|s| s.unit(n.sub as usize)) {
+                            Some(u) if n.sub > 0 && u.sample.is_some() => n.sub as usize,
+                            _ => 0,
                         };
-                        // a sampler gives the pitch mapping and the sample region; any other
-                        // instrument plays the video from its start, at C5 = normal speed
-                        let sm = slot.sampler();
-                        let dur = sm.and_then(|sm| sm.sample.as_ref()).map(|b| b.len() as f64 / b.sample_rate.max(1) as f64);
-                        let follow = match v.speed {
-                            Speed::Auto => sm.is_some_and(|sm| sm.settings.keytrack && sm.settings.pitch.algo == PitchAlgo::Resample),
-                            Speed::Normal => false,
-                            Speed::FollowPitch => true,
-                        };
-                        for c in t.clips.iter().filter(|c| !c.muted) {
-                            let ClipData::Midi(notes) = &c.data else { continue };
-                            for n in notes.iter().filter(|n| !n.slide && n.start < c.len && n.key >= slot.key_lo && n.key <= slot.key_hi) {
-                                let start = tm.secs(c.start + n.start);
-                                let end = tm.secs(c.start + (n.start + n.len).min(c.len));
-                                let mut e = Event { start, end, index: 0, key: n.key, vel: n.vel, source: si, src_start: v.offset, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1, mods: None };
-                                if follow {
-                                    let semis = match sm {
-                                        Some(sm) => n.key as f64 + slot.transpose as f64 + sm.settings.transpose as f64 + sm.settings.fine_cents / 100.0 - sm.settings.root,
-                                        None => n.key as f64 + slot.transpose as f64 - 60.0,
-                                    };
-                                    e.rate = 2f64.powf(semis / 12.0);
+                        for unit in 0..=nsubs {
+                            let video = if unit == 0 { slot.video.as_ref() } else { slot.sampler().and_then(|s| s.subs.get(unit - 1)).and_then(|u| u.video.as_ref()) };
+                            let Some(src) = video else { continue };
+                            let si = match sources.iter().position(|x| x == src) {
+                                Some(i) => i,
+                                None => {
+                                    sources.push(src.clone());
+                                    sources.len() - 1
                                 }
-                                if let (true, Some(dur), Some(sm)) = (v.sync_sampler, dur, sm) {
-                                    let st = &sm.settings;
-                                    let (a, b) = (dur * st.start.min(st.end), dur * st.start.max(st.end));
-                                    // the note's syllable, as 0..1 of the played region (reversed with it)
-                                    let (fa, fb) = st.syllable_span(n.syl);
-                                    let f0 = fa + n.syl_off.clamp(0.0, 1.0) as f64 * (fb - fa);
-                                    let file = |x: f64| if st.reverse { b - x * (b - a) } else { a + x * (b - a) } + v.offset;
-                                    e.src_lo = file(fa).min(file(fb));
-                                    e.src_hi = file(fa).max(file(fb));
-                                    e.src_start = file(f0);
-                                    if st.reverse {
-                                        e.rate = -e.rate;
+                            };
+                            // a sampler gives the pitch mapping and the sample region; any other
+                            // instrument plays the video from its start, at C5 = normal speed
+                            let sm = slot.sampler().and_then(|s| s.unit(unit));
+                            let dur = sm.and_then(|sm| sm.sample.as_ref()).map(|b| b.len() as f64 / b.sample_rate.max(1) as f64);
+                            let follow = match v.speed {
+                                Speed::Auto => sm.is_some_and(|sm| sm.settings.keytrack && sm.settings.pitch.algo == PitchAlgo::Resample),
+                                Speed::Normal => false,
+                                Speed::FollowPitch => true,
+                            };
+                            for c in t.clips.iter().filter(|c| !c.muted) {
+                                let ClipData::Midi(notes) = &c.data else { continue };
+                                let cfx = clip_fx(c);
+                                for n in notes.iter().filter(|n| !n.slide && n.start < c.len && n.key >= slot.key_lo && n.key <= slot.key_hi && unit_of(n) == unit) {
+                                    let start = tm.secs(c.start + n.start);
+                                    let end = tm.secs(c.start + (n.start + n.len).min(c.len));
+                                    let mut e = Event { start, end, index: 0, key: n.key, vel: n.vel, source: si, src_start: v.offset, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1, mods: None, fx: cfx.clone() };
+                                    if follow {
+                                        let semis = match sm {
+                                            Some(sm) => n.key as f64 + slot.transpose as f64 + sm.settings.transpose as f64 + sm.settings.fine_cents / 100.0 - sm.settings.root,
+                                            None => n.key as f64 + slot.transpose as f64 - 60.0,
+                                        };
+                                        e.rate = 2f64.powf(semis / 12.0);
                                     }
-                                    if st.one_shot && e.rate != 0.0 && !st.scratch.active() {
-                                        e.end = end.max(start + (fb - f0) * (b - a) / e.rate.abs());
+                                    if let (true, Some(dur), Some(sm)) = (v.sync_sampler, dur, sm) {
+                                        let st = &sm.settings;
+                                        let (a, b) = (dur * st.start.min(st.end), dur * st.start.max(st.end));
+                                        // the note's syllable, as 0..1 of the played region (reversed with it)
+                                        let (fa, fb) = st.syllable_span(n.syl);
+                                        let f0 = fa + n.syl_off.clamp(0.0, 1.0) as f64 * (fb - fa);
+                                        let file = |x: f64| if st.reverse { b - x * (b - a) } else { a + x * (b - a) } + v.offset;
+                                        e.src_lo = file(fa).min(file(fb));
+                                        e.src_hi = file(fa).max(file(fb));
+                                        e.src_start = file(f0);
+                                        if st.reverse {
+                                            e.rate = -e.rate;
+                                        }
+                                        if st.one_shot && e.rate != 0.0 && !st.scratch.active() {
+                                            e.end = end.max(start + (fb - f0) * (b - a) / e.rate.abs());
+                                        }
                                     }
+                                    if let Some(sm) = sm.filter(|sm| sm.settings.vibrato.active() || sm.settings.scratch.active()) {
+                                        let spb = tm.dur(c.start + n.start, c.start + n.start + 1.0);
+                                        let st = &sm.settings;
+                                        let m = VoiceMods { vibrato: st.vibrato.clone(), scratch: st.scratch.clone(), spb, unit: st.scratch.unit(end - start, spb) };
+                                        // a scratch that starts backwards starts from the far end (as the sampler does)
+                                        if m.scratch.active() && m.scratch.rate(0.0, m.unit) < 0.0 && e.src_hi < 1e9 {
+                                            e.src_start = e.src_lo + e.src_hi - e.src_start;
+                                        }
+                                        e.mods = Some(Arc::new(m));
+                                    }
+                                    events.push(e);
                                 }
-                                if let Some(sm) = sm.filter(|sm| sm.settings.vibrato.active() || sm.settings.scratch.active()) {
-                                    let spb = tm.dur(c.start + n.start, c.start + n.start + 1.0);
-                                    let st = &sm.settings;
-                                    let m = VoiceMods { vibrato: st.vibrato.clone(), scratch: st.scratch.clone(), spb, unit: st.scratch.unit(end - start, spb) };
-                                    // a scratch that starts backwards starts from the far end (as the sampler does)
-                                    if m.scratch.active() && m.scratch.rate(0.0, m.unit) < 0.0 && e.src_hi < 1e9 {
-                                        e.src_start = e.src_lo + e.src_hi - e.src_start;
-                                    }
-                                    e.mods = Some(Arc::new(m));
-                                }
-                                events.push(e);
                             }
                         }
                     }
@@ -391,7 +406,7 @@ impl VideoSnap {
                             }
                         };
                         let off = a.offset as f64 / a.buf.sample_rate.max(1) as f64 + v.offset;
-                        events.push(Event { start: tm.secs(c.start), end: tm.secs(c.end()), index: 0, key: 60, vel: 100, source: si, src_start: off, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1, mods: None });
+                        events.push(Event { start: tm.secs(c.start), end: tm.secs(c.end()), index: 0, key: 60, vel: 100, source: si, src_start: off, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1, mods: None, fx: clip_fx(c) });
                     }
                 }
             }
@@ -453,7 +468,7 @@ mod tests {
             Note { start: 0.0, len: 1.0, key: 60, vel: 100, selected: false, slide: false, ..Default::default() },
             Note { start: 2.0, len: 0.5, key: 72, vel: 100, selected: false, slide: false, ..Default::default() },
         ];
-        tr.clips.push(Clip { id: 99, name: "c".into(), start: 4.0, len: 4.0, data: ClipData::Midi(notes), muted: false, pattern: 0 });
+        tr.clips.push(Clip { id: 99, name: "c".into(), start: 4.0, len: 4.0, data: ClipData::Midi(notes), muted: false, pattern: 0, ..Default::default() });
         (p, t)
     }
 
@@ -531,7 +546,7 @@ mod tests {
 
     #[test]
     fn src_time_clamps_to_region() {
-        let e = Event { start: 1.0, end: 2.0, index: 0, key: 60, vel: 100, source: 0, src_start: 3.0, rate: -2.0, src_lo: 2.0, src_hi: 3.0, flip: (false, false), voice: 1, mods: None };
+        let e = Event { start: 1.0, end: 2.0, index: 0, key: 60, vel: 100, source: 0, src_start: 3.0, rate: -2.0, src_lo: 2.0, src_hi: 3.0, flip: (false, false), voice: 1, mods: None, fx: None };
         assert_eq!(e.src_time(1.25), 2.5);
         assert_eq!(e.src_time(1.9), 2.0);
     }
@@ -546,7 +561,7 @@ mod tests {
         tr.instruments[0].video = Some("v.mp4".into());
         tr.video.speed = Speed::FollowPitch;
         let notes = vec![Note { start: 0.0, len: 1.0, key: 72, vel: 100, selected: false, slide: false, ..Default::default() }];
-        tr.clips.push(Clip { id: 7, name: "c".into(), start: 0.0, len: 4.0, data: ClipData::Midi(notes), muted: false, pattern: 0 });
+        tr.clips.push(Clip { id: 7, name: "c".into(), start: 0.0, len: 4.0, data: ClipData::Midi(notes), muted: false, pattern: 0, ..Default::default() });
         let s = VideoSnap::build(&p);
         let l = s.layer(t).expect("layer");
         assert_eq!(l.sources, vec![std::path::PathBuf::from("v.mp4")]);
@@ -558,7 +573,7 @@ mod tests {
     /// A held chord turns into steps that walk its notes; a lone note retriggers each step.
     #[test]
     fn arpeggio_steps() {
-        let ev = |start: f64, end: f64, key: u8| Event { start, end, index: 0, key, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 9.0, flip: (false, false), voice: 1, mods: None };
+        let ev = |start: f64, end: f64, key: u8| Event { start, end, index: 0, key, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 9.0, flip: (false, false), voice: 1, mods: None, fx: None };
         let chord = vec![ev(0.0, 1.0, 60), ev(0.0, 1.0, 64), ev(0.0, 1.0, 67)];
         let up = arpeggiate(&chord, Arp::Up, 0.25);
         assert_eq!(up.iter().map(|e| (e.start, e.key)).collect::<Vec<_>>(), vec![(0.0, 60), (0.25, 64), (0.5, 67), (0.75, 60)]);

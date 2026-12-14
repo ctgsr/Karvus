@@ -8,11 +8,12 @@ To **build** Karvus you need:
 
 - Rust (with rustup)
 - a C and C++ compiler (the WORLD vocoder is compiled from C++ sources)
-- on Linux: `pkg-config` and the ALSA headers
+- on Linux: `pkg-config`, the ALSA headers and the JACK headers (`jack.pc`: only checked for, nothing is linked; build with `--no-default-features` to leave the JACK backend out)
 
 To **run** it, you can also install:
 
 - **ffmpeg** (and `ffprobe`): needed for anything with video, and for MP3 / Ogg / Opus / FLAC renders. Karvus runs it as a program, so it is found on the `PATH` or in `KARVUS_FFMPEG_DIR`.
+- **JACK** (optional, Linux): JACK itself or PipeWire's JACK (`pipewire-jack`). Karvus loads `libjack` when you pick the JACK backend in Settings > Audio devices; without it only ALSA is offered.
 - **Rubber Band 3.0 or newer** (optional): Karvus loads it when it starts. Without it, the Rubber Band choices use Karvus's own phase vocoder (stretching) and spectral shifter (pitch), and their panel says so. `KARVUS_RUBBERBAND=/path/to/library` picks a specific file.
 
 The build takes a few minutes the first time. Always build with `--release`: the DSP is
@@ -52,7 +53,7 @@ the first time if it's missing.
 ## Debian, Ubuntu, Linux Mint, Pop!_OS
 
 ```sh
-sudo apt install build-essential pkg-config libasound2-dev git curl
+sudo apt install build-essential pkg-config libasound2-dev libjack-jackd2-dev git curl
 sudo apt install ffmpeg librubberband-dev        # to run: video, and Rubber Band
 ```
 
@@ -65,7 +66,7 @@ Then [get Rust](#rust) and [build](#after-building).
 ## Fedora
 
 ```sh
-sudo dnf install gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel git
+sudo dnf install gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel pipewire-jack-audio-connection-kit-devel git
 sudo dnf install ffmpeg-free rubberband
 ```
 
@@ -83,7 +84,7 @@ Then [get Rust](#rust) and [build](#after-building).
 ## Arch, Manjaro, EndeavourOS
 
 ```sh
-sudo pacman -S --needed base-devel alsa-lib git ffmpeg rubberband
+sudo pacman -S --needed base-devel alsa-lib pipewire-jack git ffmpeg rubberband
 ```
 
 Arch's `rust` package is usually recent enough, but `rustup` (also in the repositories) is the
@@ -92,7 +93,7 @@ safer choice: `sudo pacman -S rustup && rustup default stable`. Then [build](#af
 ## openSUSE
 
 ```sh
-sudo zypper install gcc gcc-c++ pkgconf alsa-devel git
+sudo zypper install gcc gcc-c++ pkgconf alsa-devel libjack-devel git
 ```
 
 openSUSE's own ffmpeg can't encode H.264 or H.265. For MP4 renders, install ffmpeg from
@@ -108,7 +109,7 @@ nix-shell --run 'cargo build --release'
 ```
 
 The shell provides Rust (through rustup, which downloads the stable toolchain into
-`~/.rustup` on the first build), ALSA, X11 / Wayland, GL, Rubber Band and ffmpeg. Their paths
+`~/.rustup` on the first build), ALSA, JACK (PipeWire's), X11 / Wayland, GL, Rubber Band and ffmpeg. Their paths
 are baked into the binary, so afterwards `./target/release/karvus` runs without the shell.
 It also provides CMake, the Vulkan headers and the pinned sources that MuScriptor (audio to
 MIDI) is built from, so it's built into Karvus without a download.
@@ -117,7 +118,7 @@ MIDI) is built from, so it's built into Karvus without a download.
 
 Install the equivalents of:
 
-- **Build:** a C and C++ compiler (gcc and g++, or clang), `pkg-config` (or `pkgconf`), the ALSA development files (`alsa-lib-devel`, `alsa-devel`, `libasound2-dev`…) and git.
+- **Build:** a C and C++ compiler (gcc and g++, or clang), `pkg-config` (or `pkgconf`), the ALSA development files (`alsa-lib-devel`, `alsa-devel`, `libasound2-dev`…), the JACK development files (`jack.pc`; or build with `--no-default-features`) and git.
 - **Run:** ffmpeg, and optionally Rubber Band 3.0+.
 - **Optional, for audio to MIDI:** CMake and a C++23 compiler, see [below](#audio-to-midi-muscriptor).
 
@@ -134,7 +135,8 @@ system, install them if the window doesn't open:
 
 File dialogs go through the **XDG desktop portal**. GNOME and KDE ship one. On a bare
 window manager (sway, i3, niri, Hyprland…), install `xdg-desktop-portal` with a backend
-such as `xdg-desktop-portal-gtk`.
+such as `xdg-desktop-portal-gtk`. Karvus reaches the portal through `libdbus-1` (loaded at
+run time; every desktop has it).
 
 Plugin editors open as X11 windows, under XWayland on Wayland.
 
@@ -301,6 +303,7 @@ The models download from inside the app.
 |---|---|
 | `package … requires rustc 1.96` or `rust-version` errors | Your Rust is too old: `rustup update`, and make sure `rustc --version` is the rustup one (`which rustc`). |
 | `The system library 'alsa' required by crate 'alsa-sys' was not found` | Install the ALSA development package and `pkg-config` (see your distribution above). |
+| `jack-sys` build fails: `The system library 'jack' … was not found` | Install the JACK development package (see your distribution above), or build without the JACK backend: `cargo build --release --no-default-features`. |
 | `linker 'cc' not found` | Install a C and C++ compiler (`build-essential`, `gcc gcc-c++`, `base-devel`). |
 | Windows: `link.exe not found` | Install the Visual Studio C++ build tools (step 1). |
 | "ffmpeg not found", or video doesn't load | Install ffmpeg, or set `KARVUS_FFMPEG_DIR` to the folder with `ffmpeg` and `ffprobe`. |
@@ -308,4 +311,4 @@ The models download from inside the app.
 | cargo warning: `MuScriptor (Convert to MIDI) is not built in` | Install CMake and a C++23 compiler ([above](#audio-to-midi-muscriptor)); the warning names a log with CMake's output. |
 | Rubber Band panel says the library isn't installed | Install Rubber Band 3.0+, or set `KARVUS_RUBBERBAND` to the library file. |
 | Open / Save dialogs don't appear (Linux) | Install `xdg-desktop-portal` and a backend (see [above](#what-the-desktop-has-to-provide)). |
-| No sound | Karvus plays through the system's default output device: ALSA (through PipeWire or PulseAudio) on Linux, WASAPI on Windows. Change the default in your system's sound settings, then press **Reconnect audio device** in Settings (Ctrl+,). |
+| No sound | Karvus plays through the device picked in **Settings > Audio devices** (Ctrl+,): by default the system's default output, through ALSA (PipeWire or PulseAudio behind it) on Linux and WASAPI on Windows. Pick another backend (JACK), device or buffer size there and press **Apply**. `karvus --audio-devices` lists what it finds. |

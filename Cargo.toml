@@ -3,7 +3,14 @@ name = "karvus"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.96"
-license = "GPL-3.0-or-later"
+license = "AGPL-3.0-or-later"
+
+[features]
+default = ["jack"]
+# The JACK audio backend (JACK, or PipeWire's JACK), next to ALSA / WASAPI. libjack is loaded
+# at run time; building checks for jack.pc on Linux (build with --no-default-features to
+# leave JACK out).
+jack = ["cpal/jack"]
 
 [dependencies]
 anyhow = "1.0.105"
@@ -12,8 +19,10 @@ cpal = "0.18.2"
 eframe = "0.38.0"
 egui = "0.38.0"
 libloading = "0.9.1"
+miniz_oxide = "0.9.1"
 parking_lot = "0.13.0"
 realfft = "3.5.1"
+raw-window-handle = "0.6.2"
 rfd = "0.18.0"
 rustfft = "6.4.1"
 # WORLD vocoder (M. Morise, modified BSD), compiled from its vendored C++ sources
@@ -26,6 +35,16 @@ ureq = "3"
 vst3 = "0.3.0"
 zune-core = "0.5"
 zune-jpeg = "0.5"
+k256 = { version = "0.14.0", default-features = false, features = ["schnorr", "std"] }
+bech32 = "0.12.0"
+scrypt = { version = "0.12.0", default-features = false }
+chacha20poly1305 = "0.11.0"
+unicode-normalization = "0.1.26"
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "__rustls-tls"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+webpki-roots = "1.0.12"
+base64 = "0.23.1"
+getrandom = "0.4"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

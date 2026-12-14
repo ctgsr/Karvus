@@ -71,6 +71,7 @@ pub fn factory_devices(device: &str) -> Vec<DevicePreset> {
             fp(device, "8-bit console", &[("Bits", 8.0), ("Rate", 16000.0)]),
             fp(device, "Telephone of doom", &[("Bits", 4.0), ("Rate", 4000.0), ("Jitter", 30.0), ("Drive", 6.0)]),
         ],
+        "karvus.ferro" => crate::plugins::builtin::fl::dx10::presets().iter().map(|(n, v)| fp(device, n, v)).collect(),
         _ => Vec::new(),
     }
 }
@@ -190,7 +191,7 @@ mod tests {
     /// Every factory preset names real parameters.
     #[test]
     fn factory_presets_are_valid() {
-        for d in crate::plugins::builtin::ALL {
+        for d in crate::plugins::builtin::all() {
             for p in factory_devices(d.id) {
                 for (n, _) in &p.params {
                     assert!(d.params.iter().any(|x| x.name == n), "{} / {}: no parameter {n}", d.id, p.name);

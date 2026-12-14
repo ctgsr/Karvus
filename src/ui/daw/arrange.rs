@@ -164,16 +164,44 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 continue;
             }
             let selected = sel_clip == Some(c.id) || d.clip_sel.contains(&c.id);
-            let alpha = if c.muted { 60 } else { 200 };
-            let body = Color32::from_rgba_unmultiplied(col.r() / 3, col.g() / 3, col.b() / 3, alpha + 40);
-            lane_painter.rect_filled(r, 4.0, body);
+            // the clip recipe: a quiet body in the track's hue, a lighter border, a darker
+            // header band behind the name, and the content in a vivid ink of the same hue;
+            // muted clips lose their colour and fade, selected ones lighten with an outline
+            let rc = crate::ui::color::recipe(col, c.muted, !pal::is_light());
+            let fade = if c.muted { crate::ui::color::MUTED_OPACITY } else { 1.0 };
+            let ink_c = rc.ink.gamma_multiply(fade);
+            let col = ink_c;
+            let surf = |x: Color32| if selected { crate::ui::color::blend(x, pal::text(), 0.2) } else { x };
+            lane_painter.rect_filled(r, 6.0, surf(rc.body).gamma_multiply(crate::ui::color::BODY_ALPHA * fade));
             let head = Rect::from_min_size(r.min, vec2(r.width(), 14.0f32.min(r.height())));
-            lane_painter.rect_filled(head, 4.0, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), if c.muted { 70 } else { 150 }));
-            lane_painter.rect_stroke(r, 4.0, Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { Color32::WHITE } else { col }), egui::StrokeKind::Inside);
-            let text_x = r.left().max(lanes.left()) + 4.0;
+            let scrim = surf(rc.scrim).gamma_multiply(fade);
+            lane_painter.rect_filled(head, egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, scrim);
+            lane_painter.rect_stroke(r, 6.0, if selected { Stroke::new(1.0, pal::text()) } else { Stroke::new(1.0, rc.border.gamma_multiply(fade)) }, egui::StrokeKind::Inside);
+            let name_ink = crate::ui::color::polarity_text(surf(rc.scrim)).gamma_multiply(if c.muted { 0.6 } else { 1.0 });
+            let mut text_x = r.left().max(lanes.left()) + 4.0;
             let label_clip = head.shrink2(vec2(2.0, 0.0)).intersect(lane_painter.clip_rect());
             if label_clip.width() > 4.0 {
-                lane_painter.with_clip_rect(label_clip).text(pos2(text_x, r.top() + 1.0), Align2::LEFT_TOP, &c.name, FontId::proportional(11.0), Color32::BLACK);
+                let lp = lane_painter.with_clip_rect(label_clip);
+                // its number key: a dark square with the digit
+                if c.key > 0 {
+                    let kr = Rect::from_min_size(pos2(text_x - 2.0, r.top() + 1.0), vec2(12.0, 12.0f32.min(head.height() - 1.0)));
+                    lp.rect_filled(kr, 2.0, Color32::from_black_alpha(190));
+                    lp.text(kr.center(), Align2::CENTER_CENTER, c.key.to_string(), FontId::monospace(10.0), Color32::WHITE);
+                    text_x += 13.0;
+                }
+                // effects on the clip
+                if !c.fx.is_empty() || !c.video_fx.is_empty() {
+                    let g = lp.layout_no_wrap("fx".into(), FontId::proportional(9.0), Color32::WHITE);
+                    let fr = Rect::from_min_size(pos2(text_x - 2.0, r.top() + 1.0), vec2(g.size().x + 4.0, 12.0f32.min(head.height() - 1.0)));
+                    lp.rect_filled(fr, 2.0, Color32::from_black_alpha(120));
+                    lp.galley(pos2(fr.left() + 2.0, fr.center().y - g.size().y * 0.5), g, Color32::WHITE);
+                    text_x += fr.width() + 2.0;
+                }
+                if selected {
+                    // bold: the name drawn twice, a hair apart
+                    lp.text(pos2(text_x + 0.6, r.top() + 1.0), Align2::LEFT_TOP, &c.name, FontId::proportional(11.0), name_ink);
+                }
+                lp.text(pos2(text_x, r.top() + 1.0), Align2::LEFT_TOP, &c.name, FontId::proportional(11.0), name_ink);
             }
             let inner = Rect::from_min_max(pos2(r.left(), r.top() + 15.0), pos2(r.right(), r.bottom() - 2.0));
             match &c.data {
@@ -578,6 +606,32 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     }
                 }
             }
+            let key = d.project.clip(cid).map(|(_, c)| c.key).unwrap_or(0);
+            ui.menu_button(if key > 0 { format!("Number key: {key}") } else { "Number key…".into() }, |ui| {
+                ui.label(RichText::new("Press the number to put a copy at the playhead; the playhead moves to its end, so keys lay clips one after another (Alt+number assigns the selected clip).").small().color(pal::text_dim()));
+                ui.horizontal_wrapped(|ui| {
+                    for k in 1..=9u8 {
+                        let taken = d.clip_on_key(k).filter(|(_, c)| c.id != cid).map(|(_, c)| c.name.clone());
+                        let r = ui.add(egui::Button::new(RichText::new(k.to_string()).monospace().strong()).selected(key == k).min_size(vec2(26.0, 24.0)));
+                        let r = match taken {
+                            Some(n) => r.on_hover_text(format!("Now on {n}: it moves to this clip")),
+                            None => r,
+                        };
+                        if r.clicked() {
+                            d.set_clip_key(cid, k);
+                            ui.close();
+                        }
+                    }
+                });
+                if key > 0 && ui.button("No key").clicked() {
+                    d.set_clip_key(cid, 0);
+                    ui.close();
+                }
+            });
+            if ui.button("Clip effects…").on_hover_text("Effects and video effects on this clip alone (the inspector's Clip section)").clicked() {
+                d.inspector.show_clip = true;
+                ui.close();
+            }
             if ui.button("Mute / unmute").clicked() {
                 d.push_undo();
                 if let Some((t, i)) = d.project.find_clip_mut(cid) {
@@ -794,7 +848,65 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             }
         }
     }
-    rr.on_hover_text("Click/drag: move playhead. Ctrl+drag (or right-drag): set loop region.");
+    rr.on_hover_text("Click/drag: move playhead. Ctrl+drag (or right-drag): set loop region. Ctrl+M: a marker at the playhead.");
+
+    // markers: flags on the ruler (after it, so they take their own clicks)
+    let mut marker_act: Option<(u64, Option<f64>, Option<String>, bool)> = None; // (id, move to, rename, remove)
+    let mut jump = None;
+    for m in &d.project.markers {
+        let x = x_of(m.beat);
+        if x < lane_x0 - 80.0 || x > full.right() {
+            continue;
+        }
+        // a pennant in the label-object colours (the clip body treatment of the marker hue)
+        let lc = crate::ui::color::recipe(crate::ui::color::track_hue_color(320.0, !pal::is_light()), false, !pal::is_light());
+        let ink = crate::ui::color::polarity_text(lc.body);
+        let g = rp.layout_no_wrap(m.name.clone(), FontId::proportional(10.0), ink);
+        let flag = Rect::from_min_size(pos2(x, ruler.top() + 13.0), vec2(g.size().x + 10.0, 12.0));
+        let tip = vec![pos2(flag.left(), flag.top()), pos2(flag.right(), flag.top()), pos2(flag.right() + 5.0, flag.center().y), pos2(flag.right(), flag.bottom()), pos2(flag.left(), flag.bottom())];
+        rp.add(egui::Shape::convex_polygon(tip, lc.body, Stroke::new(1.0, lc.border)));
+        rp.line_segment([pos2(x + 0.5, flag.top()), pos2(x + 0.5, flag.bottom())], Stroke::new(2.0, lc.ink));
+        rp.galley(pos2(flag.left() + 5.0, flag.center().y - g.size().y * 0.5), g, ink);
+        painter.line_segment([pos2(x, ruler.top() + 13.0), pos2(x, full.bottom())], Stroke::new(1.0, lc.ink.gamma_multiply(0.45)));
+        let r = ui.interact(flag.intersect(ruler), ui.scope_id().with(("marker", m.id)), Sense::click_and_drag());
+        if r.clicked() {
+            jump = Some(m.beat);
+        }
+        if r.dragged() {
+            if let Some(p) = r.interact_pointer_pos() {
+                marker_act = Some((m.id, Some(snap_beat(beat_of(p.x), super::drag_snap(ui, d.snap)).max(0.0)), None, false));
+            }
+        }
+        let name_id = ui.scope_id().with(("marker_name", m.id));
+        r.on_hover_text(format!("{}: click to jump, drag to move, right-click to rename", m.name)).context_menu(|ui| {
+            let mut name: String = ui.data(|x| x.get_temp(name_id)).unwrap_or_else(|| m.name.clone());
+            let te = ui.text_edit_singleline(&mut name);
+            if te.changed() {
+                marker_act = Some((m.id, None, Some(name.clone()), false));
+            }
+            ui.data_mut(|x| x.insert_temp(name_id, name));
+            if ui.button("Remove marker").clicked() {
+                marker_act = Some((m.id, None, None, true));
+                ui.close();
+            }
+        });
+    }
+    if let Some(b) = jump {
+        d.seek_beat(b);
+    }
+    if let Some((id, to, name, remove)) = marker_act {
+        if remove {
+            d.push_undo();
+            d.project.markers.retain(|m| m.id != id);
+        } else if let Some(m) = d.project.markers.iter_mut().find(|m| m.id == id) {
+            if let Some(b) = to {
+                m.beat = b;
+            }
+            if let Some(n) = name {
+                m.name = n;
+            }
+        }
+    }
 
     if tempo_h > 0.0 {
         tempo_lane(d, ui, tempo_rect, view_beat, ppb);
@@ -806,7 +918,22 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     // playhead
     let px = x_of(pos_beats);
     if px >= lane_x0 {
-        painter.line_segment([pos2(px, full.top()), pos2(px, full.bottom())], Stroke::new(1.5, pal::playhead()));
+        // 2 px with a soft glow; red while recording, with a blinking REC tag on the ruler
+        let rec = d.recording.is_some();
+        let c = if rec { super::strip::RECORD_PINK } else { pal::playhead() };
+        for (w, a) in [(8.0, 0.08), (4.0, 0.18)] {
+            painter.line_segment([pos2(px, full.top()), pos2(px, full.bottom())], Stroke::new(w, c.gamma_multiply(a)));
+        }
+        painter.line_segment([pos2(px, full.top()), pos2(px, full.bottom())], Stroke::new(2.0, c));
+        if rec {
+            let t = ui.input(|i| i.time);
+            if (t * 2.0) as i64 % 2 == 0 {
+                let tag = Rect::from_min_size(pos2(px + 4.0, ruler.top() + 1.0), vec2(28.0, 12.0));
+                painter.rect_filled(tag, 3.0, c);
+                painter.text(tag.center(), Align2::CENTER_CENTER, "REC", FontId::proportional(9.0), crate::ui::color::polarity_text(c));
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        }
     }
 
     // ---------------------------------------------------------------- headers
@@ -1296,11 +1423,11 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
                     t.folded = !t.folded;
                 }
             }
-            let kind = match (&t.kind, t.instruments.len(), t.instruments.first().map(|s| s.sampler().is_some())) {
+            let kind = match (&t.kind, t.instruments.len(), t.instruments.first()) {
                 (TrackKind::Group, _, _) => "GRP",
                 (TrackKind::Audio, _, _) => "AUD",
                 (_, n, _) if n > 1 => "RCK",
-                (_, _, Some(false)) => "VST",
+                (_, _, Some(s)) => s.tag(),
                 _ => "SMP",
             };
             ui.label(RichText::new(kind).monospace().small().color(col));
@@ -1356,7 +1483,7 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
                 ui.close();
             }
             ui.menu_button("Color", |ui| {
-                for i in 0..super::TRACK_COLORS.len() {
+                for i in 0..super::TRACK_COLOR_COUNT {
                     if ui.add(egui::Button::new(RichText::new("■■■").color(track_color(i)))).clicked() {
                         t.color = i;
                         ui.close();

@@ -334,7 +334,8 @@ fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
     let mut swirl = None;
     let mut wave = None;
     let (mut outline, mut shadow) = (None, None);
-    for fx in layer.fx.iter().filter(|f| f.enabled) {
+    // the track's effects, then those of the clip the event comes from
+    for fx in layer.fx.iter().chain(ev.fx.iter().flat_map(|v| v.iter())).filter(|f| f.enabled) {
         let v = |i: usize| VideoFx::p(fx, i);
         match fx.kind {
             VideoFxType::Transform => {
@@ -1011,7 +1012,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn ev(start: f64, end: f64, key: u8) -> Event {
-        Event { start, end, index: 0, key, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 1.0, flip: (false, false), voice: 1, mods: None }
+        Event { start, end, index: 0, key, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 1.0, flip: (false, false), voice: 1, mods: None, fx: None }
     }
 
     /// A layer showing the file `name` (a solid colour in the tests) during `events`.

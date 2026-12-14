@@ -41,6 +41,8 @@ const fn p(accent: [u8; 3], wave: [u8; 3], playhead: [u8; 3], bg_deep: [u8; 3], 
 
 /// Built-in themes.
 pub const PRESETS: &[(&str, Palette)] = &[
+    // the dark tokens and amber accent of Zrythm's design (DESIGN.md, FSFAP)
+    ("Amber", Palette { accent: [0xFF, 0xAE, 0x00], wave: [0x40, 0xB4, 0xFF], playhead: [0xFF, 0xAE, 0x00], target: [0xFF, 0x55, 0x00], contour: [0x40, 0xFF, 0xA0], good: [0x00, 0xB8, 0x9F], warn: [0xFF, 0xD1, 0x00], bg_deep: [0x0F, 0x0F, 0x0F], bg: [0x16, 0x16, 0x16], bg_raised: [0x21, 0x21, 0x21], text_dim: [0x96, 0x96, 0x96] }),
     ("Karvus", p([255, 79, 154], [86, 214, 255], [255, 230, 90], [16, 17, 22], [24, 25, 32], [34, 36, 46], [140, 145, 165])),
     ("Ocean", p([70, 160, 255], [90, 235, 210], [255, 220, 110], [12, 17, 24], [18, 25, 34], [27, 36, 48], [130, 150, 175])),
     ("Forest", p([120, 220, 110], [230, 210, 120], [255, 240, 150], [14, 19, 15], [21, 27, 22], [31, 39, 32], [140, 160, 140])),
@@ -175,22 +177,26 @@ pub fn apply(ctx: &egui::Context) {
     v.selection.bg_fill = if light { mix(accent, Color32::WHITE, 0.6) } else { mix(accent, Color32::BLACK, 0.42) };
     v.selection.stroke = Stroke::new(1.0, accent);
     v.hyperlink_color = accent;
-    let r = CornerRadius::same(5);
+    let r = CornerRadius::same(6);
     v.widgets.noninteractive.corner_radius = r;
     v.widgets.inactive.corner_radius = r;
     v.widgets.hovered.corner_radius = r;
     v.widgets.active.corner_radius = r;
     v.widgets.open.corner_radius = r;
-    let idle = if light { mix(raised, Color32::WHITE, 0.5) } else { mix(raised, white, 0.04) };
-    let hover = mix(raised, white, 0.08);
-    let active = if light { mix(accent, Color32::WHITE, 0.5) } else { mix(accent, Color32::BLACK, 0.53) };
+    // buttons a step above the cards; hover and press follow the state rules in `ui::color`
+    let idle = if light { mix(raised, Color32::WHITE, 0.5) } else { mix(raised, white, 0.07) };
+    let hover = crate::ui::color::hovered(idle);
+    let active = crate::ui::color::pressed(idle);
     v.widgets.inactive.weak_bg_fill = idle;
     v.widgets.inactive.bg_fill = idle;
     v.widgets.hovered.weak_bg_fill = hover;
     v.widgets.hovered.bg_fill = hover;
     v.widgets.active.weak_bg_fill = active;
     v.widgets.active.bg_fill = active;
-    v.window_corner_radius = CornerRadius::same(8);
+    v.widgets.active.fg_stroke = Stroke::new(1.0, accent);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, mix(raised, white, 0.06));
+    v.window_corner_radius = CornerRadius::same(9);
+    v.window_stroke = Stroke::new(1.0, mix(raised, white, 0.08));
     ctx.set_visuals(v);
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(6.0, 5.0);

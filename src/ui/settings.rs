@@ -121,6 +121,14 @@ fn appearance(app: &mut App, ui: &mut Ui) {
                 p.ui_scale = 1.0;
             }
         });
+        ui.horizontal(|ui| {
+            ui.label("Open the window");
+            for (m, name) in crate::settings::WindowMode::ALL {
+                ui.selectable_value(&mut p.window, m, name);
+            }
+        })
+        .response
+        .on_hover_text("How Karvus opens next time. Shift+F11 switches fullscreen at any time.");
     });
 }
 
@@ -289,7 +297,89 @@ fn plugins(app: &mut App, ui: &mut Ui) {
     });
 }
 
+/// Device lists of one backend, read once (enumerating can be slow) until "Refresh".
+#[derive(Clone, Default)]
+struct DevLists {
+    host: String,
+    outputs: Vec<String>,
+    inputs: Vec<String>,
+}
+
+/// Audio backend, devices, rate and buffer for the DAW and the sample editor.
+fn audio_devices(app: &mut App, ui: &mut Ui) {
+    use crate::audio_dev::{BUFFERS, RATES};
+    section(ui, "Audio devices");
+    card(ui, |ui| {
+        let a = &mut app.prefs.audio;
+        let hosts = crate::audio_dev::hosts();
+        let id = egui::Id::NULL.with("audio_dev_lists");
+        let mut lists: DevLists = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+        let refresh = ui.button("Refresh devices").on_hover_text("Look for devices again (after plugging one in, or starting JACK)").clicked();
+        if refresh || lists.host != a.host || (lists.outputs.is_empty() && lists.inputs.is_empty() && lists.host.is_empty()) {
+            lists = DevLists { host: a.host.clone(), outputs: crate::audio_dev::outputs(&a.host), inputs: crate::audio_dev::inputs(&a.host) };
+            ui.data_mut(|d| d.insert_temp(id, lists.clone()));
+        }
+        let pick = |ui: &mut Ui, salt: &str, label: &str, v: &mut String, opts: &[String], none: &str| {
+            ui.horizontal(|ui| {
+                ui.label(label);
+                let shown = if v.is_empty() { none.to_string() } else { v.clone() };
+                egui::ComboBox::from_id_salt(ui.scope_id().with(salt)).width(280.0).selected_text(shown).show_ui(ui, |ui| {
+                    ui.selectable_value(v, String::new(), none);
+                    for o in opts {
+                        ui.selectable_value(v, o.clone(), o);
+                    }
+                });
+            });
+        };
+        let host_none = format!("Default ({})", cpal::default_host().id().name());
+        pick(ui, "host", "Backend", &mut a.host, &hosts, &host_none);
+        if !hosts.iter().any(|h| h == "JACK") {
+            ui.label(RichText::new("JACK isn't available in this build or system.").small().color(pal::text_dim()));
+        }
+        pick(ui, "out", "Output", &mut a.output, &lists.outputs, "Default device");
+        pick(ui, "in", "Input", &mut a.input, &lists.inputs, "Default device");
+        ui.horizontal(|ui| {
+            ui.label("Sample rate");
+            egui::ComboBox::from_id_salt(ui.scope_id().with("rate")).selected_text(if a.sample_rate == 0 { "Device default".into() } else { format!("{} Hz", a.sample_rate) }).show_ui(ui, |ui| {
+                ui.selectable_value(&mut a.sample_rate, 0, "Device default");
+                for r in RATES {
+                    ui.selectable_value(&mut a.sample_rate, r, format!("{r} Hz"));
+                }
+            });
+            ui.label("Buffer");
+            egui::ComboBox::from_id_salt(ui.scope_id().with("buf")).selected_text(if a.buffer == 0 { "Default".into() } else { a.buffer.to_string() }).show_ui(ui, |ui| {
+                ui.selectable_value(&mut a.buffer, 0, "Default");
+                for b in BUFFERS {
+                    ui.selectable_value(&mut a.buffer, b, format!("{b} ({:.1} ms)", b as f64 * 1000.0 / app.daw.sr()));
+                }
+            });
+        });
+        let e = &app.daw.engine;
+        ui.label(RichText::new(format!("Now: {} · {} · {} Hz{}", if e.host.is_empty() { "no backend" } else { &e.host }, if e.device_name.is_empty() { "no device" } else { &e.device_name }, e.sample_rate(), if e.buffer > 0 { format!(" · buffer {}", e.buffer) } else { String::new() })).small().color(pal::text_dim()));
+        if let Some(err) = &e.error {
+            ui.label(RichText::new(err).small().color(pal::warn()));
+        }
+        let changed = app.prefs.audio != app.daw.audio_applied;
+        if ui.add_enabled(changed, egui::Button::new("Apply")).on_hover_text("Open the chosen devices now (a different sample rate applies when Karvus starts again)").clicked() {
+            app.daw.audio_applied = app.prefs.audio.clone();
+            crate::settings::set(app.prefs.clone());
+            let _ = crate::settings::save(&app.prefs);
+            let r = app.daw.engine.reopen();
+            app.player = None;
+            match crate::playback::Player::new() {
+                Ok(p) => (app.player, app.player_error) = (Some(p), None),
+                Err(e) => app.player_error = Some(format!("Audio output unavailable: {e}")),
+            }
+            app.daw.status = Some(match r {
+                Ok(()) => format!("Audio: {} through {}", app.daw.engine.device_name, app.daw.engine.host),
+                Err(e) => format!("Audio: {e:#}"),
+            });
+        }
+    });
+}
+
 pub fn panel(app: &mut App, ui: &mut Ui) {
+    audio_devices(app, ui);
     appearance(app, ui);
     transcription(app, ui);
     projects(app, ui);

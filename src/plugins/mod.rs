@@ -111,7 +111,23 @@ pub const TUNING: u8 = 0xF5;
 /// note is (see `slice` / `slice_info`). Only sampler slots receive it.
 pub const SLICE: u8 = 0xF6;
 
+/// Not a MIDI status: sent just before a note on, it tells a sampler which of its
+/// sub-samplers key `d1` plays (`d2`: 0 = the main sample, 1 = the first sub-sampler…).
+/// Only sampler slots receive it.
+pub const SUB: u8 = 0xF7;
+
 impl MidiEvent {
+    /// The sub-sampler for the next note on of `key`.
+    pub fn sub(offset: u32, key: u8, sub: u8) -> Self {
+        Self { offset, status: SUB, d1: key.min(127), d2: sub, tuning: 0 }
+    }
+    pub fn is_sub(&self) -> bool {
+        self.status == SUB
+    }
+    /// Only samplers understand it (syllables, sub-samplers).
+    pub fn is_sampler_only(&self) -> bool {
+        self.is_slice() || self.is_sub()
+    }
     /// A syllable choice for the next note on of `key`: start `off` (0..1) into syllable
     /// `syl`, for a note `len` seconds long (0 = unknown).
     pub fn slice(offset: u32, key: u8, syl: u8, off: f32, len: f64) -> Self {
@@ -406,7 +422,7 @@ pub fn enumerate(r: &PluginRef) -> Result<Vec<PluginRef>> {
         Format::Vst2 => Ok(vec![r.clone()]),
         Format::Clap => clap::enumerate(&r.path),
         Format::Vst3 => vst3::enumerate(&r.path),
-        Format::Builtin => Ok(builtin::ALL.iter().map(builtin::plugin_ref).collect()),
+        Format::Builtin => Ok(builtin::all().map(|d| builtin::plugin_ref(&d)).collect()),
     }
 }
 

@@ -23,7 +23,7 @@ See **[FEATURES.md](FEATURES.md)** for the full list of features.
 
 ## Supported systems
 
-- **Linux, x86-64:** supported. Developed and tested on NixOS; other distributions work too (see Run).
+- **Linux, x86-64:** supported. Developed and tested on NixOS; other distributions work too (see Run). Audio through ALSA or JACK (including PipeWire's JACK), picked in Settings.
 - **Windows 10 / 11, x86-64:** supported. Audio through WASAPI; plugin editors open in their own windows.
 - **Desktops (Linux):** X11 and Wayland. Plugin editor windows open through X11 (XWayland on Wayland).
 - **Plugins:** builds of VST2, VST3 and CLAP plugins for your system (`.so` / `.dll` VST2s, `.vst3` bundles or files, `.clap`).
@@ -36,11 +36,11 @@ Karvus builds with plain `cargo` and **Rust 1.96 or newer** (install it with [ru
 **NixOS / nix:**
 
 ```sh
-nix-shell --run 'cargo build --release'   # provides ALSA, X11/Wayland, GL, Rubber Band, ffmpeg
+nix-shell --run 'cargo build --release'   # provides ALSA, JACK, X11/Wayland, GL, Rubber Band, ffmpeg
 ./target/release/karvus [file.wav]
 ```
 
-**Other Linux distributions:** install a C and C++ compiler, `pkg-config` and the ALSA headers to build, plus ffmpeg and (optionally) Rubber Band to run. **Windows:** install Rust with rustup (it sets up the Visual Studio C++ build tools) and ffmpeg (`winget install Gyan.FFmpeg`). Then:
+**Other Linux distributions:** install a C and C++ compiler, `pkg-config` and the ALSA and JACK headers to build (or build with `--no-default-features` to leave JACK out), plus ffmpeg and (optionally) Rubber Band to run. **Windows:** install Rust with rustup (it sets up the Visual Studio C++ build tools) and ffmpeg (`winget install Gyan.FFmpeg`). Then:
 
 ```sh
 cargo build --release
@@ -61,13 +61,14 @@ karvus [project.karvus | sample.wav]
 karvus --tune IN.wav OUT.wav C5 [resample|stretch|psola|spectral|freqshift|rubberband]
 karvus --install-desktop                         # Linux: add Karvus and its icon to the app menu (--uninstall-desktop removes them)
 karvus --list-plugins
+karvus --audio-devices                           # audio backends (ALSA, JACK, WASAPI) and their devices
 karvus --plugin-test PATH [ID]
 karvus --plugin-gui PATH [SECONDS]
 karvus --synth-test PLUGIN [ID] [OUT.wav]        # play a C5 chord through an instrument
 karvus --daw-test SAMPLE.wav [OUT_PREFIX] [PLUGIN]  # render a riff with every sampler pitch algorithm
 karvus --rack-test SAMPLE.wav [PROJECT]          # two layered samplers (key split + transpose); load a project
 karvus --scan-plugins [--force]                  # build the plugin database
-karvus --make-demo OUT.karvus SAMPLE.wav [PLUGIN]   # build and save a small demo project
+karvus --make-demo OUT.karvus SAMPLE.wav [PLUGIN]   # build and save a small demo project (PLUGIN may be builtin:ID)
 karvus --play-test PROJECT.karvus [SECONDS]      # play a project through the sound card
 karvus --flp-info FILE.flp                        # list the channels, patterns and playlist of an FL Studio project
 karvus --flp-import FILE.flp OUT.karvus          # import an FL Studio project and save it as a Karvus project
@@ -75,11 +76,12 @@ karvus --video-test OUTDIR [VIDEO]               # video: flips, effects, scenes
 karvus --midi-info FILE.mid                      # list a MIDI file's tracks, channels, instruments, tempos
 karvus --download-model small|medium|large      # download a MuScriptor model (as the Convert to MIDI window does)
 karvus --transcribe FILE [melody|small|medium|large] [OUT.mid]   # audio to MIDI, printing the notes per instrument
+karvus --nostr-test                              # sign / verify Nostr posts and the encrypted key (no network)
 ```
 
 ## Limitations
 
-- No plugin delay compensation, and no audio recording yet. Audio clips aren't stretched by tempo changes: they play at their own speed from where they start.
+- Recording is audio only (no MIDI input yet), one take at a time. Audio clips aren't stretched by tempo changes: they play at their own speed from where they start.
 - Audio to MIDI: NeuralNote's older Basic Pitch model isn't included (NeuralNote itself moved to MuScriptor); the built-in Melody engine covers single lines. MuScriptor models are for non-commercial use.
 - FL Studio import: FL's own instruments and effects and automation clips aren't converted, and audio clip offsets ignore FL's time-stretching.
 - Undo doesn't cover a plugin's internal state, changed in its own window.
@@ -89,4 +91,4 @@ karvus --transcribe FILE [melody|small|medium|large] [OUT.mid]   # audio to MIDI
 
 ## License
 
-Karvus is free software under the GNU General Public License, version 3 or (at your option) any later version. See [LICENSE](LICENSE). The FL Studio project reader in `src/daw/flp/parse.rs` is ported from [DawVert](https://github.com/DawVert/DawVert) (GPL-3.0-or-later). The vocoder tuning uses [WORLD](https://github.com/mmorise/World) by Masanori Morise (modified BSD licence), built from source by the `rsworld-sys` crate (MIT).
+Karvus is free software under the GNU Affero General Public License, version 3 or (at your option) any later version. See [LICENSE](LICENSE). Parts of the DAW interface (theme, mixer strips, faders, meters, clip colours, monitor section) are ported from [Zrythm](https://www.zrythm.org) by Alexandros Theodotou (AGPL-3.0-or-later); the ported files say so in their headers. Zrythm is a trademark of Alexandros Theodotou; Karvus is not affiliated with it. The FL Studio project reader in `src/daw/flp/parse.rs` is ported from [DawVert](https://github.com/DawVert/DawVert) (GPL-3.0-or-later). The vocoder tuning uses [WORLD](https://github.com/mmorise/World) by Masanori Morise (modified BSD licence), built from source by the `rsworld-sys` crate (MIT).

@@ -203,6 +203,20 @@ fn note_keys(d: &mut DawState, ui: &mut Ui) -> bool {
             d.snap_dirty = true;
         }
     }
+    // sub-samplers: Shift+0-9 on the selected notes (and the pencil's)
+    let sub_digit = ui.input_mut(|i| DIGITS.iter().position(|k| i.consume_key(Modifiers::SHIFT, *k)));
+    if let Some(sub) = sub_digit {
+        d.pr.sub = sub as u8;
+        if has_sel {
+            d.push_undo();
+            if let Some(ns) = d.selected_notes_mut() {
+                for n in ns.iter_mut().filter(|n| n.selected && !n.slide) {
+                    n.sub = sub as u8;
+                }
+            }
+            d.snap_dirty = true;
+        }
+    }
     if !has_sel {
         return consumed_d;
     }
@@ -384,6 +398,8 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
         Some(ClipData::Midi(n)) => n.clone(),
         _ => Vec::new(),
     };
+    // the names of the track's first sampler's sub-samplers
+    let sub_names: Vec<String> = d.project.track(track_id).and_then(|t| t.instruments.iter().find_map(|s| s.sampler())).map(|s| (1..=s.subs.len()).map(|i| s.unit_name(i)).collect()).unwrap_or_default();
     // the texts of the track's first sampler's syllables
     let syl_names: Vec<String> = d.project.track(track_id).and_then(|t| t.instruments.iter().find_map(|s| s.sampler())).map(|s| s.settings.syllables.iter().map(|y| y.text.clone()).collect()).unwrap_or_default();
     let note_rect = |n: &Note| Rect::from_min_size(pos2(x_of(n.start), y_of(n.key as i32)), vec2(((n.len as f32) * ppb).max(4.0), kh));
@@ -435,6 +451,17 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
             painter.rect_filled(br, 2.0, Color32::from_black_alpha(150));
             painter.with_clip_rect(br).galley(br.left_center() + vec2(2.0, -g.size().y * 0.5), g, Color32::WHITE);
             name_w = br.width() + 2.0;
+        }
+        if n.sub > 0 {
+            // the sub-sampler: a strip in its colour along the bottom, and its name
+            let sc = sub_color(n.sub);
+            painter.rect_filled(Rect::from_min_max(pos2(rr.left() + 1.0, rr.bottom() - 3.0), pos2(rr.right() - 1.0, rr.bottom() - 1.0)), 0.0, sc);
+            if let Some(name) = sub_names.get(n.sub as usize - 1) {
+                let g = painter.layout_no_wrap(name.clone(), FontId::proportional((kh * 0.6).min(10.0)), sc);
+                if r.width() > g.size().x + name_w + 34.0 && kh >= 12.0 {
+                    painter.galley(pos2(rr.right() - g.size().x - 5.0, rr.center().y - g.size().y * 0.5), g, sc);
+                }
+            }
         }
         if r.width() > 26.0 + name_w && kh >= 10.0 {
             painter.text(r.left_center() + vec2(3.0 + name_w, 0.0), Align2::LEFT_CENTER, conv.midi_to_name(n.key as i32), FontId::proportional((kh * 0.7).min(11.0)), Color32::BLACK);
@@ -523,6 +550,7 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
                     d.pr.last_vel = n0.vel;
                     if !n0.slide {
                         d.pr.syl = n0.syl;
+                        d.pr.sub = n0.sub;
                     }
                     if zone == 0 && !n0.slide {
                         d.live_note(track_id, n0.key, true);
@@ -536,7 +564,7 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
                     let start = snap_floor(beat_of(p.x), snap).max(0.0);
                     if (0..128).contains(&k) && start < clip_len {
                         d.push_undo();
-                        let n = Note { start, len: d.pr.last_len, key: k as u8, vel: d.pr.last_vel, selected: true, slide: d.pr.slide, syl: if d.pr.slide { 0 } else { d.pr.syl }, ..Default::default() };
+                        let n = Note { start, len: d.pr.last_len, key: k as u8, vel: d.pr.last_vel, selected: true, slide: d.pr.slide, syl: if d.pr.slide { 0 } else { d.pr.syl }, sub: if d.pr.slide { 0 } else { d.pr.sub }, ..Default::default() };
                         let mut idx = 0;
                         if let Some(ns) = d.selected_notes_mut() {
                             if !shift {
@@ -761,6 +789,45 @@ fn set_slide(d: &mut DawState, to: bool) {
     d.snap_dirty = true;
 }
 
+/// Colour of sub-sampler `i` (1..) in the piano roll.
+pub fn sub_color(i: u8) -> Color32 {
+    super::track_color(i as usize + 1)
+}
+
+/// The sub-sampler new notes play (when the track's sampler has some); with notes selected,
+/// picking one sets theirs too.
+fn sub_picker(d: &mut DawState, ui: &mut Ui, cid: u64) {
+    let Some(names) = d.project.clip(cid).and_then(|(t, _)| t.instruments.iter().find_map(|s| s.sampler())).filter(|s| !s.subs.is_empty()).map(|s| (0..=s.subs.len()).map(|i| s.unit_name(i)).collect::<Vec<_>>()) else { return };
+    let cur = (d.pr.sub as usize).min(names.len() - 1);
+    let mut pick = None;
+    egui::ComboBox::from_id_salt(("pr_sub", cid))
+        .selected_text(RichText::new(format!("{} {}", if cur == 0 { "·".to_string() } else { cur.to_string() }, names[cur])).color(if cur == 0 { pal::text() } else { sub_color(cur as u8) }))
+        .width(120.0)
+        .show_ui(ui, |ui| {
+            for (i, n) in names.iter().enumerate() {
+                let label = RichText::new(format!("{} {n}", if i == 0 { "·".to_string() } else { i.to_string() })).color(if i == 0 { pal::text() } else { sub_color(i as u8) });
+                if ui.selectable_label(i == cur, label).clicked() {
+                    pick = Some(i as u8);
+                }
+            }
+        })
+        .response
+        .on_hover_text("Sub-sampler: which of the sampler's samples new notes play (Shift+0–9; with notes selected it sets theirs too)");
+    if let Some(i) = pick {
+        d.pr.sub = i;
+        let any = d.selected_notes_mut().is_some_and(|n| n.iter().any(|n| n.selected));
+        if any {
+            d.push_undo();
+            if let Some(ns) = d.selected_notes_mut() {
+                for n in ns.iter_mut().filter(|n| n.selected && !n.slide) {
+                    n.sub = i;
+                }
+            }
+            d.snap_dirty = true;
+        }
+    }
+}
+
 fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len: f64) {
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(d.project.clip(cid).map(|(_, c)| c.name.clone()).unwrap_or_default()).strong().color(track_col));
@@ -771,6 +838,7 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
         ui.add(egui::DragValue::new(&mut d.pr.last_len).range(0.015625..=64.0).speed(0.02).custom_formatter(|v, _| len_label(v))).on_hover_text("Length of new notes (clicking a note copies its length)");
         ui.add(egui::DragValue::new(&mut d.pr.syl).range(0..=99).prefix("syl ").custom_formatter(|v, _| if v < 0.5 { "all".into() } else { format!("{v:.0}") }))
             .on_hover_text("Syllable of new notes: the part of the sample they play (split it in the sampler). Keys 0–9 set it on the selected notes, Alt+0–9 any time");
+        sub_picker(d, ui, cid);
         scale_controls(d, ui, cid);
         ui.toggle_value(&mut d.pr.slide, "Slide").on_hover_text("Draw slide notes: a slide note makes no sound, it glides the notes it overlaps to its key over its length");
         ui.separator();

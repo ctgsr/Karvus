@@ -33,6 +33,8 @@ pub enum Target {
     Param { track: Option<u64>, plugin: u64, index: u32 },
     /// A parameter of a track's video effect (`fx` is the effect's id in its track).
     VideoFx { track: u64, fx: u64, param: u32 },
+    /// A parameter of a Karvus Sampler in a rack slot (`param`: index into `SParam::ALL`).
+    Sampler { track: u64, slot: u64, param: u8 },
 }
 
 impl Target {
@@ -52,6 +54,7 @@ impl Target {
                 Target::Param { track: nt, plugin: plugin(t, p)?, index }
             }
             Target::VideoFx { track: t, fx, param } => Target::VideoFx { track: track(t)?, fx, param },
+            Target::Sampler { track: t, slot, param } => Target::Sampler { track: track(t)?, slot: plugin(Some(t), slot)?, param },
         })
     }
     pub fn track(self) -> Option<u64> {
@@ -59,7 +62,7 @@ impl Target {
             Target::MasterVolume => None,
             Target::TrackVolume(t) | Target::TrackPan(t) | Target::SlotVolume(t, _) | Target::SlotPan(t, _) => Some(t),
             Target::Param { track, .. } => track,
-            Target::VideoFx { track, .. } => Some(track),
+            Target::VideoFx { track, .. } | Target::Sampler { track, .. } => Some(track),
         }
     }
     /// Changes the picture, not the sound (the engine skips it).
@@ -67,7 +70,129 @@ impl Target {
         matches!(self, Target::VideoFx { .. })
     }
     pub fn is_pan(self) -> bool {
-        matches!(self, Target::TrackPan(_) | Target::SlotPan(..))
+        matches!(self, Target::TrackPan(_) | Target::SlotPan(..)) || matches!(self, Target::Sampler { param, .. } if SParam::of(param) == Some(SParam::Pan))
+    }
+}
+
+/// The sampler's automatable parameters. Saved by their index in `ALL`: only append.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SParam {
+    Volume,
+    Pan,
+    Pitch,
+    Cutoff,
+    Resonance,
+    Attack,
+    Decay,
+    Sustain,
+    Release,
+    Start,
+    VibratoDepth,
+    VibratoRate,
+    Glide,
+}
+
+impl SParam {
+    pub const ALL: [SParam; 13] = [
+        SParam::Volume,
+        SParam::Pan,
+        SParam::Pitch,
+        SParam::Cutoff,
+        SParam::Resonance,
+        SParam::Attack,
+        SParam::Decay,
+        SParam::Sustain,
+        SParam::Release,
+        SParam::Start,
+        SParam::VibratoDepth,
+        SParam::VibratoRate,
+        SParam::Glide,
+    ];
+    pub const COUNT: usize = 13;
+
+    pub fn of(i: u8) -> Option<SParam> {
+        Self::ALL.get(i as usize).copied()
+    }
+    pub fn index(self) -> u8 {
+        Self::ALL.iter().position(|p| *p == self).unwrap_or(0) as u8
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            SParam::Volume => "Volume",
+            SParam::Pan => "Pan",
+            SParam::Pitch => "Pitch",
+            SParam::Cutoff => "Filter cutoff",
+            SParam::Resonance => "Filter resonance",
+            SParam::Attack => "Attack",
+            SParam::Decay => "Decay",
+            SParam::Sustain => "Sustain",
+            SParam::Release => "Release",
+            SParam::Start => "Sample start",
+            SParam::VibratoDepth => "Vibrato depth",
+            SParam::VibratoRate => "Vibrato rate",
+            SParam::Glide => "Glide",
+        }
+    }
+    /// Normalised 0..1 -> the parameter's own unit (dB, -1..1, semitones, Hz, ms, 0..1, cents).
+    pub fn from_norm(self, n: f32) -> f64 {
+        let n = n.clamp(0.0, 1.0) as f64;
+        match self {
+            SParam::Volume => -60.0 + n * 72.0,
+            SParam::Pan => n * 2.0 - 1.0,
+            SParam::Pitch => n * 48.0 - 24.0,
+            SParam::Cutoff => 20.0 * 1000f64.powf(n),
+            SParam::Resonance | SParam::Sustain | SParam::Start => n,
+            SParam::Attack | SParam::Decay | SParam::Release => n * n * 5000.0,
+            SParam::VibratoDepth => n * 1200.0,
+            SParam::VibratoRate => 0.1 + n * n * 19.9,
+            SParam::Glide => n * n * 2000.0,
+        }
+    }
+    pub fn to_norm(self, v: f64) -> f32 {
+        let n = match self {
+            SParam::Volume => (v + 60.0) / 72.0,
+            SParam::Pan => (v + 1.0) * 0.5,
+            SParam::Pitch => (v + 24.0) / 48.0,
+            SParam::Cutoff => (v.max(20.0) / 20.0).ln() / 1000f64.ln(),
+            SParam::Resonance | SParam::Sustain | SParam::Start => v,
+            SParam::Attack | SParam::Decay | SParam::Release => (v.max(0.0) / 5000.0).sqrt(),
+            SParam::VibratoDepth => v / 1200.0,
+            SParam::VibratoRate => ((v - 0.1).max(0.0) / 19.9).sqrt(),
+            SParam::Glide => (v.max(0.0) / 2000.0).sqrt(),
+        };
+        n.clamp(0.0, 1.0) as f32
+    }
+    /// The value the sampler's own settings give (what a lane starts from).
+    pub fn base(self, s: &super::sampler::SamplerSettings) -> f64 {
+        match self {
+            SParam::Volume => s.volume_db,
+            SParam::Pan => s.pan,
+            SParam::Pitch => 0.0,
+            SParam::Cutoff => s.filter.cutoff_hz,
+            SParam::Resonance => s.filter.reso,
+            SParam::Attack => s.attack_ms,
+            SParam::Decay => s.decay_ms,
+            SParam::Sustain => s.sustain,
+            SParam::Release => s.release_ms,
+            SParam::Start => 0.0,
+            SParam::VibratoDepth => s.vibrato.depth_cents,
+            SParam::VibratoRate => s.vibrato.rate_hz,
+            SParam::Glide => s.glide_ms,
+        }
+    }
+    pub fn text(self, v: f64) -> String {
+        match self {
+            SParam::Volume => format!("{v:+.1} dB"),
+            SParam::Pan => {
+                if v.abs() < 0.01 { "C".into() } else if v < 0.0 { format!("L{:.0}", -v * 100.0) } else { format!("R{:.0}", v * 100.0) }
+            }
+            SParam::Pitch => format!("{v:+.2} st"),
+            SParam::Cutoff => if v >= 1000.0 { format!("{:.2} kHz", v / 1000.0) } else { format!("{v:.0} Hz") },
+            SParam::Resonance | SParam::Sustain | SParam::Start => format!("{:.0}%", v * 100.0),
+            SParam::Attack | SParam::Decay | SParam::Release | SParam::Glide => format!("{v:.0} ms"),
+            SParam::VibratoDepth => format!("{v:.0} c"),
+            SParam::VibratoRate => format!("{v:.2} Hz"),
+        }
     }
 }
 

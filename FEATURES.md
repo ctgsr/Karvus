@@ -6,12 +6,20 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 
 ### Workspace
 - Floating windows for Instrument, Piano roll, Patterns, Mixer, Automation, Video and Preview, shown and hidden with buttons or F6–F12 (F5 opens Render).
-- File browser with preview on click, drag and drop onto tracks and the sampler, and drops from the system file manager.
-- Settings window (Ctrl+,): themes (Karvus, Ocean, Forest, Sunset, Violet, Mono, Light, High contrast), every colour editable, theme export / import (.json), interface size, VST2 / VST3 / CLAP plugin folders, an opt-out of the installed-plugins check for projects, model folder and downloads, GPU / CPU default, MuScriptor helper path, autosave on / off and interval, Follow at start, note naming, computer keyboard, audio device, sample-editor export options.
+- Inspector on the left (Ctrl+I): the selected track's name, colour, output, mute / solo / polarity / record arm, fader with meter and pan, inserts, sends and a comment; under it the selected clip with its number key, gain, its own effects and video effects.
+- Browser on the right (Ctrl+B) with three tabs:
+  - Files: preview on click, drag and drop onto tracks and the sampler, drops from the system file manager.
+  - Project bin: media and samples gathered for the project (Import…, Gather the project's own files, or drag from Files), in folders, with preview, rename, and drag onto tracks and samplers. Saved with the project.
+  - Plugins: search, then click to make an instrument track or add an effect to the selected track.
+- Transport with digital displays (bar.beat.tick, time, tempo you click to type or drag up / down, time signature), Play, Stop and Record.
+- Status bar: audio backend and device, buffer size and its latency, sample rate, plugin delay compensation and DSP load.
+- Markers: Ctrl+M adds one at the playhead; click a marker on the ruler to jump there, drag it to move it, right-click to rename or remove.
+- Recording: arm an audio track (R in the inspector) and press Rec (Ctrl+R): the audio input becomes a clip where recording started.
+- Settings window (Ctrl+,): themes (Amber, the default; Karvus, Ocean, Forest, Sunset, Violet, Mono, Light, High contrast), every colour editable, theme export / import (.json), interface size, how the window opens (fullscreen by default, maximized or a window; Shift+F11 switches fullscreen at any time), VST2 / VST3 / CLAP plugin folders, an opt-out of the installed-plugins check for projects, model folder and downloads, GPU / CPU default, MuScriptor helper path, autosave on / off and interval, Follow at start, note naming, computer keyboard, audio devices (backend: ALSA, JACK or WASAPI; output and input device; sample rate; buffer size; applied without restarting, a new sample rate at the next start), sample-editor export options.
 - Recent projects: the last 20 `.karvus` and `.flp` files, with missing ones greyed out and removable.
 - About window (click KARVUS in the top-left corner): version, the commit it was built from, a "Copy build info" button for bug reports, and the licence.
 - Metronome, with bar accents and clicks on the time signature's beat unit.
-- The computer keyboard plays the selected track (Z–M and Q–I rows).
+- The computer keyboard plays the selected track (Z–M and Q–I rows); a number key with a clip on it places that clip instead.
 
 ### Tracks and arrangement
 - Instrument tracks, audio tracks and group tracks.
@@ -20,7 +28,9 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Group tracks are buses with their own effects, volume and pan. Groups can nest and fold. Soloing reaches into and out of groups. Drag a track onto a group to move it in; Ungroup keeps the tracks.
 - Clips: move (with grid snap or between tracks), resize, trim.
 - Multi-clip selection with Shift+click, Ctrl+drag box, Shift+Ctrl+drag to add, and Ctrl+A.
-- Copy, cut, paste, duplicate and delete clips (Ctrl+C / X / V / D, Del). Paste goes at the pointer and keeps the spacing between clips. Pressing paste again places the next copy right after.
+- Copy, cut, paste, duplicate and delete clips (Ctrl+C / X / V / D, Del). Paste goes at the pointer and keeps the spacing between clips. Pressing paste again places the next copy right after. After a paste or duplicate the playhead moves to the end of the new clips.
+- Number keys, for sparta-style choruses: give a clip a key with Alt+1–9 (or the clip menu / inspector), then press 1–9 to drop a copy at the playhead; the playhead jumps to its end, so pressing 1 1 2 1 lays the clips out one after another. Clips show their key in a badge.
+- Clip effects: an audio clip can have its own effect chain (its tail rings past the clip's end) and its own video effects, on top of the track's; MIDI clips can have video effects too.
 - Double-click an instrument track to create a MIDI clip.
 - Loop region (Ctrl+drag on the ruler).
 - Zoom (Ctrl+wheel, buttons), Shift+wheel scrolling, and the view scrolls when you drag past its edge. Zooming out goes as far as the whole song, and the ruler thins its bar numbers to fit.
@@ -69,7 +79,8 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Patterns window listing every pattern with a preview, its track and its number of copies. Drag a pattern onto a track to place it.
 
 ### Automation and modulators
-- Automation lanes for master volume, track volume / pan, rack-slot volume / pan, any plugin parameter and any video effect parameter.
+- Automation lanes for master volume, track volume / pan, rack-slot volume / pan, any plugin parameter (clip effects too), any video effect parameter, and the Karvus Sampler's volume, pan, pitch, filter cutoff and resonance, attack, decay, sustain, release, sample start, vibrato depth and rate, and glide.
+- Right-click a sampler knob: Automation lane, or modulate it with a new LFO, envelope or step sequence.
 - Points with bendable curves.
 - Lanes are edited in the Automation window or under each track in the arrangement.
 - Bitwig-style modulators routed to any number of targets, each with its own bipolar amount, adding on top of lanes, with a live display:
@@ -85,7 +96,10 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Per-key pitching with any algorithm: resample / varispeed, stretch + resample (WSOLA, phase vocoder, PaulStretch, granular, Rubber Band…), PSOLA, spectral with formant control, frequency shift, Rubber Band.
 - Keys are rendered in the background and cached, with an optional resampled preview while they render. Song renders wait for every key.
 - Root note from pitch detection, set by hand, or read from the WAV `smpl` chunk.
-- Optional flatten (autotune) of the sample before mapping.
+- Optional flatten (autotune) of the sample before mapping, with the pitch shifter or one of the WORLD vocoder engines (hard, soft, vocal tract, harmonic + noise) with formant shift and breathiness.
+- Clean-up before mapping, as in the sample editor: smart low cut, cleanliness, harmonic limiter and normalize.
+- Filter on every voice: low-pass, high-pass or band-pass, with cutoff and resonance (automatable without re-rendering).
+- Sub-samplers: up to 15 more samples (each with its own settings and video) in one sampler. Pick one for notes in the piano roll with Shift+0–9 or the toolbar's Sample menu; notes show it in colour.
 - Waveform with start / end / loop handles. Drop a file to replace the sample.
 - Syllables, for sentence mixing: split the sample into numbered parts with text (double-click the waveform to add a marker, drag it, right-click to remove, or Auto-split at word and syllable starts). Each note plays its syllable (or the whole region), optionally from part-way in; the syllable is its own loop. The video follows.
 - Vibrato like a wobbling turntable: depth in cents, rate in Hz or synced to the tempo, five shapes, phase and a fade-in delay.
@@ -95,10 +109,14 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Send the sample to the sample editor, send it as a clip, or convert it to MIDI.
 
 ### Mixer and effects
-- Mixer strips in group order, each with routing to the master or a group.
+- Mixer strips in group order, the master pinned at the right: colour bar and name (dimmed when muted), output (the master or a group), inserts, sends, balance knob, fader with a dB scale (up to +6 dB), a stereo meter whose peak markers hold 1.5 s and then fall, level and held-peak readouts (red over 0 dB; click to reset), and mute / solo / polarity / record chips.
+- Inserts and Sends fold in every strip at once and keep the same height in all of them (the longest chain plus an empty slot), so the faders line up however many effects a track has; in a short window the lists scroll in place instead of squeezing the faders.
+- Monitor section on the master: Mono, Dim (-20 dB) and Mute for the speakers only (renders are untouched), with Reset.
+- Sends: any track can send part of its sound to group tracks (reverb buses…), after or before its fader.
+- Plugin delay compensation: plugins that report latency (look-ahead limiters, linear-phase EQs…) are lined up across rack layers, tracks, groups and sends.
 - FX chains with bypass, dry/wet and a generic slider panel (for plugins without a window too).
 - Copy and paste effects or whole chains between strips (as new instances with the same state), or Copy to a track.
-- Sidechain inputs for Karvus's own Compressor, Gate and Vocoder, taken post-fader and working even from a muted track.
+- Sidechain inputs for Karvus's own Compressor, Gate and Vocoder (and Clampdown, Pressbox and Carrier), taken post-fader and working even from a muted track.
 
 ### Built-in devices
 - Mixing: EQ (8 bands over a live spectrum), Compressor (soft knee, auto makeup, peak / RMS, detector high-pass, sidechain), Limiter (3 ms lookahead brickwall), Gate (hysteresis, hold, range, sidechain), Filter (five types, resonance, drive, LFO or envelope cutoff modulation), Utility (gain, pan, width, mono, phase, swap, DC filter).
@@ -133,6 +151,8 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Playlist patterns become linked clips. Audio clips are placed on audio tracks. Layer channels are expanded.
 - Samples are found by file name next to the `.flp`.
 - VST / CLAP plugins are matched by name, with VST2 presets restored.
+- The mixer comes along: each used insert becomes a group track with its fader, pan, routing (other routes become sends) and effects in slot order, with each slot's on / off and mix. Insert effects of the master go on the master.
+- FL's native effects open as Karvus devices that follow FL's own maths and take its saved settings: Fruity Balance as Poise, Fast Dist as Snapclip, Flangus as Swarm, Flanger as Jetstream, Delay 2 as Echoline, Reeverb 2 as Plateau, Limiter as Clampdown, Compressor as Pressbox, Parametric EQ 2 as Contour (its linear-phase mode plays through HQ), Phaser as Orbit, Stereo Enhancer as Splay, Transient Processor as Strike, PanOMatic as Sway, Blood Overdrive as Bloodline, WaveShaper as Bend (with the project's drawn curve; Bend keeps its curve in saved projects), Effector as Gadget (all 12 effects), Distructor as Wrecker (four modules of distortion, filters and amp / cabinet with synthetic cabinet impulses; its Chorus module passes through) and Love Philter as Sieve (eight filter units with the project's envelopes, LFOs and X / Y maps), Gross Beat as Timebender (time and volume envelopes following the transport, with LYNX's own slot bank), Vocodex as Carrier (a vocoder: the modulator comes from the sidechain, or the left channel with the carrier on the right), and Fruity Convolver as Impulse (the project's embedded impulse; without one, a generated room). FL's 3x Osc channels open as Trio, a Karvus synth with FL's own oscillators and the channel's envelopes, LFOs and filter (tuned like 3x Osc: C5 sounds at 523 Hz; the HQ oscillators and custom waves play the plain tables). PoiZone channels open as Viper, a two-oscillator synth with PoiZone's filter, envelopes, LFO, unison, glide, arpeggiator, 16-step gate, chorus and tape delay. Morphine channels open as Chimera, an additive morphing synth (four generators on a morph line, 128 partials per voice, mod envelopes and matrix, overdrive, chorus, delay, reverb and EQ); new Chimeras pick from built-in patch designs, and a noise layer plays generated noise in place of Morphine's sample files. Harmless channels open as Halcyon, a subtractive-style additive synth with Harmless's filter, envelopes, LFO, unison, phaser, harmonizer, pluck, vibrato and its chorus, delay and plate reverb (the rack compressor is off). Plucked! opens as Twang (a plucked string), Fruit Kick as Thump (a kick with click and distortion) and DX10 as Ferro (two-operator FM with LYNX's 15 patches as presets); Thump and Ferro use the channel's envelopes and filter like Trio. SimSynth opens as Primer (three oscillators, filter, envelopes, LFO and chorus) and BeepMap as Raster, which plays a picture as a spectrogram (the project's picture, uncompressed BMP; a new Raster plays a built-in additive saw picture). Sytrus channels open as Lattice: Sytrus's six operators (FM, RM, noise, pluck), articulators, three filter units, unison, portamento and its chorus, delays, reverb and EQ, with the patch's main knobs as parameters (tuned like Sytrus: key 69 sounds at 880 Hz); a new Lattice plays an electric-piano patch. They're ordinary devices, usable in any project.
 - Slide notes stay slide notes.
 - Anything skipped is reported.
 
@@ -151,6 +171,13 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Render settings are saved with the project.
 - Renders only write to local files, and temporary files are private.
 - Mixdown straight into the sample editor.
+
+### Share on Nostr
+- After a render, "Share on Nostr…" uploads the file to a Blossom media server and posts it to your relays: as a note with the link, which every Nostr app shows, or as a video event (NIP-71; vertical videos become shorts).
+- Title, description and hashtags; the file is tried on each media server in turn, and the window shows which relays took the post, with links to the file and the post.
+- Create a key or bring your own (nsec). Karvus keeps it encrypted with your password (NIP-49) in `~/.config/karvus/nostr-key` and unlocks it once per session; it can show the secret key for a backup, or forget it.
+- Comes with a list of public media servers (Primal, nostr.download, blossom.band, nostrcheck, nostr.media, f7z, oxtr) and three relays; add, remove or restore them in the window.
+- Nothing is sent until you click Publish, and the window says where the file will go.
 
 ### Sample editor link
 - Open audio clips and sampler samples in the sample editor and send them back.
@@ -213,13 +240,15 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 
 - Pitch info and tuning: `--info`, `--tune`.
 - Plugins: `--list-plugins`, `--scan-plugins`, `--plugin-test`, `--plugin-gui`, `--synth-test`.
+- Audio: `--audio-devices` lists the backends and their devices.
 - DAW checks: `--daw-test`, `--rack-test`, `--make-demo`, `--play-test`.
 - FL Studio: `--flp-info`, `--flp-import`.
 - MIDI: `--midi-info`, `--download-model`, `--transcribe`.
 - Video: `--video-test`.
+- Nostr: `--nostr-test` signs and checks posts and the encrypted key without the network.
 
 ## Platforms
 
-- Linux x86-64 (X11 and Wayland) and Windows 10 / 11 x86-64 (WASAPI).
+- Linux x86-64 (X11 and Wayland; ALSA or JACK, including PipeWire's JACK) and Windows 10 / 11 x86-64 (WASAPI).
 - Builds with plain cargo. Rubber Band is optional, with built-in fallbacks.
 - Program icon: on Windows built into `karvus.exe`; on Linux `karvus --install-desktop` adds the app-menu entry and icon.

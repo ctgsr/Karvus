@@ -167,9 +167,8 @@ impl PluginDb {
             }
             v.sort_by(|a, b| a.r.name.to_lowercase().cmp(&b.r.name.to_lowercase()));
             // Karvus's own devices: always there, never scanned
-            let mut all: Vec<Entry> = super::builtin::ALL
-                .iter()
-                .map(|d| Entry { r: super::builtin::plugin_ref(d), vendor: "Karvus".into(), category: format!("built-in {}", d.category), instrument: Some(d.instrument) })
+            let mut all: Vec<Entry> = super::builtin::all()
+                .map(|d| Entry { r: super::builtin::plugin_ref(&d), vendor: "Karvus".into(), category: format!("built-in {}", d.category), instrument: Some(d.instrument) })
                 .collect();
             all.extend(v);
             self.entries = all;

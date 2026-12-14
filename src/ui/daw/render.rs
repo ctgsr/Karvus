@@ -43,7 +43,7 @@ fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn heading(ui: &mut Ui, t: &str) {
+pub(super) fn heading(ui: &mut Ui, t: &str) {
     ui.add_space(8.0);
     ui.label(RichText::new(t).strong().color(pal::accent()));
     ui.add_space(2.0);
@@ -69,6 +69,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let project_name = d.project.name.clone();
     let project_path = d.project.path.clone();
 
+    let mut share = None;
     egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
         ui.add_enabled_ui(!running, |ui| {
             let s: &mut RenderSettings = &mut d.project.render;
@@ -198,6 +199,9 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                             let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
                         }
                     }
+                    if ui.small_button("Share on Nostr…").on_hover_text("Upload this render and post it on Nostr").clicked() {
+                        share = Some(p.clone());
+                    }
                 });
             }
             Some(Err(e)) => {
@@ -206,4 +210,10 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             None => {}
         }
     });
+    if let Some(p) = share {
+        let v = &app.daw.project.video;
+        let dim = crate::nostr::is_video(&p).then_some((v.width, v.height));
+        let title = if app.daw.project.render.name.trim().is_empty() { project_name.clone() } else { app.daw.project.render.name.clone() };
+        app.daw.share.open(p, dim, &title);
+    }
 }

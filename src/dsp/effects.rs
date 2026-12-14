@@ -10,13 +10,29 @@ use super::stretch::{stretch, Rng, StretchAlgo, StretchParams};
 use crate::audio::AudioBuf;
 use std::f32::consts::PI;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub enum PK {
     Lin(&'static str),
     Log(&'static str),
     Int,
     Choice(&'static [&'static str]),
     Toggle,
+    /// Whole numbers shown by the given function (devices whose controls are another
+    /// program's raw values, such as the FL engines).
+    Text(fn(f32) -> String),
+}
+
+impl PartialEq for PK {
+    fn eq(&self, o: &Self) -> bool {
+        match (self, o) {
+            (PK::Lin(a), PK::Lin(b)) | (PK::Log(a), PK::Log(b)) => a == b,
+            (PK::Int, PK::Int) | (PK::Toggle, PK::Toggle) => true,
+            (PK::Choice(a), PK::Choice(b)) => a == b,
+            // a device's own label function: the same kind of control
+            (PK::Text(_), PK::Text(_)) => true,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -33,6 +49,9 @@ pub(crate) const fn lin(name: &'static str, min: f32, max: f32, default: f32, un
 }
 pub(crate) const fn log(name: &'static str, min: f32, max: f32, default: f32, unit: &'static str) -> ParamDesc {
     ParamDesc { name, min, max, default, kind: PK::Log(unit) }
+}
+pub(crate) const fn text(name: &'static str, min: f32, max: f32, default: f32, show: fn(f32) -> String) -> ParamDesc {
+    ParamDesc { name, min, max, default, kind: PK::Text(show) }
 }
 pub(crate) const fn int(name: &'static str, min: f32, max: f32, default: f32) -> ParamDesc {
     ParamDesc { name, min, max, default, kind: PK::Int }

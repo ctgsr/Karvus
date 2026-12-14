@@ -49,7 +49,7 @@ pub fn param(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, d: &ParamD
                 }
                 changed |= ui.add(s).changed();
             }
-            PK::Int => {
+            PK::Int | PK::Text(_) => {
                 let mut i = v.round() as i32;
                 if ui.add(egui::Slider::new(&mut i, d.min as i32..=d.max as i32)).changed() {
                     *v = i as f32;
@@ -105,20 +105,36 @@ pub fn knob(ui: &mut Ui, v: &mut f64, min: f64, max: f64, default: f64, log: boo
         }
     };
     let mut t = to_t(*v);
+    // The position while a gesture runs, kept unrounded: the caller may round the value (integer
+    // and choice parameters), which would swallow every small step of a drag or scroll.
+    let mem = resp.id.with("knob_pos");
+    let now = ui.input(|i| i.time);
+    let held: Option<(f64, f64)> = ui.data(|m| m.get_temp(mem));
+    let mut pos = match held {
+        Some((p, at)) if resp.dragged() || (resp.hovered() && now - at < 0.4) => p,
+        _ => t,
+    };
+    let mut moved = false;
     if resp.dragged() {
         let fine = ui.input(|i| i.modifiers.shift);
-        let d = -resp.drag_delta().y as f64 / if fine { 900.0 } else { 180.0 };
-        t = (t + d).clamp(0.0, 1.0);
-        *v = from_t(t);
-        resp.mark_changed();
+        pos += -resp.drag_delta().y as f64 / if fine { 900.0 } else { 180.0 };
+        moved = true;
     }
     if resp.hovered() {
         let s = ui.input(|i| i.smooth_scroll_delta.y);
         if s != 0.0 {
-            t = (t + s as f64 / 1500.0).clamp(0.0, 1.0);
-            *v = from_t(t);
-            resp.mark_changed();
+            pos += s as f64 / 1500.0;
+            moved = true;
         }
+    }
+    if moved {
+        pos = pos.clamp(0.0, 1.0);
+        *v = from_t(pos);
+        t = pos;
+        resp.mark_changed();
+        ui.data_mut(|m| m.insert_temp(mem, (pos, now)));
+    } else if held.is_some() && !resp.dragged() && !resp.hovered() {
+        ui.data_mut(|m| m.remove::<(f64, f64)>(mem));
     }
     if resp.double_clicked() {
         *v = default;
@@ -256,5 +272,37 @@ mod tests {
         frame(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }], &mut items);
         frame(vec![], &mut items);
         assert_eq!(items, vec!["b", "c", "a"]);
+    }
+
+    /// A slow drag on an integer knob (the caller rounds every frame) still walks through its
+    /// steps: 2 px per frame used to round back to where it started.
+    #[test]
+    fn integer_knob_slow_drag() {
+        let ctx = egui::Context::default();
+        let mut v = 0.0f64;
+        let mut t = 0.0;
+        let mut frame = |events: Vec<Event>, v: &mut f64| {
+            t += 1.0 / 60.0;
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 300.0))), time: Some(t), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                let mut x = *v;
+                if knob(ui, &mut x, 0.0, 2.0, 0.0, false, "Mode", |x| format!("{x}")).changed() {
+                    *v = x.round();
+                }
+            });
+        };
+        frame(vec![], &mut v);
+        let at = pos2(27.0, 22.0);
+        frame(vec![Event::PointerMoved(at)], &mut v);
+        frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }], &mut v);
+        let mut seen = vec![];
+        for k in 1..=100 {
+            frame(vec![Event::PointerMoved(at - vec2(0.0, 2.0 * k as f32))], &mut v);
+            if seen.last() != Some(&v) {
+                seen.push(v);
+            }
+        }
+        frame(vec![Event::PointerButton { pos: at - vec2(0.0, 200.0), button: PointerButton::Primary, pressed: false, modifiers: Default::default() }], &mut v);
+        assert_eq!(seen, vec![0.0, 1.0, 2.0]);
     }
 }

@@ -37,8 +37,20 @@ enum InstrumentFile {
         /// Read only: the video was briefly stored with the sampler; it's on the slot now.
         #[serde(default, skip_serializing)]
         video: Option<PathBuf>,
+        /// Sub-samplers (notes pick them with `Note::sub`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        subs: Vec<SubFile>,
     },
     Plugin(PluginFile),
+}
+
+#[derive(Serialize, Deserialize)]
+struct SubFile {
+    sample: Option<String>,
+    name: String,
+    settings: SamplerSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    video: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -90,7 +102,23 @@ struct ClipFile {
     len: f64,
     muted: bool,
     kind: ClipKind,
+    /// Number key that places a copy of the clip (0: none).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    key: u8,
+    /// The clip's own effects (audio clips).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fx: Vec<PluginFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    video_fx: Vec<crate::video::fx::VideoFx>,
 }
+
+fn is_zero_u8(x: &u8) -> bool {
+    *x == 0
+}
+
+/// Automation positions of clip effects: clip `c`'s effect `i` is `CLIP_FX + c * 1000 + i`
+/// (instrument slots are their index, track effects 1000 + i).
+const CLIP_FX: usize = 1_000_000;
 
 #[derive(Serialize, Deserialize)]
 struct TrackFile {
@@ -118,6 +146,22 @@ struct TrackFile {
     folded: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     show_auto: bool,
+    /// Sends to group tracks (by index).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sends: Vec<SendFile>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    invert: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    comment: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SendFile {
+    to: usize,
+    amount: f32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pre: bool,
+    enabled: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -149,6 +193,10 @@ struct ProjectFile {
     key_scale: super::project::KeyScale,
     #[serde(default, skip_serializing_if = "super::tempo::TempoMap::is_empty")]
     tempo_map: super::tempo::TempoMap,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bin: Vec<super::project::BinItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    markers: Vec<super::project::Marker>,
 }
 
 /// A file inside `NAME_files/`, from a name in a project file. Project files are untrusted:
@@ -318,6 +366,21 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
                     name: s.sample_name.clone(),
                     settings: s.settings.clone(),
                     video: None,
+                    subs: s
+                        .subs
+                        .iter()
+                        .map(|u| {
+                            Ok(SubFile {
+                                sample: match &u.s.sample {
+                                    Some(b) => Some(w.audio(b, &u.s.sample_name)?),
+                                    None => None,
+                                },
+                                name: u.s.sample_name.clone(),
+                                settings: u.s.settings.clone(),
+                                video: u.video.clone(),
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?,
                 },
                 InstKind::Plugin(s) => InstrumentFile::Plugin(w.plugin(s)?),
             };
@@ -330,9 +393,14 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
                 ClipData::Audio(a) => ClipKind::Audio { file: w.audio(&a.buf, &c.name)?, offset: a.offset, gain: a.gain, video: a.video.clone(), fade_in: a.fade_in, fade_out: a.fade_out },
                 ClipData::Midi(n) => ClipKind::Midi { notes: n.clone() },
             };
-            clips.push(ClipFile { pattern: c.pattern, name: c.name.clone(), start: c.start, len: c.len, muted: c.muted, kind });
+            let fx = c.fx.iter().map(|s| w.plugin(s)).collect::<Result<Vec<_>>>()?;
+            clips.push(ClipFile { pattern: c.pattern, name: c.name.clone(), start: c.start, len: c.len, muted: c.muted, kind, key: c.key, fx, video_fx: c.video_fx.clone() });
         }
-        tracks.push(TrackFile { name: t.name.clone(), kind: t.kind, volume: t.volume, pan: t.pan, mute: t.mute, solo: t.solo, color: t.color, instrument: None, instruments, fx, clips, video: t.video.clone(), parent: p.parent_of(t.id).and_then(|g| w.tracks.get(&g).copied()), folded: t.folded, show_auto: t.show_auto });
+        tracks.push(TrackFile { name: t.name.clone(), kind: t.kind, volume: t.volume, pan: t.pan, mute: t.mute, solo: t.solo, color: t.color, instrument: None, instruments, fx, clips, video: t.video.clone(), parent: p.parent_of(t.id).and_then(|g| w.tracks.get(&g).copied()), folded: t.folded, show_auto: t.show_auto,
+            sends: t.sends.iter().filter_map(|s| Some(SendFile { to: *w.tracks.get(&s.to)?, amount: s.amount, pre: s.pre, enabled: s.enabled })).collect(),
+            invert: t.invert,
+            comment: t.comment.clone(),
+        });
     }
     let master_fx = p.master_fx.iter().map(|s| w.plugin(s)).collect::<Result<Vec<_>>>()?;
     let mut video = p.video.clone();
@@ -341,7 +409,13 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
     automation.map(
         |id| p.tracks.iter().position(|t| t.id == id).map(|i| i as u64),
         |track, pid| match track.and_then(|t| p.track(t)) {
-            Some(t) => t.instruments.iter().position(|s| s.id == pid).or_else(|| t.fx.iter().position(|s| s.id == pid).map(|i| 1000 + i)).map(|i| i as u64),
+            Some(t) => t
+                .instruments
+                .iter()
+                .position(|s| s.id == pid)
+                .or_else(|| t.fx.iter().position(|s| s.id == pid).map(|i| 1000 + i))
+                .or_else(|| t.clips.iter().enumerate().find_map(|(ci, c)| c.fx.iter().position(|s| s.id == pid).map(|i| CLIP_FX + ci * 1000 + i)))
+                .map(|i| i as u64),
             None => p.master_fx.iter().position(|s| s.id == pid).map(|i| i as u64),
         },
     );
@@ -361,6 +435,8 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
         render: p.render.clone(),
         key_scale: p.key_scale,
         tempo_map: p.tempo_map.clone(),
+        bin: p.bin.clone(),
+        markers: p.markers.clone(),
     };
     Ok(f)
 }
@@ -422,6 +498,8 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
 
     // new plugin slot ids by file position (None: failed to load), for automation targets
     let mut slot_ids: Vec<(Vec<Option<u64>>, Vec<Option<u64>>)> = Vec::new();
+    // clip effects per track: (clip index in the file, effect ids by position)
+    let mut clip_fx_ids: Vec<Vec<Vec<Option<u64>>>> = Vec::new();
     let mut pattern_ids: HashMap<u64, u64> = HashMap::new();
     for tf in &f.tracks {
         let id = d.project.add_track(tf.kind, &tf.name);
@@ -440,25 +518,29 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
                     inst_ids.push(None);
                     continue;
                 }
-                InstrumentFile::Sampler { sample, name, settings, .. } => {
+                InstrumentFile::Sampler { sample, name, settings, subs, .. } => {
+                    let mut load_sample = |file: &String, warnings: &mut Vec<String>| match native_cache.get(file) {
+                        Some(b) => Some(b.clone()),
+                        None => match project_file(&dir, file).and_then(|f| load_file(&f)) {
+                            Ok((b, _)) => {
+                                let b = Arc::new(b);
+                                native_cache.insert(file.clone(), b.clone());
+                                Some(b)
+                            }
+                            Err(e) => {
+                                warnings.push(format!("sample {file}: {e:#}"));
+                                None
+                            }
+                        },
+                    };
                     let mut s = Sampler { sample_name: name.clone(), settings: settings.clone(), ..Default::default() };
                     s.settings.sync_interp();
-                    if let Some(file) = sample {
-                        let b = match native_cache.get(file) {
-                            Some(b) => Some(b.clone()),
-                            None => match project_file(&dir, file).and_then(|f| load_file(&f)) {
-                                Ok((b, _)) => {
-                                    let b = Arc::new(b);
-                                    native_cache.insert(file.clone(), b.clone());
-                                    Some(b)
-                                }
-                                Err(e) => {
-                                    warnings.push(format!("sample {file}: {e:#}"));
-                                    None
-                                }
-                            },
-                        };
-                        s.sample = b;
+                    s.sample = sample.as_ref().and_then(|f| load_sample(f, &mut warnings));
+                    for u in subs.iter().take(super::sampler::MAX_SUBS) {
+                        let mut x = Sampler { sample_name: u.name.clone(), settings: u.settings.clone(), ..Default::default() };
+                        x.settings.sync_interp();
+                        x.sample = u.sample.as_ref().and_then(|f| load_sample(f, &mut warnings));
+                        s.subs.push(SubSampler { s: x, video: u.video.clone() });
                     }
                     InstKind::Sampler(Box::new(s))
                 }
@@ -490,7 +572,11 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
         slot_ids.push((inst_ids, fx.iter().map(|s| s.as_ref().map(|s| s.id)).collect()));
         let fx: Vec<PluginSlot> = fx.into_iter().flatten().collect();
         let mut clips = Vec::new();
+        let mut cfx_ids = Vec::new();
         for cf in &tf.clips {
+            let cfx: Vec<Option<PluginSlot>> = cf.fx.iter().map(|pf| load_plugin(d, pf, &mut warnings)).collect();
+            cfx_ids.push(cfx.iter().map(|s| s.as_ref().map(|s| s.id)).collect::<Vec<_>>());
+            let cfx: Vec<PluginSlot> = cfx.into_iter().flatten().collect();
             let data = match &cf.kind {
                 ClipKind::Midi { notes } => ClipData::Midi(notes.clone()),
                 ClipKind::Audio { file, offset, gain, video, fade_in, fade_out } => {
@@ -517,8 +603,9 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
                 (_, 0) => d.project.new_id(),
                 (_, p) => *pattern_ids.entry(p).or_insert_with(|| d.project.new_id()),
             };
-            clips.push(Clip { id: cid, name: cf.name.clone(), start: cf.start, len: cf.len, data, muted: cf.muted, pattern });
+            clips.push(Clip { id: cid, name: cf.name.clone(), start: cf.start, len: cf.len, data, muted: cf.muted, pattern, key: cf.key.min(9), fx: cfx, video_fx: cf.video_fx.clone() });
         }
+        clip_fx_ids.push(cfx_ids);
         if let Some(t) = d.project.track_mut(id) {
             t.sel_inst = instruments.first().map(|s| s.id);
             t.instruments = instruments;
@@ -557,9 +644,14 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
     let ids: Vec<u64> = d.project.tracks.iter().map(|t| t.id).collect();
     // groups (after every track exists; set_parent refuses loops and non-groups)
     for (tf, &id) in f.tracks.iter().zip(&ids) {
+        let sends: Vec<_> = tf.sends.iter().filter_map(|s| Some((*ids.get(s.to)?, s))).map(|(to, s)| (to, s.amount.clamp(0.0, 4.0), s.pre, s.enabled)).collect();
+        let sends: Vec<super::project::TrackSend> = sends.into_iter().map(|(to, amount, pre, enabled)| super::project::TrackSend { id: d.project.new_id(), to, amount, pre, enabled }).collect();
         if let Some(t) = d.project.track_mut(id) {
             t.folded = tf.folded;
             t.show_auto = tf.show_auto;
+            t.sends = sends;
+            t.invert = tf.invert;
+            t.comment = tf.comment.clone();
         }
         if let Some(&g) = tf.parent.and_then(|i| ids.get(i)) {
             d.project.set_parent(id, Some(g));
@@ -585,7 +677,14 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
                 // the mapper sees the target's own (file) track index
                 Some(ti) => {
                     let (inst, fx) = slot_ids.get(ti as usize)?;
-                    if pos >= 1000 { fx.get(pos - 1000).copied().flatten() } else { inst.get(pos).copied().flatten() }
+                    if pos >= CLIP_FX {
+                        let c = (pos - CLIP_FX) / 1000;
+                        clip_fx_ids.get(ti as usize)?.get(c)?.get((pos - CLIP_FX) % 1000).copied().flatten()
+                    } else if pos >= 1000 {
+                        fx.get(pos - 1000).copied().flatten()
+                    } else {
+                        inst.get(pos).copied().flatten()
+                    }
                 }
                 None => master_ids.get(pos).copied().flatten(),
             }
@@ -596,6 +695,14 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
     d.project.key_scale = f.key_scale;
     d.project.tempo_map = f.tempo_map.clone();
     d.project.tempo_map.normalise();
+    d.project.bin = f.bin.clone();
+    for i in 0..d.project.bin.len() {
+        d.project.bin[i].id = d.project.new_id();
+    }
+    d.project.markers = f.markers.iter().filter(|m| m.beat.is_finite()).cloned().collect();
+    for i in 0..d.project.markers.len() {
+        d.project.markers[i].id = d.project.new_id();
+    }
     d.video.scene = None;
     d.forget_unused_video();
     d.selected_track = d.project.tracks.first().map(|t| t.id);

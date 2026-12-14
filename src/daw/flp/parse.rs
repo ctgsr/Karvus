@@ -50,7 +50,13 @@ pub struct Channel {
     pub ping_pong: bool,
     pub layer_children: Vec<u32>,
     pub mixer_track: u32,
-    plugin_data: Option<Vec<u8>>,
+    /// A native plugin's saved state (event 213), for the FL engines.
+    pub plugin_data: Option<Vec<u8>>,
+    /// The channel's articulator records (event 218: pan, volume, cutoff, resonance, pitch;
+    /// up to 68 bytes each), which FL's own generators read.
+    pub envelopes: Vec<Vec<u8>>,
+    /// Filter Mod X, Mod Y and type from the levels event (219), when present.
+    pub filter: Option<(i32, i32, i32)>,
 }
 
 impl Default for Channel {
@@ -77,8 +83,57 @@ impl Default for Channel {
             layer_children: Vec::new(),
             mixer_track: 0,
             plugin_data: None,
+            envelopes: Vec::new(),
+            filter: None,
         }
     }
+}
+
+/// An effect in a mixer insert's slot.
+#[derive(Clone, Debug, Default)]
+pub struct Slot {
+    /// 0..9, FL's slot place.
+    pub index: u32,
+    /// FL's internal plugin name ("Fruity Wrapper" for VST / CLAP plugins).
+    pub plugin: String,
+    /// The name the user gave the slot (else empty).
+    pub name: String,
+    pub state: Vec<u8>,
+    pub wrapper: Option<Wrapper>,
+    pub enabled: bool,
+    /// Dry / wet, 0..1.
+    pub mix: f64,
+}
+
+/// A mixer insert (0 = Master).
+#[derive(Clone, Debug)]
+pub struct Insert {
+    pub name: String,
+    pub slots: Vec<Slot>,
+    /// Inserts it sends to (0 = Master). Without a routes event, only the Master.
+    pub routes: Option<Vec<u32>>,
+    /// Route levels by destination, as fader positions (0..1, 0.8 = 0 dB).
+    pub route_levels: BTreeMap<u32, f64>,
+    /// Fader position 0..1 (0.8 = 0 dB, the default).
+    pub volume: f64,
+    /// -1..1
+    pub pan: f64,
+}
+
+impl Default for Insert {
+    fn default() -> Self {
+        Self { name: String::new(), slots: Vec::new(), routes: None, route_levels: BTreeMap::new(), volume: 0.8, pan: 0.0 }
+    }
+}
+
+/// FL's fader curve: gain of a fader position 0..1 (0.8 = 0 dB, 1 = +5.6 dB).
+pub fn fader_gain(pos: f64) -> f64 {
+    (11f64.powf(pos.clamp(0.0, 1.0) * 1.25) - 1.0) / 10.0
+}
+
+/// FL's channel volume curve: gain of a channel volume 0..1 (the default 0.78 is -5.2 dB).
+pub fn channel_gain(vol: f64) -> f64 {
+    (11f64.powf(vol.clamp(0.0, 1.0)) - 1.0) / 10.0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -145,6 +200,8 @@ pub struct Flp {
     pub patterns: BTreeMap<u32, Pattern>,
     pub arrangements: BTreeMap<u32, Arrangement>,
     pub mixer_inserts: usize,
+    /// The mixer: index 0 is the Master, then inserts 1, 2…
+    pub mixer: Vec<Insert>,
 }
 
 struct Reader<'a> {
@@ -260,6 +317,7 @@ pub fn parse(bytes: &[u8]) -> Result<Flp> {
         patterns: BTreeMap::new(),
         arrangements: BTreeMap::new(),
         mixer_inserts: 0,
+        mixer: Vec::new(),
     };
     // chunks
     let mut r = Reader::new(bytes);
@@ -282,6 +340,17 @@ pub fn parse(bytes: &[u8]) -> Result<Flp> {
     let mut cur_arr: u32 = 0;
     let mut mixer_mode = false;
     let mut plugin_name = String::new();
+    // mixer: the effect slot being described (closed by event 98, or by the next slot in old files)
+    let mut slot: Option<Slot> = None;
+    let mut slot_index: Option<u32> = None;
+    let mut insert_name = String::new();
+    // control values (event 225): (id, value)
+    let mut controls: Vec<(u32, i32)> = Vec::new();
+    let version_at_least = |v: &str, maj: u32, min: u32, pat: u32| -> bool {
+        let mut it = v.split('.').map(|x| x.trim_end_matches('\0').parse::<u32>().unwrap_or(0));
+        let t = (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0));
+        t >= (maj, min, pat)
+    };
     let mut r = Reader::new(ev);
     while r.left() > 0 {
         let Some(id) = r.u8() else { break };
@@ -374,12 +443,74 @@ pub fn parse(bytes: &[u8]) -> Result<Flp> {
                 f.channels.entry(int).or_default();
             }
             236 => {
+                close_slot(&mut f.mixer, &mut slot, &mut slot_index);
                 mixer_mode = true;
                 f.mixer_inserts += 1;
+                f.mixer.push(Insert { name: std::mem::take(&mut insert_name), ..Default::default() });
+            }
+            // the next insert's name and colour come before the 236 that opens it
+            204 if mixer_mode || cur_ch.is_none() => insert_name = text(utf16, data),
+            225 => {
+                for c in data.chunks_exact(12) {
+                    let raw = u32::from_le_bytes(c[4..8].try_into().unwrap());
+                    let v = i32::from_le_bytes(c[8..12].try_into().unwrap());
+                    controls.push((normalize_control(raw), v));
+                }
             }
             _ => {}
         }
         if mixer_mode {
+            match id {
+                201 => {
+                    close_slot(&mut f.mixer, &mut slot, &mut slot_index);
+                    slot = Some(Slot { plugin: text(utf16, data), enabled: true, mix: 1.0, ..Default::default() });
+                }
+                212 if data.len() >= 8 => slot_index = Some(u32::from_le_bytes(data[4..8].try_into().unwrap())),
+                213 => {
+                    if let Some(s) = slot.as_mut() {
+                        s.state = data.to_vec();
+                    }
+                }
+                203 => {
+                    if let Some(s) = slot.as_mut() {
+                        s.name = text(utf16, data);
+                    }
+                }
+                98 => {
+                    if let Some(mut s) = slot.take() {
+                        s.index = int;
+                        if let Some(ins) = f.mixer.last_mut() {
+                            ins.slots.push(s);
+                        }
+                    }
+                    slot_index = None;
+                }
+                235 => {
+                    close_slot(&mut f.mixer, &mut slot, &mut slot_index);
+                    let old85 = !version_at_least(&f.version, 8, 5, 0);
+                    let old129 = !version_at_least(&f.version, 12, 9, 0);
+                    let old242 = !version_at_least(&f.version, 24, 2, 99);
+                    if let Some(ins) = f.mixer.last_mut() {
+                        let mut routes = Vec::new();
+                        for (i, &b) in data.iter().enumerate() {
+                            if b == 0 {
+                                continue;
+                            }
+                            let mut t = i as u32;
+                            if old85 && t > 64 {
+                                t += 35;
+                            } else if old129 && t > 103 {
+                                t += 397;
+                            } else if old242 && t > 125 {
+                                t += 375;
+                            }
+                            routes.push(t);
+                        }
+                        ins.routes = Some(routes);
+                    }
+                }
+                _ => {}
+            }
             continue;
         }
         let Some(ch) = cur_ch.and_then(|c| f.channels.get_mut(&c)) else {
@@ -409,8 +540,13 @@ pub fn parse(bytes: &[u8]) -> Result<Flp> {
                     ch.pan = ((pan as f64 / 12800.0) - 0.5) * 2.0;
                     ch.volume = vol as f64 / 12800.0;
                     ch.pitch_cents = pitch as f64;
+                    ch.filter = Some((256, 0, 0));
+                    if let (Some(x), Some(y), Some(t)) = (b.i32(), b.i32(), b.i32()) {
+                        ch.filter = Some((x, y, t));
+                    }
                 }
             }
+            218 if data.len() >= 32 && ch.envelopes.len() < 5 => ch.envelopes.push(data[..data.len().min(0x44)].to_vec()),
             215 => {
                 let mut b = Reader::new(data);
                 b.skip(96);
@@ -429,13 +565,70 @@ pub fn parse(bytes: &[u8]) -> Result<Flp> {
             _ => {}
         }
     }
+    close_slot(&mut f.mixer, &mut slot, &mut slot_index);
     for ch in f.channels.values_mut() {
         if ch.plugin.eq_ignore_ascii_case("fruity wrapper") {
             if let Some(d) = ch.plugin_data.take() {
                 ch.wrapper = Some(parse_wrapper(&d));
             }
         }
-        ch.plugin_data = None;
+    }
+    for ins in &mut f.mixer {
+        for s in &mut ins.slots {
+            if s.plugin.eq_ignore_ascii_case("fruity wrapper") && !s.state.is_empty() {
+                s.wrapper = Some(parse_wrapper(&s.state));
+            }
+        }
+    }
+    // mixer levels, pans, slot bypass / mix and route levels
+    for &(raw, v) in &controls {
+        if raw < 0x7000_0000 {
+            continue;
+        }
+        let track = ((raw - 0x7000_0000) >> 22) as usize;
+        let slot = (raw >> 16) & 0x3f;
+        let param = raw & 0xffff;
+        let Some(ins) = f.mixer.get_mut(track) else { continue };
+        match param {
+            0x1fc0 => ins.volume = (v as f64 / 16000.0).clamp(0.0, 1.0),
+            0x1fc1 => ins.pan = (v as f64 / 6400.0).clamp(-1.0, 1.0),
+            0x1f00 | 0x1f01 => {
+                if let Some(s) = ins.slots.iter_mut().find(|s| s.index == slot) {
+                    if param == 0x1f00 {
+                        s.enabled = v != 0;
+                    } else {
+                        s.mix = (v as f64 / 12800.0).clamp(0.0, 1.0);
+                    }
+                }
+            }
+            p if (0x2000..0x2000 + 1024).contains(&p) => {
+                ins.route_levels.insert(p - 0x2000, (v as f64 / 16000.0).clamp(0.0, 1.0));
+            }
+            _ => {}
+        }
     }
     Ok(f)
+}
+
+/// Old files (FL 11 and before) have no event 98: the next slot, route or insert closes one.
+fn close_slot(mixer: &mut [Insert], slot: &mut Option<Slot>, index: &mut Option<u32>) {
+    if let (Some(i), Some(ins)) = (index.take(), mixer.last_mut()) {
+        if let Some(mut s) = slot.take() {
+            s.index = i;
+            ins.slots.push(s);
+        }
+    }
+}
+
+/// Control ids (event 225) in today's layout: before FL 24.2.99 the mixer class was 0x2…
+/// (FL adds 0x50000000 on load) and the sends sat at 0x1F40 + destination.
+fn normalize_control(mut raw: u32) -> u32 {
+    if raw >> 28 == 2 || raw >> 28 == 3 {
+        raw = raw.wrapping_add(0x5000_0000);
+        let p = raw & 0xffff;
+        if (0x1f40..0x1fc0).contains(&p) {
+            raw = (raw & 0xffff_0000) | (0x2000 + (p - 0x1f40));
+        }
+    }
+    raw
 }

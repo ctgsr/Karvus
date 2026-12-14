@@ -1,5 +1,7 @@
 pub mod about;
+pub mod color;
 pub mod daw;
+pub mod dialog;
 pub mod drums;
 pub mod effects;
 pub mod keyboard;

@@ -27,6 +27,9 @@ pub struct Note {
     /// Where the note starts inside its syllable, 0..1 of the syllable's length.
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub syl_off: f32,
+    /// Which of the sampler's sub-samplers plays it (0: the main sample).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub sub: u8,
 }
 
 fn is_zero_u8(x: &u8) -> bool {
@@ -121,7 +124,13 @@ pub enum ClipData {
     Midi(Vec<Note>),
 }
 
-#[derive(Clone)]
+impl Default for ClipData {
+    fn default() -> Self {
+        ClipData::Midi(Vec::new())
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct Clip {
     pub id: u64,
     pub name: String,
@@ -133,6 +142,13 @@ pub struct Clip {
     /// MIDI clips with the same pattern id are copies of one pattern: editing one edits
     /// them all (0 = not a pattern, audio clips).
     pub pattern: u64,
+    /// Number key (1..9) that places a copy of this clip at the playhead (0: none).
+    pub key: u8,
+    /// Audio clips: effects on this clip alone, before the track's own.
+    pub fx: Vec<PluginSlot>,
+    /// Video effects on what this clip shows (its own video, or its notes' video), after
+    /// the track's.
+    pub video_fx: Vec<crate::video::fx::VideoFx>,
 }
 
 impl Clip {
@@ -155,11 +171,41 @@ pub struct Sampler {
     /// A rebuild is running for this render key.
     pub building: Option<String>,
     pub detected_hz: Option<f64>,
+    /// More samples in the same instrument: a note picks one with `Note::sub` (1 = the
+    /// first), so one track can switch between sounds from the piano roll.
+    pub subs: Vec<SubSampler>,
+    /// Which one the instrument panel shows (0: the main sample). View state.
+    pub sel_sub: usize,
+}
+
+/// A sub-sampler: a whole sampler (sample, settings, renders) plus the video it sends.
+#[derive(Clone, Default)]
+pub struct SubSampler {
+    pub s: Sampler,
+    pub video: Option<PathBuf>,
 }
 
 impl Default for Sampler {
     fn default() -> Self {
-        Self { sample: None, sample_name: String::new(), sample_path: None, settings: Default::default(), rt: None, building: None, detected_hz: None }
+        Self { sample: None, sample_name: String::new(), sample_path: None, settings: Default::default(), rt: None, building: None, detected_hz: None, subs: Vec::new(), sel_sub: 0 }
+    }
+}
+
+impl Sampler {
+    /// Sub-sampler `i` (0: this one).
+    pub fn unit(&self, i: usize) -> Option<&Sampler> {
+        if i == 0 { Some(self) } else { self.subs.get(i - 1).map(|x| &x.s) }
+    }
+    pub fn unit_mut(&mut self, i: usize) -> Option<&mut Sampler> {
+        if i == 0 { Some(self) } else { self.subs.get_mut(i - 1).map(|x| &mut x.s) }
+    }
+    /// The name shown for sub-sampler `i`.
+    pub fn unit_name(&self, i: usize) -> String {
+        match self.unit(i) {
+            Some(s) if !s.sample_name.is_empty() => s.sample_name.clone(),
+            _ if i == 0 => "Main".into(),
+            _ => format!("Sub {i}"),
+        }
     }
 }
 
@@ -221,6 +267,14 @@ impl InstSlot {
             _ => None,
         }
     }
+    /// The short tag the rack and the track header show: SMP, SYN (a Karvus device) or VST.
+    pub fn tag(&self) -> &'static str {
+        match &self.kind {
+            InstKind::Sampler(_) => "SMP",
+            InstKind::Plugin(p) if p.builtin.is_some() => "SYN",
+            _ => "VST",
+        }
+    }
     pub fn sampler_mut(&mut self) -> Option<&mut Sampler> {
         match &mut self.kind {
             InstKind::Sampler(s) => Some(s),
@@ -262,6 +316,27 @@ pub struct Track {
     pub folded: bool,
     /// The track's automation lanes show under it in the arrangement.
     pub show_auto: bool,
+    /// Copies of its sound sent to group tracks (buses), besides its own output.
+    pub sends: Vec<TrackSend>,
+    /// Armed for recording: the next recording puts the audio input on this track.
+    pub armed: bool,
+    /// Flip the polarity of the track's output.
+    pub invert: bool,
+    /// Notes about the track (the inspector's comment box).
+    pub comment: String,
+}
+
+/// A send: part of a track's sound into a group track (a bus), like an aux send.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrackSend {
+    pub id: u64,
+    /// The group track it goes to.
+    pub to: u64,
+    /// Linear gain.
+    pub amount: f32,
+    /// Taken before the track's fader and pan (after its effects).
+    pub pre: bool,
+    pub enabled: bool,
 }
 
 #[derive(Clone)]
@@ -286,6 +361,31 @@ pub struct Project {
     pub key_scale: KeyScale,
     /// Tempo and time signature changes after the start (`bpm` / `beats_per_bar` hold there).
     pub tempo_map: super::tempo::TempoMap,
+    /// The project bin: media and samples gathered for the project, in folders.
+    pub bin: Vec<BinItem>,
+    /// Named places on the timeline.
+    pub markers: Vec<Marker>,
+}
+
+/// A file in the project bin.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BinItem {
+    #[serde(skip)]
+    pub id: u64,
+    pub name: String,
+    pub path: PathBuf,
+    /// Folder in the bin ("" = top).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder: String,
+}
+
+/// A marker on the timeline.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Marker {
+    #[serde(skip)]
+    pub id: u64,
+    pub beat: f64,
+    pub name: String,
 }
 
 /// The song's key and scale: the piano roll shades the scale's rows and can keep notes on
@@ -349,6 +449,8 @@ impl Default for Project {
             render: Default::default(),
             key_scale: Default::default(),
             tempo_map: Default::default(),
+            bin: Vec::new(),
+            markers: Vec::new(),
         }
     }
 }
@@ -387,6 +489,10 @@ impl Project {
             parent: None,
             folded: false,
             show_auto: false,
+            sends: Vec::new(),
+            armed: false,
+            invert: false,
+            comment: String::new(),
         });
         id
     }
@@ -511,6 +617,10 @@ impl Project {
                 let d = f.kind.params().get(param as usize)?;
                 Some(crate::plugins::builtin::to_norm(d, f.p(param as usize)) as f32)
             }
+            Target::Sampler { track, slot: s, param } => {
+                let p = SParam::of(param)?;
+                Some(p.to_norm(p.base(&slot(track, s)?.sampler()?.settings)))
+            }
         }
     }
 
@@ -518,7 +628,8 @@ impl Project {
         let any_solo = self.tracks.iter().any(|t| t.solo);
         // solo reaches the tracks inside a soloed group, and the groups a soloed track plays
         // through
-        let soloed = |id: u64| self.tracks.iter().any(|o| o.solo && (self.contains(o.id, id) || self.contains(id, o.id)));
+        let sends_to = |from: u64, to: u64| self.track(from).is_some_and(|t| t.sends.iter().any(|x| x.enabled && self.contains(x.to, to)));
+        let soloed = |id: u64| self.tracks.iter().any(|o| o.solo && (self.contains(o.id, id) || self.contains(id, o.id) || sends_to(o.id, id)));
         let mut s = Snap {
             auto: super::automation::AutoSnap::build(&self.automation, self.automation.out.0.clone(), |t| self.target_base(t), |_| true),
             beats_per_bar: self.beats_per_bar,
@@ -534,6 +645,9 @@ impl Project {
                     id: t.id,
                     volume: t.volume,
                     pan: t.pan,
+                    invert: t.invert,
+                    sends: t.sends.iter().filter(|x| x.enabled && x.to != t.id && self.track(x.to).is_some_and(|g| g.kind == TrackKind::Group) && !self.contains(t.id, x.to)).map(|x| (x.to, x.amount, x.pre)).collect(),
+                    delay: 0,
                     audible: !t.mute && (!any_solo || soloed(t.id)),
                     parent: self.parent_of(t.id),
                     clips: t
@@ -543,6 +657,7 @@ impl Project {
                         .map(|c| ClipSnap {
                             start: c.start,
                             len: c.len,
+                            fx: c.fx.iter().map(FxSnap::from).collect(),
                             data: match &c.data {
                                 ClipData::Audio(a) => ClipSnapData::Audio { buf: a.buf.clone(), offset: a.offset, gain: a.gain, fade_in: a.fade_in, fade_out: a.fade_out },
                                 ClipData::Midi(n) => ClipSnapData::Midi(Arc::new(n.clone())),
@@ -555,22 +670,34 @@ impl Project {
                         .filter(|s| s.enabled)
                         .filter_map(|s| {
                             let inst = match &s.kind {
-                                InstKind::Sampler(x) => InstSnap::Sampler(x.rt.clone()?),
+                                InstKind::Sampler(x) => {
+                                    let units: Vec<Option<Arc<SamplerRt>>> = std::iter::once(x.rt.clone()).chain(x.subs.iter().map(|u| u.s.rt.clone())).collect();
+                                    if units.iter().all(|u| u.is_none()) {
+                                        return None;
+                                    }
+                                    InstSnap::Sampler(units)
+                                }
                                 InstKind::Plugin(p) => InstSnap::Plugin(p.plugin.clone()),
                             };
                             let bend_range = match &s.kind {
                                 InstKind::Plugin(p) if p.r.format == crate::plugins::Format::Vst2 => s.bend_range.max(1),
                                 _ => 0,
                             };
-                            Some(InstSlotSnap { id: s.id, inst, volume: s.volume, pan: s.pan, transpose: s.transpose, key_lo: s.key_lo, key_hi: s.key_hi, bend_range })
+                            let latency = match &s.kind {
+                                InstKind::Plugin(p) => p.plugin.lock().latency(),
+                                _ => 0,
+                            };
+                            Some(InstSlotSnap { id: s.id, inst, volume: s.volume, pan: s.pan, transpose: s.transpose, key_lo: s.key_lo, key_hi: s.key_hi, bend_range, latency, delay: 0 })
                         })
                         .collect(),
                     fx: t.fx.iter().map(FxSnap::from).collect(),
                 })
                 .collect(),
             order: Vec::new(),
+            latency: 0,
         };
         s.order = track_order(&s.tracks);
+        compensate(&mut s);
         s
     }
 }
@@ -583,12 +710,56 @@ pub struct FxSnap {
     pub enabled: bool,
     pub mix: f32,
     pub sidechain: Option<u64>,
+    /// Samples the plugin delays its sound by.
+    pub latency: usize,
 }
 
 impl From<&PluginSlot> for FxSnap {
     fn from(p: &PluginSlot) -> Self {
-        Self { id: p.id, plugin: p.plugin.clone(), enabled: p.enabled, mix: p.mix, sidechain: p.sidechain }
+        // (a short lock on the UI thread: plugins report their latency for compensation)
+        let latency = if p.enabled { p.plugin.lock().latency() } else { 0 };
+        Self { id: p.id, plugin: p.plugin.clone(), enabled: p.enabled, mix: p.mix, sidechain: p.sidechain, latency }
     }
+}
+
+/// Longest delay plugin delay compensation adds anywhere (samples).
+pub const MAX_PDC: usize = 1 << 16;
+
+/// Plugin delay compensation: plugins that look ahead (linear-phase EQs, limiters…) delay
+/// their sound. Every rack slot is delayed to line up with the slowest slot of its track,
+/// and every track to line up with the slowest of the tracks playing into the same group
+/// (or the master), so everything stays in time. Sets the delays and `Snap::latency`, how
+/// late the master is in all.
+pub fn compensate(s: &mut Snap) {
+    let n = s.tracks.len();
+    // each track's own latency: its slowest instrument slot, then its effects in a row
+    let own: Vec<usize> = s
+        .tracks
+        .iter_mut()
+        .map(|t| {
+            let inst = t.insts.iter().map(|i| i.latency).max().unwrap_or(0);
+            for i in t.insts.iter_mut() {
+                i.delay = (inst - i.latency).min(MAX_PDC - 1);
+            }
+            inst + t.fx.iter().filter(|f| f.enabled).map(|f| f.latency).sum::<usize>()
+        })
+        .collect();
+    // when each track's sound comes out: a group waits for the tracks in it (and the sends
+    // into it); `order` runs those first
+    let mut arrive = vec![0usize; n];
+    for &i in &s.order {
+        let id = s.tracks[i].id;
+        let feeds = (0..n).filter(|&j| j != i && (s.tracks[j].parent == Some(id) || s.tracks[j].sends.iter().any(|x| x.0 == id)));
+        arrive[i] = feeds.map(|j| arrive[j]).max().unwrap_or(0) + own[i];
+    }
+    // line up the tracks that meet in the same place
+    for i in 0..n {
+        let dest = s.tracks[i].parent;
+        let latest = (0..n).filter(|&j| s.tracks[j].parent == dest).map(|j| arrive[j]).max().unwrap_or(0);
+        s.tracks[i].delay = (latest - arrive[i]).min(MAX_PDC - 1);
+    }
+    let master_in = (0..n).filter(|&j| s.tracks[j].parent.is_none()).map(|j| arrive[j]).max().unwrap_or(0);
+    s.latency = master_in + s.master_fx.iter().filter(|f| f.enabled).map(|f| f.latency).sum::<usize>();
 }
 
 /// The order the engine runs tracks in: a track that feeds a sidechain runs before the
@@ -601,7 +772,7 @@ pub fn track_order(tracks: &[TrackSnap]) -> Vec<usize> {
         .iter()
         .map(|t| {
             let keys = t.fx.iter().filter_map(|f| f.sidechain.and_then(idx));
-            let members = tracks.iter().enumerate().filter(|(_, c)| c.parent == Some(t.id)).map(|(j, _)| j);
+            let members = tracks.iter().enumerate().filter(|(_, c)| c.parent == Some(t.id) || c.sends.iter().any(|x| x.0 == t.id)).map(|(j, _)| j);
             keys.chain(members).filter(|&j| tracks[j].id != t.id).collect()
         })
         .collect();
@@ -634,10 +805,16 @@ pub struct ClipSnap {
     pub start: f64,
     pub len: f64,
     pub data: ClipSnapData,
+    /// The clip's own effects (audio clips), run before the track's.
+    pub fx: Vec<FxSnap>,
 }
 
+/// Seconds a clip's effects keep running after the clip ends (reverb and delay tails).
+pub const CLIP_FX_TAIL_SECS: f64 = 2.0;
+
 pub enum InstSnap {
-    Sampler(Arc<SamplerRt>),
+    /// The main sampler, then its sub-samplers (None: no sample).
+    Sampler(Vec<Option<Arc<SamplerRt>>>),
     Plugin(SharedPlugin),
 }
 
@@ -651,6 +828,9 @@ pub struct InstSlotSnap {
     pub key_hi: u8,
     /// VST2 plugin: slides are sent as pitch bend over this many semitones (0: not VST2).
     pub bend_range: u8,
+    pub latency: usize,
+    /// Delay compensation: samples to delay this slot to line up with the track's slowest.
+    pub delay: usize,
 }
 
 pub struct TrackSnap {
@@ -659,6 +839,11 @@ pub struct TrackSnap {
     pub parent: Option<u64>,
     pub volume: f32,
     pub pan: f32,
+    pub invert: bool,
+    /// (group track, gain, before the fader)
+    pub sends: Vec<(u64, f32, bool)>,
+    /// Delay compensation: samples to delay the output to line up with its neighbours.
+    pub delay: usize,
     pub audible: bool,
     pub clips: Vec<ClipSnap>,
     pub insts: Vec<InstSlotSnap>,
@@ -676,11 +861,13 @@ pub struct Snap {
     pub tracks: Vec<TrackSnap>,
     /// Indices into `tracks`, in the order to run them (`track_order`).
     pub order: Vec<usize>,
+    /// How late the master output is, after delay compensation (samples).
+    pub latency: usize,
 }
 
 impl Default for Snap {
     fn default() -> Self {
-        Self { auto: Default::default(), beats_per_bar: 4, tempo: Default::default(), loop_range: None, metronome: false, master_volume: 0.8, master_fx: Vec::new(), tracks: Vec::new(), order: Vec::new() }
+        Self { auto: Default::default(), beats_per_bar: 4, tempo: Default::default(), loop_range: None, metronome: false, master_volume: 0.8, master_fx: Vec::new(), tracks: Vec::new(), order: Vec::new(), latency: 0 }
     }
 }
 

@@ -1,5 +1,6 @@
 mod app;
 mod audio;
+mod audio_dev;
 mod chain;
 mod daw;
 mod desktop;
@@ -8,6 +9,7 @@ mod playback;
 mod plugins;
 mod models;
 mod multisample;
+mod nostr;
 mod platform;
 mod presets;
 mod finder;
@@ -74,6 +76,11 @@ fn main() {
         .with_app_id("karvus")
         .with_inner_size([1400.0, 860.0])
         .with_min_inner_size([900.0, 560.0]);
+    viewport = match settings::load().window {
+        settings::WindowMode::Fullscreen => viewport.with_fullscreen(true),
+        settings::WindowMode::Maximized => viewport.with_maximized(true),
+        settings::WindowMode::Window => viewport,
+    };
     // the window / taskbar icon (assets/karvus-icon.svg, rendered to PNG)
     if let Ok(icon) = eframe::icon_data::from_png_bytes(ui::about::ICON_PNG) {
         viewport = viewport.with_icon(icon);
@@ -98,8 +105,10 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             println!("karvus --tune IN OUT [NOTE] [ALGO]     tune IN to NOTE (default C5, FL naming) and write OUT");
             println!("                                       ALGO: resample|stretch|psola|spectral|freqshift");
             println!("karvus --list-plugins                  list plugin files found");
+            println!("karvus --audio-devices                 list audio backends (ALSA, JACK…) and their devices");
             println!("karvus --plugin-test PATH [ID]         load a plugin, run a test tone through it");
             println!("karvus --scan-plugins                  describe every plugin (vendor, instrument/effect) and cache it");
+            println!("karvus --nostr-test                    sign / verify Nostr posts and the encrypted key (no network)");
             println!("karvus --install-desktop               Linux: add Karvus and its icon to the app menu (~/.local/share)");
             println!("karvus --uninstall-desktop             Linux: remove them again");
             println!("see README for --synth-test, --daw-test, --make-demo, --play-test");
@@ -150,6 +159,20 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             let meta = audio::SampleMeta { root_note: root.map(|r| r.0), fine_cents: 0.0, loop_points: None };
             audio::save_wav(out.as_ref(), &tuned, audio::WavFormat::Pcm24, &meta)?;
             println!("{:.2} Hz -> {:.2} Hz ({:+.2} st), wrote {}", src, a.target_hz.unwrap_or(0.0), a.shift_semitones(), out);
+            Ok(())
+        }
+        "--nostr-test" => nostr::self_test(),
+        "--audio-devices" => {
+            settings::load();
+            for h in audio_dev::hosts() {
+                println!("{h}");
+                for d in audio_dev::outputs(&h) {
+                    println!("  out  {d}");
+                }
+                for d in audio_dev::inputs(&h) {
+                    println!("  in   {d}");
+                }
+            }
             Ok(())
         }
         "--list-plugins" => {
@@ -216,7 +239,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
                 let t = p.track_mut(tid).unwrap();
                 t.instruments = vec![InstSlot::new(77, InstKind::Sampler(Box::new(Sampler { rt: Some(rt), ..Default::default() })))];
                 let notes: Vec<Note> = keys.iter().enumerate().map(|(i, k)| Note { start: i as f64, len: 0.9, key: *k, vel: 127, selected: false, slide: false, ..Default::default() }).collect();
-                t.clips.push(Clip { id: 99, name: "riff".into(), start: 0.0, len: 4.0, data: ClipData::Midi(notes), muted: false, pattern: 0 });
+                t.clips.push(Clip { id: 99, name: "riff".into(), start: 0.0, len: 4.0, data: ClipData::Midi(notes), muted: false, pattern: 0, ..Default::default() });
                 let shared = daw::engine::Shared::offline(sr);
                 let out = shared.render_offline(&p.snapshot(), sr as u64 * 2, &|_| {});
                 let mut line = format!("{:<34} keys ready in {:>5} ms:", algo.label(), render_ms);
@@ -253,7 +276,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
                 let tid = p.add_track(TrackKind::Instrument, "synth");
                 let t = p.track_mut(tid).unwrap();
                 t.instruments = vec![InstSlot::new(78, InstKind::Plugin(PluginSlot { sidechain: None, id: 5, plugin: shared_pl.clone(), r: r.clone(), name: "synth".into(), enabled: true, mix: 1.0, builtin: None }))];
-                t.clips.push(Clip { id: 9, name: "c".into(), start: 0.0, len: 4.0, data: ClipData::Midi(vec![Note { start: 0.0, len: 1.5, key: 60, vel: 110, selected: false, slide: false, ..Default::default() }]), muted: false, pattern: 0 });
+                t.clips.push(Clip { id: 9, name: "c".into(), start: 0.0, len: 4.0, data: ClipData::Midi(vec![Note { start: 0.0, len: 1.5, key: 60, vel: 110, selected: false, slide: false, ..Default::default() }]), muted: false, pattern: 0, ..Default::default() });
                 let shared = daw::engine::Shared::offline(sr);
                 let out = shared.render_offline(&p.snapshot(), sr as u64 * 2, &|_| {});
                 let seg = out.slice(4000, 30000);
@@ -293,7 +316,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             hi.volume = 0.5;
             t.instruments = vec![lo, hi];
             let notes = vec![Note { start: 0.0, len: 0.9, key: 55, vel: 127, selected: false, slide: false, ..Default::default() }, Note { start: 1.0, len: 0.9, key: 64, vel: 127, selected: false, slide: false, ..Default::default() }];
-            t.clips.push(Clip { id: 99, name: "c".into(), start: 0.0, len: 4.0, data: ClipData::Midi(notes), muted: false, pattern: 0 });
+            t.clips.push(Clip { id: 99, name: "c".into(), start: 0.0, len: 4.0, data: ClipData::Midi(notes), muted: false, pattern: 0, ..Default::default() });
             let shared = daw::engine::Shared::offline(sr);
             let out = shared.render_offline(&p.snapshot(), sr as u64 * 2, &|_| {});
             for (i, want) in [(0usize, 55i32), (1, 76)] {
@@ -341,13 +364,18 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             d.add_audio_clip(Some(aud), 4.0, b2.clone(), "tone", Some(sample.clone()));
             d.add_audio_clip(Some(aud), 10.0, b2, "tone", Some(sample.clone()));
             if let Some(plug) = args.get(3) {
-                let path = PathBuf::from(plug);
-                let format = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
-                    "clap" => plugins::Format::Clap,
-                    "vst3" => plugins::Format::Vst3,
-                    _ => plugins::Format::Vst2,
+                // a plugin file, or builtin:ID for one of Karvus's own devices
+                let r = if let Some(id) = plug.strip_prefix("builtin:") {
+                    plugins::builtin::plugin_ref(&plugins::builtin::find(id).ok_or_else(|| anyhow!("unknown device {id}"))?)
+                } else {
+                    let path = PathBuf::from(plug);
+                    let format = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+                        "clap" => plugins::Format::Clap,
+                        "vst3" => plugins::Format::Vst3,
+                        _ => plugins::Format::Vst2,
+                    };
+                    plugins::PluginRef { format, path, sub_id: None, name: "synth".into() }
                 };
-                let r = plugins::PluginRef { format, path, sub_id: None, name: "synth".into() };
                 let t = d.add_track(TrackKind::Instrument);
                 d.add_instrument_plugin(t, &r);
                 let c = d.add_midi_clip(t, 8.0, 8.0).unwrap();

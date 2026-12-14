@@ -9,19 +9,25 @@
 //! - layer channels send their notes to their children;
 //! - slide notes stay slide notes.
 //!
-//! What has no Karvus counterpart (FL's native synths and effects, automation clips,
-//! mixer routing) is skipped and listed in the warnings.
+//! - the mixer: each insert that something plays into becomes a group track (FL's fader
+//!   curve, pan, routes as the group's output plus sends), with its effects: VST / CLAP
+//!   plugins that are installed, and FL's own effects that Karvus has an engine for
+//!   (`natives`, devices in `plugins::builtin::fl`). The Master's effects go on the master.
+//!
+//! What has no Karvus counterpart yet (most of FL's native synths and effects, automation
+//! clips) is skipped and listed in the warnings.
 
+pub mod natives;
 pub mod parse;
 
-use super::project::{AudioClip, Clip, ClipData, InstKind, Note, TrackKind};
+use super::project::{AudioClip, Clip, ClipData, InstKind, Note, PluginSlot, TrackKind, TrackSend};
 use super::sampler::LoopMode;
 use super::DawState;
 use crate::audio::AudioBuf;
 use crate::plugins::db::{format_rank, PluginDb};
 use crate::plugins::Format;
 use anyhow::Result;
-use parse::{Channel, Flp};
+use parse::{channel_gain, fader_gain, Channel, Flp, Slot};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -117,6 +123,157 @@ fn match_plugin(db: &mut PluginDb, w: &parse::Wrapper) -> Option<crate::plugins:
     // a VST2 chunk only loads into the VST2 build
     hits.sort_by_key(|e| (!(w.vst2_chunk.is_some() && e.r.format == Format::Vst2), format_rank(e.r.format)));
     hits.first().map(|e| e.r.clone())
+}
+
+/// A channel volume (0..1) as a linear gain, with FL's curve; FL's default (0.78) plays at unity.
+fn channel_volume(v: f64) -> f32 {
+    (channel_gain(v) / channel_gain(0.78125)).clamp(0.0, 4.0) as f32
+}
+
+/// A mixer slot's effect as a Karvus FX slot: an installed VST / CLAP plugin, or the Karvus
+/// engine for an FL effect. `None` (and a note in `missing`) when there is neither.
+fn load_slot(d: &mut DawState, s: &Slot, db: Option<&mut PluginDb>, warnings: &mut Vec<String>, missing: &mut Vec<String>) -> Option<PluginSlot> {
+    let mut slot = if let Some(w) = &s.wrapper {
+        let Some(r) = db.and_then(|db| match_plugin(db, w)) else {
+            missing.push(if w.name.is_empty() { "?".into() } else { w.name.clone() });
+            return None;
+        };
+        let slot = match d.load_plugin(&r) {
+            Ok(sl) => sl,
+            Err(e) => {
+                warnings.push(format!("could not load {}: {e}", r.name));
+                return None;
+            }
+        };
+        if let Some(chunk) = &w.vst2_chunk {
+            if r.format == Format::Vst2 && !slot.plugin.lock().load_state(chunk) {
+                warnings.push(format!("could not restore the {} preset", w.name));
+            }
+        }
+        slot
+    } else {
+        let Some(n) = natives::effect(s) else {
+            missing.push(s.plugin.clone());
+            return None;
+        };
+        let desc = crate::plugins::builtin::find(n.id)?;
+        let slot = match d.load_plugin(&crate::plugins::builtin::plugin_ref(&desc)) {
+            Ok(sl) => sl,
+            Err(e) => {
+                warnings.push(format!("could not load {}: {e}", desc.name));
+                return None;
+            }
+        };
+        if let Some(sh) = &slot.builtin {
+            for (i, v) in n.params.iter().enumerate() {
+                sh.set(i, *v);
+            }
+        }
+        if !n.data.is_empty() {
+            let mut p = slot.plugin.lock();
+            let st = p.save_state().and_then(|s| crate::plugins::builtin::state_with_data(&s, &n.data));
+            if !st.is_some_and(|s| p.load_state(&s)) {
+                warnings.push(format!("could not load the data of {}", desc.name));
+            }
+        }
+        slot
+    };
+    slot.enabled = s.enabled;
+    slot.mix = s.mix as f32;
+    if !s.name.is_empty() && s.name != s.plugin {
+        slot.name = s.name.clone();
+    }
+    Some(slot)
+}
+
+/// FL's mixer as group tracks: `chan_tracks` maps channels to the tracks made for them.
+fn import_mixer(d: &mut DawState, f: &Flp, chan_tracks: &[(u32, u64)], mut db: Option<&mut PluginDb>, warnings: &mut Vec<String>) {
+    let n = f.mixer.len();
+    if n == 0 {
+        return;
+    }
+    let routes = |i: usize| -> Vec<usize> {
+        match &f.mixer[i].routes {
+            Some(r) => r.iter().map(|&t| t as usize).filter(|&t| t < n && t != i).collect(),
+            None => vec![0],
+        }
+    };
+    // the inserts something plays into, and everything they route to
+    let mut used = vec![false; n];
+    let mut stack: Vec<usize> = chan_tracks.iter().filter(|(_, t)| d.project.track(*t).is_some()).filter_map(|(c, _)| f.channels.get(c)).map(|c| c.mixer_track as usize).filter(|&i| i < n).collect();
+    while let Some(i) = stack.pop() {
+        if !std::mem::replace(&mut used[i], true) {
+            stack.extend(routes(i));
+        }
+    }
+    let mut missing: Vec<String> = Vec::new();
+    let mut group: HashMap<usize, u64> = HashMap::new();
+    for i in 1..n {
+        if !used[i] {
+            continue;
+        }
+        let ins = &f.mixer[i];
+        let name: String = if ins.name.is_empty() { format!("Insert {i}") } else { ins.name.chars().take(24).collect() };
+        let gid = d.project.add_track(TrackKind::Group, &name);
+        let mut fx = Vec::new();
+        let mut slots: Vec<&Slot> = ins.slots.iter().collect();
+        slots.sort_by_key(|s| s.index);
+        for s in slots {
+            if let Some(sl) = load_slot(d, s, db.as_deref_mut(), warnings, &mut missing) {
+                fx.push(sl);
+            }
+        }
+        if let Some(t) = d.project.track_mut(gid) {
+            t.volume = fader_gain(ins.volume).clamp(0.0, 2.0) as f32;
+            t.pan = ins.pan as f32;
+            t.fx = fx;
+        }
+        group.insert(i, gid);
+    }
+    // routes: the Master or the first insert is the group's output, the others are sends
+    for (&i, &gid) in &group {
+        let rs = routes(i);
+        if rs.is_empty() {
+            if let Some(t) = d.project.track_mut(gid) {
+                t.mute = true; // routed nowhere: silent in FL too
+            }
+            continue;
+        }
+        let out = if rs.contains(&0) { None } else { rs.first().and_then(|r| group.get(r).copied()) };
+        d.project.set_parent(gid, out);
+        for &r in &rs {
+            let Some(&to) = group.get(&r) else { continue };
+            if Some(to) == out {
+                continue;
+            }
+            let level = f.mixer[i].route_levels.get(&(r as u32)).copied().unwrap_or(0.8);
+            let id = d.project.new_id();
+            if let Some(t) = d.project.track_mut(gid) {
+                t.sends.push(TrackSend { id, to, amount: fader_gain(level) as f32, pre: false, enabled: true });
+            }
+        }
+    }
+    for &(c, tid) in chan_tracks {
+        let Some(ch) = f.channels.get(&c) else { continue };
+        if let Some(&g) = group.get(&(ch.mixer_track as usize)) {
+            d.project.set_parent(tid, Some(g));
+        }
+    }
+    // the Master
+    let m = &f.mixer[0];
+    d.project.master_volume = fader_gain(m.volume).clamp(0.0, 2.0) as f32;
+    let mut slots: Vec<&Slot> = m.slots.iter().collect();
+    slots.sort_by_key(|s| s.index);
+    for s in slots {
+        if let Some(sl) = load_slot(d, s, db.as_deref_mut(), warnings, &mut missing) {
+            d.project.master_fx.push(sl);
+        }
+    }
+    missing.sort();
+    missing.dedup();
+    if !missing.is_empty() {
+        warnings.push(format!("mixer effects skipped (plugin not installed, or no Karvus engine for it yet): {}", missing.join(", ")));
+    }
 }
 
 fn ticks_to_beats(t: f64, ppq: u32) -> f64 {
@@ -222,7 +379,7 @@ pub fn import(d: &mut DawState, path: &Path, mut db: Option<&mut PluginDb>) -> R
                 t.name = name.clone();
                 if let Some(sl) = t.instruments.first_mut() {
                     sl.enabled = c.enabled;
-                    sl.volume = (c.volume / 0.78125).clamp(0.0, 2.0) as f32;
+                    sl.volume = channel_volume(c.volume);
                     sl.pan = c.pan.clamp(-1.0, 1.0) as f32;
                     if let Some(sm) = sl.sampler_mut() {
                         let st = &mut sm.settings;
@@ -248,7 +405,7 @@ pub fn import(d: &mut DawState, path: &Path, mut db: Option<&mut PluginDb>) -> R
                             t.name = name.clone();
                             if let Some(sl) = t.instruments.iter_mut().find(|s| s.id == new_sid) {
                                 sl.enabled = c.enabled;
-                                sl.volume = (c.volume / 0.78125).clamp(0.0, 2.0) as f32;
+                                sl.volume = channel_volume(c.volume);
                                 sl.pan = c.pan.clamp(-1.0, 1.0) as f32;
                                 if let (InstKind::Plugin(p), Some(chunk)) = (&sl.kind, &w.vst2_chunk) {
                                     if r.format == Format::Vst2 && !p.plugin.lock().load_state(chunk) {
@@ -262,6 +419,33 @@ pub fn import(d: &mut DawState, path: &Path, mut db: Option<&mut PluginDb>) -> R
                     }
                 }
                 None => warnings.push(format!("{name}: plugin {} is not installed", if w.name.is_empty() { "?" } else { &w.name })),
+            }
+        } else if let Some((id, params, data)) = c.plugin_data.as_deref().and_then(|st| crate::plugins::builtin::fl::generator(&c.plugin, st, &c.envelopes, c.filter, f.ppq as i32)) {
+            let desc = crate::plugins::builtin::find(id);
+            match desc.and_then(|desc| d.add_instrument_plugin(tid, &crate::plugins::builtin::plugin_ref(&desc))) {
+                Some(new_sid) => {
+                    if let Some(t) = d.project.track_mut(tid) {
+                        t.name = name.clone();
+                        if let Some(sl) = t.instruments.iter_mut().find(|s| s.id == new_sid) {
+                            sl.enabled = c.enabled;
+                            sl.volume = channel_volume(c.volume);
+                            sl.pan = c.pan.clamp(-1.0, 1.0) as f32;
+                            if let InstKind::Plugin(p) = &sl.kind {
+                                if let Some(sh) = &p.builtin {
+                                    for (i, v) in params.iter().enumerate() {
+                                        sh.set(i, *v);
+                                    }
+                                }
+                                let mut pl = p.plugin.lock();
+                                let st = pl.save_state().and_then(|s| crate::plugins::builtin::state_with_data(&s, &data));
+                                if !st.is_some_and(|s| pl.load_state(&s)) {
+                                    warnings.push(format!("{name}: could not load the {} settings", c.plugin));
+                                }
+                            }
+                        }
+                    }
+                }
+                None => warnings.push(format!("{name}: could not load the {} engine", c.plugin)),
             }
         } else {
             skipped_native.push(format!("{name} ({})", if c.plugin.is_empty() { "native" } else { &c.plugin }));
@@ -333,7 +517,7 @@ pub fn import(d: &mut DawState, path: &Path, mut db: Option<&mut PluginDb>) -> R
                 let id = d.project.new_id();
                 let name = if p.name.is_empty() { format!("Pattern {pn}") } else { p.name.clone() };
                 if let Some(t) = d.project.track_mut(tid) {
-                    t.clips.push(Clip { id, name, start, len, data: ClipData::Midi(notes), muted: it.muted(), pattern: link });
+                    t.clips.push(Clip { id, name, start, len, data: ClipData::Midi(notes), muted: it.muted(), pattern: link, ..Default::default() });
                     placed += 1;
                 }
             }
@@ -360,7 +544,7 @@ pub fn import(d: &mut DawState, path: &Path, mut db: Option<&mut PluginDb>) -> R
             let offset = (d.project.beats_to_secs(offset_beats) * buf.sample_rate as f64) as usize + (c.start * buf.len() as f64) as usize;
             let id = d.project.new_id();
             let name = found.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            let gain = (c.volume / 0.78125).clamp(0.0, 2.0) as f32;
+            let gain = channel_volume(c.volume);
             if let Some(t) = d.project.track_mut(tid) {
                 t.clips.push(Clip {
                     id,
@@ -370,6 +554,7 @@ pub fn import(d: &mut DawState, path: &Path, mut db: Option<&mut PluginDb>) -> R
                     data: ClipData::Audio(AudioClip { buf, offset: offset.min(usize::MAX / 2), gain, video: None, path: Some(found), fade_in: Default::default(), fade_out: Default::default() }),
                     muted: it.muted(),
                     pattern: 0,
+                    ..Default::default()
                 });
                 placed += 1;
             }
@@ -388,6 +573,8 @@ pub fn import(d: &mut DawState, path: &Path, mut db: Option<&mut PluginDb>) -> R
             }
         }
     }
+    let chan_tracks: Vec<(u32, u64)> = inst_track.iter().chain(audio_track.iter()).map(|(&c, &t)| (c, t)).collect();
+    import_mixer(d, &f, &chan_tracks, db.as_deref_mut(), &mut warnings);
     for (i, t) in d.project.tracks.iter_mut().enumerate() {
         t.color = i;
     }
@@ -452,6 +639,21 @@ pub fn describe(f: &Flp) -> String {
         chans.sort();
         chans.dedup();
         s += &format!("  pattern {n:3} {:<20} {} notes, channels {:?}\n", p.name, p.notes.len(), chans);
+    }
+    for (i, ins) in f.mixer.iter().enumerate() {
+        let routed = f.channels.values().filter(|c| c.mixer_track as usize == i && c.kind != 5).count();
+        if ins.slots.is_empty() && routed == 0 && i != 0 {
+            continue;
+        }
+        let routes = match &ins.routes {
+            Some(r) => format!("{r:?}"),
+            None => "[0]".into(),
+        };
+        s += &format!("  insert {i:3} {:<16} vol {:.3} pan {:+.2} -> {routes} ({routed} channels)\n", if i == 0 { "Master" } else { &ins.name }, ins.volume, ins.pan);
+        for sl in &ins.slots {
+            let what = sl.wrapper.as_ref().map(|w| format!("{} [{}]", w.name, w.vendor)).unwrap_or_else(|| sl.plugin.clone());
+            s += &format!("      slot {} {:<28} {} bytes{}{}\n", sl.index, what, sl.state.len(), if sl.enabled { "" } else { " (off)" }, if sl.mix < 1.0 { format!(" mix {:.2}", sl.mix) } else { String::new() });
+        }
     }
     for (n, a) in &f.arrangements {
         let pats = a.items.iter().filter(|i| i.pattern().is_some()).count();
@@ -589,11 +791,102 @@ mod tests {
         assert_eq!(n.len(), 1, "the offset cuts the first note");
         assert_eq!(n[0].start, 0.0);
 
+        assert!(d.project.tracks.iter().all(|t| t.kind != TrackKind::Group), "no mixer: no groups");
         let lead = &d.project.tracks[1];
         assert_eq!(lead.name, "Lead");
         let ClipData::Midi(n) = &lead.clips[0].data else { panic!() };
         assert_eq!((n[0].start, n[0].len, n[0].key), (2.0, 1.0, 64));
         assert_eq!(d.project.loop_end, 11.0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Mixer inserts become groups with their effects; channels play into them.
+    #[test]
+    fn flp_mixer() {
+        let dir = std::env::temp_dir().join(format!("karvus_flp_mixer_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = AudioBuf::from_channels(vec![vec![0.1; 4800]], 48000);
+        save_wav(&dir.join("hit.wav"), &wav, WavFormat::Pcm16, &SampleMeta::default()).unwrap();
+
+        let mut e = Vec::new();
+        ev_data(&mut e, 199, b"21.0.1.2878\0");
+        // channel 0: a sampler into insert 2
+        ev_int(&mut e, 64, 0);
+        ev_int(&mut e, 21, 0);
+        ev_data(&mut e, 203, &utf16("Hit"));
+        ev_data(&mut e, 196, &utf16("hit.wav"));
+        ev_int(&mut e, 22, 2);
+        ev_int(&mut e, 65, 1);
+        ev_data(&mut e, 224, &note(0, 0, 96, 60));
+        ev_int(&mut e, 99, 0);
+        ev_data(&mut e, 233, &item(0, 20481, 384, 500, 0, u32::MAX));
+        // the mixer: Master, insert 1 (a Fruity Balance: hard left, +0 dB), insert 2 (routed to 1, unknown effect)
+        ev_data(&mut e, 236, &[0; 12]);
+        ev_data(&mut e, 204, &utf16("Bus"));
+        ev_data(&mut e, 236, &[0; 12]);
+        ev_data(&mut e, 201, &utf16("Fruity Balance"));
+        let mut pd = vec![0u8; 52];
+        pd[4..8].copy_from_slice(&1i32.to_le_bytes());
+        ev_data(&mut e, 212, &pd);
+        let mut st = Vec::new();
+        st.extend((-128i32).to_le_bytes());
+        st.extend(256i32.to_le_bytes());
+        ev_data(&mut e, 213, &st);
+        ev_int(&mut e, 98, 1);
+        ev_data(&mut e, 236, &[0; 12]);
+        ev_data(&mut e, 201, &utf16("Fruity Something"));
+        ev_data(&mut e, 212, &[0; 52]);
+        ev_int(&mut e, 98, 0);
+        let mut routes = vec![0u8; 4];
+        routes[1] = 1;
+        ev_data(&mut e, 235, &routes);
+        // insert 2's fader at 0.6 (0x1FC0, track 2) and slot 1 of insert 1 at 50 % mix
+        let mut c = Vec::new();
+        for (raw, v) in [(0x7000_0000u32 + (2 << 22) + 0x1fc0, 9600i32), (0x7000_0000 + (1 << 22) + (1 << 16) + 0x1f01, 6400)] {
+            c.extend(0u32.to_le_bytes());
+            c.extend(raw.to_le_bytes());
+            c.extend(v.to_le_bytes());
+        }
+        ev_data(&mut e, 225, &c);
+
+        let mut flp = Vec::new();
+        flp.extend(b"FLhd");
+        flp.extend(6u32.to_le_bytes());
+        flp.extend([0, 0, 1, 0, 96, 0]);
+        flp.extend(b"FLdt");
+        flp.extend((e.len() as u32).to_le_bytes());
+        flp.extend(&e);
+        let path = dir.join("mix.flp");
+        std::fs::write(&path, &flp).unwrap();
+
+        let mut d = DawState::new();
+        let w = import(&mut d, &path, None).unwrap();
+        let p = &d.project;
+        let bus = p.tracks.iter().find(|t| t.name == "Bus").expect("insert 1 is a group");
+        let two = p.tracks.iter().find(|t| t.name == "Insert 2").expect("insert 2 is a group");
+        let hit = p.tracks.iter().find(|t| t.name == "Hit").unwrap();
+        assert_eq!((bus.kind, two.kind), (TrackKind::Group, TrackKind::Group));
+        assert_eq!(hit.parent, Some(two.id), "the channel plays into its insert");
+        assert_eq!(two.parent, Some(bus.id), "insert 2 routes to insert 1");
+        assert_eq!(bus.parent, None, "insert 1 routes to the Master");
+        assert!((two.volume - fader_gain(0.6) as f32).abs() < 1e-6);
+        assert!((bus.volume - 1.0).abs() < 1e-6, "0.8 is 0 dB");
+        assert_eq!(bus.fx.len(), 1);
+        let fx = &bus.fx[0];
+        assert_eq!(fx.r.sub_id.as_deref(), Some("karvus.poise"));
+        assert!((fx.mix - 0.5).abs() < 1e-6);
+        let sh = fx.builtin.as_ref().unwrap();
+        assert_eq!((sh.get(0), sh.get(1)), (-128.0, 256.0), "the saved state's controls");
+        assert!(two.fx.is_empty());
+        assert!(w.iter().any(|w| w.contains("Fruity Something")), "{w:?}");
+
+        // the engine: hard left at 0 dB puts both sides left at -3 dB
+        let mut pl = fx.plugin.lock();
+        let inp = AudioBuf::from_channels(vec![vec![0.5; 2048], vec![0.25; 2048]], 48000);
+        let out = pl.process(&inp, 0.0).unwrap();
+        let (l, r) = (out.channels[0][1000], out.channels[1][1000]);
+        assert!((l - 0.75 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4 && r.abs() < 1e-6, "{l} {r}");
+        drop(pl);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

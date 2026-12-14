@@ -149,7 +149,7 @@ pub fn params(ui: &mut Ui, sh: &Shared) {
     };
     ui.horizontal_wrapped(|ui| {
         for (i, p) in d.params.iter().enumerate() {
-            if matches!(p.kind, PK::Lin(_) | PK::Log(_) | PK::Int) && !hidden(p.name) {
+            if matches!(p.kind, PK::Lin(_) | PK::Log(_) | PK::Int | PK::Text(_)) && !hidden(p.name) {
                 param_knob(ui, sh, i);
             }
         }
