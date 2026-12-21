@@ -34,9 +34,9 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          # ALSA for the build; CMake, Ninja, Vulkan, glslc and SPIR-V headers for MuScriptor (llvm: its CPU
+          # ALSA and JACK (jack.pc) for the build; CMake, Ninja, Vulkan, glslc and SPIR-V headers for MuScriptor (llvm: its CPU
           # variants); ffmpeg for the video tests
-          sudo apt-get install -y libasound2-dev pkg-config cmake ninja-build \
+          sudo apt-get install -y libasound2-dev libjack-jackd2-dev pkg-config cmake ninja-build \
             libvulkan-dev glslc spirv-headers llvm ffmpeg
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build
