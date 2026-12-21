@@ -21,6 +21,13 @@ pub struct Settings {
     pub ui_scale: f32,
     /// How the window opens (Shift+F11 switches fullscreen while running).
     pub window: WindowMode,
+    /// The window mode was picked in Settings. Settings saved before this have the old
+    /// default (fullscreen) written out, so without it they open maximized like new ones.
+    pub window_chosen: bool,
+    /// The browser's folder at the last close.
+    pub browser_dir: Option<PathBuf>,
+    /// Folders kept in the browser's Places menu.
+    pub browser_places: Vec<PathBuf>,
     /// Where transcription models are kept (None: `~/.local/share/karvus/models`).
     pub models_dir: Option<PathBuf>,
     /// A MuScriptor helper to use instead of the one Karvus finds by itself.
@@ -48,7 +55,7 @@ pub struct Settings {
     /// Audio backend, devices, sample rate and buffer size.
     pub audio: crate::audio_dev::AudioSettings,
     /// Sharing renders on Nostr: relays, media servers, the public key and the last post's
-    /// choices (the secret key is kept apart, encrypted: `nostr::key_path`).
+    /// choices (the secret keys are kept apart, encrypted: `nostr::keys_dir`).
     pub nostr: NostrSettings,
     /// MIDI inputs (keyboards and controllers).
     pub midi: MidiSettings,
@@ -140,7 +147,13 @@ pub struct NostrSettings {
     pub relays: Vec<String>,
     /// Blossom servers, tried in order.
     pub servers: Vec<String>,
-    /// `npub1…` of the saved key (shown while it is locked).
+    /// The accounts: name and `npub1…` (shown while locked); each one's key is in its own
+    /// encrypted file (`nostr::account_key_path`).
+    pub accounts: Vec<NostrAccount>,
+    /// Id of the account posts go out from.
+    pub current: String,
+    /// `npub1…` of the single key of older versions (moved to `accounts` by `nostr::migrate`).
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub npub: String,
     pub post_kind: crate::nostr::PostKind,
     pub hashtags: String,
@@ -148,8 +161,18 @@ pub struct NostrSettings {
 
 impl Default for NostrSettings {
     fn default() -> Self {
-        Self { relays: crate::nostr::DEFAULT_RELAYS.iter().map(|s| s.to_string()).collect(), servers: crate::nostr::DEFAULT_SERVERS.iter().map(|s| s.to_string()).collect(), npub: String::new(), post_kind: Default::default(), hashtags: "karvus".into() }
+        Self { relays: crate::nostr::DEFAULT_RELAYS.iter().map(|s| s.to_string()).collect(), servers: crate::nostr::DEFAULT_SERVERS.iter().map(|s| s.to_string()).collect(), accounts: Vec::new(), current: String::new(), npub: String::new(), post_kind: Default::default(), hashtags: "karvus".into() }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NostrAccount {
+    /// Names the key file (hex).
+    pub id: String,
+    /// The user's own label.
+    pub name: String,
+    pub npub: String,
 }
 
 /// Plugin folders per format, set in Settings.
@@ -185,8 +208,8 @@ impl PluginPaths {
 /// How the main window opens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WindowMode {
-    #[default]
     Fullscreen,
+    #[default]
     Maximized,
     Window,
 }
@@ -202,6 +225,9 @@ impl Default for Settings {
             palette: Palette::default(),
             ui_scale: 1.0,
             window: WindowMode::default(),
+            window_chosen: false,
+            browser_dir: None,
+            browser_places: Vec::new(),
             models_dir: None,
             helper: None,
             transcribe_gpu: true,
@@ -276,6 +302,9 @@ pub fn save(s: &Settings) -> anyhow::Result<()> {
 
 impl Settings {
     pub fn sanitize(&mut self) {
+        if !self.window_chosen {
+            self.window = WindowMode::default();
+        }
         if !self.ui_scale.is_finite() {
             self.ui_scale = 1.0;
         }

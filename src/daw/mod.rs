@@ -1,6 +1,7 @@
 //! The DAW: project model, realtime engine, sampler instrument, project files.
 
 pub mod automation;
+pub mod chorus;
 pub mod cleanup;
 pub mod session;
 pub mod edit;
@@ -362,6 +363,8 @@ pub struct SamplerJob {
 pub enum VideoTarget {
     /// (track, rack slot)
     Slot(u64, u64),
+    /// (track, rack slot, sub-sampler from 1)
+    Sub(u64, u64, usize),
     Clip(u64),
 }
 
@@ -532,9 +535,8 @@ pub struct DawState {
     pub bounce: Option<BounceJob>,
     /// The bounce menu's choices: where from, and make the source video only.
     pub bounce_opts: (BounceFrom, bool),
-    pub browser_dir: PathBuf,
-    pub browser_cache: Option<(PathBuf, Vec<(String, PathBuf, bool)>)>,
-    pub browser_filter: String,
+    /// The browser's Files tab.
+    pub files: crate::ui::daw::files::FilesUi,
     /// The side panels: the inspector (left) and the browser (right).
     pub inspector: InspectorUi,
     pub browser_tab: BrowserTab,
@@ -586,6 +588,8 @@ pub struct DawState {
     pub auto_ui: crate::ui::daw::automation::AutoUi,
     /// The "Convert to MIDI" window.
     pub transcribe: crate::ui::daw::transcribe::TranscribeUi,
+    /// The Chorus builder window.
+    pub chorus: crate::ui::daw::chorus::ChorusUi,
     pub share: crate::ui::daw::share::ShareUi,
     /// Pattern copied in the Patterns window.
     pub pattern_clipboard: Option<u64>,
@@ -708,7 +712,6 @@ pub enum ScenePaste {
 impl DawState {
     pub fn new() -> Self {
         let (sampler_tx, sampler_rx) = channel();
-        let home = Some(crate::platform::home()).filter(|h| h.is_dir()).unwrap_or_else(|| PathBuf::from("/"));
         let mut d = DawState {
             project: Project::default(),
             saved: 0,
@@ -764,9 +767,7 @@ impl DawState {
             freeze: None,
             bounce: None,
             bounce_opts: (BounceFrom::Inserts, true),
-            browser_dir: home,
-            browser_cache: None,
-            browser_filter: String::new(),
+            files: crate::ui::daw::files::FilesUi::new(),
             inspector: InspectorUi { open: true, browser: true, show_clip: true, ..Default::default() },
             browser_tab: BrowserTab::Files,
             dsp_load: 0.0,
@@ -797,6 +798,7 @@ impl DawState {
             session_slots: (0, Vec::new()),
             auto_ui: Default::default(),
             transcribe: Default::default(),
+            chorus: Default::default(),
             share: Default::default(),
             pattern_clipboard: None,
             clip_clipboard: Vec::new(),
@@ -1546,7 +1548,12 @@ impl DawState {
             return;
         }
         let (pat, name) = (c.pattern, c.name.clone());
-        let same = |a: &[Note], b: &[Note]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.start == y.start && x.len == y.len && x.key == y.key && x.vel == y.vel);
+        // everything a note carries but the selection (a sub, slide or syllable change alone must
+        // reach the copies too)
+        let same = |a: &[Note], b: &[Note]| {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(x, y)| x.start == y.start && x.len == y.len && x.key == y.key && x.vel == y.vel && x.slide == y.slide && x.syl == y.syl && x.syl_off == y.syl_off && x.sub == y.sub)
+        };
         let mut fresh: Option<Vec<Note>> = None;
         let mut changed = false;
         for t in self.project.tracks.iter() {
@@ -1772,6 +1779,83 @@ impl DawState {
         // the next key goes right after this one
         self.playhead_after(end);
         Some(id)
+    }
+
+    /// Lay out a chorus pattern (`chorus::parse`) from `at` (beats): each note is a copy of
+    /// the clip on its number key, on that clip's track, trimmed to its step. A level below
+    /// 100 % lowers the copy's gain (MIDI: velocities) and adds an Opacity video effect;
+    /// vibrato adds a Chorus in Vibrato mode to an audio copy's own effects. One undo step.
+    /// Returns how many clips went in and where the chorus ends.
+    pub fn build_chorus(&mut self, tokens: &[chorus::Token], rhythm: chorus::Rhythm, at: f64) -> Result<(usize, f64), String> {
+        let keys = chorus::keys(tokens);
+        if keys.is_empty() {
+            return Err("The pattern plays no clips".into());
+        }
+        let missing: Vec<String> = keys.iter().filter(|k| self.clip_on_key(**k).is_none()).map(|k| k.to_string()).collect();
+        if !missing.is_empty() {
+            return Err(format!("No clip on number key {}: give a clip that key first (Alt+number, or the clip menu)", missing.join(", ")));
+        }
+        let steps = chorus::layout(tokens, rhythm);
+        let end = at + steps.last().map(|(s, l)| s + l).unwrap_or(0.0);
+        self.push_undo();
+        let vib = plugins::builtin::plugin_ref(&&plugins::builtin::modfx::CHORUS);
+        let (mut ids, mut no_vibrato) = (Vec::new(), false);
+        for (t, (start, len)) in tokens.iter().zip(steps) {
+            if t.is_rest() {
+                continue;
+            }
+            let Some((track, src)) = self.clip_on_key(t.clip).map(|(tr, c)| (tr, c.clone())) else { continue };
+            let mut c = self.fresh_clip(&src);
+            c.id = self.project.new_id();
+            c.start = at + start;
+            c.len = len;
+            c.muted = false;
+            let level = t.level.clamp(0.0, 1.0);
+            match &mut c.data {
+                ClipData::Audio(a) => {
+                    a.gain *= level;
+                    a.fade_in.len = a.fade_in.len.min(len / 2.0);
+                    a.fade_out.len = a.fade_out.len.min(len / 2.0);
+                }
+                ClipData::Midi(notes) => {
+                    // the steps play the clip's start: notes past the step go
+                    notes.retain(|n| n.start < len);
+                    for n in notes.iter_mut() {
+                        n.selected = false;
+                        n.len = n.len.min(len - n.start);
+                        if level < 1.0 {
+                            n.vel = ((n.vel as f32 * level).round() as u8).max(1);
+                        }
+                    }
+                }
+            }
+            if level < 1.0 {
+                let mut fx = crate::video::fx::VideoFx::new(crate::video::fx::VideoFxType::Opacity);
+                fx.id = c.video_fx.iter().map(|f| f.id).max().unwrap_or(0) + 1;
+                fx.params[0] = level;
+                c.video_fx.push(fx);
+            }
+            if t.vibrato {
+                if c.is_midi() {
+                    no_vibrato = true;
+                } else if let Ok(slot) = self.load_plugin(&vib) {
+                    if let Some(b) = slot.builtin.as_ref() {
+                        b.set(0, 2.0); // Vibrato
+                        b.set(1, 5.5); // Hz
+                        b.set(3, 50.0); // amount
+                    }
+                    c.fx.push(slot);
+                }
+            }
+            ids.push(c.id);
+            self.project.track_mut(track).ok_or("A number key's track went away")?.clips.push(c);
+        }
+        let n = ids.len();
+        self.select_clips(ids);
+        self.snap_dirty = true;
+        self.playhead_after(end);
+        self.status = Some(if no_vibrato { format!("Chorus: {n} clips (vibrato only works on audio clips: skipped on MIDI ones)") } else { format!("Chorus: {n} clips") });
+        Ok((n, end))
     }
 
     // ------------------------------------------------------------------ clip effects
@@ -2693,6 +2777,12 @@ impl DawState {
     pub fn set_target_video(&mut self, target: VideoTarget, video: Option<PathBuf>) {
         match target {
             VideoTarget::Slot(t, s) => self.set_slot_video(t, s, video),
+            VideoTarget::Sub(t, s, sub) => {
+                let u = self.project.track_mut(t).and_then(|t| t.instruments.iter_mut().find(|i| i.id == s)).and_then(|i| i.sampler_mut()).and_then(|i| i.subs.get_mut(sub.wrapping_sub(1)));
+                if let Some(u) = u {
+                    u.video = video;
+                }
+            }
             VideoTarget::Clip(c) => {
                 if let Some((t, i)) = self.project.find_clip_mut(c) {
                     if let ClipData::Audio(a) = &mut t.clips[i].data {
@@ -3037,6 +3127,23 @@ mod tests {
 
     fn peak(x: &[f32], sr: f64, a: f64, b: f64) -> f32 {
         x[(a * sr / 1000.0) as usize..(b * sr / 1000.0) as usize].iter().fold(0.0f32, |m, v| m.max(v.abs()))
+    }
+
+    /// An (unedited) editor video reaches a sampler or one of its sub-samplers.
+    #[test]
+    fn video_reaches_sub_samplers() {
+        use crate::video::timemap::TimeMap;
+        let mut d = DawState::new();
+        let tid = d.project.tracks.iter().find(|t| t.kind == TrackKind::Instrument).unwrap().id;
+        let buf = Arc::new(AudioBuf::new(1, 4410, 44100));
+        let sid = d.load_sample_into(tid, None, buf.clone(), "a", None, None).unwrap();
+        let sub = d.add_sub_sampler(tid, sid).unwrap();
+        let map = TimeMap::identity(4410, 44100);
+        d.set_edited_video(VideoTarget::Slot(tid, sid), "main.mp4".into(), map.clone(), 44100);
+        d.set_edited_video(VideoTarget::Sub(tid, sid, sub), "sub.mp4".into(), map, 44100);
+        let slot = d.project.track(tid).unwrap().instruments.iter().find(|s| s.id == sid).unwrap();
+        assert_eq!(slot.video.as_deref(), Some(std::path::Path::new("main.mp4")));
+        assert_eq!(slot.sampler().unwrap().subs[sub - 1].video.as_deref(), Some(std::path::Path::new("sub.mp4")));
     }
 
     /// Automation lanes and LFOs change the rendered audio.
@@ -3941,6 +4048,63 @@ mod tests {
 
     /// A clip on a number key lands at the playhead, and the playhead moves to its end, so
     /// keys lay clips one after another; pasting and duplicating move it too.
+    #[test]
+    fn chorus_places_copies() {
+        let mut d = DawState::new();
+        d.project.bpm = 120.0;
+        let a = d.project.add_track(TrackKind::Audio, "A");
+        let m = d.project.add_track(TrackKind::Instrument, "M");
+        let sr = d.engine.sample_rate();
+        let c1 = d.add_audio_clip(Some(a), 0.0, tone(sr, 1.0), "one", None);
+        if let Some((t, i)) = d.project.find_clip_mut(c1) {
+            if let ClipData::Audio(x) = &mut t.clips[i].data {
+                x.fade_in.len = 1.0;
+            }
+        }
+        let c2 = d.add_midi_clip(m, 8.0, 1.0).unwrap();
+        if let Some((t, i)) = d.project.find_clip_mut(c2) {
+            t.clips[i].data = ClipData::Midi(vec![Note { start: 0.0, len: 1.0, key: 60, vel: 100, ..Default::default() }, Note { start: 0.5, len: 0.25, key: 62, vel: 100, ..Default::default() }]);
+        }
+        d.set_clip_key(c1, 1);
+        d.set_clip_key(c2, 2);
+        d.checkpoint();
+        let undo_len = d.undo.len();
+        let before = d.project.tracks.iter().map(|t| t.clips.len()).sum::<usize>();
+        assert!(d.build_chorus(&chorus::parse("1-3").unwrap(), chorus::Rhythm::Normal, 4.0).unwrap_err().contains("3"));
+        assert!(d.build_chorus(&chorus::parse("__").unwrap(), chorus::Rhythm::Normal, 4.0).is_err());
+        assert_eq!(d.undo.len(), undo_len, "refused patterns change nothing");
+        let (n, end) = d.build_chorus(&chorus::parse("1-2_1~(50%)2~").unwrap(), chorus::Rhythm::Normal, 4.0).unwrap();
+        assert_eq!((n, end), (4, 5.5));
+        assert!((d.position_beats() - 5.5).abs() < 1e-3, "playhead after the chorus");
+        let mut copies: Vec<Clip> = d.selected_clips().iter().map(|id| d.project.clip(*id).unwrap().1.clone()).collect();
+        copies.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let at: Vec<(f64, f64)> = copies.iter().map(|c| (c.start, c.len)).collect();
+        assert_eq!(at, vec![(4.0, 0.5), (4.5, 0.25), (5.0, 0.25), (5.25, 0.25)]);
+        assert!(copies.iter().all(|c| c.key == 0));
+        let ClipData::Audio(x) = &copies[0].data else { panic!() };
+        assert_eq!((x.gain, x.fade_in.len), (1.0, 0.25), "fade shortened to fit");
+        let ClipData::Audio(x) = &copies[2].data else { panic!() };
+        assert_eq!(x.gain, 0.5);
+        assert_eq!(copies[2].video_fx.len(), 1);
+        assert_eq!((copies[2].video_fx[0].kind, copies[2].video_fx[0].params[0]), (crate::video::fx::VideoFxType::Opacity, 0.5));
+        assert_eq!(copies[2].fx.len(), 1);
+        assert_eq!(copies[2].fx[0].builtin.as_ref().unwrap().get(0), 2.0, "Chorus in Vibrato mode");
+        assert!(copies[0].fx.is_empty() && copies[0].video_fx.is_empty());
+        let ClipData::Midi(notes) = &copies[1].data else { panic!() };
+        assert_eq!(notes.len(), 1, "notes past the step go");
+        assert_eq!(notes[0].len, 0.25);
+        assert!(copies[3].fx.is_empty(), "no vibrato on MIDI clips");
+        assert!(d.status.as_deref().unwrap_or("").contains("MIDI"));
+        // one undo step
+        d.undo();
+        assert_eq!(d.project.tracks.iter().map(|t| t.clips.len()).sum::<usize>(), before);
+        // swing reaches the clips
+        d.build_chorus(&chorus::parse("11").unwrap(), chorus::Rhythm::Swing(1.0), 0.0).unwrap();
+        let mut lens: Vec<(f64, f64)> = d.selected_clips().iter().map(|id| d.project.clip(*id).map(|c| (c.1.start, c.1.len)).unwrap()).collect();
+        lens.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(lens, vec![(0.0, 0.375), (0.375, 0.125)]);
+    }
+
     #[test]
     fn number_keys_and_playhead_after_paste() {
         let mut d = DawState::new();

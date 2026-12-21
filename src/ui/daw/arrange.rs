@@ -654,6 +654,11 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     d.set_clip_key(cid, 0);
                     ui.close();
                 }
+                ui.separator();
+                if ui.button("Chorus builder…").hint("Type a sparta chorus pattern (11_11_111_…) and lay it out from the numbered clips").clicked() {
+                    ui.close();
+                    super::chorus::open(&mut d.chorus);
+                }
             });
             if ui.button("Clip effects…").hint("Effects and video effects on this clip alone (the inspector's Clip section)").clicked() {
                 d.inspector.show_clip = true;

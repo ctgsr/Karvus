@@ -7,6 +7,7 @@ use crate::app::App;
 use crate::nostr::{self, Keys, PostKind};
 use crate::ui::theme::*;
 use egui::{RichText, Ui};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -26,14 +27,23 @@ pub struct ShareUi {
     pub file: Option<PathBuf>,
     /// Width and height, for a video.
     pub dim: Option<(u32, u32)>,
-    /// The unlocked key, kept for the session.
-    keys: Option<Arc<Keys>>,
+    /// Unlocked keys by account id, kept for the session.
+    unlocked: HashMap<String, Arc<Keys>>,
+    /// The account manager is open.
+    manage: bool,
+    /// Name for the account being added.
+    new_name: String,
+    /// Account asking to be removed (Remove / Keep).
+    confirm_remove: Option<String>,
+    /// Account names being edited in the manager.
+    names: HashMap<String, String>,
+    /// Old settings were brought up to date (`nostr::migrate`).
+    migrated: bool,
     password: String,
     password2: String,
     nsec: String,
     setup: KeySetup,
     show_secret: bool,
-    confirm_forget: bool,
     title: String,
     text: String,
     new_relay: String,
@@ -53,6 +63,11 @@ impl ShareUi {
         self.file = Some(file);
         self.dim = dim;
         self.error = None;
+    }
+
+    /// The unlocked key of the account posts go out from.
+    fn keys(&self, prefs: &crate::settings::NostrSettings) -> Option<Arc<Keys>> {
+        self.unlocked.get(&prefs.current).cloned()
     }
 
     fn wipe_secrets(&mut self) {
@@ -94,7 +109,8 @@ pub fn window(app: &mut App, ui: &mut Ui) {
         s.wipe_secrets();
         s.setup = KeySetup::No;
         s.show_secret = false;
-        s.confirm_forget = false;
+        s.confirm_remove = None;
+        s.names.clear();
     }
 }
 
@@ -140,16 +156,17 @@ fn body(app: &mut App, ui: &mut Ui) {
         Some(sv) => ui.label(dim_label(&format!("The file will be uploaded to {sv} and the post sent to {} relay{}. Posts on Nostr are public, and deleting them later is only a request that relays may ignore.", n.relays.len(), if n.relays.len() == 1 { "" } else { "s" }))),
         None => ui.label(RichText::new("Add a media server to upload the file to.").small().color(pal::warn())),
     };
-    let ready = s.keys.is_some() && server.is_some() && !n.relays.is_empty() && !busy;
+    let keys = s.keys(n);
+    let ready = keys.is_some() && server.is_some() && !n.relays.is_empty() && !busy;
     let b = egui::Button::new(RichText::new("Publish").strong().size(15.0).color(egui::Color32::BLACK)).fill(pal::accent()).min_size(egui::vec2(ui.available_width(), 30.0));
-    let hint = if s.keys.is_none() { "Unlock or create a key first" } else { "Upload the file and post it" };
+    let hint = if keys.is_none() { "Unlock or create a key first" } else { "Upload the file and post it" };
     if ui.add_enabled(ready, b).hint(hint).on_disabled_hover_text(hint).clicked() {
         let s = &mut app.daw.share;
         let n = &app.prefs.nostr;
         let post = nostr::Post { kind: if video { n.post_kind } else { PostKind::Note }, title: s.title.clone(), text: s.text.clone(), hashtags: nostr::parse_hashtags(&n.hashtags), dim: if video { s.dim } else { None } };
-        if let Some(k) = &s.keys {
+        if let Some(k) = keys {
             s.done = None;
-            s.job = Some(nostr::start(k.clone(), file.clone(), post, n.servers.clone(), n.relays.clone()));
+            s.job = Some(nostr::start(k, file.clone(), post, n.servers.clone(), n.relays.clone()));
         }
     }
     let s = &mut app.daw.share;
@@ -194,61 +211,78 @@ fn body(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// The key: create, bring, unlock, lock, back up, forget.
+/// The accounts: pick the one to post as, unlock it, and manage them (add, rename, remove,
+/// back up).
 fn account(app: &mut App, ui: &mut Ui) {
     super::render::heading(ui, "Account");
-    if account_body(&mut app.daw.share, &mut app.prefs.nostr, ui) {
+    let s = &mut app.daw.share;
+    let mut save = false;
+    if !s.migrated {
+        s.migrated = true;
+        save |= nostr::migrate(&mut app.prefs.nostr);
+    }
+    save |= account_body(s, &mut app.prefs.nostr, ui);
+    if save {
         save_prefs(app);
     }
 }
 
-/// Returns true when the settings changed (the npub).
+fn account_label(s: &ShareUi, a: &crate::settings::NostrAccount) -> String {
+    let name = if a.name.trim().is_empty() { short(&a.npub) } else { a.name.clone() };
+    if s.unlocked.contains_key(&a.id) { format!("{name} · unlocked") } else { name }
+}
+
+/// Returns true when the settings changed.
 fn account_body(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui: &mut Ui) -> bool {
-    let saved = nostr::saved_key();
-    let npub = prefs.npub.clone();
     let mut save = false;
     if let Some(e) = &s.error {
         ui.label(RichText::new(e).small().color(pal::warn()));
     }
-    if let Some(k) = s.keys.clone() {
+    if prefs.accounts.is_empty() {
+        ui.label(dim_label("A Nostr key is your account: posts are signed with it."));
+        if s.setup == KeySetup::No {
+            s.setup = KeySetup::Create;
+        }
+        return add_account(s, prefs, ui);
+    }
+
+    // the account posts go out from
+    ui.horizontal(|ui| {
+        ui.label(dim_label("Post as"));
+        let cur = prefs.accounts.iter().find(|a| a.id == prefs.current).map(|a| account_label(s, a)).unwrap_or_default();
+        egui::ComboBox::from_id_salt("nostr_account").selected_text(cur).width(220.0).show_ui(ui, |ui| {
+            for a in &prefs.accounts {
+                if ui.selectable_label(a.id == prefs.current, account_label(s, a)).hint(&a.npub).clicked() && a.id != prefs.current {
+                    prefs.current = a.id.clone();
+                    s.show_secret = false;
+                    s.wipe_secrets();
+                    save = true;
+                }
+            }
+        });
+        if ui.selectable_label(s.manage, "Manage…").hint("Add, rename, back up or remove accounts").clicked() {
+            s.manage = !s.manage;
+            s.names.clear();
+            s.confirm_remove = None;
+        }
+    });
+
+    let id = prefs.current.clone();
+    if let Some(k) = s.unlocked.get(&id).cloned() {
         ui.horizontal(|ui| {
             ui.label(RichText::new(short(&k.npub())).monospace()).hint(k.npub());
-            if ui.small_button("Copy").hint("Copy your public key (npub)").clicked() {
+            if ui.small_button("Copy").hint("Copy the public key (npub)").clicked() {
                 ui.ctx().copy_text(k.npub());
             }
             if ui.small_button("Lock").hint("Forget the unlocked key until you enter the password again").clicked() {
-                s.keys = None;
+                s.unlocked.remove(&id);
                 s.show_secret = false;
             }
-        });
-        ui.horizontal(|ui| {
             if ui.small_button(if s.show_secret { "Hide secret key" } else { "Show secret key…" }).hint("For a backup, or to use the same account in another app").clicked() {
                 s.show_secret = !s.show_secret;
             }
-            if !s.confirm_forget {
-                if ui.small_button("Forget key…").clicked() {
-                    s.confirm_forget = true;
-                }
-            } else {
-                ui.label(RichText::new("Without a backup the account is gone.").small().color(pal::warn()));
-                if ui.small_button("Forget").clicked() {
-                    match nostr::forget_key() {
-                        Ok(()) => {
-                            s.keys = None;
-                            s.show_secret = false;
-                            prefs.npub.clear();
-                            save = true;
-                        }
-                        Err(e) => s.error = Some(format!("Couldn't remove the key: {e}")),
-                    }
-                    s.confirm_forget = false;
-                }
-                if ui.small_button("Keep").clicked() {
-                    s.confirm_forget = false;
-                }
-            }
         });
-        if s.show_secret && s.keys.is_some() {
+        if s.show_secret {
             ui.label(RichText::new("Anyone with this key can post as you. Keep it private.").small().color(pal::warn()));
             ui.horizontal(|ui| {
                 ui.add(egui::Label::new(RichText::new(k.nsec()).monospace().small()).truncate());
@@ -257,15 +291,14 @@ fn account_body(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui:
                 }
             });
         }
-        return save;
-    }
-    if let Some(enc) = saved {
-        if !npub.is_empty() {
-            ui.label(RichText::new(short(&npub)).monospace()).hint(&npub);
-        }
+    } else if let Some(enc) = nostr::saved_key(&id) {
+        let npub = prefs.accounts.iter().find(|a| a.id == id).map(|a| a.npub.clone()).unwrap_or_default();
         let mut go = false;
         ui.horizontal(|ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut s.password).password(true).hint_text("Password").desired_width(200.0));
+            if !npub.is_empty() {
+                ui.label(RichText::new(short(&npub)).monospace()).hint(&npub);
+            }
+            let r = ui.add(egui::TextEdit::singleline(&mut s.password).password(true).hint_text("Password").desired_width(160.0));
             go = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             go |= ui.add_enabled(!s.password.is_empty(), egui::Button::new("Unlock")).clicked();
         });
@@ -274,11 +307,13 @@ fn account_body(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui:
                 Ok(k) => {
                     s.error = None;
                     let pk = k.npub();
-                    s.keys = Some(Arc::new(k));
+                    s.unlocked.insert(id.clone(), Arc::new(k));
                     s.wipe_secrets();
-                    if prefs.npub != pk {
-                        prefs.npub = pk;
-                        save = true;
+                    if let Some(a) = prefs.accounts.iter_mut().find(|a| a.id == id) {
+                        if a.npub != pk {
+                            a.npub = pk;
+                            save = true;
+                        }
                     }
                 }
                 Err(e) => {
@@ -287,17 +322,122 @@ fn account_body(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui:
                 }
             }
         }
-        return save;
+    } else {
+        ui.label(RichText::new("This account's key file is missing: remove the account or add its key again.").small().color(pal::warn()));
     }
-    // no key yet
+
+    if s.manage {
+        save |= manager(s, prefs, ui);
+    }
+    save
+}
+
+/// The account manager: one row per account, then adding one.
+fn manager(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui: &mut Ui) -> bool {
+    let mut save = false;
+    let mut remove = None;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        for a in prefs.accounts.iter_mut() {
+            let current = a.id == prefs.current;
+            let has_key = nostr::account_key_path(&a.id).is_some_and(|p| p.exists());
+            ui.horizontal(|ui| {
+                let name = s.names.entry(a.id.clone()).or_insert_with(|| a.name.clone());
+                let r = ui.add(egui::TextEdit::singleline(name).hint_text("Name").desired_width(110.0));
+                if r.lost_focus() && name.trim() != a.name {
+                    a.name = name.trim().to_string();
+                    save = true;
+                }
+                let npub = if a.npub.is_empty() { "locked".to_string() } else { short(&a.npub) };
+                ui.label(RichText::new(npub).monospace().small().color(pal::text_dim())).hint(if a.npub.is_empty() { "Unlock it once to see its public key" } else { &a.npub });
+                if !a.npub.is_empty() && ui.small_button("Copy").hint("Copy the public key (npub)").clicked() {
+                    ui.ctx().copy_text(a.npub.clone());
+                }
+                if !has_key {
+                    ui.label(RichText::new("no key file").small().color(pal::warn()));
+                } else if s.unlocked.contains_key(&a.id) {
+                    if ui.small_button("Lock").clicked() {
+                        s.unlocked.remove(&a.id);
+                        if current {
+                            s.show_secret = false;
+                        }
+                    }
+                } else {
+                    ui.label(RichText::new("locked").small().color(pal::text_dim()));
+                }
+                if current {
+                    ui.label(RichText::new("posting").small().color(pal::accent()));
+                } else if ui.small_button("Use").hint("Post as this account").clicked() {
+                    prefs.current = a.id.clone();
+                    s.show_secret = false;
+                    s.wipe_secrets();
+                    save = true;
+                }
+                if s.confirm_remove.as_deref() == Some(a.id.as_str()) {
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(a.id.clone());
+                    }
+                    if ui.small_button("Keep").clicked() {
+                        s.confirm_remove = None;
+                    }
+                } else if ui.small_button("Remove…").hint("Delete this account's key from this computer").clicked() {
+                    s.confirm_remove = Some(a.id.clone());
+                }
+            });
+            if s.confirm_remove.as_deref() == Some(a.id.as_str()) {
+                ui.label(RichText::new("Without a backup of its secret key the account is gone.").small().color(pal::warn()));
+            }
+        }
+        ui.horizontal(|ui| {
+            if s.setup == KeySetup::No && ui.small_button("Add account…").clicked() {
+                s.setup = KeySetup::Create;
+                s.wipe_secrets();
+                s.new_name.clear();
+            }
+            if s.unlocked.len() > 1 && ui.small_button("Lock all").clicked() {
+                s.unlocked.clear();
+                s.show_secret = false;
+            }
+        });
+        if s.setup != KeySetup::No {
+            ui.separator();
+            save |= add_account(s, prefs, ui);
+        }
+    });
+    if let Some(id) = remove {
+        match nostr::forget_key(&id) {
+            Ok(()) => {
+                prefs.accounts.retain(|a| a.id != id);
+                s.unlocked.remove(&id);
+                s.names.remove(&id);
+                if prefs.current == id {
+                    prefs.current = prefs.accounts.first().map(|a| a.id.clone()).unwrap_or_default();
+                    s.show_secret = false;
+                }
+                save = true;
+            }
+            Err(e) => s.error = Some(format!("Couldn't remove the key: {e}")),
+        }
+        s.confirm_remove = None;
+    }
+    save
+}
+
+/// Create a key or bring one (nsec) as a new account, saved encrypted with a password.
+fn add_account(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui: &mut Ui) -> bool {
+    let mut save = false;
     ui.horizontal(|ui| {
         ui.selectable_value(&mut s.setup, KeySetup::Create, "Create a key");
         ui.selectable_value(&mut s.setup, KeySetup::Import, "Use my key (nsec)");
+        if !prefs.accounts.is_empty() && ui.small_button("Cancel").clicked() {
+            s.setup = KeySetup::No;
+            s.wipe_secrets();
+        }
     });
     if s.setup == KeySetup::No {
-        ui.label(dim_label("A Nostr key is your account: posts are signed with it."));
-        return save;
+        return false;
     }
+    ui.add(egui::TextEdit::singleline(&mut s.new_name).hint_text(format!("Name (e.g. Account {})", prefs.accounts.len() + 1)).desired_width(200.0));
     if s.setup == KeySetup::Import {
         ui.add(egui::TextEdit::singleline(&mut s.nsec).password(true).hint_text("nsec1…").desired_width(f32::INFINITY));
     }
@@ -305,30 +445,36 @@ fn account_body(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui:
         ui.add(egui::TextEdit::singleline(&mut s.password).password(true).hint_text("New password").desired_width(150.0));
         ui.add(egui::TextEdit::singleline(&mut s.password2).password(true).hint_text("Repeat it").desired_width(150.0));
     });
-    ui.label(dim_label(&format!("The key is saved encrypted with this password (NIP-49) in {}. Karvus can't recover a forgotten password.", crate::ui::home_short(&nostr::key_path()))));
-    let mismatch = !s.password2.is_empty() && s.password != s.password2;
-    if mismatch {
+    ui.label(dim_label(&format!("The key is saved encrypted with this password (NIP-49) in {}. Karvus can't recover a forgotten password.", crate::ui::home_short(&nostr::keys_dir()))));
+    if !s.password2.is_empty() && s.password != s.password2 {
         ui.label(RichText::new("The passwords differ.").small().color(pal::warn()));
     }
-    let can = s.password.chars().count() >= 8 && s.password == s.password2 && (s.setup == KeySetup::Create || !s.nsec.trim().is_empty());
     if s.password.chars().count() < 8 && !s.password.is_empty() {
         ui.label(dim_label("Use at least 8 characters."));
     }
+    let can = s.password.chars().count() >= 8 && s.password == s.password2 && (s.setup == KeySetup::Create || !s.nsec.trim().is_empty());
     if ui.add_enabled(can, egui::Button::new("Save key")).clicked() {
-        let r = (|| -> anyhow::Result<Keys> {
+        let r = (|| -> anyhow::Result<(String, Keys)> {
             let k = if s.setup == KeySetup::Create { Keys::generate()? } else { Keys::from_secret(&s.nsec)? };
-            nostr::save_key(&nostr::encrypt_key(&k, &s.password, nostr::LOG_N)?)?;
-            Ok(k)
+            if prefs.accounts.iter().any(|a| a.npub == k.npub()) {
+                anyhow::bail!("that key is already an account here");
+            }
+            let id = nostr::new_account_id()?;
+            nostr::save_key(&id, &nostr::encrypt_key(&k, &s.password, nostr::LOG_N)?)?;
+            Ok((id, k))
         })();
         match r {
-            Ok(k) => {
+            Ok((id, k)) => {
                 s.error = None;
                 s.wipe_secrets();
                 s.setup = KeySetup::No;
                 // a new key: offer the backup right away
                 s.show_secret = true;
-                prefs.npub = k.npub();
-                s.keys = Some(Arc::new(k));
+                let name = if s.new_name.trim().is_empty() { format!("Account {}", prefs.accounts.len() + 1) } else { s.new_name.trim().to_string() };
+                s.new_name.clear();
+                prefs.accounts.push(crate::settings::NostrAccount { id: id.clone(), name, npub: k.npub() });
+                prefs.current = id.clone();
+                s.unlocked.insert(id, Arc::new(k));
                 save = true;
             }
             Err(e) => s.error = Some(format!("{e:#}")),

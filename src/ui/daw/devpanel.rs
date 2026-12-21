@@ -140,7 +140,7 @@ fn short(name: &str, title: &str) -> String {
 }
 
 fn knob_count(d: &Desc, g: &Group) -> usize {
-    g.params.iter().filter(|&&i| matches!(d.params[i].kind, PK::Lin(_) | PK::Log(_) | PK::Int | PK::Text(_))).count()
+    g.params.iter().filter(|&&i| matches!(d.params[i].kind, PK::Lin(_) | PK::Log(_) | PK::Int | PK::Text(_) | PK::Shown(_))).count()
 }
 
 /// Inner width of a card: up to six knobs a row, at least a graph's width.
@@ -152,7 +152,7 @@ fn card_width(d: &Desc, g: &Group) -> f32 {
 
 fn card(ui: &mut Ui, sh: &Shared, g: &Group) {
     let d = sh.desc;
-    let knobs: Vec<usize> = g.params.iter().copied().filter(|&i| matches!(d.params[i].kind, PK::Lin(_) | PK::Log(_) | PK::Int | PK::Text(_))).collect();
+    let knobs: Vec<usize> = g.params.iter().copied().filter(|&i| matches!(d.params[i].kind, PK::Lin(_) | PK::Log(_) | PK::Int | PK::Text(_) | PK::Shown(_))).collect();
     let switches: Vec<usize> = g.params.iter().copied().filter(|&i| matches!(d.params[i].kind, PK::Toggle | PK::Choice(_))).collect();
     let width = card_width(d, g);
     egui::Frame::new().fill(pal::bg_raised()).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {

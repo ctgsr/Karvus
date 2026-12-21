@@ -41,10 +41,21 @@ pub enum VideoFxType {
     Kaleidoscope,
     Lut,
     Mask,
+    Bulge,
+    Ripple,
+    Polar,
+    Tile,
+    Glitch,
+    ZoomBlur,
+    MotionBlur,
+    Edges,
+    Halftone,
+    GradientMap,
+    Pattern,
 }
 
 impl VideoFxType {
-    pub const ALL: [VideoFxType; 32] = [
+    pub const ALL: [VideoFxType; 43] = [
         Self::Transform,
         Self::Pulse,
         Self::Hit,
@@ -77,6 +88,17 @@ impl VideoFxType {
         Self::Kaleidoscope,
         Self::Lut,
         Self::Mask,
+        Self::Bulge,
+        Self::Ripple,
+        Self::Polar,
+        Self::Tile,
+        Self::Glitch,
+        Self::ZoomBlur,
+        Self::MotionBlur,
+        Self::Edges,
+        Self::Halftone,
+        Self::GradientMap,
+        Self::Pattern,
     ];
 
     pub fn name(self) -> &'static str {
@@ -114,6 +136,17 @@ impl VideoFxType {
             Kaleidoscope => "Kaleidoscope",
             Lut => "LUT (.cube)",
             Mask => "Mask",
+            Bulge => "Bulge / pinch",
+            Ripple => "Ripple",
+            Polar => "Polar",
+            Tile => "Tile",
+            Glitch => "Glitch",
+            ZoomBlur => "Zoom blur",
+            MotionBlur => "Motion blur",
+            Edges => "Edges / toon",
+            Halftone => "Halftone",
+            GradientMap => "Gradient map",
+            Pattern => "Pattern",
         }
     }
 
@@ -152,6 +185,17 @@ impl VideoFxType {
             Kaleidoscope => "Fold the picture into mirrored slices around its middle",
             Lut => "A colour look from a .cube file (film emulations, camera log to video…)",
             Mask => "Show only a rectangle, ellipse or diamond of the cell (or everything but it), with a soft edge",
+            Bulge => "Swell the picture out from a point like a fish-eye lens, or pinch it in",
+            Ripple => "Rings of waves spreading from a point, like a drop in water",
+            Polar => "Wrap the picture around its middle (tiny planet), or unroll a round picture into a strip",
+            Tile => "Repeat the picture across the cell, optionally mirroring every other copy",
+            Glitch => "Bands of the picture torn sideways with their colours split, changing in jumps",
+            ZoomBlur => "Streaks rushing towards (or from) a point",
+            MotionBlur => "Smear along a direction, as if moving fast",
+            Edges => "Find the outlines: cartoon lines over the colours, lines alone, or glowing neon lines",
+            Halftone => "Print-style dots, big where the picture is dark",
+            GradientMap => "Recolour from a dark colour to a light one by brightness (duotone)",
+            Pattern => "Draw a moving pattern (plasma, rings, stripes, checker, tunnel, spiral, gradient) over or instead of the picture: with a colour source it makes backgrounds",
         }
     }
 
@@ -341,6 +385,72 @@ impl VideoFxType {
                 ];
                 P
             }
+            Bulge => {
+                const P: &[ParamDesc] = &[lin("Amount", -1.0, 1.0, 0.5, ""), lin("Radius", 0.05, 1.5, 0.6, ""), lin("Centre X", 0.0, 1.0, 0.5, ""), lin("Centre Y", 0.0, 1.0, 0.5, "")];
+                P
+            }
+            Ripple => {
+                const P: &[ParamDesc] = &[lin("Amount", 0.0, 0.2, 0.03, ""), lin("Waves", 1.0, 40.0, 10.0, ""), lin("Speed", -8.0, 8.0, 2.0, "/s"), lin("Centre X", 0.0, 1.0, 0.5, ""), lin("Centre Y", 0.0, 1.0, 0.5, "")];
+                P
+            }
+            Polar => {
+                const P: &[ParamDesc] = &[choice("Mode", &["Wrap (tiny planet)", "Unwrap"], 0.0), lin("Amount", 0.0, 1.0, 1.0, ""), lin("Turn", -180.0, 180.0, 0.0, "°")];
+                P
+            }
+            Tile => {
+                const P: &[ParamDesc] = &[int("Across", 1.0, 16.0, 3.0), int("Down", 1.0, 16.0, 3.0), choice("Mirror", &["Off", "On"], 1.0)];
+                P
+            }
+            Glitch => {
+                const P: &[ParamDesc] = &[lin("Amount", 0.0, 1.0, 0.4, ""), lin("Band height", 2.0, 120.0, 24.0, "px"), lin("Rate", 1.0, 30.0, 12.0, "/s"), lin("Colour shift", 0.0, 40.0, 8.0, "px")];
+                P
+            }
+            ZoomBlur => {
+                const P: &[ParamDesc] = &[lin("Amount", 0.0, 1.0, 0.3, ""), lin("Centre X", 0.0, 1.0, 0.5, ""), lin("Centre Y", 0.0, 1.0, 0.5, "")];
+                P
+            }
+            MotionBlur => {
+                const P: &[ParamDesc] = &[lin("Length", 0.0, 120.0, 24.0, "px"), lin("Angle", -180.0, 180.0, 0.0, "°")];
+                P
+            }
+            Edges => {
+                const P: &[ParamDesc] = &[
+                    choice("Look", &["Toon lines", "Lines only", "Neon"], 0.0),
+                    lin("Amount", 0.0, 2.0, 1.0, ""),
+                    lin("Thickness", 0.5, 8.0, 1.5, "px"),
+                    lin("Hue", 0.0, 360.0, 190.0, "°"),
+                    lin("Saturation", 0.0, 1.0, 0.0, ""),
+                ];
+                P
+            }
+            Halftone => {
+                const P: &[ParamDesc] = &[lin("Dot size", 3.0, 40.0, 8.0, "px"), lin("Angle", -90.0, 90.0, 45.0, "°"), lin("Amount", 0.0, 1.0, 1.0, ""), choice("Ink", &["Black", "Colour"], 0.0)];
+                P
+            }
+            GradientMap => {
+                const P: &[ParamDesc] = &[
+                    lin("Dark hue", 0.0, 360.0, 260.0, "°"),
+                    lin("Dark brightness", 0.0, 1.0, 0.15, ""),
+                    lin("Light hue", 0.0, 360.0, 40.0, "°"),
+                    lin("Light brightness", 0.0, 1.0, 1.0, ""),
+                    lin("Saturation", 0.0, 1.0, 0.8, ""),
+                    lin("Amount", 0.0, 1.0, 1.0, ""),
+                ];
+                P
+            }
+            Pattern => {
+                const P: &[ParamDesc] = &[
+                    choice("Pattern", &PATTERNS, 0.0),
+                    lin("Scale", 0.1, 8.0, 1.0, "×"),
+                    lin("Speed", -4.0, 4.0, 0.5, "/s"),
+                    lin("Hue A", 0.0, 360.0, 300.0, "°"),
+                    lin("Hue B", 0.0, 360.0, 190.0, "°"),
+                    lin("Saturation", 0.0, 1.0, 0.8, ""),
+                    lin("Amount", 0.0, 1.0, 1.0, ""),
+                    choice("Mix", &["Replace", "Multiply", "Add", "Screen"], 0.0),
+                ];
+                P
+            }
         }
     }
 
@@ -348,6 +458,9 @@ impl VideoFxType {
         self.params().iter().map(|p| p.default).collect()
     }
 }
+
+/// The Pattern effect's patterns, in its parameter's order.
+pub const PATTERNS: [&str; 7] = ["Plasma", "Rings", "Stripes", "Checker", "Tunnel", "Spiral", "Gradient"];
 
 /// How a cell mixes with what is under it. Each one is exact with the GPU's fixed blending
 /// (see `gpu::blend_state`), so both compositors draw the same.

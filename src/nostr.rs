@@ -206,19 +206,46 @@ pub fn decrypt_key(ncryptsec: &str, password: &str) -> Result<Keys> {
     Ok(keys)
 }
 
-// ---- the saved key ----
+// ---- the saved keys (accounts) ----
 
-/// `~/.config/karvus/nostr-key`: the `ncryptsec1…` only (never the plain key).
+/// `~/.config/karvus/nostr-key`: the single key of older versions (moved into
+/// [`keys_dir`] as an account by [`migrate`]).
 pub fn key_path() -> PathBuf {
     crate::settings::config_dir().join("nostr-key")
 }
 
-pub fn saved_key() -> Option<String> {
-    std::fs::read_to_string(key_path()).ok().map(|s| s.trim().to_string()).filter(|s| s.starts_with("ncryptsec1"))
+/// `~/.config/karvus/nostr-keys/`: one `ncryptsec1…` file per account (never the plain key).
+pub fn keys_dir() -> PathBuf {
+    crate::settings::config_dir().join("nostr-keys")
 }
 
-pub fn save_key(ncryptsec: &str) -> Result<()> {
-    let p = key_path();
+/// An account id names its key file: hex digits only, so a hand-edited settings file can't
+/// point outside [`keys_dir`].
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn account_key_path(id: &str) -> Option<PathBuf> {
+    valid_id(id).then(|| keys_dir().join(id))
+}
+
+/// A fresh account id.
+pub fn new_account_id() -> Result<String> {
+    Ok(hex(&random::<8>()?))
+}
+
+fn read_key(p: &Path) -> Option<String> {
+    std::fs::read_to_string(p).ok().map(|s| s.trim().to_string()).filter(|s| s.starts_with("ncryptsec1"))
+}
+
+/// The encrypted key of account `id`.
+pub fn saved_key(id: &str) -> Option<String> {
+    read_key(&account_key_path(id)?)
+}
+
+/// Save account `id`'s encrypted key (a private file, written then renamed).
+pub fn save_key(id: &str, ncryptsec: &str) -> Result<()> {
+    let p = account_key_path(id).ok_or_else(|| anyhow!("bad account id"))?;
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
@@ -234,11 +261,38 @@ pub fn save_key(ncryptsec: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn forget_key() -> Result<()> {
-    match std::fs::remove_file(key_path()) {
+/// Delete account `id`'s key file.
+pub fn forget_key(id: &str) -> Result<()> {
+    let p = account_key_path(id).ok_or_else(|| anyhow!("bad account id"))?;
+    match std::fs::remove_file(p) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
     }
+}
+
+/// Bring settings up to date: the old single key becomes an account, and a current account
+/// that is gone falls back to the first. Returns true when `n` changed.
+pub fn migrate(n: &mut crate::settings::NostrSettings) -> bool {
+    let mut changed = false;
+    if let Some(enc) = read_key(&key_path()) {
+        if let Ok(id) = new_account_id() {
+            if save_key(&id, &enc).is_ok() {
+                let _ = std::fs::remove_file(key_path());
+                let name = if n.accounts.is_empty() { "Main".to_string() } else { format!("Account {}", n.accounts.len() + 1) };
+                n.accounts.push(crate::settings::NostrAccount { id: id.clone(), name, npub: std::mem::take(&mut n.npub) });
+                if n.current.is_empty() {
+                    n.current = id;
+                }
+                changed = true;
+            }
+        }
+    }
+    n.accounts.retain(|a| valid_id(&a.id));
+    if !n.accounts.iter().any(|a| a.id == n.current) {
+        n.current = n.accounts.first().map(|a| a.id.clone()).unwrap_or_default();
+        changed = true;
+    }
+    changed
 }
 
 // ---- addresses ----
@@ -579,6 +633,16 @@ mod tests {
         // the id is the hash of NIP-01's serialisation
         let ser = format!(r#"[0,"{}",1700000000,1,[["t","ytpmv"]],"hi \"there\"\né ✓ \u0001"]"#, ev.pubkey);
         assert_eq!(ev.id, hex(&Sha256::digest(ser.as_bytes())));
+    }
+
+    /// Account ids name files in the keys folder: nothing else gets a path.
+    #[test]
+    fn account_ids() {
+        let id = new_account_id().unwrap();
+        assert_eq!(account_key_path(&id).unwrap(), keys_dir().join(&id));
+        for bad in ["", "../x", "a/b", "nostr-key", &"a".repeat(40)] {
+            assert!(account_key_path(bad).is_none(), "{bad}");
+        }
     }
 
     /// NIP-49's test vector, and a round trip.

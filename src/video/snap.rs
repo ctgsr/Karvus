@@ -407,7 +407,17 @@ impl VideoSnap {
                             }
                         };
                         let off = a.offset as f64 / a.buf.sample_rate.max(1) as f64 + v.offset;
-                        events.push(Event { start: tm.secs(c.start), end: tm.secs(c.end()), index: 0, key: 60, vel: 100, source: si, src_start: off, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1, mods: None, fx: clip_fx(c) });
+                        // the clip's fades fade its picture too (after its own effects)
+                        let mut fx = clip_fx(c);
+                        if a.fade_in.len > 0.0 || a.fade_out.len > 0.0 {
+                            let ms = |from: f64, to: f64| (tm.dur(from, to) * 1000.0) as f32;
+                            let mut fade = super::fx::VideoFx::new(super::fx::VideoFxType::NoteFade);
+                            fade.params = vec![ms(c.start, c.start + a.fade_in.len.max(0.0)), ms(c.end() - a.fade_out.len.max(0.0), c.end())];
+                            let mut list = fx.map(|f| (*f).clone()).unwrap_or_default();
+                            list.push(fade);
+                            fx = Some(Arc::new(list));
+                        }
+                        events.push(Event { start: tm.secs(c.start), end: tm.secs(c.end()), index: 0, key: 60, vel: 100, source: si, src_start: off, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1, mods: None, fx });
                     }
                 }
             }
@@ -482,6 +492,32 @@ mod tests {
         ];
         tr.clips.push(Clip { id: 99, name: "c".into(), start: 4.0, len: 4.0, data: ClipData::Midi(notes), muted: false, pattern: 0, ..Default::default() });
         (p, t)
+    }
+
+    /// An audio clip's fades reach its picture: a note fade as long as each, in seconds.
+    #[test]
+    fn audio_clip_fades_fade_the_picture() {
+        use crate::daw::project::{AudioClip, Fade};
+        let mut p = Project { bpm: 120.0, ..Default::default() };
+        let t = p.add_track(TrackKind::Audio, "A");
+        let buf = std::sync::Arc::new(crate::audio::AudioBuf { channels: vec![vec![0.0; 48_000 * 4]], sample_rate: 48_000 });
+        let clip = |fin: f64, fout: f64| Clip {
+            id: 7,
+            start: 2.0,
+            len: 4.0,
+            data: ClipData::Audio(AudioClip { buf: buf.clone(), offset: 0, gain: 1.0, path: None, video: Some("a.mp4".into()), fade_in: Fade { len: fin, curve: 0.0 }, fade_out: Fade { len: fout, curve: 0.0 } }),
+            ..Default::default()
+        };
+        p.track_mut(t).unwrap().clips.push(clip(0.0, 0.0));
+        let s = VideoSnap::build(&p);
+        assert!(s.layer(t).unwrap().events[0].fx.is_none(), "no fades, no effect");
+        p.track_mut(t).unwrap().clips[0] = clip(1.0, 0.5);
+        let s = VideoSnap::build(&p);
+        let fx = s.layer(t).unwrap().events[0].fx.clone().unwrap();
+        assert_eq!(fx.len(), 1);
+        assert_eq!(fx[0].kind, crate::video::fx::VideoFxType::NoteFade);
+        // a beat is half a second at 120 BPM
+        assert_eq!(fx[0].params, vec![500.0, 250.0]);
     }
 
     #[test]

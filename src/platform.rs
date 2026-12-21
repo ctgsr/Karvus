@@ -163,7 +163,7 @@ pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
 /// link): `XDG_RUNTIME_DIR` when set, else `karvus/run` in the cache, made 0700 on Unix (on
 /// Windows the local app-data folder is the user's own). Never the shared temp folder.
 pub fn private_runtime_dir() -> std::io::Result<PathBuf> {
-    if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_absolute() && d.is_dir()) {
+    if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_absolute() && is_own_private_dir(d)) {
         return Ok(d);
     }
     let d = cache_base().join("karvus").join("run");
@@ -177,14 +177,17 @@ pub fn private_runtime_dir() -> std::io::Result<PathBuf> {
     }
     #[cfg(not(unix))]
     std::fs::create_dir_all(&d)?;
+    if !is_own_private_dir(&d) {
+        return Err(std::io::Error::other(format!("{} is not a private folder", d.display())));
+    }
     Ok(d)
 }
 
-/// Is `path` a plain file (not a link) of ours that nobody else can read or write? (Always
-/// true on Windows, where the folders it is used in are the user's own.)
-pub fn is_own_private_file(path: &Path) -> bool {
+/// Is `path` a real folder (not a link) of ours that nobody else can list or write? (Always
+/// true for a folder on Windows, where the ones used are the user's own.)
+pub fn is_own_private_dir(path: &Path) -> bool {
     let Ok(m) = std::fs::symlink_metadata(path) else { return false };
-    if !m.file_type().is_file() {
+    if !m.file_type().is_dir() {
         return false;
     }
     #[cfg(unix)]
@@ -196,6 +199,35 @@ pub fn is_own_private_file(path: &Path) -> bool {
     {
         true
     }
+}
+
+/// The contents of `path` (at most `cap` bytes) if it is a plain file of ours that nobody
+/// else can read or write. The checks are made on the opened file, which is opened without
+/// following a link, so the file can't be swapped between the check and the read.
+pub fn read_own_private_file(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = o.open(path).ok()?;
+    let m = f.metadata().ok()?;
+    if !m.file_type().is_file() || m.len() > cap {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if m.uid() != unsafe { libc::getuid() } || m.mode() & 0o077 != 0 {
+            return None;
+        }
+    }
+    let mut buf = Vec::new();
+    f.take(cap).read_to_end(&mut buf).ok()?;
+    Some(buf)
 }
 
 /// `std::fs::canonicalize`, without the `\\?\` prefix Windows adds to drive paths (which
@@ -239,6 +271,28 @@ pub fn is_hidden(e: &std::fs::DirEntry) -> bool {
     {
         let _ = e;
         false
+    }
+}
+
+/// Show `path` in the system's file manager: a folder opened, a file in its folder (selected
+/// where the file manager can do that).
+pub fn show_in_file_manager(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut c = std::process::Command::new("explorer");
+        if path.is_dir() {
+            c.arg(path);
+        } else {
+            let mut a = std::ffi::OsString::from("/select,");
+            a.push(path);
+            c.arg(a);
+        }
+        c.spawn().map(|_| ())
+    }
+    #[cfg(not(windows))]
+    {
+        let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
+        std::process::Command::new("xdg-open").arg(dir).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map(|_| ())
     }
 }
 

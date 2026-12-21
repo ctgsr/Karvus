@@ -255,6 +255,7 @@ pub fn value_text(d: &ParamDesc, v: f32) -> String {
         PK::Int if d.name == "Note" => crate::dsp::notes::OctaveConvention::FlStudio.midi_to_name(v.round() as i32),
         PK::Int => format!("{}", v.round() as i32),
         PK::Text(f) => f(v.round()),
+        PK::Shown(f) => f(v),
         PK::Choice(opts) => opts.get(v.round().max(0.0) as usize).copied().unwrap_or("?").to_string(),
         PK::Toggle => if v > 0.5 { "On" } else { "Off" }.to_string(),
     }

@@ -20,6 +20,8 @@ pub enum PK {
     /// Whole numbers shown by the given function (devices whose controls are another
     /// program's raw values, such as the FL engines).
     Text(fn(f32) -> String),
+    /// Continuous values shown by the given function (an FL engine's 0..1 float controls).
+    Shown(fn(f32) -> String),
 }
 
 impl PartialEq for PK {
@@ -29,7 +31,7 @@ impl PartialEq for PK {
             (PK::Int, PK::Int) | (PK::Toggle, PK::Toggle) => true,
             (PK::Choice(a), PK::Choice(b)) => a == b,
             // a device's own label function: the same kind of control
-            (PK::Text(_), PK::Text(_)) => true,
+            (PK::Text(_), PK::Text(_)) | (PK::Shown(_), PK::Shown(_)) => true,
             _ => false,
         }
     }
@@ -52,6 +54,9 @@ pub(crate) const fn log(name: &'static str, min: f32, max: f32, default: f32, un
 }
 pub(crate) const fn text(name: &'static str, min: f32, max: f32, default: f32, show: fn(f32) -> String) -> ParamDesc {
     ParamDesc { name, min, max, default, kind: PK::Text(show) }
+}
+pub(crate) const fn ftext(name: &'static str, min: f32, max: f32, default: f32, show: fn(f32) -> String) -> ParamDesc {
+    ParamDesc { name, min, max, default, kind: PK::Shown(show) }
 }
 pub(crate) const fn int(name: &'static str, min: f32, max: f32, default: f32) -> ParamDesc {
     ParamDesc { name, min, max, default, kind: PK::Int }

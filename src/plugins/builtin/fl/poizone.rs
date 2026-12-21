@@ -8,7 +8,7 @@
 //! tape delay, the arpeggiator and the master gain. Voices render one at a time here (FL's SSE
 //! path runs four lanes, with its own noise order); each instance has its own random numbers.
 
-use crate::dsp::effects::{choice, text, toggle, ParamDesc};
+use crate::dsp::effects::{choice, ftext, text, toggle, ParamDesc};
 use crate::plugins::builtin::{Cx, Desc, Dsp};
 use crate::plugins::{MidiEvent, TUNING};
 
@@ -98,58 +98,58 @@ const DIVS: &[&str] = &["1/2", "1", "2", "3", "4", "8", "16"];
 /// FL index, mapping and the device parameter, in the order the panel shows them.
 const TABLE: &[(usize, Map, ParamDesc)] = &[
     (0, Map::Raw, toggle("Osc A pulse", false)),
-    (1, Map::Raw, text("Osc A width", 0.0, 1.0, 1.0, pct)),
+    (1, Map::Raw, ftext("Osc A width", 0.0, 1.0, 1.0, pct)),
     (4, Map::Raw, toggle("Osc B pulse", false)),
-    (5, Map::Raw, text("Osc B width", 0.0, 1.0, 1.0, pct)),
+    (5, Map::Raw, ftext("Osc B width", 0.0, 1.0, 1.0, pct)),
     (6, Map::Semis, text("Osc B semitones", -24.0, 24.0, 0.0, |v| format!("{:+} st", v.round() as i32))),
-    (7, Map::Raw, text("Osc B detune", 0.0, 1.0, 0.0, |v| format!("{:+.0} c", v * 50.0))),
-    (8, Map::Raw, text("Osc balance", 0.0, 1.0, 0.0, |v| format!("A {} / B {}", ((1.0 - v) * 100.0).round(), (v * 100.0).round()))),
+    (7, Map::Raw, ftext("Osc B detune", 0.0, 1.0, 0.0, |v| format!("{:+.0} c", v * 50.0))),
+    (8, Map::Raw, ftext("Osc balance", 0.0, 1.0, 0.0, |v| format!("A {} / B {}", ((1.0 - v) * 100.0).round(), (v * 100.0).round()))),
     (2, Map::Raw, toggle("Sync", false)),
     (3, Map::Raw, toggle("Ring mod", false)),
-    (9, Map::Raw, text("Noise", 0.0, 1.0, 0.0, pct)),
-    (18, Map::Raw, text("Cutoff", 0.0, 1.0, 1.0, pct)),
-    (19, Map::Raw, text("Resonance", 0.0, 1.0, 0.0, pct)),
+    (9, Map::Raw, ftext("Noise", 0.0, 1.0, 0.0, pct)),
+    (18, Map::Raw, ftext("Cutoff", 0.0, 1.0, 1.0, pct)),
+    (19, Map::Raw, ftext("Resonance", 0.0, 1.0, 0.0, pct)),
     (66, Map::Sel(2.0), choice("Filter mode", &["Low pass", "Band pass", "High pass"], 0.0)),
-    (20, Map::Raw, text("Key tracking", 0.0, 1.0, 0.0, pct)),
-    (21, Map::Raw, text("Velocity tracking", 0.0, 1.0, 0.0, pct)),
-    (22, Map::Raw, text("Amp attack", 0.0, 1.0, 0.0, ms!(1.0, 5000.0))),
-    (23, Map::Raw, text("Amp decay", 0.0, 1.0, 1.0, ms!(5.0, 20000.0))),
-    (24, Map::Raw, text("Amp sustain", 0.0, 1.0, 1.0, pct)),
-    (25, Map::Raw, text("Amp release", 0.0, 1.0, 0.0, ms!(15.0, 10000.0))),
-    (10, Map::Raw, text("Mod env amount", 0.0, 1.0, 0.5, bip)),
+    (20, Map::Raw, ftext("Key tracking", 0.0, 1.0, 0.0, pct)),
+    (21, Map::Raw, ftext("Velocity tracking", 0.0, 1.0, 0.0, pct)),
+    (22, Map::Raw, ftext("Amp attack", 0.0, 1.0, 0.0, ms!(1.0, 5000.0))),
+    (23, Map::Raw, ftext("Amp decay", 0.0, 1.0, 1.0, ms!(5.0, 20000.0))),
+    (24, Map::Raw, ftext("Amp sustain", 0.0, 1.0, 1.0, pct)),
+    (25, Map::Raw, ftext("Amp release", 0.0, 1.0, 0.0, ms!(15.0, 10000.0))),
+    (10, Map::Raw, ftext("Mod env amount", 0.0, 1.0, 0.5, bip)),
     (65, Map::Sel(4.0), choice("Mod env to", &["Cutoff", "Pitch A", "Pitch A + B", "Width A", "Width A + B"], 0.0)),
-    (11, Map::Raw, text("Mod env attack", 0.0, 1.0, 0.0, ms!(5.0, 50000.0))),
-    (12, Map::Raw, text("Mod env decay", 0.0, 1.0, 1.0, ms!(5.0, 50000.0))),
-    (13, Map::Raw, text("Mod env sustain", 0.0, 1.0, 1.0, pct)),
-    (14, Map::Raw, text("Mod env release", 0.0, 1.0, 1.0, ms!(5.0, 50000.0))),
-    (26, Map::Raw, text("LFO amount", 0.0, 1.0, 0.5, bip)),
+    (11, Map::Raw, ftext("Mod env attack", 0.0, 1.0, 0.0, ms!(5.0, 50000.0))),
+    (12, Map::Raw, ftext("Mod env decay", 0.0, 1.0, 1.0, ms!(5.0, 50000.0))),
+    (13, Map::Raw, ftext("Mod env sustain", 0.0, 1.0, 1.0, pct)),
+    (14, Map::Raw, ftext("Mod env release", 0.0, 1.0, 1.0, ms!(5.0, 50000.0))),
+    (26, Map::Raw, ftext("LFO amount", 0.0, 1.0, 0.5, bip)),
     (67, Map::Sel(5.0), choice("LFO to", &["Cutoff", "Pitch A", "Pitch A + B", "Width A", "Width A + B", "Pan"], 0.0)),
     (68, Map::Sel(4.0), choice("LFO shape", &["Saw", "Square", "Triangle", "Sine", "Random"], 2.0)),
-    (28, Map::Raw, text("LFO rate", 0.0, 1.0, 0.2, |v| format!("{:.2} Hz", clampf(v * v * v * v * v * 30.0, 0.0, 30.0)))),
+    (28, Map::Raw, ftext("LFO rate", 0.0, 1.0, 0.2, |v| format!("{:.2} Hz", clampf(v * v * v * v * v * 30.0, 0.0, 30.0)))),
     (80, Map::Raw, choice("LFO sync", &["Off", "1", "2", "3", "4", "8", "12", "16", "32", "64", "128"], 0.0)),
     (27, Map::Raw, toggle("LFO retrigger", false)),
-    (43, Map::Raw, text("Mod wheel amount", 0.0, 1.0, 0.5, bip)),
+    (43, Map::Raw, ftext("Mod wheel amount", 0.0, 1.0, 0.5, bip)),
     (71, Map::Sel(4.0), choice("Mod wheel to", &["Cutoff", "LFO amount", "Pitch A", "Width A", "Width A + B"], 0.0)),
-    (157, Map::Raw, text("Mod wheel", 0.0, 1.0, 0.0, pct)),
-    (158, Map::Raw, text("Pitch bend", 0.0, 1.0, 0.5, bip)),
+    (157, Map::Raw, ftext("Mod wheel", 0.0, 1.0, 0.0, pct)),
+    (158, Map::Raw, ftext("Pitch bend", 0.0, 1.0, 0.5, bip)),
     (78, Map::Raw, text("Bend range", 0.0, 23.0, 0.0, |v| format!("{} st", v.round() as i32 + 1))),
-    (15, Map::Raw, text("Gain", 0.0, 1.0, 0.5, |v| format!("{:+.1} dB", 20.0 * ((v * 1.5) - 1.0)))),
+    (15, Map::Raw, ftext("Gain", 0.0, 1.0, 0.5, |v| format!("{:+.1} dB", 20.0 * ((v * 1.5) - 1.0)))),
     (17, Map::Semis, text("Transpose", -24.0, 24.0, 0.0, |v| format!("{:+} st", v.round() as i32))),
-    (16, Map::Raw, text("Fine", 0.0, 1.0, 0.5, |v| format!("{:+.0} c", (v * 2.0 - 1.0) * 100.0))),
+    (16, Map::Raw, ftext("Fine", 0.0, 1.0, 0.5, |v| format!("{:+.0} c", (v * 2.0 - 1.0) * 100.0))),
     (44, Map::Raw, toggle("Mono", false)),
     (76, Map::Raw, text("Polyphony", 0.0, 63.0, 12.0, |v| format!("{}", v.round() as i32 + 1))),
     (75, Map::Raw, choice("Unison", &["1", "2", "3", "4", "8", "12", "16"], 0.0)),
-    (29, Map::Raw, text("Unison detune", 0.0, 1.0, 0.1, pct)),
-    (30, Map::Raw, text("Unison pan", 0.0, 1.0, 0.0, pct)),
+    (29, Map::Raw, ftext("Unison detune", 0.0, 1.0, 0.1, pct)),
+    (30, Map::Raw, ftext("Unison pan", 0.0, 1.0, 0.0, pct)),
     (45, Map::Raw, toggle("Octaver", false)),
-    (46, Map::Raw, text("Glide time", 0.0, 1.0, 0.0, |v| format!("{:.0} ms", clampf(v * v * v, 0.0, 1.0) * 2000.0))),
+    (46, Map::Raw, ftext("Glide time", 0.0, 1.0, 0.0, |v| format!("{:.0} ms", clampf(v * v * v, 0.0, 1.0) * 2000.0))),
     (72, Map::Raw, toggle("Glide held", false)),
     (73, Map::Raw, toggle("Glide static", false)),
     (69, Map::Sel(4.0), choice("Arpeggiator", &["Off", "Up", "Down", "Up / down", "Random"], 0.0)),
     (70, Map::Sel(3.0), choice("Arp range", &["1 oct", "2 oct", "3 oct", "4 oct"], 0.0)),
     (77, Map::Raw, choice("Arp speed", DIVS, 1.0)),
-    (47, Map::Raw, text("Gate mix", 0.0, 1.0, 0.0, pct)),
-    (48, Map::Raw, text("Gate smooth", 0.0, 1.0, 0.0, pct)),
+    (47, Map::Raw, ftext("Gate mix", 0.0, 1.0, 0.0, pct)),
+    (48, Map::Raw, ftext("Gate smooth", 0.0, 1.0, 0.0, pct)),
     (79, Map::Raw, choice("Gate speed", DIVS, 0.0)),
     (49, Map::Step, toggle("Gate 1", true)),
     (50, Map::Step, toggle("Gate 2", false)),
@@ -168,17 +168,17 @@ const TABLE: &[(usize, Map, ParamDesc)] = &[
     (63, Map::Step, toggle("Gate 15", true)),
     (64, Map::Step, toggle("Gate 16", false)),
     (39, Map::Raw, toggle("Chorus", false)),
-    (40, Map::Raw, text("Chorus rate", 0.0, 1.0, 0.5, |v| format!("{:.2} Hz", v * 5.0 + 0.1))),
-    (41, Map::Raw, text("Chorus depth", 0.0, 1.0, 0.5, pct)),
-    (42, Map::Raw, text("Chorus wet", 0.0, 1.0, 0.4, pct)),
+    (40, Map::Raw, ftext("Chorus rate", 0.0, 1.0, 0.5, |v| format!("{:.2} Hz", v * 5.0 + 0.1))),
+    (41, Map::Raw, ftext("Chorus depth", 0.0, 1.0, 0.5, pct)),
+    (42, Map::Raw, ftext("Chorus wet", 0.0, 1.0, 0.4, pct)),
     (31, Map::Raw, toggle("Delay", false)),
-    (32, Map::Raw, text("Delay time L", 0.0, 1.0, 3.0 / 7.0, |v| format!("{}/16", (v * 7.0) as i32 + 1))),
-    (33, Map::Raw, text("Delay time R", 0.0, 1.0, 3.0 / 7.0, |v| format!("{}/16", (v * 7.0) as i32 + 1))),
-    (34, Map::Raw, text("Delay feedback", 0.0, 1.0, 0.5, pct)),
-    (35, Map::Raw, text("Delay modulation", 0.0, 1.0, 0.3, pct)),
-    (36, Map::Raw, text("Delay low cut", 0.0, 1.0, 0.0, |v| format!("{:.0} Hz", powf32(2.0, v * 10.0) * 10.0))),
-    (37, Map::Raw, text("Delay high cut", 0.0, 1.0, 1.0, |v| format!("{:.0} Hz", powf32(2.0, v * 6.6) * 200.0))),
-    (38, Map::Raw, text("Delay wet", 0.0, 1.0, 0.5, pct)),
+    (32, Map::Raw, ftext("Delay time L", 0.0, 1.0, 3.0 / 7.0, |v| format!("{}/16", (v * 7.0) as i32 + 1))),
+    (33, Map::Raw, ftext("Delay time R", 0.0, 1.0, 3.0 / 7.0, |v| format!("{}/16", (v * 7.0) as i32 + 1))),
+    (34, Map::Raw, ftext("Delay feedback", 0.0, 1.0, 0.5, pct)),
+    (35, Map::Raw, ftext("Delay modulation", 0.0, 1.0, 0.3, pct)),
+    (36, Map::Raw, ftext("Delay low cut", 0.0, 1.0, 0.0, |v| format!("{:.0} Hz", powf32(2.0, v * 10.0) * 10.0))),
+    (37, Map::Raw, ftext("Delay high cut", 0.0, 1.0, 1.0, |v| format!("{:.0} Hz", powf32(2.0, v * 6.6) * 200.0))),
+    (38, Map::Raw, ftext("Delay wet", 0.0, 1.0, 0.5, pct)),
 ];
 
 const fn params() -> [ParamDesc; TABLE.len()] {
@@ -2418,6 +2418,20 @@ mod tests {
         let hz = ups / (s.len() as f64 / 48000.0);
         assert!((hz - 440.0).abs() < 10.0, "{hz} Hz");
         assert!(y[150 * 512..].iter().all(|x| x.abs() < 1e-3), "still sounding");
+    }
+
+    /// The 0..1 controls (oscillator balance, mixes, envelope times) take any value, not
+    /// just their ends.
+    #[test]
+    fn continuous_controls() {
+        let mut p = crate::plugins::builtin::create("karvus.viper", 48000.0).unwrap();
+        let i = super::TABLE.iter().position(|(_, _, d)| d.name == "Osc balance").unwrap();
+        p.set_param(i, 0.37);
+        let v = p.param_info(i).unwrap().value;
+        assert!((v - 0.37).abs() < 1e-3, "balance {v}");
+        assert_eq!(p.param_info(i).unwrap().steps, 0);
+        let semis = super::TABLE.iter().position(|(_, _, d)| d.name == "Osc B semitones").unwrap();
+        assert_eq!(crate::plugins::builtin::from_norm(&super::TABLE[semis].2, 0.51), 0.0);
     }
 
     /// FL's defaults state maps onto the device's defaults.

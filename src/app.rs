@@ -477,6 +477,14 @@ impl App {
                         app.daw.transcribe.size = crate::models::ModelSize::Small;
                     }
                 }
+                // ... "Chorus": the Chorus builder, with keys 1 and 2 on the first two clips
+                if std::env::var("KARVUS_WINDOWS").map(|w| w.split(',').any(|x| x.trim().eq_ignore_ascii_case("chorus"))).unwrap_or(false) {
+                    let ids: Vec<u64> = app.daw.project.tracks.iter().flat_map(|t| t.clips.iter()).take(2).map(|c| c.id).collect();
+                    for (i, id) in ids.into_iter().enumerate() {
+                        app.daw.set_clip_key(id, i as u8 + 1);
+                    }
+                    ui::daw::chorus::open(&mut app.daw.chorus);
+                }
                 // ... and with the mixer open, the first effect's panel
                 if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("mixer")).unwrap_or(false) {
                     let d = &app.daw;
@@ -676,7 +684,7 @@ impl App {
     }
 
     /// The editor's (edited) video for a new sampler or clip, or none for "audio only".
-    fn send_video_to(&mut self, target: crate::daw::VideoTarget, map: TimeMap) {
+    pub fn send_video_to(&mut self, target: crate::daw::VideoTarget, map: TimeMap) {
         match (self.send_video, self.video_src.clone()) {
             (true, Some(src)) => self.daw.set_edited_video(target, src, map, self.buf.sample_rate),
             _ => self.daw.set_target_video(target, None),

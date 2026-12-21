@@ -6,7 +6,7 @@
 //! behaviour. The controls are FL's twelve raw values (0..1, the type, mod rate and LFO shape as
 //! their choices), in FL's order. Not ported: LYNX's extra "Kilohearts law" modes.
 
-use crate::dsp::effects::{choice, text, toggle, ParamDesc};
+use crate::dsp::effects::{choice, ftext, toggle, ParamDesc};
 use crate::plugins::builtin::{Cx, Desc, Dsp};
 use crate::plugins::MidiEvent;
 
@@ -39,16 +39,16 @@ fn pct(v: f32) -> String {
 const P: &[ParamDesc] = &[
     choice("Type", TYPES, 0.0),
     toggle("Bypass", false),
-    text("Mix", 0.0, 1.0, 1.0, pct),
-    text("X", 0.0, 1.0, 0.5, pct),
-    text("Y", 0.0, 1.0, 0.5, pct),
+    ftext("Mix", 0.0, 1.0, 1.0, pct),
+    ftext("X", 0.0, 1.0, 0.5, pct),
+    ftext("Y", 0.0, 1.0, 0.5, pct),
     choice("Mod rate", RATE_NAMES, 4.0),
-    text("Tempo reduce", 0.0, 1.0, 0.0, pct),
-    text("Mod X", 0.0, 1.0, 0.5, |v| format!("{:+.0}%", mod_amount(v) * 100.0)),
-    text("Mod Y", 0.0, 1.0, 0.5, |v| format!("{:+.0}%", mod_amount(v) * 100.0)),
+    ftext("Tempo reduce", 0.0, 1.0, 0.0, pct),
+    ftext("Mod X", 0.0, 1.0, 0.5, |v| format!("{:+.0}%", mod_amount(v) * 100.0)),
+    ftext("Mod Y", 0.0, 1.0, 0.5, |v| format!("{:+.0}%", mod_amount(v) * 100.0)),
     choice("LFO shape", &["Sine", "Saw", "Square"], 0.0),
-    text("Input", 0.0, 1.0, 1.0, |v| format!("{:.1} dB", 40.0 * (v.max(1e-4) as f64).log10())),
-    text("Output", 0.0, 1.0, 0.5, |v| format!("{:+.1} dB", (v - 0.5) * 48.0)),
+    ftext("Input", 0.0, 1.0, 1.0, |v| format!("{:.1} dB", 40.0 * (v.max(1e-4) as f64).log10())),
+    ftext("Output", 0.0, 1.0, 0.5, |v| format!("{:+.1} dB", (v - 0.5) * 48.0)),
 ];
 
 pub static GADGET: Desc = Desc {

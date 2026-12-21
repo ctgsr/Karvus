@@ -50,6 +50,9 @@ pub fn param(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, d: &ParamD
                 }
                 changed |= ui.add(s).changed();
             }
+            PK::Shown(show) => {
+                changed |= ui.add(egui::Slider::new(v, d.min..=d.max).custom_formatter(move |x, _| show(x as f32))).changed();
+            }
             PK::Int | PK::Text(_) => {
                 let mut i = v.round() as i32;
                 if ui.add(egui::Slider::new(&mut i, d.min as i32..=d.max as i32)).changed() {

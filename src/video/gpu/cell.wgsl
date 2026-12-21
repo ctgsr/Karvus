@@ -64,6 +64,22 @@ struct Cell {
     look5: vec4<f32>,
     // mask: half width, half height, feather; the picture's alpha is used (text)
     look6: vec4<f32>,
+    // bulge: exponent change (0: off), radius, centre x, y
+    look7: vec4<f32>,
+    // ripple: amplitude (0: off), radians per px, phase, centre x
+    look8: vec4<f32>,
+    // ripple centre y; polar: mode (0 off, 1 wrap, 2 unwrap), amount, turn
+    look9: vec4<f32>,
+    // tile: across (0: off), down, mirror
+    look10: vec4<f32>,
+    // glitch: amount (0: off), band height, frame, colour shift
+    look11: vec4<f32>,
+    // zoom blur: amount (0: off), centre x, y (fractions of the picture)
+    look12: vec4<f32>,
+    // motion blur x, y; edges: look + 1 (0: off), amount
+    look13: vec4<f32>,
+    // edges: thickness, colour
+    look14: vec4<f32>,
     ops: array<Op, 12>,
 }
 
@@ -200,6 +216,51 @@ fn mask_at(which: u32, x: f32, y: f32, outside: f32) -> f32 {
     return top + (bot - top) * ay;
 }
 
+fn sample_cl(u: f32, v: f32) -> vec3<f32> {
+    return sample_px(clamp(u, 0.0, c.src.z - 0.01) + c.src.x, clamp(v, 0.0, c.src.w - 0.01) + c.src.y);
+}
+
+fn luma(x: vec3<f32>) -> f32 {
+    return 0.2126 * x.r + 0.7152 * x.g + 0.0722 * x.b;
+}
+
+fn tile_fold(x: f32, n: f32, size: f32) -> f32 {
+    let t = x / size * n;
+    let i = floor(t);
+    var f = t - i;
+    let ii = i32(i);
+    if (c.look10.z > 0.5 && ((ii % 2) + 2) % 2 == 1) {
+        f = 1.0 - f;
+    }
+    return min(f * size, size - 0.01);
+}
+
+// compose::pattern
+fn pattern(kind: i32, px: f32, py: f32, ph: f32) -> f32 {
+    let r = sqrt(px * px + py * py);
+    if (kind == 0) {
+        let v = sin(px * 3.0 + ph) + sin(py * 3.7 - ph * 1.3) + sin((px + py) * 2.3 + ph * 0.7) + sin(r * 4.0 - ph * 1.6);
+        return 0.5 + 0.5 * sin(v * 3.14159265 * 0.5);
+    } else if (kind == 1) {
+        return 0.5 + 0.5 * sin(r * 8.0 - ph * 2.0);
+    } else if (kind == 2) {
+        return 0.5 + 0.5 * sin((px + py * 0.3) * 8.0 - ph * 2.0);
+    } else if (kind == 3) {
+        let i = floor(px * 4.0 + ph) + floor(py * 4.0);
+        if (i - floor(i / 2.0) * 2.0 < 0.5) {
+            return 0.0;
+        }
+        return 1.0;
+    } else if (kind == 4) {
+        let a = atan2(py, px);
+        return 0.5 + 0.5 * sin(a * 6.0 + ph) * sin(4.0 / max(r, 0.05) - ph * 2.0);
+    } else if (kind == 5) {
+        let a = atan2(py, px);
+        return 0.5 + 0.5 * sin(a * 3.0 + r * 10.0 - ph * 2.0);
+    }
+    return clamp(0.5 - py * 0.5 + 0.15 * sin(ph + px * 1.5), 0.0, 1.0);
+}
+
 // compose::shade: colour (rgb) and alpha (a; 0 = nothing) at pixel (x, y).
 fn shade(x: i32, y: i32, fx: f32, fy: f32) -> vec4<f32> {
     let none = vec4<f32>(0.0);
@@ -230,6 +291,16 @@ fn shade(x: i32, y: i32, fx: f32, fy: f32) -> vec4<f32> {
         }
         lx += c.tv.y * tear * noise(frame * 7919u, line);
     }
+    var gshift = 0.0;
+    if (c.look11.x > 0.0) {
+        let band = u32(floor(f32(y) / c.look11.y));
+        let gf = u32(c.look11.z);
+        if (noise(gf, band) > 1.0 - 1.6 * c.look11.x) {
+            let n = noise(gf * 7u + 3u, band);
+            lx += n * c.look11.x * c.look4.z * 0.5;
+            gshift = select(c.look11.w, -c.look11.w, n < 0.0);
+        }
+    }
     if (c.swirl.y > 0.0) {
         let dx = lx - c.swirl.z;
         let dy = ly - c.swirl.w;
@@ -242,6 +313,46 @@ fn shade(x: i32, y: i32, fx: f32, fy: f32) -> vec4<f32> {
             lx = c.swirl.z + co * dx - s * dy;
             ly = c.swirl.w + s * dx + co * dy;
         }
+    }
+    if (c.look7.y > 0.0) {
+        let dx = lx - c.look7.z;
+        let dy = ly - c.look7.w;
+        let r = sqrt(dx * dx + dy * dy);
+        if (r < c.look7.y && r > 1e-4) {
+            let f = pow(r / c.look7.y, 1.0 + c.look7.x) * c.look7.y / r;
+            lx = c.look7.z + dx * f;
+            ly = c.look7.w + dy * f;
+        }
+    }
+    if (c.look8.x > 0.0) {
+        let dx = lx - c.look8.w;
+        let dy = ly - c.look9.x;
+        let r = max(sqrt(dx * dx + dy * dy), 1e-4);
+        let o = c.look8.x * sin(r * c.look8.y - c.look8.z);
+        lx += dx / r * o;
+        ly += dy / r * o;
+    }
+    if (c.look9.y > 0.0) {
+        let hw = c.look4.z;
+        let hh = c.look4.w;
+        var nx: f32;
+        var ny: f32;
+        if (c.look9.y < 1.5) {
+            let rr = sqrt(hw * hw + hh * hh);
+            let a0 = atan2(ly, lx) - c.look9.w;
+            let a = (a0 - floor(a0 / 6.2831855) * 6.2831855) / 6.2831855;
+            let r = sqrt(lx * lx + ly * ly) / rr;
+            nx = (a - 0.5) * 2.0 * hw;
+            ny = (1.0 - r) * 2.0 * hh - hh;
+        } else {
+            let rr = min(hw, hh);
+            let a = (lx / hw + 1.0) * 0.5 * 6.2831855 + c.look9.w;
+            let r = (ly / hh + 1.0) * 0.5 * rr;
+            nx = r * cos(a);
+            ny = r * sin(a);
+        }
+        lx += (nx - lx) * c.look9.z;
+        ly += (ny - ly) * c.look9.z;
     }
     if (c.look4.x > 0.0) {
         let seg = 6.2831855 / c.look4.x;
@@ -268,6 +379,10 @@ fn shade(x: i32, y: i32, fx: f32, fy: f32) -> vec4<f32> {
     if (c.wave2.x > 0.5) {
         u += sin(6.2831855 * (v / max(sh, 1.0)) * c.wave.y + c.wave.z) * c.wave.x;
         smear = c.wave.w * 0.25 * sw;
+    }
+    if (c.look10.x > 0.0) {
+        u = tile_fold(u, c.look10.x, sw);
+        v = tile_fold(v, c.look10.y, sh);
     }
     if (c.img.z > 0.5) {
         u = sw - u;
@@ -323,6 +438,31 @@ fn shade(x: i32, y: i32, fx: f32, fy: f32) -> vec4<f32> {
     } else {
         col = sample_px(u + c.src.x, v + c.src.y);
     }
+    if (c.look12.x > 0.0) {
+        let cu = c.look12.y * sw;
+        let cv = c.look12.z * sh;
+        var acc = vec3<f32>(0.0);
+        for (var i = 0; i < 12; i++) {
+            let f = f32(i) / 11.0 * c.look12.x * 0.5;
+            acc += sample_cl(u + (cu - u) * f, v + (cv - v) * f) / 12.0;
+        }
+        col = acc;
+    }
+    if (c.look13.x != 0.0 || c.look13.y != 0.0) {
+        let dx = c.look13.x * c.sc.x;
+        let dy = c.look13.y * c.sc.y;
+        var acc = vec3<f32>(0.0);
+        for (var i = 0; i < 12; i++) {
+            let f = f32(i) / 11.0 - 0.5;
+            acc += sample_cl(u + dx * f, v + dy * f) / 12.0;
+        }
+        col = acc;
+    }
+    if (gshift != 0.0) {
+        let d = gshift * c.sc.x;
+        col.r = sample_cl(u + d, v).r;
+        col.b = sample_cl(u - d, v).b;
+    }
     if (c.look1.x > 0.0) {
         col = gauss(u, v, c.look1.x);
     }
@@ -339,6 +479,31 @@ fn shade(x: i32, y: i32, fx: f32, fy: f32) -> vec4<f32> {
     if (c.look2.y > 0.0) {
         let b = gauss(u, v, c.look2.x);
         col += max(b - vec3<f32>(c.look2.z), vec3<f32>(0.0)) / (1.0 - c.look2.z) * c.look2.y;
+    }
+    if (c.look13.z > 0.0) {
+        let tx = c.look14.x * c.sc.x;
+        let ty = c.look14.x * c.sc.y;
+        let tl = luma(sample_cl(u - tx, v - ty));
+        let tc = luma(sample_cl(u, v - ty));
+        let tr = luma(sample_cl(u + tx, v - ty));
+        let ml = luma(sample_cl(u - tx, v));
+        let mr = luma(sample_cl(u + tx, v));
+        let bl = luma(sample_cl(u - tx, v + ty));
+        let bc = luma(sample_cl(u, v + ty));
+        let br = luma(sample_cl(u + tx, v + ty));
+        let gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
+        let gy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
+        let e = sqrt(gx * gx + gy * gy) * 0.25;
+        let amt = c.look13.w;
+        let mode = i32(c.look13.z);
+        if (mode == 1) {
+            col *= 1.0 - min(amt * sstep(0.08, 0.25, e), 1.0);
+        } else if (mode == 2) {
+            col = c.look14.yzw * clamp(e * amt * 3.0, 0.0, 1.0);
+        } else {
+            let g = clamp(e * 3.0, 0.0, 1.0) * amt * 1.5;
+            col = col * (1.0 - min(amt * 0.7, 1.0)) + c.look14.yzw * g;
+        }
     }
     if (c.look3.x > 0.0) {
         let d = sqrt((vx / c.look4.z) * (vx / c.look4.z) + (vy / c.look4.w) * (vy / c.look4.w));
@@ -387,6 +552,42 @@ fn shade(x: i32, y: i32, fx: f32, fy: f32) -> vec4<f32> {
                 let l = 0.2126 * col.r + 0.7152 * col.g + 0.0722 * col.b;
                 col += (vec3<f32>(l) - col) * op.b.y * near;
             }
+        } else if (kind == 8) {
+            // gradient map: a.y amount, b dark, c light
+            let l = clamp(luma(col), 0.0, 1.0);
+            col += (op.b.xyz + (op.c.xyz - op.b.xyz) * l - col) * op.a.y;
+        } else if (kind == 9) {
+            // pattern: a = (9, kind, scale, phase), b = (colour a, amount), c = (colour b, mode)
+            let m = max(min(c.look4.z, c.look4.w), 1.0) / op.a.z;
+            let f = pattern(i32(op.a.y), vx / m, vy / m, op.a.w);
+            let pc = op.b.xyz + (op.c.xyz - op.b.xyz) * f;
+            let mode = i32(op.c.w);
+            var o = pc;
+            if (mode == 1) {
+                o = col * pc;
+            } else if (mode == 2) {
+                o = col + pc;
+            } else if (mode == 3) {
+                o = vec3<f32>(1.0) - (vec3<f32>(1.0) - clamp(col, vec3<f32>(0.0), vec3<f32>(1.0))) * (vec3<f32>(1.0) - pc);
+            }
+            col += (o - col) * op.b.w;
+        } else if (kind == 10) {
+            // halftone: a = (10, size, cos, sin), b = (amount, ink)
+            let qx = f32(x) + 0.5;
+            let qy = f32(y) + 0.5;
+            let rx = (op.a.z * qx + op.a.w * qy) / op.a.y;
+            let ry = (-op.a.w * qx + op.a.z * qy) / op.a.y;
+            let dx = rx - floor(rx) - 0.5;
+            let dy = ry - floor(ry) - 0.5;
+            let d = sqrt(dx * dx + dy * dy) * 2.0;
+            let l = clamp(luma(col), 0.0, 1.0);
+            let rad = sqrt(1.0 - l);
+            let dot = 1.0 - sstep(rad - 0.12, rad + 0.12, d);
+            var o = vec3<f32>(1.0 - dot);
+            if (op.b.y > 0.5) {
+                o = vec3<f32>(1.0) + (clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) - vec3<f32>(1.0)) * dot;
+            }
+            col += (o - col) * op.b.x;
         } else if (kind == 7) {
             // LUT, mixed by a.y
             let cc = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));

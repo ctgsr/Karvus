@@ -1256,6 +1256,11 @@ fn apply_deferred(app: &mut App, ui: &mut Ui, tid: u64, sid: u64, df: Deferred) 
             })
         });
         app.daw.load_sample_into_sub(tid, sid, df.sub, app.buf.clone(), &name, app.path.clone(), root);
+        // the editor's video comes along, cut like its sample (it may come from a clip or
+        // Find sounds, with no file of its own)
+        let target = if df.sub == 0 { crate::daw::VideoTarget::Slot(tid, sid) } else { crate::daw::VideoTarget::Sub(tid, sid, df.sub) };
+        let map = app.video_map.clone();
+        app.send_video_to(target, map);
     }
     if df.to_midi {
         let found = app.daw.project.track(tid).and_then(|t| t.instruments.iter().find(|s| s.id == sid)).and_then(|s| s.sampler()).and_then(|s| s.unit(df.sub)).and_then(|s| s.sample.clone().map(|b| (b, s.sample_name.clone())));

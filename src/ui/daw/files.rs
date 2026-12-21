@@ -1,0 +1,646 @@
+//! The Files tab of the right-hand browser: folders, samples, videos, pictures and projects
+//! on disk, with places (saved folders), back / up / home, sorting, a type filter and
+//! right-click menus on every entry and on the empty space below them.
+
+use super::{bin, is_audio, is_project, replace_project, Pending};
+use crate::app::App;
+use crate::ui::theme::*;
+use crate::ui::HintExt as _;
+use egui::{RichText, Ui};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+#[derive(Clone)]
+pub struct Entry {
+    pub name: String,
+    pub path: PathBuf,
+    pub dir: bool,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+}
+
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum Sort {
+    #[default]
+    Name,
+    Newest,
+    Largest,
+}
+
+/// Which files show (folders always do).
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum Kind {
+    #[default]
+    All,
+    Audio,
+    Video,
+    Pictures,
+    Projects,
+}
+
+impl Kind {
+    const ALL: [(Kind, &'static str); 5] = [(Kind::All, "All"), (Kind::Audio, "Audio"), (Kind::Video, "Video"), (Kind::Pictures, "Pictures"), (Kind::Projects, "Projects")];
+    fn takes(self, p: &Path) -> bool {
+        let video = crate::video::is_video(p);
+        match self {
+            Kind::All => true,
+            Kind::Audio => is_audio(p) && !video,
+            Kind::Video => video,
+            Kind::Pictures => crate::video::is_image(p),
+            Kind::Projects => is_project(p),
+        }
+    }
+}
+
+pub struct FilesUi {
+    pub dir: PathBuf,
+    pub filter: String,
+    /// The listed folder and whether hidden files were in it.
+    cache: Option<(PathBuf, bool, Vec<Entry>)>,
+    back: Vec<PathBuf>,
+    forward: Vec<PathBuf>,
+    sort: Sort,
+    kind: Kind,
+    hidden: bool,
+    /// The entry last clicked (highlighted).
+    selected: Option<PathBuf>,
+    /// The entry being renamed and the new name.
+    rename: Option<(PathBuf, String)>,
+    /// A new folder's name, while it is being typed.
+    new_folder: Option<String>,
+    /// The folder last saved to the settings (saved again when it changes).
+    remembered: PathBuf,
+}
+
+impl FilesUi {
+    /// Starts in the folder used last, else the home folder.
+    pub fn new() -> Self {
+        let home = Some(crate::platform::home()).filter(|h| h.is_dir()).unwrap_or_else(|| PathBuf::from("/"));
+        let dir = crate::settings::get().browser_dir.filter(|d| d.is_dir()).unwrap_or(home);
+        Self { remembered: dir.clone(), dir, filter: String::new(), cache: None, back: Vec::new(), forward: Vec::new(), sort: Sort::Name, kind: Kind::All, hidden: false, selected: None, rename: None, new_folder: None }
+    }
+
+    /// Go to `dir`, keeping the way back.
+    pub fn go(&mut self, dir: PathBuf) {
+        if dir != self.dir && dir.is_dir() {
+            self.back.push(std::mem::replace(&mut self.dir, dir));
+            self.back.truncate(64);
+            self.forward.clear();
+            self.rename = None;
+            self.new_folder = None;
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        self.cache = None;
+    }
+
+    fn entries(&mut self) -> Vec<Entry> {
+        if self.cache.as_ref().map(|(p, h, _)| p != &self.dir || *h != self.hidden).unwrap_or(true) {
+            let mut entries: Vec<Entry> = std::fs::read_dir(&self.dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .filter_map(|e| {
+                            let p = e.path();
+                            let name = e.file_name().to_string_lossy().to_string();
+                            if !self.hidden && (name.starts_with('.') || crate::platform::is_hidden(&e)) {
+                                return None;
+                            }
+                            let dir = p.is_dir();
+                            if !(dir || is_audio(&p) || is_project(&p) || crate::video::is_image(&p)) {
+                                return None;
+                            }
+                            let meta = e.metadata().ok();
+                            Some(Entry { name, dir, size: meta.as_ref().map(|m| m.len()).unwrap_or(0), modified: meta.and_then(|m| m.modified().ok()), path: p })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            entries.sort_by(|a, b| b.dir.cmp(&a.dir).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+            self.cache = Some((self.dir.clone(), self.hidden, entries));
+        }
+        let mut list = self.cache.as_ref().map(|(_, _, e)| e.clone()).unwrap_or_default();
+        match self.sort {
+            Sort::Name => {}
+            Sort::Newest => list.sort_by(|a, b| b.dir.cmp(&a.dir).then(b.modified.cmp(&a.modified))),
+            Sort::Largest => list.sort_by(|a, b| b.dir.cmp(&a.dir).then(b.size.cmp(&a.size))),
+        }
+        let f = self.filter.to_lowercase();
+        list.retain(|e| (f.is_empty() || e.name.to_lowercase().contains(&f)) && (e.dir || self.kind.takes(&e.path)));
+        list
+    }
+}
+
+impl Default for FilesUi {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// What a click or a menu asked for; done after drawing.
+enum Act {
+    Go(PathBuf),
+    Preview(PathBuf),
+    OpenProject(PathBuf),
+    AddTracks(PathBuf),
+    ToTrack(PathBuf),
+    ToSampler(PathBuf),
+    ToEditor(PathBuf),
+    ToBin(PathBuf),
+    Find(PathBuf),
+    Reveal(PathBuf),
+    CopyPath(PathBuf),
+    Place(PathBuf, bool),
+    Rename(PathBuf, String),
+    NewFolder(String),
+}
+
+fn size_text(n: u64) -> String {
+    match n {
+        0..=1023 => format!("{n} B"),
+        1024..=1_048_575 => format!("{:.0} KB", n as f64 / 1024.0),
+        1_048_576..=1_073_741_823 => format!("{:.1} MB", n as f64 / 1_048_576.0),
+        _ => format!("{:.1} GB", n as f64 / 1_073_741_824.0),
+    }
+}
+
+/// Is a sampler on the selected track (the menu offers loading into it)?
+fn selected_sampler(app: &App) -> bool {
+    app.daw.selected_track.and_then(|t| app.daw.project.track(t)).map(|t| t.instruments.iter().any(|s| s.sampler().is_some())).unwrap_or(false)
+}
+
+pub fn view(app: &mut App, ui: &mut Ui) {
+    let has_sampler = selected_sampler(app);
+    let track = app.daw.selected_track.and_then(|t| app.daw.project.track(t)).map(|t| t.name.clone());
+    let places = app.prefs.browser_places.clone();
+    let mut act: Option<Act> = None;
+    let f = &mut app.daw.files;
+
+    // ---- navigation
+    ui.horizontal(|ui| {
+        if ui.add_enabled(!f.back.is_empty(), egui::Button::new("Back").small()).hint("The folder before").clicked() {
+            if let Some(p) = f.back.pop() {
+                f.forward.push(std::mem::replace(&mut f.dir, p));
+            }
+        }
+        if ui.add_enabled(!f.forward.is_empty(), egui::Button::new("Fwd").small()).hint("Forward again").clicked() {
+            if let Some(p) = f.forward.pop() {
+                f.back.push(std::mem::replace(&mut f.dir, p));
+            }
+        }
+        if ui.add_enabled(f.dir.parent().is_some(), egui::Button::new("Up").small()).hint("The folder this one is in").clicked() {
+            if let Some(p) = f.dir.parent() {
+                act = Some(Act::Go(p.to_path_buf()));
+            }
+        }
+        if ui.small_button("Home").clicked() {
+            act = Some(Act::Go(crate::platform::home()));
+        }
+        ui.menu_button(RichText::new("Places").small(), |ui| {
+            if let Some(p) = app.daw.project.path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf) {
+                if ui.button("Project folder").hint(p.display().to_string()).clicked() {
+                    act = Some(Act::Go(p));
+                }
+            }
+            if places.is_empty() {
+                ui.label(RichText::new("Right-click a folder to add it here.").small().color(pal::text_dim()));
+            }
+            for p in &places {
+                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(p.is_dir(), egui::Button::new(name)).hint(p.display().to_string()).clicked() {
+                        act = Some(Act::Go(p.clone()));
+                        ui.close();
+                    }
+                    if ui.small_button("Remove").hint("Take it off the list (the folder stays)").clicked() {
+                        act = Some(Act::Place(p.clone(), false));
+                    }
+                });
+            }
+            ui.separator();
+            let here = f.dir.clone();
+            if !places.contains(&here) && ui.button("Add this folder").clicked() {
+                act = Some(Act::Place(here, true));
+                ui.close();
+            }
+            if ui.button("Pick a folder…").clicked() {
+                if let Some(p) = rfd::FileDialog::new().set_directory(&f.dir).pick_folder() {
+                    act = Some(Act::Go(p));
+                }
+                ui.close();
+            }
+        });
+    });
+
+    // ---- the path, one button per folder
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let home = crate::platform::home();
+        let mut parts: Vec<PathBuf> = f.dir.ancestors().map(Path::to_path_buf).collect();
+        parts.reverse();
+        // start at ~ when inside the home folder
+        if let Some(i) = parts.iter().position(|p| p == &home) {
+            parts.drain(..i);
+        }
+        let n = parts.len();
+        for (i, p) in parts.into_iter().enumerate() {
+            let name = if p == home { "~".to_string() } else { p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string()) };
+            let last = i + 1 == n;
+            let root = p.parent().is_none();
+            let t = RichText::new(name).small().color(if last { pal::accent() } else { pal::text_dim() });
+            if ui.add(egui::Label::new(t).sense(egui::Sense::click())).hint(p.display().to_string()).clicked() && !last {
+                act = Some(Act::Go(p));
+            }
+            if !last && !root {
+                ui.label(RichText::new(std::path::MAIN_SEPARATOR.to_string()).small().color(pal::text_dim()));
+            }
+        }
+    });
+
+    // ---- filter, type and order
+    ui.horizontal(|ui| {
+        ui.add(egui::TextEdit::singleline(&mut f.filter).hint_text("filter…").desired_width(ui.available_width() - 86.0));
+        let kind = Kind::ALL.iter().find(|k| k.0 == f.kind).map(|k| k.1).unwrap_or("All");
+        egui::ComboBox::from_id_salt("browser_kind").selected_text(RichText::new(kind).small()).width(78.0).show_ui(ui, |ui| {
+            for (k, name) in Kind::ALL {
+                ui.selectable_value(&mut f.kind, k, name);
+            }
+        });
+    });
+
+    let mut cancel = false;
+    if let Some(name) = &mut f.new_folder {
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(name).hint_text("New folder").desired_width(ui.available_width() - 60.0));
+            r.request_focus();
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                act = Some(Act::NewFolder(name.clone()));
+            }
+            cancel = ui.small_button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+        });
+    }
+    if cancel {
+        f.new_folder = None;
+    }
+
+    let entries = f.entries();
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        if entries.is_empty() {
+            let why = if std::fs::read_dir(&f.dir).is_err() { "Can't read this folder." } else if f.filter.is_empty() && f.kind == Kind::All { "No folders, sounds, videos or projects here." } else { "Nothing matches." };
+            ui.label(RichText::new(why).small().color(pal::text_dim()));
+        }
+        for e in &entries {
+            let path = &e.path;
+            // renaming this one: a text field in its place
+            if let Some((rp, name)) = &mut f.rename {
+                if rp == path {
+                    let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                    r.request_focus();
+                    if r.lost_focus() {
+                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            act = Some(Act::Rename(path.clone(), name.clone()));
+                        } else {
+                            f.rename = None;
+                        }
+                    }
+                    continue;
+                }
+            }
+            let sel = f.selected.as_ref() == Some(path);
+            let video = crate::video::is_video(path);
+            let picture = crate::video::is_image(path);
+            let col = if e.dir {
+                pal::warn()
+            } else if is_project(path) {
+                pal::good()
+            } else if video || picture {
+                pal::target()
+            } else {
+                pal::wave()
+            };
+            let label = if e.dir { format!("{}/", e.name) } else { e.name.clone() };
+            let row = |ui: &mut Ui| {
+                ui.horizontal(|ui| {
+                    if !e.dir {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(size_text(e.size)).small().color(pal::text_dim()));
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(egui::Label::new(RichText::new(&label).color(col)).selectable(false).truncate());
+                            });
+                        });
+                    } else {
+                        ui.add(egui::Label::new(RichText::new(&label).color(col)).selectable(false).truncate());
+                    }
+                })
+            };
+            let r = if e.dir || is_project(path) {
+                ui.scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| row(ui)).response
+            } else {
+                // files drag onto tracks, the sampler and the bin
+                let id = ui.scope_id().with(("browser_file", path));
+                ui.dnd_drag_source(id, path.clone(), |ui| row(ui)).response
+            };
+            if sel {
+                ui.painter().rect_filled(r.rect, 2.0, pal::accent().gamma_multiply(0.15));
+            }
+            if r.clicked() {
+                f.selected = Some(path.clone());
+                act = Some(if e.dir {
+                    Act::Go(path.clone())
+                } else if is_project(path) {
+                    Act::OpenProject(path.clone())
+                } else if picture {
+                    continue;
+                } else {
+                    Act::Preview(path.clone())
+                });
+            }
+            let hint = if e.dir {
+                "Click: open. Right-click: more."
+            } else if is_project(path) {
+                "Click: open the project. Right-click: add its tracks to this one, and more."
+            } else if picture {
+                "A picture: drag it onto an instrument track to show it for that track's notes. Right-click: more."
+            } else {
+                "Click: preview. Drag onto a track: audio clip. Drag onto the sampler: load sample. Right-click: more."
+            };
+            let r = r.hint(hint);
+            r.context_menu(|ui| {
+                f.selected = Some(path.clone());
+                let mut chosen = None;
+                if e.dir {
+                    if ui.button("Open").clicked() {
+                        chosen = Some(Act::Go(path.clone()));
+                    }
+                    if places.contains(path) {
+                        if ui.button("Remove from places").clicked() {
+                            chosen = Some(Act::Place(path.clone(), false));
+                        }
+                    } else if ui.button("Add to places").hint("Keep it in the Places menu").clicked() {
+                        chosen = Some(Act::Place(path.clone(), true));
+                    }
+                } else if is_project(path) {
+                    if ui.button("Open project").clicked() {
+                        chosen = Some(Act::OpenProject(path.clone()));
+                    }
+                    if path.extension().is_some_and(|x| x == "karvus") && ui.button("Add its tracks to this project").hint("Like a track template: its tracks are added at the end").clicked() {
+                        chosen = Some(Act::AddTracks(path.clone()));
+                    }
+                } else {
+                    if !picture {
+                        if ui.button("Preview").clicked() {
+                            chosen = Some(Act::Preview(path.clone()));
+                        }
+                        let to = match &track {
+                            Some(t) => format!("Add to “{t}” at the playhead"),
+                            None => "Add as a new track at the playhead".into(),
+                        };
+                        if ui.button(to).clicked() {
+                            chosen = Some(Act::ToTrack(path.clone()));
+                        }
+                        if ui.add_enabled(has_sampler, egui::Button::new("Load into the sampler")).hint("The selected track's sampler").on_disabled_hover_text("Select a track with a sampler").clicked() {
+                            chosen = Some(Act::ToSampler(path.clone()));
+                        }
+                        if ui.button("Open in the sample editor").clicked() {
+                            chosen = Some(Act::ToEditor(path.clone()));
+                        }
+                    }
+                    if ui.button("Add to the project bin").clicked() {
+                        chosen = Some(Act::ToBin(path.clone()));
+                    }
+                    if !picture && ui.button("Find sounds in this file…").hint("Look through it for drums, notes and noises to sample").clicked() {
+                        chosen = Some(Act::Find(path.clone()));
+                    }
+                }
+                ui.separator();
+                if ui.button("Rename…").clicked() {
+                    f.rename = Some((path.clone(), e.name.clone()));
+                    ui.close();
+                }
+                if ui.button(if e.dir { "Open in the file manager" } else { "Show in the file manager" }).clicked() {
+                    chosen = Some(Act::Reveal(path.clone()));
+                }
+                if ui.button("Copy path").clicked() {
+                    chosen = Some(Act::CopyPath(path.clone()));
+                }
+                if let Some(c) = chosen {
+                    act = Some(c);
+                    ui.close();
+                }
+            });
+        }
+        // the space below the list: the folder's own menu
+        let rest = ui.available_size().max(egui::vec2(ui.available_width(), 48.0));
+        let r = ui.allocate_response(rest, egui::Sense::click());
+        r.context_menu(|ui| {
+            let here = f.dir.clone();
+            if ui.button("New folder…").clicked() {
+                f.new_folder = Some(String::new());
+                ui.close();
+            }
+            if ui.button("Refresh").clicked() {
+                f.refresh();
+                ui.close();
+            }
+            ui.separator();
+            ui.label(RichText::new("Sort by").small().color(pal::text_dim()));
+            for (s, name) in [(Sort::Name, "Name"), (Sort::Newest, "Newest first"), (Sort::Largest, "Largest first")] {
+                if ui.radio(f.sort == s, name).clicked() {
+                    f.sort = s;
+                    ui.close();
+                }
+            }
+            ui.checkbox(&mut f.hidden, "Show hidden files");
+            ui.separator();
+            if places.contains(&here) {
+                if ui.button("Remove this folder from places").clicked() {
+                    act = Some(Act::Place(here.clone(), false));
+                    ui.close();
+                }
+            } else if ui.button("Add this folder to places").clicked() {
+                act = Some(Act::Place(here.clone(), true));
+                ui.close();
+            }
+            if ui.button("Open in the file manager").clicked() {
+                act = Some(Act::Reveal(here.clone()));
+                ui.close();
+            }
+            if ui.button("Copy path").clicked() {
+                act = Some(Act::CopyPath(here));
+                ui.close();
+            }
+        });
+    });
+
+    if let Some(a) = act {
+        run(app, ui, a);
+    }
+    // remember the folder for the next start
+    let f = &mut app.daw.files;
+    if f.dir != f.remembered && !ui.input(|i| i.pointer.any_down()) {
+        f.remembered = f.dir.clone();
+        app.prefs.browser_dir = Some(f.dir.clone());
+        save_prefs(app);
+    }
+}
+
+fn save_prefs(app: &mut App) {
+    app.prefs.sanitize();
+    if let Err(e) = crate::settings::save(&app.prefs) {
+        app.daw.status = Some(format!("Couldn't save the settings: {e}"));
+    }
+}
+
+/// A name for a new file or folder: one path part, no separators.
+fn valid_name(name: &str) -> Option<&str> {
+    let n = name.trim();
+    (!n.is_empty() && n != "." && n != ".." && !n.contains(['/', '\\']) && !(cfg!(windows) && n.contains([':', '*', '?', '"', '<', '>', '|']))).then_some(n)
+}
+
+fn run(app: &mut App, ui: &mut Ui, a: Act) {
+    let sr = app.daw.engine.sample_rate();
+    match a {
+        Act::Go(p) => app.daw.files.go(p),
+        Act::Preview(p) => match crate::daw::DawState::load_audio(&p, sr) {
+            Ok((b, _)) => app.daw.engine.shared.preview(b),
+            Err(e) => app.daw.status = Some(format!("Could not open {}: {e}", p.display())),
+        },
+        Act::OpenProject(p) => replace_project(app, Pending::Open(p)),
+        Act::AddTracks(p) => match app.daw.add_from_template(&p) {
+            Ok(w) if w.is_empty() => app.daw.status = Some("Added the project's tracks".into()),
+            Ok(w) => app.daw.status = Some(format!("Added the project's tracks: {}", w.join("; "))),
+            Err(e) => app.daw.status = Some(format!("Couldn't add its tracks: {e:#}")),
+        },
+        Act::ToTrack(p) => {
+            let at = app.daw.position_beats();
+            let t = app.daw.selected_track;
+            super::import_audio(app, &p, t, at);
+        }
+        Act::ToSampler(p) => {
+            let d = &mut app.daw;
+            let Some(tid) = d.selected_track else { return };
+            let slot = d.project.track(tid).and_then(|t| t.sel_inst.filter(|s| t.instruments.iter().any(|x| x.id == *s && x.sampler().is_some())).or_else(|| t.instruments.iter().find(|s| s.sampler().is_some()).map(|s| s.id)));
+            match crate::audio::load_file(&p) {
+                Ok((buf, meta)) => {
+                    let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    let root = meta.root_note.map(|n| (n, meta.fine_cents));
+                    d.push_undo();
+                    d.load_sample_into(tid, slot, std::sync::Arc::new(buf), &name, Some(p.clone()), root);
+                    d.show(crate::daw::Win::Instrument);
+                }
+                Err(e) => d.status = Some(format!("Could not open {}: {e:#}", p.display())),
+            }
+        }
+        Act::ToEditor(p) => {
+            if app.dirty && !app.buf.is_empty() {
+                app.daw.status = Some("The sample editor has unsaved changes: save or undo them there first".into());
+            } else {
+                app.open(p);
+                app.mode = crate::app::Mode::Editor;
+            }
+        }
+        Act::ToBin(p) => {
+            if bin::add(app, &[p], "") > 0 {
+                app.daw.status = Some("Added to the project bin".into());
+            }
+        }
+        Act::Find(p) => crate::ui::finder::open_file(app, p),
+        Act::Reveal(p) => {
+            if let Err(e) = crate::platform::show_in_file_manager(&p) {
+                app.daw.status = Some(format!("Couldn't open the file manager: {e}"));
+            }
+        }
+        Act::CopyPath(p) => ui.ctx().copy_text(p.display().to_string()),
+        Act::Place(p, add) => {
+            let places = &mut app.prefs.browser_places;
+            if add {
+                if !places.contains(&p) {
+                    places.push(p);
+                }
+            } else {
+                places.retain(|x| x != &p);
+            }
+            save_prefs(app);
+        }
+        Act::Rename(p, name) => {
+            let f = &mut app.daw.files;
+            f.rename = None;
+            let Some(name) = valid_name(&name) else {
+                app.daw.status = Some("Not a valid name".into());
+                return;
+            };
+            let to = p.with_file_name(name);
+            if to == p {
+                return;
+            }
+            if to.exists() {
+                app.daw.status = Some(format!("“{name}” is already there"));
+                return;
+            }
+            match std::fs::rename(&p, &to) {
+                Ok(()) => {
+                    if f.selected.as_ref() == Some(&p) {
+                        f.selected = Some(to);
+                    }
+                    f.refresh();
+                }
+                Err(e) => app.daw.status = Some(format!("Couldn't rename: {e}")),
+            }
+        }
+        Act::NewFolder(name) => {
+            let f = &mut app.daw.files;
+            f.new_folder = None;
+            let Some(name) = valid_name(&name) else {
+                app.daw.status = Some("Not a valid folder name".into());
+                return;
+            };
+            let p = f.dir.join(name);
+            match std::fs::create_dir(&p) {
+                Ok(()) => {
+                    f.refresh();
+                    f.selected = Some(p);
+                }
+                Err(e) => app.daw.status = Some(format!("Couldn't make the folder: {e}")),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_and_kinds() {
+        assert_eq!(valid_name("  drums "), Some("drums"));
+        assert_eq!(valid_name("a/b"), None);
+        assert_eq!(valid_name(".."), None);
+        assert_eq!(valid_name(""), None);
+        assert!(Kind::Audio.takes(Path::new("a.WAV")));
+        assert!(!Kind::Audio.takes(Path::new("a.mp4")));
+        assert!(Kind::Video.takes(Path::new("a.mp4")));
+        assert!(Kind::Pictures.takes(Path::new("a.png")));
+        assert!(Kind::Projects.takes(Path::new("a.karvus")));
+        assert_eq!(size_text(2048), "2 KB");
+    }
+
+    /// Back and forward walk the folders visited; going somewhere new drops the way forward.
+    #[test]
+    fn history() {
+        let base = std::env::temp_dir().join(format!("karvus_files_{}", std::process::id()));
+        let (a, b) = (base.join("a"), base.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("x.wav"), b"").unwrap();
+        std::fs::write(a.join("notes.txt"), b"").unwrap();
+        let mut f = FilesUi { dir: base.clone(), ..FilesUi::new() };
+        f.go(a.clone());
+        let names: Vec<String> = f.entries().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["x.wav"]);
+        f.go(b.clone());
+        assert_eq!(f.back, [base.clone(), a.clone()]);
+        f.go(base.join("missing"));
+        assert_eq!(f.dir, b);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

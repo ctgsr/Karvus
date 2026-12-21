@@ -126,7 +126,9 @@ fn appearance(app: &mut App, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.label("Open the window");
             for (m, name) in crate::settings::WindowMode::ALL {
-                ui.selectable_value(&mut p.window, m, name);
+                if ui.selectable_value(&mut p.window, m, name).changed() {
+                    p.window_chosen = true;
+                }
             }
         })
         .response

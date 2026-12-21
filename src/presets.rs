@@ -179,6 +179,17 @@ pub fn factory_chains() -> Vec<VideoChain> {
         c("Arcade screen", vec![vfx(Pixelate, &[("Size", 6.0)]), vfx(Posterize, &[]), vfx(Scanlines, &[("Amount", 0.5)])]),
         c("Mirror pulse", vec![vfx(Mirror, &[]), vfx(Pulse, &[("Amount", 0.2)])]),
         c("Black and white film", vec![vfx(Color, &[("Saturation", 0.0), ("Contrast", 1.3)]), vfx(Tv, &[("Noise", 0.2), ("Jitter", 0.05), ("Bleed", 0.0), ("Vignette", 0.7)])]),
+        c("Tiny planet", vec![vfx(Polar, &[("Mode", 0.0), ("Amount", 1.0)])]),
+        c("Comic book", vec![vfx(Posterize, &[]), vfx(Edges, &[("Look", 0.0), ("Amount", 1.2)]), vfx(Halftone, &[("Dot size", 6.0), ("Ink", 1.0), ("Amount", 0.5)])]),
+        c("Neon lines", vec![vfx(Edges, &[("Look", 2.0), ("Amount", 1.5), ("Hue", 300.0), ("Saturation", 0.8)]), vfx(Glow, &[])]),
+        c("Datamosh glitch", vec![vfx(Glitch, &[("Amount", 0.6), ("Rate", 15.0)]), vfx(RgbSplit, &[("Distance", 6.0)])]),
+        c("Fish-eye bounce", vec![vfx(Bulge, &[("Amount", 0.6), ("Radius", 1.0)]), vfx(Pulse, &[("Amount", 0.15)])]),
+        c("Video wall", vec![vfx(Tile, &[("Across", 4.0), ("Down", 4.0), ("Mirror", 0.0)])]),
+        c("Warp speed", vec![vfx(ZoomBlur, &[("Amount", 0.6)]), vfx(Vignette, &[])]),
+        c("Duotone", vec![vfx(GradientMap, &[("Dark hue", 250.0), ("Light hue", 330.0), ("Saturation", 0.9)])]),
+        c("Plasma background", vec![vfx(Pattern, &[("Pattern", 0.0), ("Speed", 0.3)])]),
+        c("Hypno spiral", vec![vfx(Pattern, &[("Pattern", 5.0), ("Mix", 3.0), ("Amount", 0.7), ("Speed", 1.0)])]),
+        c("Water drop", vec![vfx(Ripple, &[("Amount", 0.02), ("Waves", 14.0)])]),
     ]
 }
 

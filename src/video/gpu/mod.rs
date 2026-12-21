@@ -58,6 +58,14 @@ struct CellU {
     look4: [f32; 4],
     look5: [f32; 4],
     look6: [f32; 4],
+    look7: [f32; 4],
+    look8: [f32; 4],
+    look9: [f32; 4],
+    look10: [f32; 4],
+    look11: [f32; 4],
+    look12: [f32; 4],
+    look13: [f32; 4],
+    look14: [f32; 4],
     ops: [OpU; MAX_OPS],
 }
 
@@ -82,6 +90,20 @@ fn op_u(op: &Op) -> OpU {
         Op::Key { cb, cr, tol, soft, spill } => {
             o.a = [5.0, cb, cr, tol];
             o.b = [soft, spill, 0.0, 0.0];
+        }
+        Op::Gmap { dark, light, amt } => {
+            o.a = [8.0, amt, 0.0, 0.0];
+            o.b = [dark[0], dark[1], dark[2], 0.0];
+            o.c = [light[0], light[1], light[2], 0.0];
+        }
+        Op::Pattern { kind, scale, phase, a, b, amt, mode } => {
+            o.a = [9.0, kind, scale, phase];
+            o.b = [a[0], a[1], a[2], amt];
+            o.c = [b[0], b[1], b[2], mode];
+        }
+        Op::Halftone { size, cos, sin, amt, ink } => {
+            o.a = [10.0, size, cos, sin];
+            o.b = [amt, ink, 0.0, 0.0];
         }
         Op::Grade { exp, contrast, wb, sat, vib, lift, inv_gamma, gain } => {
             o.a = [6.0, exp, contrast, sat];
@@ -122,6 +144,14 @@ fn cell_u(p: &Prepared, out_h: f32) -> CellU {
         look4: [p.look.kaleido[0], p.look.kaleido[1], p.look.half[0], p.look.half[1]],
         look5: p.look.mask,
         look6: [p.look.mask2[0], p.look.mask2[1], p.look.mask2[2], p.src_alpha as u8 as f32],
+        look7: p.look.bulge,
+        look8: p.look.ripple,
+        look9: [p.look.ripple2, p.look.polar[0], p.look.polar[1], p.look.polar[2]],
+        look10: [p.look.tile[0], p.look.tile[1], p.look.tile[2], 0.0],
+        look11: p.look.glitch,
+        look12: [p.look.zblur[0], p.look.zblur[1], p.look.zblur[2], 0.0],
+        look13: [p.look.mblur[0], p.look.mblur[1], p.look.edges[0], p.look.edges[1]],
+        look14: [p.look.edges[2], p.look.edge_c[0], p.look.edge_c[1], p.look.edge_c[2]],
         ops: [OpU { a: z, b: z, c: z, d: z }; MAX_OPS],
     };
     // compose::shade uses the source size of the crop, at least a pixel
@@ -787,6 +817,40 @@ mod tests {
             let (mean, far) = diff(&cpu, &gpu);
             eprintln!("look {t}: mean {mean:.3}, far {:.3}%", far * 100.0);
             assert!(mean < 1.5 && far < 0.01, "look: mean {mean:.3}, far {:.2}%", far * 100.0);
+        }
+        // the warps, blurs, looks and patterns, a round of four cells at a time
+        let more: [[&[VideoFx]; 4]; 3] = [
+            [
+                &[fx(VideoFxType::Bulge, &[(0, 0.8), (2, 0.4)])],
+                &[fx(VideoFxType::Ripple, &[(0, 0.05)]), fx(VideoFxType::MotionBlur, &[(0, 20.0), (1, 30.0)])],
+                &[fx(VideoFxType::Polar, &[])],
+                &[fx(VideoFxType::Tile, &[(0, 3.0), (1, 2.0)]), fx(VideoFxType::ZoomBlur, &[(0, 0.5), (1, 0.3)])],
+            ],
+            [
+                &[fx(VideoFxType::Polar, &[(0, 1.0), (2, 40.0)])],
+                &[fx(VideoFxType::Edges, &[(0, 0.0), (2, 3.0)])],
+                &[fx(VideoFxType::Edges, &[(0, 2.0), (4, 1.0)]), fx(VideoFxType::GradientMap, &[(5, 0.7)])],
+                &[fx(VideoFxType::Glitch, &[(0, 0.8)])],
+            ],
+            [
+                &[fx(VideoFxType::Pattern, &[])],
+                &[fx(VideoFxType::Pattern, &[(0, 4.0), (7, 1.0)])],
+                &[fx(VideoFxType::Pattern, &[(0, 5.0), (7, 3.0), (6, 0.6)]), fx(VideoFxType::Halftone, &[(3, 1.0)])],
+                &[fx(VideoFxType::Pattern, &[(0, 6.0), (7, 2.0)]), fx(VideoFxType::Halftone, &[(0, 6.0)])],
+            ],
+        ];
+        for (round, look) in more.into_iter().enumerate() {
+            let mut ls = layers.clone();
+            for (l, f) in ls.iter_mut().zip(look) {
+                l.fx = f.to_vec();
+            }
+            let s = snap(scenes.clone(), ls, vec![]);
+            for t in [1.0, 2.2] {
+                let (cpu, gpu) = both(&s, t).unwrap();
+                let (mean, far) = diff(&cpu, &gpu);
+                eprintln!("more {round} {t}: mean {mean:.3}, far {:.3}%", far * 100.0);
+                assert!(mean < 1.5 && far < 0.01, "more {round} at {t}: mean {mean:.3}, far {:.2}%", far * 100.0);
+            }
         }
         // a LUT (a warm look that isn't symmetric, so the axes must be right)
         let cube = crate::video::TempFile::new("karvus_lut_gpu", "cube").unwrap();

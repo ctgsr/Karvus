@@ -8,6 +8,7 @@ use crate::plugins::PluginRef;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 /// What the tools work on.
 pub struct Ctx<'a> {
@@ -38,12 +39,13 @@ fn track_arg() -> Value {
 fn notes_arg() -> Value {
     json!({
         "type": "array",
-        "description": "Notes. key: MIDI number or a name like C5 (middle C is C5 by default, as in FL Studio), F#4, Bb3. start and length are in beats (quarter notes) from the clip start; velocity 1-127 (default 100).",
+        "description": "Notes. key: MIDI number or a name like C5 (middle C is C5 by default, as in FL Studio), F#4, Bb3. start and length are in beats (quarter notes) from the clip start; velocity 1-127 (default 100); sub: which sample of a sampler plays it (0 = the main sample, 1.. = its sub-samplers, as get_project lists them; default 0).",
         "items": { "type": "object", "properties": {
             "key": { "type": ["integer", "string"] },
             "start": { "type": "number" },
             "length": { "type": "number" },
-            "velocity": { "type": "integer" }
+            "velocity": { "type": "integer" },
+            "sub": { "type": "integer" }
         }, "required": ["key", "start", "length"] }
     })
 }
@@ -98,9 +100,72 @@ pub fn all() -> &'static [Tool] {
         },
         Tool {
             name: "load_sample",
-            description: "Load an audio or video file into a track's sampler (the first one, or a new one), tuned to its detected pitch. The video, if any, is what its notes show.",
-            schema: || obj(json!({ "track": track_arg(), "path": { "type": "string" } }), &["track", "path"]),
+            description: "Load an audio or video file into a track's sampler (the first one, or a new one). The video, if any, is what its notes show. sub: 0 (default) loads the main sample, 1.. replaces that sub-sampler's sample, \"new\" adds a sub-sampler (notes pick it with their sub). Returns the instrument and the sub.",
+            schema: || obj(json!({ "track": track_arg(), "path": { "type": "string" }, "sub": { "type": ["integer", "string"] } }), &["track", "path"]),
             run: load_sample,
+            edits: true,
+        },
+        Tool {
+            name: "get_video",
+            description: "The project's video: width, height, fps, motion_blur, shutter, scenes (each a grid: cols, rows, gap as a fraction of a cell, bg colour, slots placing tracks on cells, layers = sub-scenes over an area) and cues (beat, scene, transition, len in beats, ease, lead), plus each track's video settings (flip, fit, end, speed, effects…). Before the first cue the first scene shows; with no scenes every track with video gets a cell of an automatic grid.",
+            schema: || obj(json!({}), &[]),
+            run: get_video,
+            edits: false,
+        },
+        Tool {
+            name: "set_video",
+            description: "Change the project's video. width / height / fps / motion_blur / shutter change only what is given. scenes (if given) replaces every scene: [{name, cols, rows, gap (0..0.45), bg [r,g,b], slots: [{track (id or name), col, row, w, h (cells, default 1), voice (0 = latest note, k = only the k-th lowest held note), delay (beats: a trail), opacity, lens {zoom, x, y, turn, mirror…}, roam {…}}], layers: [{name, area [x0,y0,x1,y1] fractions of the frame, cols, rows, gap, opacity, bg, slots}]}]; ids are given out. cues (if given) replaces every cue: [{beat, scene (name or id), transition: Cut | Crossfade | Morph | Land | Grow | PushLeft | PushUp | Wipe | Diagonal | Clock | Iris | Zoom | Blinds | Dissolve | Glitch | Flash, len (beats), ease: Auto | Linear | In | Out | InOut | Back | Bounce | Elastic | Steps, lead (true: the transition lands on the beat)}].",
+            schema: || obj(json!({ "width": { "type": "integer" }, "height": { "type": "integer" }, "fps": { "type": "integer" }, "motion_blur": { "type": "integer" }, "shutter": { "type": "number" }, "scenes": { "type": "array", "items": { "type": "object" } }, "cues": { "type": "array", "items": { "type": "object" } } }), &[]),
+            run: set_video,
+            edits: true,
+        },
+        Tool {
+            name: "set_track_video",
+            description: "Change how a track's video is shown: settings is an object with the fields to change, as get_video shows them (enabled, flip: Off | AlternateH | AlternateV | Cycle | ByPitch | ByBeat | ByBar, fit: Cover | Contain | Stretch, end: Hold | Play | Hide | Smart | SmartPlay, speed: Auto | Normal | FollowPitch, offset (seconds), sync_sampler, arp: Off | Up | Down | UpDown | Random, arp_rate (beats)). Effects are added with add_video_fx.",
+            schema: || obj(json!({ "track": track_arg(), "settings": { "type": "object" } }), &["track", "settings"]),
+            run: set_track_video,
+            edits: true,
+        },
+        Tool {
+            name: "list_video_fx",
+            description: "Video effects a track can have (kind, name, parameters with range and default, choices).",
+            schema: || obj(json!({}), &[]),
+            run: list_video_fx,
+            edits: false,
+        },
+        Tool {
+            name: "add_video_fx",
+            description: "Add a video effect to a track (after its other effects): kind from list_video_fx (e.g. Hit, Pulse, Spin, Shake, Glow, RgbSplit, Tv, Echo…), params {name: value} in the parameter's own unit (a choice by its text or index). With remove: an effect id, removes that effect instead. Returns the effect id.",
+            schema: || obj(json!({ "track": track_arg(), "kind": { "type": "string" }, "params": { "type": "object" }, "remove": { "type": "integer" } }), &["track"]),
+            run: add_video_fx,
+            edits: true,
+        },
+        Tool {
+            name: "get_sampler",
+            description: "A sampler's settings (the track's first sampler, or instrument id; sub 0 = the main sample, 1.. = a sub-sampler): root, flatten (autotune the sample flat onto its root), loop_mode (Off, Forward, PingPong) with loop_start / loop_end (0..1 of the region), start / end (region, 0..1), one_shot, cut_itself, attack_ms / decay_ms / sustain / release_ms, volume_db, pan, keytrack, pitch (pitch engine), vibrato, scratch, filter…",
+            schema: || obj(json!({ "track": track_arg(), "instrument": { "type": "integer" }, "sub": { "type": "integer" } }), &["track"]),
+            run: get_sampler,
+            edits: false,
+        },
+        Tool {
+            name: "set_sampler",
+            description: "Change a sampler's settings: settings is an object with the fields to change, as get_sampler shows them (nested objects merge), e.g. {\"flatten\": true, \"loop_mode\": \"PingPong\", \"loop_start\": 0.3, \"loop_end\": 0.8, \"release_ms\": 80}. sub: 0 = the main sample (default), 1.. = a sub-sampler, \"all\" = every one. Settings that change the rendered sound (flatten, pitch engine, region…) re-render in the background.",
+            schema: || obj(json!({ "track": track_arg(), "instrument": { "type": "integer" }, "sub": { "type": ["integer", "string"] }, "settings": { "type": "object" } }), &["track", "settings"]),
+            run: set_sampler,
+            edits: true,
+        },
+        Tool {
+            name: "find_sounds",
+            description: "Find sounds in a video or recording (Find sounds): drum hits, pitched notes, held notes, noises, by category. The scan runs in the background (cached per file): while it runs this answers with its progress, so call again until status is done. Returns per category the best sounds with start / length (seconds, the cut to use), pitch and level; pass them to use_sound. categories: Kick, Snare, Clap, Hat, Cymbal, Tom, Impact, Noise, Long note, Bass, High, Pluck, Mid, Held note (default all). strictness 0..1 (default: the Find sounds window's).",
+            schema: || obj(json!({ "path": { "type": "string" }, "categories": { "type": "array", "items": { "type": "string" } }, "count": { "type": "integer", "description": "Sounds per category (default 5)" }, "strictness": { "type": "number" } }), &["path"]),
+            run: find_sounds,
+            edits: false,
+        },
+        Tool {
+            name: "use_sound",
+            description: "Cut a sound out of a video or recording (start / length in seconds, e.g. from find_sounds) and use it: into a track's sampler (as: sampler, the default; sub 0 / a number / \"new\" as in load_sample), or as an audio clip at a beat (as: clip). root: the MIDI key it plays at its own pitch (find_sounds gives it; default 60). A video source's picture is cut to match.",
+            schema: || obj(json!({ "path": { "type": "string" }, "start": { "type": "number" }, "length": { "type": "number" }, "as": { "type": "string", "enum": ["sampler", "clip"] }, "track": track_arg(), "sub": { "type": ["integer", "string"] }, "beat": { "type": "number" }, "root": { "type": "number" }, "name": { "type": "string" } }), &["path", "start", "length"]),
+            run: use_sound,
             edits: true,
         },
         Tool {
@@ -293,7 +358,11 @@ fn parse_notes(v: Option<&Value>) -> Result<Vec<Note>> {
             bail!("a note's length must be above 0");
         }
         let vel = n.get("velocity").and_then(|v| v.as_u64()).unwrap_or(100).clamp(1, 127) as u8;
-        out.push(Note { start, len, key, vel, ..Default::default() });
+        let sub = n.get("sub").and_then(|v| v.as_u64()).unwrap_or(0);
+        if sub > crate::daw::sampler::MAX_SUBS as u64 {
+            bail!("a note's sub is 0 (the main sample) to {}", crate::daw::sampler::MAX_SUBS);
+        }
+        out.push(Note { start, len, key, vel, sub: sub as u8, ..Default::default() });
     }
     Ok(out)
 }
@@ -333,7 +402,14 @@ fn get_project(c: &mut Ctx, _: &Value) -> Result<Value> {
                 "id": t.id, "name": t.name, "kind": kind_name(t.kind), "volume": t.volume, "pan": t.pan,
                 "mute": t.mute, "solo": t.solo, "color": t.color,
                 "output": t.parent,
-                "instruments": t.instruments.iter().map(|s| json!({ "id": s.id, "name": s.name(), "on": s.enabled })).collect::<Vec<_>>(),
+                "instruments": t.instruments.iter().map(|s| {
+                    let mut o = json!({ "id": s.id, "name": s.name(), "on": s.enabled });
+                    if let Some(sm) = s.sampler() {
+                        // the sounds a note's `sub` picks: 0 = the main sample, then the sub-samplers
+                        o["samples"] = (0..=sm.subs.len()).filter_map(|i| sm.unit(i).map(|u| json!({ "sub": i, "name": u.sample_name }))).collect();
+                    }
+                    o
+                }).collect::<Vec<_>>(),
                 "effects": fx(&t.fx),
                 "clips": t.clips.iter().map(|cl| {
                     let mut o = json!({ "id": cl.id, "name": cl.name, "start": cl.start, "length": cl.len, "muted": cl.muted });
@@ -471,7 +547,7 @@ fn get_notes(c: &mut Ctx, a: &Value) -> Result<Value> {
     let clip = id_arg(a, "clip")?;
     let conv = crate::settings::get().note_names;
     let list = midi_notes_mut(c.daw, clip)?;
-    Ok(json!(list.iter().filter(|n| !n.slide).map(|n| json!({ "key": n.key, "name": conv.midi_to_name(n.key as i32), "start": n.start, "length": n.len, "velocity": n.vel })).collect::<Vec<_>>()))
+    Ok(json!(list.iter().filter(|n| !n.slide).map(|n| json!({ "key": n.key, "name": conv.midi_to_name(n.key as i32), "start": n.start, "length": n.len, "velocity": n.vel, "sub": n.sub })).collect::<Vec<_>>()))
 }
 
 fn move_clip(c: &mut Ctx, a: &Value) -> Result<Value> {
@@ -543,9 +619,448 @@ fn load_sample(c: &mut Ctx, a: &Value) -> Result<Value> {
     let sr = c.daw.sr() as u32;
     let (buf, _) = DawState::load_audio(&path, sr).map_err(|e| anyhow!(e))?;
     let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let slot = c.daw.project.track(t).and_then(|tr| tr.instruments.iter().find(|s| matches!(s.kind, InstKind::Sampler(_))).map(|s| s.id));
-    let id = c.daw.load_sample_into(t, slot, buf, &name, Some(path), None).ok_or_else(|| anyhow!("couldn't load the sample"))?;
-    Ok(json!({ "instrument": id }))
+    let slot = first_sampler(c.daw, t);
+    let sub = pick_sub(c.daw, t, slot, a)?;
+    let id = if sub == 0 {
+        c.daw.load_sample_into(t, slot, buf, &name, Some(path), None)
+    } else {
+        c.daw.load_sample_into_sub(t, slot.unwrap(), sub, buf, &name, Some(path), None)
+    }
+    .ok_or_else(|| anyhow!("couldn't load the sample"))?;
+    Ok(json!({ "instrument": id, "sub": sub }))
+}
+
+fn first_sampler(d: &DawState, t: u64) -> Option<u64> {
+    d.project.track(t).and_then(|tr| tr.instruments.iter().find(|s| matches!(s.kind, InstKind::Sampler(_))).map(|s| s.id))
+}
+
+/// The sub-sampler an argument `sub` names: 0 (none given), an existing one, or a new one.
+fn pick_sub(d: &mut DawState, t: u64, slot: Option<u64>, a: &Value) -> Result<usize> {
+    Ok(match a.get("sub") {
+        None | Some(Value::Null) => 0,
+        Some(Value::String(s)) if s == "new" => {
+            let slot = slot.ok_or_else(|| anyhow!("the track has no sampler to add a sub-sampler to"))?;
+            d.add_sub_sampler(t, slot).ok_or_else(|| anyhow!("a sampler holds up to {} sub-samplers", crate::daw::sampler::MAX_SUBS))?
+        }
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| anyhow!("sub is a number or \"new\""))? as usize;
+            let have = slot.and_then(|id| d.project.track(t)?.instruments.iter().find(|s| s.id == id)?.sampler().map(|s| s.subs.len())).unwrap_or(0);
+            if n > have {
+                bail!("the sampler has {have} sub-samplers; use sub \"new\" to add one");
+            }
+            n
+        }
+    })
+}
+
+/// The sampler a call names: `instrument` (a slot id) or the track's first sampler.
+fn sampler_slot(d: &DawState, a: &Value) -> Result<(u64, u64)> {
+    let t = track_of(d, a.get("track").unwrap_or(&Value::Null))?;
+    let slot = match a.get("instrument").and_then(|v| v.as_u64()) {
+        Some(id) => d.project.track(t).and_then(|tr| tr.instruments.iter().find(|s| s.id == id && s.sampler().is_some())).map(|s| s.id).ok_or_else(|| anyhow!("instrument {id} is not a sampler on that track"))?,
+        None => first_sampler(d, t).ok_or_else(|| anyhow!("the track has no sampler"))?,
+    };
+    Ok((t, slot))
+}
+
+fn sampler_mut(d: &mut DawState, t: u64, slot: u64) -> Option<&mut crate::daw::project::Sampler> {
+    d.project.track_mut(t)?.instruments.iter_mut().find(|s| s.id == slot)?.sampler_mut()
+}
+
+fn get_sampler(c: &mut Ctx, a: &Value) -> Result<Value> {
+    let (t, slot) = sampler_slot(c.daw, a)?;
+    let sub = a.get("sub").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let s = sampler_mut(c.daw, t, slot).and_then(|s| s.unit_mut(sub)).ok_or_else(|| anyhow!("no sub-sampler {sub}"))?;
+    let len = s.sample.as_ref().map(|b| b.len() as f64 / b.sample_rate.max(1) as f64);
+    Ok(json!({ "instrument": slot, "sub": sub, "sample": s.sample_name, "seconds": len, "settings": serde_json::to_value(&s.settings)? }))
+}
+
+/// The first key of `patch` (at any depth) that `base` has no field for.
+fn unknown_key(base: &Value, patch: &Value, at: &str) -> Option<String> {
+    let (Value::Object(b), Value::Object(p)) = (base, patch) else { return None };
+    p.iter().find_map(|(k, v)| {
+        let path = if at.is_empty() { k.clone() } else { format!("{at}.{k}") };
+        match b.get(k) {
+            None => Some(path),
+            Some(old) => unknown_key(old, v, &path),
+        }
+    })
+}
+
+/// `patch` merged into `base`: objects key by key, anything else replaced.
+fn merge(base: &mut Value, patch: &Value) {
+    match (base, patch) {
+        (Value::Object(b), Value::Object(p)) => {
+            for (k, v) in p {
+                match b.get_mut(k) {
+                    Some(old) => merge(old, v),
+                    None => {
+                        b.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (b, p) => *b = p.clone(),
+    }
+}
+
+fn set_sampler(c: &mut Ctx, a: &Value) -> Result<Value> {
+    let (t, slot) = sampler_slot(c.daw, a)?;
+    let patch = a.get("settings").filter(|v| v.is_object()).ok_or_else(|| anyhow!("settings must be an object"))?;
+    if let Some(Value::Object(p)) = Some(patch) {
+        if p.contains_key("syllables") {
+            bail!("syllables are set in the sampler panel");
+        }
+    }
+    let s = sampler_mut(c.daw, t, slot).ok_or_else(|| anyhow!("no sampler"))?;
+    let units: Vec<usize> = match a.get("sub") {
+        Some(Value::String(x)) if x == "all" => (0..=s.subs.len()).collect(),
+        Some(v) if !v.is_null() => vec![v.as_u64().ok_or_else(|| anyhow!("sub is a number or \"all\""))? as usize],
+        _ => vec![0],
+    };
+    // check every unit first, so a bad value changes nothing
+    let mut new = Vec::new();
+    for &u in &units {
+        let unit = s.unit(u).ok_or_else(|| anyhow!("no sub-sampler {u}"))?;
+        let mut v = serde_json::to_value(&unit.settings)?;
+        if let Some(k) = unknown_key(&v, patch, "") {
+            bail!("a sampler has no setting {k}");
+        }
+        merge(&mut v, patch);
+        let mut st: crate::daw::sampler::SamplerSettings = serde_json::from_value(v).map_err(|e| anyhow!("bad settings: {e}"))?;
+        st.sync_interp();
+        new.push((u, st));
+    }
+    for (u, st) in new {
+        if let Some(unit) = s.unit_mut(u) {
+            unit.settings = st;
+        }
+    }
+    c.daw.snap_dirty = true;
+    Ok(json!({ "instrument": slot, "changed": units }))
+}
+
+fn get_video(c: &mut Ctx, _: &Value) -> Result<Value> {
+    let p = &c.daw.project;
+    let mut v = serde_json::to_value(&p.video)?;
+    if let Some(o) = v.as_object_mut() {
+        o.remove("next_id");
+    }
+    v["tracks"] = p
+        .tracks
+        .iter()
+        .filter(|t| t.kind != TrackKind::Group)
+        .map(|t| Ok(json!({ "track": t.id, "name": t.name, "video": serde_json::to_value(&t.video)? })))
+        .collect::<Result<Vec<_>>>()?
+        .into();
+    Ok(v)
+}
+
+/// Slots of a grid (base or layer) from a client: tracks by id or name, cell sizes default 1.
+fn fix_slots(d: &DawState, g: &mut serde_json::Map<String, Value>) -> Result<()> {
+    for k in ["cols", "rows"] {
+        g.entry(k).or_insert(json!(1));
+    }
+    g.entry("gap").or_insert(json!(0.0));
+    let slots = g.entry("slots").or_insert(json!([]));
+    for s in slots.as_array_mut().ok_or_else(|| anyhow!("slots must be a list"))? {
+        let o = s.as_object_mut().ok_or_else(|| anyhow!("a slot must be an object"))?;
+        let t = track_of(d, o.get("track").unwrap_or(&Value::Null))?;
+        o.insert("track".into(), json!(t));
+        for (k, v) in [("col", 0), ("row", 0), ("w", 1), ("h", 1)] {
+            o.entry(k).or_insert(json!(v));
+        }
+    }
+    Ok(())
+}
+
+fn set_video(c: &mut Ctx, a: &Value) -> Result<Value> {
+    use crate::video::model::{Cue, Scene, VideoSettings};
+    let mut v = c.daw.project.video.clone();
+    for k in ["width", "height", "fps", "motion_blur"] {
+        if let Some(x) = a.get(k).and_then(|x| x.as_u64()) {
+            let x = x as u32;
+            match k {
+                "width" => v.width = x.clamp(16, 7680) & !1,
+                "height" => v.height = x.clamp(16, 4320) & !1,
+                "fps" => v.fps = x.clamp(1, 240),
+                _ => v.motion_blur = x.min(64),
+            }
+        }
+    }
+    if let Some(x) = num(a, "shutter") {
+        v.shutter = x.clamp(0.0, 1.0) as f32;
+    }
+    if let Some(list) = a.get("scenes") {
+        let list = list.as_array().ok_or_else(|| anyhow!("scenes must be a list"))?;
+        let mut scenes = Vec::new();
+        for (i, sc) in list.iter().enumerate() {
+            let mut o = sc.as_object().cloned().ok_or_else(|| anyhow!("a scene must be an object"))?;
+            let id = o.get("id").and_then(|x| x.as_u64()).filter(|id| !scenes.iter().any(|s: &Scene| s.id == *id)).unwrap_or_else(|| v.new_id());
+            o.insert("id".into(), json!(id));
+            o.entry("name").or_insert(json!(format!("Scene {}", i + 1)));
+            o.entry("bg").or_insert(json!([0, 0, 0]));
+            fix_slots(c.daw, &mut o)?;
+            if let Some(Value::Array(layers)) = o.get_mut("layers") {
+                for (j, l) in layers.iter_mut().enumerate() {
+                    let lo = l.as_object_mut().ok_or_else(|| anyhow!("a layer must be an object"))?;
+                    if !lo.contains_key("id") {
+                        lo.insert("id".into(), json!(v.new_id()));
+                    }
+                    lo.entry("name").or_insert(json!(format!("Layer {}", j + 1)));
+                    fix_slots(c.daw, lo)?;
+                }
+            }
+            let scene: Scene = serde_json::from_value(Value::Object(o)).map_err(|e| anyhow!("scene {}: {e}", i + 1))?;
+            scenes.push(scene);
+        }
+        v.scenes = scenes;
+        let ids: Vec<u64> = v.scenes.iter().map(|s| s.id).collect();
+        v.cues.retain(|q| ids.contains(&q.scene));
+    }
+    if let Some(list) = a.get("cues") {
+        let list = list.as_array().ok_or_else(|| anyhow!("cues must be a list"))?;
+        let mut cues = Vec::new();
+        for (i, q) in list.iter().enumerate() {
+            let mut o = q.as_object().cloned().ok_or_else(|| anyhow!("a cue must be an object"))?;
+            let scene = match o.get("scene") {
+                Some(Value::String(n)) => v.scenes.iter().find(|s| s.name == *n).or_else(|| v.scenes.iter().find(|s| s.name.eq_ignore_ascii_case(n))).map(|s| s.id),
+                Some(x) => x.as_u64().filter(|id| v.scene(*id).is_some()),
+                None => None,
+            }
+            .ok_or_else(|| anyhow!("cue {}: no such scene", i + 1))?;
+            o.insert("scene".into(), json!(scene));
+            o.insert("id".into(), json!(v.new_id()));
+            o.entry("transition").or_insert(json!("Cut"));
+            o.entry("len").or_insert(json!(0.0));
+            let cue: Cue = serde_json::from_value(Value::Object(o)).map_err(|e| anyhow!("cue {}: {e}", i + 1))?;
+            cues.push(Cue { beat: cue.beat.max(0.0), len: cue.len.clamp(0.0, 64.0), ..cue });
+        }
+        v.cues = cues;
+    }
+    v.sort_cues();
+    // a round trip through the file format checks nothing is out of shape
+    let v: VideoSettings = serde_json::from_value(serde_json::to_value(&v)?)?;
+    let (n_scenes, n_cues) = (v.scenes.len(), v.cues.len());
+    c.daw.project.video = v;
+    c.daw.snap_dirty = true;
+    Ok(json!({ "scenes": c.daw.project.video.scenes.iter().map(|s| json!({ "id": s.id, "name": s.name })).collect::<Vec<_>>(), "cues": n_cues, "scene_count": n_scenes }))
+}
+
+fn set_track_video(c: &mut Ctx, a: &Value) -> Result<Value> {
+    let t = track_of(c.daw, a.get("track").unwrap_or(&Value::Null))?;
+    let patch = a.get("settings").filter(|v| v.is_object()).ok_or_else(|| anyhow!("settings must be an object"))?;
+    if patch.get("fx").is_some() {
+        bail!("effects are added with add_video_fx");
+    }
+    let tr = c.daw.project.track_mut(t).ok_or_else(|| anyhow!("no track"))?;
+    let mut v = serde_json::to_value(&tr.video)?;
+    if let Some(k) = unknown_key(&v, patch, "") {
+        bail!("a track's video has no setting {k}");
+    }
+    merge(&mut v, patch);
+    tr.video = serde_json::from_value(v).map_err(|e| anyhow!("bad settings: {e}"))?;
+    c.daw.snap_dirty = true;
+    Ok(json!("changed"))
+}
+
+fn fx_kind(name: &str) -> Result<crate::video::fx::VideoFxType> {
+    use crate::video::fx::VideoFxType;
+    let l = name.to_lowercase();
+    VideoFxType::ALL.into_iter().find(|k| format!("{k:?}").to_lowercase() == l || k.name().to_lowercase() == l).ok_or_else(|| anyhow!("no video effect {name} (see list_video_fx)"))
+}
+
+fn list_video_fx(_: &mut Ctx, _: &Value) -> Result<Value> {
+    use crate::dsp::effects::PK;
+    use crate::video::fx::VideoFxType;
+    Ok(json!(VideoFxType::ALL
+        .iter()
+        .map(|k| {
+            let params: Vec<Value> = k
+                .params()
+                .iter()
+                .map(|p| {
+                    let mut o = json!({ "name": p.name, "min": p.min, "max": p.max, "default": p.default });
+                    match p.kind {
+                        PK::Choice(opts) => o["choices"] = json!(opts),
+                        PK::Toggle => o["toggle"] = json!(true),
+                        PK::Lin(u) | PK::Log(u) if !u.is_empty() => o["unit"] = json!(u),
+                        _ => {}
+                    }
+                    o
+                })
+                .collect();
+            json!({ "kind": format!("{k:?}"), "name": k.name(), "params": params })
+        })
+        .collect::<Vec<_>>()))
+}
+
+fn add_video_fx(c: &mut Ctx, a: &Value) -> Result<Value> {
+    use crate::dsp::effects::PK;
+    let t = track_of(c.daw, a.get("track").unwrap_or(&Value::Null))?;
+    if let Some(id) = a.get("remove").and_then(|v| v.as_u64()) {
+        let tr = c.daw.project.track_mut(t).ok_or_else(|| anyhow!("no track"))?;
+        let n = tr.video.fx.len();
+        tr.video.fx.retain(|f| f.id != id);
+        if tr.video.fx.len() == n {
+            bail!("the track has no video effect {id}");
+        }
+        c.daw.snap_dirty = true;
+        return Ok(json!("removed"));
+    }
+    let kind = fx_kind(str_arg(a, "kind").ok_or_else(|| anyhow!("kind is missing"))?)?;
+    let mut fx = crate::video::fx::VideoFx::new(kind);
+    if let Some(ps) = a.get("params").and_then(|v| v.as_object()) {
+        for (name, val) in ps {
+            let i = kind.params().iter().position(|p| p.name.eq_ignore_ascii_case(name)).ok_or_else(|| anyhow!("{} has no parameter {name}", kind.name()))?;
+            let d = &kind.params()[i];
+            let x = match (val, d.kind) {
+                (Value::String(s), PK::Choice(opts)) => opts.iter().position(|o| o.eq_ignore_ascii_case(s)).ok_or_else(|| anyhow!("{name} is one of {}", opts.join(", ")))? as f32,
+                (Value::Bool(b), _) => *b as u8 as f32,
+                (v, _) => v.as_f64().ok_or_else(|| anyhow!("{name} needs a number"))? as f32,
+            };
+            if fx.params.len() <= i {
+                fx.params.resize(i + 1, 0.0);
+            }
+            fx.params[i] = x.clamp(d.min.min(d.max), d.max.max(d.min));
+        }
+    }
+    let tr = c.daw.project.track_mut(t).ok_or_else(|| anyhow!("no track"))?;
+    let id = tr.video.add_fx(fx);
+    c.daw.snap_dirty = true;
+    Ok(json!({ "effect": id }))
+}
+
+/// Scans started by find_sounds, by file: running, or the result.
+enum ScanState {
+    Running(crate::finder::ScanJob),
+    Done(Arc<crate::finder::Scan>),
+}
+static SCANS: Mutex<Vec<(PathBuf, ScanState)>> = Mutex::new(Vec::new());
+
+fn find_sounds(c: &mut Ctx, a: &Value) -> Result<Value> {
+    use crate::finder::{self, Role};
+    let path = existing_path(a, "path")?;
+    let settings = crate::settings::get();
+    let mut scans = SCANS.lock().unwrap_or_else(|e| e.into_inner());
+    let i = match scans.iter().position(|(p, _)| *p == path) {
+        Some(i) => i,
+        None => {
+            scans.push((path.clone(), ScanState::Running(finder::start(path.clone(), settings.finder_detect.clone()))));
+            scans.len() - 1
+        }
+    };
+    if let ScanState::Running(job) = &scans[i].1 {
+        // headless there is no window to keep drawing: wait for it
+        let r = if c.headless { job.rx.recv().map_err(|_| anyhow!("the scan stopped")) } else { job.rx.try_recv().map_err(|_| anyhow!("")) };
+        match r {
+            Ok(Ok(scan)) => scans[i].1 = ScanState::Done(Arc::new(scan)),
+            Ok(Err(e)) => {
+                scans.remove(i);
+                bail!("the scan failed: {e}");
+            }
+            Err(_) if !c.headless => {
+                let (f, phase) = (job.fraction(), job.phase.lock().map(|p| p.clone()).unwrap_or_default());
+                return Ok(json!({ "status": "scanning", "progress": (f * 100.0).round(), "phase": phase, "note": "call find_sounds again in a little while" }));
+            }
+            Err(e) => {
+                scans.remove(i);
+                return Err(e);
+            }
+        }
+    }
+    let ScanState::Done(scan) = &scans[i].1 else { unreachable!() };
+    let scan = scan.clone();
+    drop(scans);
+
+    let mut f = settings.finder_filter.clone();
+    f.per_role = a.get("count").and_then(|v| v.as_u64()).unwrap_or(5).clamp(1, 100) as usize;
+    let wanted: Option<Vec<Role>> = match a.get("categories").and_then(|v| v.as_array()) {
+        Some(list) => Some(
+            list.iter()
+                .map(|v| {
+                    let s = v.as_str().unwrap_or("").to_lowercase();
+                    Role::ALL.into_iter().find(|r| r.label().to_lowercase() == s || format!("{:?}", r).to_lowercase() == s).ok_or_else(|| anyhow!("no category {s}"))
+                })
+                .collect::<Result<_>>()?,
+        ),
+        None => None,
+    };
+    let strict = num(a, "strictness").map(|x| x.clamp(0.0, 1.0) as f32);
+    for r in Role::ALL {
+        let o = f.role_mut(r);
+        if let Some(w) = &wanted {
+            o.on = w.contains(&r);
+        }
+        if let Some(s) = strict {
+            o.strict = s;
+        }
+    }
+    let conv = settings.note_names;
+    let mut by: Vec<(Role, Vec<Value>)> = Vec::new();
+    for p in finder::select(&scan.cands, &f) {
+        let cand = &scan.cands[p.cand];
+        let (start, len) = finder::region(cand, &f);
+        let mut o = json!({ "start": (start * 1000.0).round() / 1000.0, "length": (len * 1000.0).round() / 1000.0, "at": finder::clock(cand.t), "peak_db": cand.peak_db.round(), "score": (p.score as f64 * 100.0).round() / 100.0 });
+        if let Some(pt) = cand.pitch.filter(|_| p.role.tonal()) {
+            o["root"] = json!((pt.midi as f64 * 100.0).round() / 100.0);
+            o["note"] = json!(conv.midi_to_name(pt.midi.round() as i32));
+            o["voiced"] = json!((pt.voiced as f64 * 100.0).round() / 100.0);
+        }
+        match by.iter_mut().find(|(r, _)| *r == p.role) {
+            Some((_, l)) => l.push(o),
+            None => by.push((p.role, vec![o])),
+        }
+    }
+    let cats: serde_json::Map<String, Value> = by.into_iter().map(|(r, l)| (r.label().to_string(), Value::Array(l))).collect();
+    Ok(json!({ "status": "done", "duration": scan.duration, "video": scan.has_video, "sounds": cats }))
+}
+
+fn use_sound(c: &mut Ctx, a: &Value) -> Result<Value> {
+    use crate::daw::VideoTarget;
+    let path = existing_path(a, "path")?;
+    let start = need_num(a, "start")?.max(0.0);
+    let len = need_num(a, "length")?;
+    if !(len > 0.0 && len <= 60.0) {
+        bail!("length is in seconds, above 0 and up to 60");
+    }
+    let f = crate::settings::get().finder_filter;
+    let mut buf = crate::video::media::extract_audio_range(&path, start, len)?;
+    crate::finder::finish_cut(&mut buf, f.pre_ms.clamp(0.5, 4.0), f.tail_ms, f.normalize);
+    let (sr, n) = (buf.sample_rate, buf.len());
+    let map = crate::video::timemap::TimeMap { segs: vec![crate::video::timemap::Seg { len: n, src: Some((start, start + n as f64 / sr.max(1) as f64)) }] };
+    let video = crate::video::is_video(&path);
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let name = str_arg(a, "name").map(str::to_string).unwrap_or_else(|| format!("{stem} {}", crate::finder::clock(start)));
+    let buf = Arc::new(buf);
+    if str_arg(a, "as") == Some("clip") {
+        let track = opt_track(c.daw, a)?;
+        let cid = c.daw.add_audio_clip(track, num(a, "beat").unwrap_or(0.0).max(0.0), buf, &name, None);
+        if video {
+            c.daw.set_edited_video(VideoTarget::Clip(cid), path, map, sr);
+        }
+        return Ok(json!({ "clip": cid }));
+    }
+    let t = match opt_track(c.daw, a)? {
+        Some(t) => t,
+        None => c.daw.add_track(TrackKind::Instrument),
+    };
+    if c.daw.project.track(t).map(|t| t.kind) != Some(TrackKind::Instrument) {
+        bail!("samples load into instrument tracks");
+    }
+    let root = num(a, "root").unwrap_or(60.0).clamp(0.0, 127.0);
+    let k = root.round();
+    let root = Some((k as u8, ((root - k) * 100.0) as f32));
+    let slot = first_sampler(c.daw, t);
+    let sub = pick_sub(c.daw, t, slot, a)?;
+    let id = if sub == 0 { c.daw.load_sample_into(t, slot, buf, &name, None, root) } else { c.daw.load_sample_into_sub(t, slot.unwrap(), sub, buf, &name, None, root) }.ok_or_else(|| anyhow!("couldn't load the sample"))?;
+    if video {
+        let target = if sub == 0 { VideoTarget::Slot(t, id) } else { VideoTarget::Sub(t, id, sub) };
+        c.daw.set_edited_video(target, path, map, sr);
+    } else if sub == 0 {
+        c.daw.set_slot_video(t, id, None);
+    }
+    Ok(json!({ "track": t, "instrument": id, "sub": sub, "name": name }))
 }
 
 fn list_plugins(c: &mut Ctx, a: &Value) -> Result<Value> {

@@ -54,6 +54,44 @@ pub(super) enum Op {
     /// Colour grade: exposure gain, contrast, white balance gains, saturation, vibrance,
     /// lift, 1 / gamma, gain.
     Grade { exp: f32, contrast: f32, wb: [f32; 3], sat: f32, vib: f32, lift: f32, inv_gamma: f32, gain: f32 },
+    /// Brightness mapped from `dark` to `light`, mixed in by `amt`.
+    Gmap { dark: [f32; 3], light: [f32; 3], amt: f32 },
+    /// A generated pattern (`pattern`) between colours `a` and `b`: `kind` (fx::PATTERNS),
+    /// `scale`, `phase` (time × speed), mixed by `amt` with `mode` (replace, multiply, add,
+    /// screen).
+    Pattern { kind: f32, scale: f32, phase: f32, a: [f32; 3], b: [f32; 3], amt: f32, mode: f32 },
+    /// Halftone dots on a grid of `size` output pixels turned by (cos, sin); `ink` 0: black,
+    /// 1: the picture's colour.
+    Halftone { size: f32, cos: f32, sin: f32, amt: f32, ink: f32 },
+}
+
+/// The Pattern effect's value (0..1) at cell-centred position (`px`, `py`) (scaled so the
+/// cell's shorter half is 1), as `pattern` in cell.wgsl.
+fn pattern(kind: i32, px: f32, py: f32, ph: f32) -> f32 {
+    use std::f32::consts::PI;
+    let r = (px * px + py * py).sqrt();
+    match kind {
+        0 => {
+            let v = (px * 3.0 + ph).sin() + (py * 3.7 - ph * 1.3).sin() + ((px + py) * 2.3 + ph * 0.7).sin() + (r * 4.0 - ph * 1.6).sin();
+            0.5 + 0.5 * (v * PI * 0.5).sin()
+        }
+        1 => 0.5 + 0.5 * (r * 8.0 - ph * 2.0).sin(),
+        2 => 0.5 + 0.5 * ((px + py * 0.3) * 8.0 - ph * 2.0).sin(),
+        3 => {
+            let i = (px * 4.0 + ph).floor() + (py * 4.0).floor();
+            if i.rem_euclid(2.0) < 0.5 { 0.0 } else { 1.0 }
+        }
+        4 => {
+            // six lobes around, rings rushing out of the middle
+            let a = py.atan2(px);
+            0.5 + 0.5 * (a * 6.0 + ph).sin() * (4.0 / r.max(0.05) - ph * 2.0).sin()
+        }
+        5 => {
+            let a = py.atan2(px);
+            0.5 + 0.5 * (a * 3.0 + r * 10.0 - ph * 2.0).sin()
+        }
+        _ => (0.5 - py * 0.5 + 0.15 * (ph + px * 1.5).sin()).clamp(0.0, 1.0),
+    }
 }
 
 /// Vibrato swirl: the picture turns by up to `angle` radians at its centre, less further out.
@@ -167,6 +205,24 @@ pub(super) struct Look {
     pub(super) mask: [f32; 4],
     /// half width, half height (fractions of the cell's), feather
     pub(super) mask2: [f32; 3],
+    /// bulge: exponent change (0: off), radius, centre x, y (output pixels from the centre)
+    pub(super) bulge: [f32; 4],
+    /// ripple: amplitude (px; 0: off), radians per px, phase, centre x; ripple2: centre y
+    pub(super) ripple: [f32; 4],
+    pub(super) ripple2: f32,
+    /// polar: mode (0 off, 1 wrap, 2 unwrap), amount, turn (radians)
+    pub(super) polar: [f32; 3],
+    /// tile: across (0: off), down, mirror
+    pub(super) tile: [f32; 3],
+    /// glitch: amount (0: off), band height (px), frame, colour shift (px)
+    pub(super) glitch: [f32; 4],
+    /// zoom blur: amount (0: off), centre x, y (fractions of the picture)
+    pub(super) zblur: [f32; 3],
+    /// motion blur: x, y (output pixels, the whole smear)
+    pub(super) mblur: [f32; 2],
+    /// edges: look + 1 (0: off), amount, thickness (px); edge colour
+    pub(super) edges: [f32; 3],
+    pub(super) edge_c: [f32; 3],
 }
 
 /// Coverage of a Mask effect at cell-centred position (vx, vy) (`mask_cover` in cell.wgsl).
@@ -484,6 +540,56 @@ pub(super) fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<P
                 look.mask2 = [v(3) * 0.5, v(4) * 0.5, v(5).clamp(0.0, 0.999)];
             }
             VideoFxType::Kaleidoscope => look.kaleido = [v(0).round().max(2.0), v(1).to_radians()],
+            VideoFxType::Bulge => {
+                if v(0).abs() > 1e-3 {
+                    look.bulge = [v(0).clamp(-0.9, 1.0), v(1) * w.min(h) * 0.5, (v(2) - 0.5) * w, (v(3) - 0.5) * h];
+                }
+            }
+            VideoFxType::Ripple => {
+                if v(0) > 0.0 {
+                    let m = w.min(h);
+                    look.ripple = [v(0) * m, v(1) * std::f32::consts::TAU / m, (t * v(2) as f64 * std::f64::consts::TAU).rem_euclid(std::f64::consts::TAU) as f32, (v(3) - 0.5) * w];
+                    look.ripple2 = (v(4) - 0.5) * h;
+                }
+            }
+            VideoFxType::Polar => {
+                if v(1) > 0.0 {
+                    look.polar = [v(0).round() + 1.0, v(1), v(2).to_radians()];
+                }
+            }
+            VideoFxType::Tile => look.tile = [v(0).round().max(1.0), v(1).round().max(1.0), v(2).round()],
+            VideoFxType::Glitch => {
+                if v(0) > 0.0 {
+                    look.glitch = [v(0), (v(1) * k).max(1.0), (t * v(2) as f64).max(0.0).floor() as f32, v(3) * k];
+                }
+            }
+            VideoFxType::ZoomBlur => {
+                if v(0) > 0.0 {
+                    look.zblur = [v(0), v(1), v(2)];
+                }
+            }
+            VideoFxType::MotionBlur => {
+                let (s, c) = v(1).to_radians().sin_cos();
+                look.mblur = [v(0) * k * c, v(0) * k * s];
+            }
+            VideoFxType::Edges => {
+                look.edges = [v(0).round() + 1.0, v(1), (v(2) * k).max(0.5)];
+                look.edge_c = hsv(v(3), v(4), 1.0);
+            }
+            VideoFxType::Halftone => {
+                let (s, c) = v(1).to_radians().sin_cos();
+                ops.push(Op::Halftone { size: (v(0) * k).max(2.0), cos: c, sin: s, amt: v(2), ink: v(3).round() });
+            }
+            VideoFxType::GradientMap => ops.push(Op::Gmap { dark: hsv(v(0), v(4), v(1)), light: hsv(v(2), v(4), v(3)), amt: v(5) }),
+            VideoFxType::Pattern => ops.push(Op::Pattern {
+                kind: v(0).round(),
+                scale: v(1).max(0.01),
+                phase: (t * v(2) as f64 * std::f64::consts::TAU).rem_euclid(std::f64::consts::TAU * 8.0) as f32,
+                a: hsv(v(3), v(5), 1.0),
+                b: hsv(v(4), v(5), 1.0),
+                amt: v(6),
+                mode: v(7).round(),
+            }),
             VideoFxType::NoteFade => {
                 let tf = t as f32;
                 let fin = v(0) / 1000.0;
@@ -716,6 +822,18 @@ fn shade(p: &Prepared, x: i32, y: i32, fx: f32, fy: f32) -> Option<([f32; 3], f3
             lx += tv.jitter * tear * noise(tv.frame.wrapping_mul(7919), line);
         }
     }
+    let lk = &p.look;
+    let mut gshift = 0.0f32;
+    if lk.glitch[0] > 0.0 {
+        // bands torn sideways, a new pattern every frame of the effect's rate
+        let band = (y as f32 / lk.glitch[1]).floor() as u32;
+        let f = lk.glitch[2] as u32;
+        if noise(f, band) > 1.0 - 1.6 * lk.glitch[0] {
+            let n = noise(f.wrapping_mul(7).wrapping_add(3), band);
+            lx += n * lk.glitch[0] * lk.half[0] * 0.5;
+            gshift = lk.glitch[3] * if n < 0.0 { -1.0 } else { 1.0 };
+        }
+    }
     if let Some(sw) = &p.swirl {
         let (dx, dy) = (lx - sw.c[0], ly - sw.c[1]);
         let r = (dx * dx + dy * dy).sqrt();
@@ -726,6 +844,44 @@ fn shade(p: &Prepared, x: i32, y: i32, fx: f32, fy: f32) -> Option<([f32; 3], f3
             lx = sw.c[0] + c * dx - s * dy;
             ly = sw.c[1] + s * dx + c * dy;
         }
+    }
+    if lk.bulge[1] > 0.0 {
+        let (dx, dy) = (lx - lk.bulge[2], ly - lk.bulge[3]);
+        let r = (dx * dx + dy * dy).sqrt();
+        if r < lk.bulge[1] && r > 1e-4 {
+            // a bulge samples nearer its centre (magnifies), a pinch further out
+            let f = (r / lk.bulge[1]).powf(1.0 + lk.bulge[0]) * lk.bulge[1] / r;
+            lx = lk.bulge[2] + dx * f;
+            ly = lk.bulge[3] + dy * f;
+        }
+    }
+    if lk.ripple[0] > 0.0 {
+        let (dx, dy) = (lx - lk.ripple[3], ly - lk.ripple2);
+        let r = (dx * dx + dy * dy).sqrt().max(1e-4);
+        let o = lk.ripple[0] * (r * lk.ripple[1] - lk.ripple[2]).sin();
+        lx += dx / r * o;
+        ly += dy / r * o;
+    }
+    if lk.polar[0] > 0.0 {
+        use std::f32::consts::TAU;
+        let (hw, hh) = (lk.half[0], lk.half[1]);
+        // wrapping reaches the corners (no black around the planet); unwrapping reads the
+        // largest circle inside the cell
+        let (nx, ny) = if lk.polar[0] < 1.5 {
+            let rr = (hw * hw + hh * hh).sqrt();
+            // wrap: around the middle is across the picture, outwards is down it
+            let a = (ly.atan2(lx) - lk.polar[2]).rem_euclid(TAU) / TAU;
+            let r = (lx * lx + ly * ly).sqrt() / rr;
+            ((a - 0.5) * 2.0 * hw, (1.0 - r) * 2.0 * hh - hh)
+        } else {
+            let rr = hw.min(hh);
+            // unwrap: across the cell goes around a circle
+            let a = (lx / hw + 1.0) * 0.5 * TAU + lk.polar[2];
+            let r = (ly / hh + 1.0) * 0.5 * rr;
+            (r * a.cos(), r * a.sin())
+        };
+        lx += (nx - lx) * lk.polar[1];
+        ly += (ny - ly) * lk.polar[1];
     }
     if p.look.kaleido[0] > 0.0 {
         let seg = std::f32::consts::TAU / p.look.kaleido[0];
@@ -751,6 +907,19 @@ fn shade(p: &Prepared, x: i32, y: i32, fx: f32, fy: f32) -> Option<([f32; 3], f3
     if let Some(wv) = &p.wave {
         u += (std::f32::consts::TAU * (v / sh.max(1.0)) * wv.freq + wv.phase).sin() * wv.amp;
         smear = wv.smear * 0.25 * sw;
+    }
+    if lk.tile[0] > 0.0 {
+        let fold = |x: f32, n: f32, size: f32| {
+            let t = x / size * n;
+            let i = t.floor();
+            let mut f = t - i;
+            if lk.tile[2] > 0.5 && (i as i64).rem_euclid(2) == 1 {
+                f = 1.0 - f;
+            }
+            (f * size).min(size - 0.01)
+        };
+        u = fold(u, lk.tile[0], sw);
+        v = fold(v, lk.tile[1], sh);
     }
     if p.flip_h {
         u = sw - u;
@@ -813,7 +982,36 @@ fn shade(p: &Prepared, x: i32, y: i32, fx: f32, fy: f32) -> Option<([f32; 3], f3
         }
         None => sample(&p.img, u + p.src[0], v + p.src[1]),
     };
-    let lk = &p.look;
+    let at = |uu: f32, vv: f32| sample(&p.img, uu.clamp(0.0, sw - 0.01) + p.src[0], vv.clamp(0.0, sh - 0.01) + p.src[1]);
+    if lk.zblur[0] > 0.0 {
+        let (cu, cv) = (lk.zblur[1] * sw, lk.zblur[2] * sh);
+        let mut acc = [0.0f32; 3];
+        for i in 0..12 {
+            let f = i as f32 / 11.0 * lk.zblur[0] * 0.5;
+            let s = at(u + (cu - u) * f, v + (cv - v) * f);
+            for k in 0..3 {
+                acc[k] += s[k] / 12.0;
+            }
+        }
+        c = acc;
+    }
+    if lk.mblur != [0.0, 0.0] {
+        let (dx, dy) = (lk.mblur[0] * p.inv_sx, lk.mblur[1] * p.inv_sy);
+        let mut acc = [0.0f32; 3];
+        for i in 0..12 {
+            let f = i as f32 / 11.0 - 0.5;
+            let s = at(u + dx * f, v + dy * f);
+            for k in 0..3 {
+                acc[k] += s[k] / 12.0;
+            }
+        }
+        c = acc;
+    }
+    if gshift != 0.0 {
+        let d = gshift * p.inv_sx;
+        c[0] = at(u + d, v)[0];
+        c[2] = at(u - d, v)[2];
+    }
     if lk.blur > 0.0 {
         c = gauss(p, u, v, lk.blur);
     }
@@ -832,6 +1030,37 @@ fn shade(p: &Prepared, x: i32, y: i32, fx: f32, fy: f32) -> Option<([f32; 3], f3
         let b = gauss(p, u, v, lk.glow[0]);
         for i in 0..3 {
             c[i] += (b[i] - lk.glow[2]).max(0.0) / (1.0 - lk.glow[2]) * lk.glow[1];
+        }
+    }
+    if lk.edges[0] > 0.0 {
+        let (tx, ty) = (lk.edges[2] * p.inv_sx, lk.edges[2] * p.inv_sy);
+        let l = |du: f32, dv: f32| {
+            let s = at(u + du * tx, v + dv * ty);
+            0.2126 * s[0] + 0.7152 * s[1] + 0.0722 * s[2]
+        };
+        let (tl, tc, tr, ml, mr, bl, bc, br) = (l(-1.0, -1.0), l(0.0, -1.0), l(1.0, -1.0), l(-1.0, 0.0), l(1.0, 0.0), l(-1.0, 1.0), l(0.0, 1.0), l(1.0, 1.0));
+        let gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
+        let gy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
+        let e = (gx * gx + gy * gy).sqrt() * 0.25;
+        let amt = lk.edges[1];
+        match lk.edges[0] as i32 {
+            1 => {
+                let d = 1.0 - (amt * smoothstep(0.08, 0.25, e)).min(1.0);
+                for ch in c.iter_mut() {
+                    *ch *= d;
+                }
+            }
+            2 => {
+                let g = (e * amt * 3.0).clamp(0.0, 1.0);
+                c = lk.edge_c.map(|x| x * g);
+            }
+            _ => {
+                let g = (e * 3.0).clamp(0.0, 1.0) * amt * 1.5;
+                let keep = 1.0 - (amt * 0.7).min(1.0);
+                for i in 0..3 {
+                    c[i] = c[i] * keep + lk.edge_c[i] * g;
+                }
+            }
         }
     }
     if lk.vignette[0] > 0.0 {
@@ -905,6 +1134,39 @@ fn shade(p: &Prepared, x: i32, y: i32, fx: f32, fy: f32) -> Option<([f32; 3], f3
                     let x = (l + (*ch - l) * s).max(0.0);
                     let x = (x * gain + lift * (1.0 - x)).clamp(0.0, 1.0);
                     *ch = x.powf(inv_gamma);
+                }
+            }
+            Op::Gmap { dark, light, amt } => {
+                let l = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]).clamp(0.0, 1.0);
+                for i in 0..3 {
+                    c[i] += (dark[i] + (light[i] - dark[i]) * l - c[i]) * amt;
+                }
+            }
+            Op::Pattern { kind, scale, phase, a: ca, b: cb2, amt, mode } => {
+                let m = lk.half[0].min(lk.half[1]).max(1.0) / scale;
+                let f = pattern(kind as i32, vx / m, vy / m, phase);
+                let pc = [ca[0] + (cb2[0] - ca[0]) * f, ca[1] + (cb2[1] - ca[1]) * f, ca[2] + (cb2[2] - ca[2]) * f];
+                for i in 0..3 {
+                    let o = match mode as i32 {
+                        0 => pc[i],
+                        1 => c[i] * pc[i],
+                        2 => c[i] + pc[i],
+                        _ => 1.0 - (1.0 - c[i].clamp(0.0, 1.0)) * (1.0 - pc[i]),
+                    };
+                    c[i] += (o - c[i]) * amt;
+                }
+            }
+            Op::Halftone { size, cos, sin, amt, ink } => {
+                let (qx, qy) = (x as f32 + 0.5, y as f32 + 0.5);
+                let (rx, ry) = ((cos * qx + sin * qy) / size, (-sin * qx + cos * qy) / size);
+                let (dx, dy) = (rx - rx.floor() - 0.5, ry - ry.floor() - 0.5);
+                let d = (dx * dx + dy * dy).sqrt() * 2.0;
+                let l = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]).clamp(0.0, 1.0);
+                let rad = (1.0 - l).sqrt();
+                let dot = 1.0 - smoothstep(rad - 0.12, rad + 0.12, d);
+                for i in 0..3 {
+                    let o = if ink > 0.5 { 1.0 + (c[i].clamp(0.0, 1.0) - 1.0) * dot } else { 1.0 - dot };
+                    c[i] += (o - c[i]) * amt;
                 }
             }
             Op::Key { cb, cr, tol, soft, spill } => {
@@ -1620,6 +1882,54 @@ mod tests {
     }
 
     /// Blur, sharpen, glow, RGB split, vignette, grain and kaleidoscope on the red / blue halves.
+    /// The warps, blurs and looks added for visuals: each does what it says on the red / blue
+    /// halves.
+    #[test]
+    fn warp_and_style_effects() {
+        use VideoFxType as F;
+        let plain = with_fx(&[], 1.0);
+        let red = |p: [u8; 3]| p[0] > 200 && p[2] < 50;
+        let blue = |p: [u8; 3]| p[2] > 200 && p[0] < 50;
+        // two mirrored tiles across: red | blue | blue | red
+        let o = with_fx(&[(F::Tile, &[(0, 2.0), (1, 1.0), (2, 1.0)])], 1.0);
+        assert!(red(px(&o, 10, 60)) && blue(px(&o, 50, 60)) && blue(px(&o, 70, 60)) && red(px(&o, 110, 60)), "{:?} {:?}", px(&o, 50, 60), px(&o, 110, 60));
+        // a bulge leaves what is outside it alone and moves what is inside
+        let o = with_fx(&[(F::Bulge, &[(0, 1.0), (1, 0.5), (2, 0.3)])], 1.0);
+        assert_eq!(px(&o, 115, 5), px(&plain, 115, 5));
+        assert_ne!(o.px, plain.px);
+        for f in [F::Ripple, F::Polar, F::Glitch] {
+            assert_ne!(with_fx(&[(f, &[(0, 1.0)])], 1.0).px, plain.px, "{f:?} changes the picture");
+        }
+        // zoom blur towards a point on the red side drags red into the blue
+        let o = with_fx(&[(F::ZoomBlur, &[(0, 1.0), (1, 0.2)])], 1.0);
+        assert!(px(&o, 70, 60)[0] > 60, "{:?}", px(&o, 70, 60));
+        assert!(red(px(&o, 10, 60)));
+        // motion blur sideways mixes the halves near the edge only
+        let o = with_fx(&[(F::MotionBlur, &[(0, 40.0), (1, 0.0)])], 1.0);
+        let m = px(&o, 62, 60);
+        assert!(m[0] > 40 && m[2] > 40, "{m:?}");
+        assert!(blue(px(&o, 110, 60)));
+        // lines only: black away from the edge, a light line on it (the 8-pixel test picture
+        // is scaled up, so its edge is soft: a wide kernel finds it)
+        let o = with_fx(&[(F::Edges, &[(0, 1.0), (1, 2.0), (2, 8.0)])], 1.0);
+        assert!(px(&o, 20, 60).iter().all(|c| *c < 10) && px(&o, 60, 60)[1] > 60, "{:?}", px(&o, 60, 60));
+        // a grey gradient map turns colour into its brightness
+        let o = with_fx(&[(F::GradientMap, &[(1, 0.0), (3, 1.0), (4, 0.0)])], 1.0);
+        let g = px(&o, 20, 60);
+        assert!(g[0] == g[1] && g[1] == g[2] && g[0] > 40 && g[0] < 70, "{g:?}");
+        // halftone: paper and ink
+        let o = with_fx(&[(F::Halftone, &[(0, 12.0)])], 1.0);
+        let left: Vec<[u8; 3]> = (0..50).flat_map(|x| (0..120).map(move |y| (x, y))).map(|(x, y)| px(&o, x, y)).collect();
+        assert!(left.iter().any(|p| p[0] > 230) && left.iter().any(|p| p[0] < 25));
+        // a pattern replacing the picture: only colours between its two
+        let o = with_fx(&[(F::Pattern, &[(0, 3.0), (3, 0.0), (4, 120.0), (5, 1.0)])], 1.0);
+        let all: Vec<[u8; 3]> = (0..120).flat_map(|x| (0..120).map(move |y| (x, y))).map(|(x, y)| px(&o, x, y)).collect();
+        assert!(all.iter().all(|p| p[2] < 10), "red to green, no blue");
+        assert!(all.iter().any(|p| p[0] > 240 && p[1] < 15) && all.iter().any(|p| p[1] > 240 && p[0] < 15), "both squares of the checker");
+        // and it moves with time
+        assert_ne!(with_fx(&[(F::Pattern, &[])], 1.0).px, with_fx(&[(F::Pattern, &[])], 1.4).px);
+    }
+
     #[test]
     fn look_effects() {
         let plain = with_fx(&[], 1.0);

@@ -190,6 +190,13 @@ mod tests {
             let ClipData::Midi(n) = &d.project.clip(id).unwrap().1.data else { panic!() };
             assert_eq!(n.len(), 2, "clip {id} not synced");
         }
+        // a change to a note's sub-sampler alone reaches the copies too
+        d.selected_notes_mut().unwrap()[1].sub = 3;
+        d.sync_patterns();
+        for id in [a, c] {
+            let ClipData::Midi(n) = &d.project.clip(id).unwrap().1.data else { panic!() };
+            assert_eq!(n[1].sub, 3, "clip {id}: the sub didn't follow");
+        }
         // c unlinked: further edits don't reach it
         d.make_unique(c);
         d.selected_clip = Some(a);

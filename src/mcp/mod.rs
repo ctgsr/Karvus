@@ -157,10 +157,14 @@ fn proxy(conn: std::net::TcpStream, mut out: Box<dyn Write + Send>) -> Result<()
 
 // ---- the live link
 
-/// Where a running Karvus says how to reach it.
-pub fn link_path() -> PathBuf {
-    crate::platform::private_runtime_dir().unwrap_or_else(|_| crate::platform::cache_base().join("karvus")).join("karvus-mcp.json")
+/// Where a running Karvus says how to reach it: only ever in a private folder of ours (no
+/// link without one).
+pub fn link_path() -> Result<PathBuf> {
+    Ok(crate::platform::private_runtime_dir().context("no private folder for the live link")?.join("karvus-mcp.json"))
 }
+
+/// Seconds a new connection has, in all, to send its token.
+const TOKEN_SECS: u64 = 5;
 
 /// Longest token line (the token is 48 characters).
 const MAX_TOKEN_LINE: u64 = 256;
@@ -182,6 +186,35 @@ fn read_line_capped<R: BufRead>(r: &mut R, cap: u64) -> Result<Option<String>> {
     Ok(Some(String::from_utf8(buf).map_err(|_| anyhow!("not UTF-8"))?))
 }
 
+/// A socket that must deliver by `until`: each read waits only for the time left, so a slow
+/// trickle can't stretch the deadline. `until: None` waits as long as it takes.
+struct Deadline {
+    s: std::net::TcpStream,
+    until: Option<std::time::Instant>,
+}
+
+impl std::io::Read for Deadline {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(until) = self.until {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            self.s.set_read_timeout(Some(left))?;
+        }
+        self.s.read(buf)
+    }
+}
+
+/// A connection counted as still sending its token, until this is dropped.
+struct PendingSlot(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for PendingSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Link {
     port: u16,
@@ -193,11 +226,8 @@ impl Link {
     fn read() -> Option<Link> {
         // only a file this user made and nobody else can touch (else another account could
         // point us at its own port and collect the token)
-        let path = link_path();
-        if !crate::platform::is_own_private_file(&path) {
-            return None;
-        }
-        let l: Link = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        let bytes = crate::platform::read_own_private_file(&link_path().ok()?, 64 << 10)?;
+        let l: Link = serde_json::from_slice(&bytes).ok()?;
         crate::platform::karvus_running(l.pid).then_some(l)
     }
 
@@ -225,7 +255,7 @@ pub struct LiveServer {
 impl LiveServer {
     /// Start listening; `wake` asks the UI for a frame when a message comes in.
     pub fn start(wake: impl Fn() + Send + Sync + 'static) -> Result<Self> {
-        Self::start_at(link_path(), wake)
+        Self::start_at(link_path()?, wake)
     }
 
     /// `start`, with the link file at `path`.
@@ -251,13 +281,14 @@ impl LiveServer {
                 }
                 let Ok(conn) = conn else { continue };
                 // a few connections at a time may still be sending their token
-                if pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_PENDING {
-                    pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                let n = pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let slot = PendingSlot(pending.clone());
+                if n >= MAX_PENDING {
                     continue;
                 }
-                let (tx, token, wake, pending) = (tx.clone(), token.clone(), wake.clone(), pending.clone());
+                let (tx, token, wake) = (tx.clone(), token.clone(), wake.clone());
                 std::thread::spawn(move || {
-                    let _ = serve_conn(conn, &token, &tx, &*wake, &pending);
+                    let _ = serve_conn(conn, &token, &tx, &*wake, slot);
                 });
             }
         })?;
@@ -280,18 +311,19 @@ impl Drop for LiveServer {
     }
 }
 
-fn serve_conn(conn: std::net::TcpStream, token: &str, tx: &Sender<Request>, wake: &(dyn Fn() + Send + Sync), pending: &std::sync::atomic::AtomicUsize) -> Result<()> {
+fn serve_conn(conn: std::net::TcpStream, token: &str, tx: &Sender<Request>, wake: &(dyn Fn() + Send + Sync), slot: PendingSlot) -> Result<()> {
     let mut out = conn.try_clone()?;
-    // the token must come at once, on one short line
-    conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
-    let mut r = BufReader::new(conn);
+    // the token must come at once, on one short line, within TOKEN_SECS in all
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(TOKEN_SECS);
+    let mut r = BufReader::new(Deadline { s: conn, until: Some(until) });
     let first = read_line_capped(&mut r, MAX_TOKEN_LINE);
-    pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    drop(slot);
     let first = first?.ok_or_else(|| anyhow!("closed"))?;
     if !same(first.trim().as_bytes(), token.as_bytes()) {
         return Err(anyhow!("wrong token"));
     }
-    r.get_ref().set_read_timeout(None)?;
+    r.get_mut().until = None;
+    r.get_ref().s.set_read_timeout(None)?;
     while let Some(line) = read_line_capped(&mut r, MAX_MESSAGE)? {
         if line.trim().is_empty() {
             continue;
@@ -325,6 +357,34 @@ fn random_token() -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A client that trickles bytes still runs out of time at the deadline, and pending
+    /// slots come back however the connection ends.
+    #[test]
+    fn token_deadline_is_total() {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let writer = std::thread::spawn(move || {
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            for _ in 0..40 {
+                if c.write_all(b"a").is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        let (conn, _) = l.accept().unwrap();
+        let t0 = std::time::Instant::now();
+        let mut r = BufReader::new(Deadline { s: conn, until: Some(t0 + std::time::Duration::from_millis(250)) });
+        assert!(read_line_capped(&mut r, MAX_TOKEN_LINE).is_err());
+        let took = t0.elapsed();
+        assert!(took < std::time::Duration::from_millis(600), "{took:?}");
+        drop(r);
+        let _ = writer.join();
+        let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(3));
+        drop(PendingSlot(n.clone()));
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
     /// Over-long lines are refused (the token line before anything else), and the link file
     /// is only trusted when it is ours alone.
     #[test]
@@ -336,16 +396,28 @@ mod tests {
         let mut long = std::io::Cursor::new(vec![b'a'; 1000]);
         assert!(read_line_capped(&mut long, MAX_TOKEN_LINE).is_err());
         let f = crate::video::TempFile::new("karvus_link_check", "json").unwrap();
-        assert!(crate::platform::is_own_private_file(f.0.as_path()), "a private file of ours");
+        std::fs::write(&f.0, b"{}").unwrap();
+        let read = |p: &std::path::Path| crate::platform::read_own_private_file(p, 1024);
+        assert_eq!(read(f.0.as_path()).as_deref(), Some(&b"{}"[..]), "a private file of ours");
+        assert!(read(f.0.as_path()).is_some());
+        assert!(crate::platform::read_own_private_file(f.0.as_path(), 1).is_none(), "too big");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(f.0.as_path(), std::fs::Permissions::from_mode(0o644)).unwrap();
-            assert!(!crate::platform::is_own_private_file(f.0.as_path()), "others can read it");
+            assert!(read(f.0.as_path()).is_none(), "others can read it");
+            std::fs::set_permissions(f.0.as_path(), std::fs::Permissions::from_mode(0o600)).unwrap();
             let link = f.0.as_path().with_extension("lnk");
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(f.0.as_path(), &link).unwrap();
-            assert!(!crate::platform::is_own_private_file(&link), "a link");
+            assert!(read(&link).is_none(), "a link");
+            let dir = f.0.with_extension("d");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!crate::platform::is_own_private_dir(&dir), "a shared folder");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(crate::platform::is_own_private_dir(&dir));
+            let _ = std::fs::remove_dir(&dir);
             let _ = std::fs::remove_file(&link);
         }
     }
@@ -397,6 +469,17 @@ mod tests {
         assert_eq!(n[1].vel, 70);
         let (err, v) = tool(&mut daw, &mut db, "set_notes", json!({ "clip": cid, "notes": [{ "key": "Bb5", "start": 3, "length": 1 }], "append": true }));
         assert!(!err && v["notes"] == 4, "{v}");
+        // a note's sub (which sample of a sampler plays it) goes in and comes back out
+        let (err, v) = tool(&mut daw, &mut db, "set_notes", json!({ "clip": cid, "notes": [{ "key": 60, "start": 3.5, "length": 0.5, "sub": 2 }], "append": true }));
+        assert!(!err, "{v}");
+        let (_, v) = tool(&mut daw, &mut db, "get_notes", json!({ "clip": cid }));
+        assert_eq!(v["result"].as_array().unwrap().iter().map(|n| n["sub"].as_u64().unwrap()).collect::<Vec<_>>(), vec![0, 0, 0, 0, 2]);
+        let (err, _) = tool(&mut daw, &mut db, "set_notes", json!({ "clip": cid, "notes": [{ "key": 60, "start": 0, "length": 1, "sub": 99 }], "append": true }));
+        assert!(err, "a sub past the last sub-sampler slot is refused");
+        tool(&mut daw, &mut db, "undo", json!({}));
+        let (_, v) = tool(&mut daw, &mut db, "get_project", json!({}));
+        let sampler = v["tracks"].as_array().unwrap().iter().flat_map(|t| t["instruments"].as_array().unwrap()).find(|i| i.get("samples").is_some());
+        assert!(sampler.is_some_and(|s| s["samples"][0]["sub"] == 0), "samplers list their samples: {v}");
 
         let (err, v) = tool(&mut daw, &mut db, "add_effect", json!({ "track": "lead", "plugin": "builtin:karvus.reverb" }));
         assert!(!err, "{v}");
@@ -423,6 +506,126 @@ mod tests {
         tool(&mut daw, &mut db, "undo", json!({}));
         let (_, v) = tool(&mut daw, &mut db, "get_notes", json!({ "clip": cid }));
         assert_eq!(v["result"].as_array().unwrap().len(), 3, "and the appended note");
+    }
+
+    /// Video through MCP: scenes with gaps and slots by track name, a sub-scene, cues by scene
+    /// name with transitions, a track's flip and a video effect set by parameter name; bad
+    /// references are errors and the whole set is one undo step.
+    #[test]
+    fn video_scenes_cues_and_effects() {
+        use crate::video::model::{FlipMode, Transition};
+        let mut daw = crate::daw::DawState::new();
+        let mut db = crate::plugins::db::PluginDb::new();
+        let (_, v) = tool(&mut daw, &mut db, "add_track", json!({ "kind": "instrument", "name": "Bass" }));
+        let bass = v["track"].as_u64().unwrap();
+        let (_, v) = tool(&mut daw, &mut db, "add_track", json!({ "kind": "instrument", "name": "Kick" }));
+        let kick = v["track"].as_u64().unwrap();
+        let (err, v) = tool(&mut daw, &mut db, "set_video", json!({ "width": 1920, "height": 1080, "scenes": [
+            { "name": "Intro", "cols": 3, "rows": 3, "gap": 0.1, "slots": [{ "track": "Bass", "col": 2, "row": 0 }, { "track": kick, "col": 0, "row": 2, "w": 3 }] },
+            { "name": "Drop", "cols": 2, "rows": 2, "slots": [{ "track": "Kick", "col": 0, "row": 1, "w": 2 }],
+              "layers": [{ "area": [0.5, 0.0, 1.0, 0.5], "slots": [{ "track": "Bass" }] }] }
+        ], "cues": [{ "beat": 16, "scene": "Drop", "transition": "Morph", "len": 1, "ease": "Back" }, { "beat": 0, "scene": "intro" }] }));
+        assert!(!err, "{v}");
+        let vs = &daw.project.video;
+        assert_eq!((vs.width, vs.height, vs.scenes.len(), vs.cues.len()), (1920, 1080, 2, 2));
+        let intro = &vs.scenes[0];
+        assert!((intro.grid.gap - 0.1).abs() < 1e-6 && intro.grid.slots[0].track == bass && intro.grid.slots[1].w == 3 && intro.grid.slots[0].w == 1);
+        assert_eq!(vs.scenes[1].layers[0].grid.slots[0].track, bass);
+        assert_eq!(vs.cues[0].beat, 0.0, "cues are sorted");
+        assert_eq!((vs.cues[1].scene, vs.cues[1].transition), (vs.scenes[1].id, Transition::Morph));
+        let (_, g) = tool(&mut daw, &mut db, "get_video", json!({}));
+        assert_eq!(g["scenes"][0]["name"], "Intro", "{g}");
+        assert!(g["tracks"].as_array().unwrap().iter().any(|t| t["track"] == bass));
+        for bad in [json!({ "scenes": [{ "slots": [{ "track": "Nobody" }] }] }), json!({ "cues": [{ "beat": 0, "scene": "Outro" }] }), json!({ "cues": [{ "beat": 0, "scene": "Drop", "transition": "Teleport" }] })] {
+            let (err, _) = tool(&mut daw, &mut db, "set_video", bad);
+            assert!(err, "a bad reference is an error");
+        }
+        assert_eq!(daw.project.video.cues.len(), 2, "a failed call changes nothing");
+
+        let (err, _) = tool(&mut daw, &mut db, "set_track_video", json!({ "track": "Bass", "settings": { "flip": "ByBeat", "end": "Hide" } }));
+        assert!(!err);
+        assert_eq!(daw.project.track(bass).unwrap().video.flip, FlipMode::ByBeat);
+        let (_, list) = tool(&mut daw, &mut db, "list_video_fx", json!({}));
+        assert!(list["result"].as_array().unwrap().iter().any(|k| k["kind"] == "Hit"), "{list}");
+        let (err, v) = tool(&mut daw, &mut db, "add_video_fx", json!({ "track": kick, "kind": "Hit", "params": { "curve": "Swell", "Amount": 0.6 } }));
+        assert!(!err, "{v}");
+        let fx = &daw.project.track(kick).unwrap().video.fx[0];
+        assert_eq!((fx.p(0), fx.p(1)), (2.0, 0.6));
+        let (err, _) = tool(&mut daw, &mut db, "add_video_fx", json!({ "track": kick, "kind": "Hit", "params": { "Wobble": 1 } }));
+        assert!(err);
+        let (err, _) = tool(&mut daw, &mut db, "add_video_fx", json!({ "track": kick, "remove": v["effect"] }));
+        assert!(!err && daw.project.track(kick).unwrap().video.fx.is_empty());
+
+        // undo steps back through the effect, the flip, then the scenes and cues
+        for _ in 0..3 {
+            tool(&mut daw, &mut db, "undo", json!({}));
+        }
+        assert_eq!(daw.project.track(bass).unwrap().video.flip, crate::video::model::TrackVideo::default().flip);
+        tool(&mut daw, &mut db, "undo", json!({}));
+        assert!(daw.project.video.scenes.is_empty() && daw.project.video.cues.is_empty());
+    }
+
+    /// Find sounds through MCP: a scan of the finder's test film lists its kick, and a found
+    /// sound goes into a new sub-sampler and onto an audio track.
+    #[test]
+    fn find_and_use_sounds() {
+        let (x, _) = crate::finder::tests::film();
+        let dir = std::env::temp_dir().join(format!("karvus_mcp_finder_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("film.wav");
+        let buf = crate::audio::AudioBuf { channels: vec![x], sample_rate: crate::finder::SR };
+        crate::audio::save_wav(&wav, &buf, crate::audio::WavFormat::Float32, &Default::default()).unwrap();
+        let mut daw = crate::daw::DawState::new();
+        let mut db = crate::plugins::db::PluginDb::new();
+        let (err, v) = tool(&mut daw, &mut db, "find_sounds", json!({ "path": wav, "categories": ["Kick", "Held note"], "count": 2 }));
+        assert!(!err && v["status"] == "done", "{v}");
+        let kick = &v["sounds"]["Kick"][0];
+        assert!(kick["start"].as_f64().is_some_and(|t| t > 0.0) && kick["length"].as_f64().is_some_and(|l| l > 0.0), "{v}");
+        assert!(v["sounds"].get("Hat").is_none(), "only the categories asked for");
+        let (err, _) = tool(&mut daw, &mut db, "find_sounds", json!({ "path": wav, "categories": ["Kazoo"] }));
+        assert!(err, "an unknown category is an error");
+
+        let (_, v) = tool(&mut daw, &mut db, "add_track", json!({ "kind": "instrument", "name": "Kit" }));
+        let tid = v["track"].as_u64().unwrap();
+        let args = |extra: Value| {
+            let mut a = json!({ "path": wav, "start": kick["start"], "length": kick["length"], "track": tid });
+            a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            a
+        };
+        let (err, v) = tool(&mut daw, &mut db, "use_sound", args(json!({})));
+        assert!(!err && v["sub"] == 0, "{v}");
+        let (err, v) = tool(&mut daw, &mut db, "use_sound", args(json!({ "sub": "new", "root": 48.5 })));
+        assert!(!err && v["sub"] == 1, "{v}");
+        let s = daw.project.track(tid).unwrap().instruments[0].sampler().unwrap();
+        assert_eq!(s.subs.len(), 1);
+        assert!(s.sample.is_some() && s.subs[0].s.sample.is_some());
+        assert!((s.subs[0].s.settings.root - 48.5).abs() < 1e-3, "the root key is set");
+        // sampler settings: a ping-pong loop and flatten on every unit, nested fields merge
+        let (err, v) = tool(&mut daw, &mut db, "set_sampler", json!({ "track": tid, "sub": "all", "settings": { "loop_mode": "PingPong", "loop_start": 0.2, "loop_end": 0.9, "flatten": true, "filter": { "reso": 0.5 } } }));
+        assert!(!err, "{v}");
+        let s = daw.project.track(tid).unwrap().instruments[0].sampler().unwrap();
+        for u in [&s.settings, &s.subs[0].s.settings] {
+            assert!(u.loop_mode == crate::daw::sampler::LoopMode::PingPong && u.flatten && (u.loop_end - 0.9).abs() < 1e-9);
+        }
+        assert!((s.subs[0].s.settings.root - 48.5).abs() < 1e-3, "untouched settings stay");
+        assert!((s.settings.filter.reso - 0.5).abs() < 1e-9 && s.settings.filter.cutoff_hz > 1000.0, "a nested field merges");
+        let (_, v) = tool(&mut daw, &mut db, "get_sampler", json!({ "track": tid, "sub": 1 }));
+        assert_eq!(v["settings"]["loop_mode"], "PingPong", "{v}");
+        for bad in [json!({ "loopmode": "Forward" }), json!({ "loop_mode": "Sideways" }), json!({ "filter": { "mix": 0.5 } })] {
+            let (err, _) = tool(&mut daw, &mut db, "set_sampler", json!({ "track": tid, "settings": bad }));
+            assert!(err, "a wrong setting is an error");
+        }
+        let (err, _) = tool(&mut daw, &mut db, "set_sampler", json!({ "track": tid, "sub": 5, "settings": { "flatten": false } }));
+        assert!(err, "a missing sub-sampler is an error");
+        let (err, v) = tool(&mut daw, &mut db, "use_sound", json!({ "path": wav, "start": 1.0, "length": 0.5, "as": "clip", "beat": 2 }));
+        assert!(!err, "{v}");
+        let c = daw.project.clip(v["clip"].as_u64().unwrap()).unwrap().1;
+        assert_eq!(c.start, 2.0);
+
+        if let Some(cache) = crate::finder::cache_file(&wav, &crate::settings::get().finder_detect) {
+            let _ = std::fs::remove_file(cache);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The live link: a client with the token reaches the UI side, one without is refused.

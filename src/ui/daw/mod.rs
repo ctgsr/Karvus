@@ -7,6 +7,7 @@ pub mod builtin;
 pub mod devices;
 pub mod devpanel;
 pub mod dock;
+pub mod files;
 pub mod inspector;
 pub mod instrument;
 pub mod mixer;
@@ -17,6 +18,7 @@ pub mod session;
 pub mod share;
 pub mod strip;
 pub mod transcribe;
+pub mod chorus;
 pub mod video;
 
 use crate::ui::HintExt as _;
@@ -24,7 +26,6 @@ use super::theme::*;
 use crate::app::{App, Pending};
 use crate::daw::Win;
 use egui::{Color32, Id, Key, Modifiers, RichText, Ui};
-use std::path::PathBuf;
 
 /// How many track colours there are (`Track::color` indexes them, wrapping).
 pub const TRACK_COLOR_COUNT: usize = 12;
@@ -100,6 +101,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     }
     windows(app, ui);
     transcribe::window(app, ui);
+    chorus::window(app, ui);
     share::window(app, ui);
     cleanup_window(app, ui);
     save_layout(app);
@@ -390,6 +392,11 @@ pub fn menus(app: &mut App, ui: &mut Ui) {
         ui.separator();
         if ui.button(crate::ui::shortcuts::with_key("Select all clips", crate::ui::shortcuts::Cmd::SelectAll)).clicked() {
             app.daw.select_all_clips();
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Chorus builder…").hint("Type a sparta chorus pattern (11_11_111_…) and lay it out from the clips on number keys").clicked() {
+            chorus::open(&mut app.daw.chorus);
             ui.close();
         }
     });
@@ -981,7 +988,7 @@ fn side_browser(app: &mut App, ui: &mut Ui) {
     });
     ui.separator();
     match app.daw.browser_tab {
-        BrowserTab::Files => browser(app, ui),
+        BrowserTab::Files => files::view(app, ui),
         BrowserTab::Bin => bin::view(app, ui),
         BrowserTab::Plugins => plugin_browser(app, ui),
     }
@@ -1016,125 +1023,6 @@ fn plugin_browser(app: &mut App, ui: &mut Ui) {
             app.daw.add_track(crate::daw::project::TrackKind::Instrument);
         }
         None => {}
-    }
-}
-
-// ---------------------------------------------------------------- browser
-
-fn browser(app: &mut App, ui: &mut Ui) {
-    let d = &mut app.daw;
-    ui.label(RichText::new("BROWSER").small().strong().color(pal::accent()));
-    ui.horizontal(|ui| {
-        if ui.small_button("Up").clicked() {
-            if let Some(p) = d.browser_dir.parent() {
-                d.browser_dir = p.to_path_buf();
-            }
-        }
-        if ui.small_button("Home").clicked() {
-            let h = crate::platform::home();
-            if h.is_dir() {
-                d.browser_dir = h;
-            }
-        }
-        if ui.small_button("Pick…").clicked() {
-            if let Some(p) = rfd::FileDialog::new().set_directory(&d.browser_dir).pick_folder() {
-                d.browser_dir = p;
-            }
-        }
-    });
-    ui.label(RichText::new(d.browser_dir.display().to_string()).small().color(pal::text_dim()));
-    ui.add(egui::TextEdit::singleline(&mut d.browser_filter).hint_text("filter…").desired_width(f32::INFINITY));
-    if d.browser_cache.as_ref().map(|(p, _)| p != &d.browser_dir).unwrap_or(true) {
-        let mut entries: Vec<(String, PathBuf, bool)> = std::fs::read_dir(&d.browser_dir)
-            .map(|rd| {
-                rd.flatten()
-                    .filter_map(|e| {
-                        let p = e.path();
-                        let name = e.file_name().to_string_lossy().to_string();
-                        if name.starts_with('.') || crate::platform::is_hidden(&e) {
-                            return None;
-                        }
-                        let dir = p.is_dir();
-                        if dir || is_audio(&p) || is_project(&p) || crate::video::is_image(&p) {
-                            Some((name, p, dir))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        entries.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.to_lowercase().cmp(&b.0.to_lowercase())));
-        d.browser_cache = Some((d.browser_dir.clone(), entries));
-    }
-    let entries = d.browser_cache.as_ref().map(|(_, e)| e.clone()).unwrap_or_default();
-    let f = d.browser_filter.to_lowercase();
-    let mut go: Option<PathBuf> = None;
-    let mut open_project: Option<PathBuf> = None;
-    let mut find_in: Option<PathBuf> = None;
-    let mut to_bin: Option<PathBuf> = None;
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        for (name, path, dir) in entries.iter() {
-            if !f.is_empty() && !name.to_lowercase().contains(&f) {
-                continue;
-            }
-            if *dir {
-                if ui.add(egui::Label::new(RichText::new(format!("[{name}]")).color(pal::warn())).sense(egui::Sense::click()).truncate()).clicked() {
-                    go = Some(path.clone());
-                }
-            } else if is_project(path) {
-                if ui.add(egui::Label::new(RichText::new(name).color(pal::good())).sense(egui::Sense::click()).truncate()).hint("Click to open project").clicked() {
-                    open_project = Some(path.clone());
-                }
-            } else {
-                let id = ui.scope_id().with(("browser_file", path));
-                let r = ui
-                    .dnd_drag_source(id, path.clone(), |ui| {
-                        ui.add(egui::Label::new(RichText::new(name).color(if crate::video::is_video(path) || crate::video::is_image(path) { pal::target() } else { pal::wave() })).selectable(false).truncate());
-                    })
-                    .response;
-                if crate::video::is_image(path) {
-                    r.context_menu(|ui| {
-                        if ui.button("Add to the project bin").clicked() {
-                            to_bin = Some(path.clone());
-                            ui.close();
-                        }
-                    });
-                    r.hint("A picture: drag it onto an instrument track to show it for that track's notes.");
-                    continue;
-                }
-                if r.clicked() {
-                    if let Ok((b, _)) = crate::daw::DawState::load_audio(path, d.engine.sample_rate()) {
-                        d.engine.shared.preview(b);
-                    }
-                }
-                r.context_menu(|ui| {
-                    if ui.button("Add to the project bin").clicked() {
-                        to_bin = Some(path.clone());
-                        ui.close();
-                    }
-                    if ui.button("Find sounds in this file…").hint("Look through it for drums, notes and noises to sample").clicked() {
-                        find_in = Some(path.clone());
-                        ui.close();
-                    }
-                });
-                r.hint("Click: preview. Drag onto a track: audio clip. Drag onto the sampler: load sample. Right-click: find sounds in it.");
-            }
-        }
-    });
-    if let Some(p) = go {
-        d.browser_dir = p;
-    }
-    if let Some(p) = open_project {
-        replace_project(app, Pending::Open(p));
-    }
-    if let Some(p) = find_in {
-        crate::ui::finder::open_file(app, p);
-    }
-    if let Some(p) = to_bin {
-        if bin::add(app, &[p], "") > 0 {
-            app.daw.status = Some("Added to the project bin".into());
-        }
     }
 }
 

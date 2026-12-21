@@ -898,7 +898,7 @@ fn start_with(path: PathBuf, mut d: Detect, use_cache: bool) -> ScanJob {
     job
 }
 
-fn cache_file(path: &Path, d: &Detect) -> Option<PathBuf> {
+pub(crate) fn cache_file(path: &Path, d: &Detect) -> Option<PathBuf> {
     use sha2::{Digest, Sha256};
     let meta = std::fs::metadata(path).ok()?;
     let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
@@ -1084,12 +1084,12 @@ pub fn clock(t: f64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A test "film": a kick, a hat, a held tone, a plucked tone and a noise burst, on quiet
     /// background noise.
-    fn film() -> (Vec<f32>, Vec<(f64, &'static str)>) {
+    pub(crate) fn film() -> (Vec<f32>, Vec<(f64, &'static str)>) {
         let sr = SR as f32;
         let n = (sr * 14.0) as usize;
         let mut seed = 1u32;
