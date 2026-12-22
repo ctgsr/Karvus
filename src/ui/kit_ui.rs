@@ -227,7 +227,7 @@ fn pad_grid(app: &mut App, ui: &mut Ui) {
                 text += " (S)";
             }
             let col = if p.mute { pal::text_dim() } else { pal::text() };
-            let b = egui::Button::new(RichText::new(text).size(11.0).color(col)).min_size(vec2(78.0, 40.0)).fill(if sel { pal::accent().gamma_multiply(0.35) } else { pal::bg() });
+            let b = egui::Button::new(RichText::new(text).size(ts(11.0)).color(col)).min_size(vec2(78.0, 40.0)).fill(if sel { pal::accent().gamma_multiply(0.35) } else { pal::bg() });
             if ui.add(b).hint("Select and play").clicked() {
                 hit = Some(i);
             }
@@ -352,7 +352,7 @@ fn selected_pad(app: &mut App, ui: &mut Ui) {
         if !app.drums.kit.pads[si].layers[li].open {
             continue;
         }
-        egui::Frame::new().fill(pal::bg_deep()).corner_radius(6.0).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+        egui::Frame::new().fill(pal::bg_deep()).corner_radius(cr(6.0)).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
             ui.label(RichText::new(format!("Layer: {}", app.drums.kit.pads[si].layers[li].name)).strong());
             trim_view(app, ui, si, li);
             if let Some(a) = layer_chain(app, ui, si, li) {
@@ -508,14 +508,14 @@ fn trim_view(app: &mut App, ui: &mut Ui, si: usize, li: usize) {
     let w = ui.available_width().min(720.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 56.0), Sense::click_and_drag());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 4.0, pal::bg());
+    p.rect_filled(rect, cr(4.0), pal::bg());
     curves::wave_behind(&p, rect, &l.input);
     let x_of = |i: usize| rect.left() + i as f32 / n as f32 * rect.width();
     let shade = pal::bg_deep().gamma_multiply(0.85);
     p.rect_filled(egui::Rect::from_min_max(rect.min, pos2(x_of(s), rect.bottom())), 0.0, shade);
     p.rect_filled(egui::Rect::from_min_max(pos2(x_of(e), rect.top()), rect.max), 0.0, shade);
     for x in [x_of(s), x_of(e)] {
-        p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(2.0, pal::target()));
+        p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(lw(2.0), pal::target()));
     }
     if resp.drag_started() {
         if let Some(at) = ui.input(|i| i.pointer.press_origin()) {
@@ -632,7 +632,7 @@ fn chain_cards(ui: &mut Ui, salt: (usize, i64), chain: &mut Vec<Node>, ios: &[Op
     let n = chain.len();
     for i in 0..n {
         let node = &mut chain[i];
-        egui::Frame::new().fill(if node.bypass { pal::bg_deep() } else { pal::bg_raised() }).corner_radius(6.0).inner_margin(egui::Margin::same(5)).show(ui, |ui| {
+        egui::Frame::new().fill(if node.bypass { pal::bg_deep() } else { pal::bg_raised() }).corner_radius(cr(6.0)).inner_margin(egui::Margin::same(5)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let mut on = !node.bypass;
@@ -1079,12 +1079,12 @@ fn analysis(app: &mut App, ui: &mut Ui) {
     let w = ui.available_width().min(720.0);
     let (rect, _) = ui.allocate_exact_size(vec2(w, 160.0), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 4.0, pal::bg());
+    p.rect_filled(rect, cr(4.0), pal::bg());
     let ax = Axes { x0: 20.0, x1: 20000.0, y0: -100.0, y1: 0.0, log_x: true };
     for (f, l) in FREQ_GRID {
         let x = ax.pos(rect, *f, 0.0).x;
-        p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, pal::text_dim().gamma_multiply(0.18)));
-        p.text(pos2(x + 2.0, rect.bottom() - 2.0), egui::Align2::LEFT_BOTTOM, *l, egui::FontId::proportional(9.0), pal::text_dim());
+        p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(lw(1.0), pal::text_dim().gamma_multiply(0.18)));
+        p.text(pos2(x + 2.0, rect.bottom() - 2.0), egui::Align2::LEFT_BOTTOM, *l, fid(9.0), pal::text_dim());
     }
     curves::plot(&p, rect, &ax, &a.dry, pal::text_dim().gamma_multiply(0.6), 1.0);
     if let Some(r) = &a.reference {

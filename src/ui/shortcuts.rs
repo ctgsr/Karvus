@@ -61,6 +61,7 @@ commands! {
     Delete, "delete", "Delete", Everywhere, ["Delete", "Backspace"];
     Deselect, "deselect", "Deselect (and stop, in the editor)", Everywhere, ["Escape"];
     Settings, "settings", "Settings", Everywhere, ["Ctrl+Comma"];
+    Themes, "themes", "Theme window", Everywhere, ["Ctrl+Shift+T"];
     Fullscreen, "fullscreen", "Full screen", Everywhere, ["Shift+F11"];
     Home, "home", "Cursor to the start", Editor, ["Home"];
     Crop, "crop", "Crop to the selection", Editor, ["Ctrl+T"];

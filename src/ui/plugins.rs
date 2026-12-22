@@ -179,7 +179,7 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
             // row click area sits below the row's own widgets (UiBuilder::sense)
             let resp = ui
                 .scope_builder(egui::UiBuilder::new().id_salt(("pick_builtin", id)).sense(Sense::click()), |ui| {
-                    egui::Frame::new().fill(if hl { pal::bg_raised() } else { Color32::TRANSPARENT }).corner_radius(4.0).inner_margin(egui::Margin::symmetric(4, 3)).show(ui, |ui| {
+                    egui::Frame::new().fill(if hl { pal::bg_raised() } else { Color32::TRANSPARENT }).corner_radius(cr(4.0)).inner_margin(egui::Margin::symmetric(4, 3)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             star(ui, true, pal::accent());
@@ -201,7 +201,7 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
             let hl = highlight == row;
             let mut chosen: Option<PluginRef> = None;
             let resp = ui.scope_builder(egui::UiBuilder::new().id_salt(("pick_row", id, row)).sense(Sense::click()), |ui| {
-            egui::Frame::new().fill(if hl { pal::bg_raised() } else { Color32::TRANSPARENT }).corner_radius(4.0).inner_margin(egui::Margin::symmetric(4, 3)).show(ui, |ui| {
+            egui::Frame::new().fill(if hl { pal::bg_raised() } else { Color32::TRANSPARENT }).corner_radius(cr(4.0)).inner_margin(egui::Margin::symmetric(4, 3)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     if star(ui, g.fav, if g.fav { pal::target() } else { pal::text_dim() }).hint("Favorite (favorites stay on top)").clicked() {
@@ -228,7 +228,7 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
                 if !g.category.is_empty() {
                     let tags: String = g.category.split_whitespace().filter(|t| !["stereo", "mono", "Stereo", "Mono", "Fx", "Instrument"].contains(t)).take(5).collect::<Vec<_>>().join(" · ");
                     if !tags.is_empty() {
-                        ui.label(RichText::new(tags).small().color(Color32::from_rgb(110, 114, 136)));
+                        ui.label(RichText::new(tags).small().color(pal::text_dim().gamma_multiply(0.8)));
                     }
                 }
             });
@@ -319,7 +319,7 @@ fn star(ui: &mut Ui, filled: bool, col: Color32) -> egui::Response {
     } else {
         let mut closed = pts.clone();
         closed.push(pts[0]);
-        ui.painter().add(egui::Shape::line(closed, egui::Stroke::new(1.0, col)));
+        ui.painter().add(egui::Shape::line(closed, egui::Stroke::new(lw(1.0), col)));
     }
     resp
 }

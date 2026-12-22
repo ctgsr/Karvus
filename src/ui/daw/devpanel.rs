@@ -155,7 +155,7 @@ fn card(ui: &mut Ui, sh: &Shared, g: &Group) {
     let knobs: Vec<usize> = g.params.iter().copied().filter(|&i| matches!(d.params[i].kind, PK::Lin(_) | PK::Log(_) | PK::Int | PK::Text(_) | PK::Shown(_))).collect();
     let switches: Vec<usize> = g.params.iter().copied().filter(|&i| matches!(d.params[i].kind, PK::Toggle | PK::Choice(_))).collect();
     let width = card_width(d, g);
-    egui::Frame::new().fill(pal::bg_raised()).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {
+    egui::Frame::new().fill(pal::bg_raised()).corner_radius(cr(6.0)).inner_margin(6.0).show(ui, |ui| {
         ui.set_max_width(width);
         ui.vertical(|ui| {
             ui.label(RichText::new(&g.title).small().strong().color(pal::accent()));
@@ -202,7 +202,7 @@ fn find_env(d: &Desc, ps: &[usize]) -> Option<Env> {
 fn env_graph(ui: &mut Ui, sh: &Shared, e: Env, w: f32) {
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 64.0), Sense::click_and_drag());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 4.0, pal::bg_deep());
+    p.rect_filled(rect, cr(4.0), pal::graph());
     let seg = (rect.width() - 8.0) / 3.6;
     let x0 = rect.left() + 4.0;
     let y = |v: f32| rect.bottom() - 4.0 - v * (rect.height() - 8.0);
@@ -222,10 +222,10 @@ fn env_graph(ui: &mut Ui, sh: &Shared, e: Env, w: f32) {
             let t = j as f32 / n as f32;
             let x = a.x + (b.x - a.x) * t;
             let yy = a.y + (b.y - a.y) * t;
-            p.line_segment([pos2(x, yy), pos2(x, y(0.0))], Stroke::new(1.0, col.gamma_multiply(0.12)));
+            p.line_segment([pos2(x, yy), pos2(x, y(0.0))], Stroke::new(lw(1.0), col.gamma_multiply(0.12)));
         }
     }
-    p.add(egui::Shape::line(pts.to_vec(), Stroke::new(1.5, col)));
+    p.add(egui::Shape::line(pts.to_vec(), Stroke::new(lw(1.5), col)));
     let handles = [pts[1], pts[2], pts[4]];
     let key = resp.id.with("env_drag");
     if resp.drag_started() {
@@ -256,7 +256,7 @@ fn env_graph(ui: &mut Ui, sh: &Shared, e: Env, w: f32) {
         p.circle_filled(*h, if hot { 5.0 } else { 3.5 }, if hot { pal::target() } else { col });
     }
     for (x, l) in [(x0 + 2.0, "A"), (xa + 2.0, "D"), (xd + 2.0, "S"), (xs + 2.0, "R")] {
-        p.text(pos2(x, rect.top() + 2.0), egui::Align2::LEFT_TOP, l, egui::FontId::proportional(9.0), pal::text_dim());
+        p.text(pos2(x, rect.top() + 2.0), egui::Align2::LEFT_TOP, l, fid(9.0), pal::text_dim());
     }
 }
 
@@ -320,7 +320,7 @@ fn filter_graph(ui: &mut Ui, sh: &Shared, f: Filt, w: f32) {
     }
     let hot = resp.hovered() || resp.dragged();
     ui.painter_at(rect).circle_filled(dot, if hot { 5.0 } else { 4.0 }, if hot { pal::target() } else { pal::accent() });
-    ui.painter_at(rect).text(rect.right_top() + vec2(-3.0, 2.0), egui::Align2::RIGHT_TOP, if fc >= 1000.0 { format!("{:.1} kHz", fc / 1000.0) } else { format!("{fc:.0} Hz") }, egui::FontId::proportional(9.0), pal::text_dim());
+    ui.painter_at(rect).text(rect.right_top() + vec2(-3.0, 2.0), egui::Align2::RIGHT_TOP, if fc >= 1000.0 { format!("{:.1} kHz", fc / 1000.0) } else { format!("{fc:.0} Hz") }, fid(9.0), pal::text_dim());
 }
 
 // ---------------------------------------------------------------- device displays
@@ -357,8 +357,8 @@ fn wave_display(ui: &mut Ui, sh: &Shared) {
             let base = param(sh, name);
             let (rect, _) = ui.allocate_exact_size(vec2(200.0, 70.0), Sense::hover());
             let p = ui.painter_at(rect);
-            p.rect_filled(rect, 4.0, pal::bg_deep());
-            p.line_segment([pos2(rect.left(), rect.center().y), pos2(rect.right(), rect.center().y)], Stroke::new(1.0, Color32::from_gray(40)));
+            p.rect_filled(rect, cr(4.0), pal::graph());
+            p.line_segment([pos2(rect.left(), rect.center().y), pos2(rect.right(), rect.center().y)], Stroke::new(lw(1.0), pal::graph_strong()));
             let line = |pos: f32, col: Color32, w: f32| {
                 let pts: Vec<Pos2> = (0..=rect.width() as usize)
                     .map(|i| {
@@ -373,7 +373,7 @@ fn wave_display(ui: &mut Ui, sh: &Shared) {
             }
             line(base + scan, if k == 0 { pal::accent() } else { pal::wave() }, 1.5);
             let i = ((base + scan).round() as usize).min(waverom::WAVE_NAMES.len() - 1);
-            p.text(rect.left_top() + vec2(4.0, 2.0), egui::Align2::LEFT_TOP, format!("Osc {}: {}", k + 1, waverom::WAVE_NAMES[i]), egui::FontId::proportional(10.0), pal::text_dim());
+            p.text(rect.left_top() + vec2(4.0, 2.0), egui::Align2::LEFT_TOP, format!("Osc {}: {}", k + 1, waverom::WAVE_NAMES[i]), fid(10.0), pal::text_dim());
         }
     });
 }
@@ -383,7 +383,7 @@ fn partials_display(ui: &mut Ui, sh: &Shared) {
     let v = sh.values();
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().min(420.0), 70.0), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 4.0, pal::bg_deep());
+    p.rect_filled(rect, cr(4.0), pal::graph());
     let parts: Vec<(f32, f32, f32)> = (0..modal::MAX_MODES).filter_map(|i| modal::partial(&v, i, 0.8, true)).collect();
     let peak = parts.iter().fold(1e-6f32, |m, x| m.max(x.1));
     let longest = parts.iter().fold(1e-6f32, |m, x| m.max(x.2));
@@ -391,16 +391,16 @@ fn partials_display(ui: &mut Ui, sh: &Shared) {
     let x_of = |r: f32| rect.left() + 6.0 + (rect.width() - 12.0) * ((r / lo).ln() / (hi / lo).ln()).clamp(0.0, 1.0);
     for r in [1.0f32, 2.0, 4.0, 8.0, 16.0, 32.0] {
         let x = x_of(r);
-        p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, Color32::from_gray(36)));
-        p.text(pos2(x + 2.0, rect.bottom() - 2.0), egui::Align2::LEFT_BOTTOM, format!("×{r}"), egui::FontId::proportional(9.0), pal::text_dim());
+        p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(lw(1.0), pal::graph_grid()));
+        p.text(pos2(x + 2.0, rect.bottom() - 2.0), egui::Align2::LEFT_BOTTOM, format!("×{r}"), fid(9.0), pal::text_dim());
     }
     for (r, a, t) in parts {
         let x = x_of(r);
         let h = (a / peak).sqrt() * (rect.height() - 16.0);
         let col = pal::accent().gamma_multiply(0.35 + 0.65 * (t / longest).sqrt());
-        p.line_segment([pos2(x, rect.bottom() - 12.0), pos2(x, rect.bottom() - 12.0 - h)], Stroke::new(3.0, col));
+        p.line_segment([pos2(x, rect.bottom() - 12.0), pos2(x, rect.bottom() - 12.0 - h)], Stroke::new(lw(3.0), col));
     }
-    p.text(rect.left_top() + vec2(4.0, 2.0), egui::Align2::LEFT_TOP, "Partials: height = level, brightness = ring time", egui::FontId::proportional(9.0), pal::text_dim());
+    p.text(rect.left_top() + vec2(4.0, 2.0), egui::Align2::LEFT_TOP, "Partials: height = level, brightness = ring time", fid(9.0), pal::text_dim());
 }
 
 /// A decaying tone (dim) and what the converter makes of it.
@@ -408,17 +408,17 @@ fn pcm_display(ui: &mut Ui, sh: &Shared) {
     let v = sh.values();
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().min(420.0), 80.0), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 4.0, pal::bg_deep());
+    p.rect_filled(rect, cr(4.0), pal::graph());
     let n = 480;
     let (input, out) = pcm::preview(&v, n, 48000.0);
     let line = |s: &[f32], col: Color32, w: f32| {
         let pts: Vec<Pos2> = s.iter().enumerate().map(|(i, x)| pos2(rect.left() + i as f32 / n as f32 * rect.width(), rect.center().y - x * rect.height() * 0.45)).collect();
         p.add(egui::Shape::line(pts, Stroke::new(w, col)));
     };
-    line(&input, Color32::from_gray(90), 1.0);
+    line(&input, pal::dk(90, 90, 90), 1.0);
     line(&out, pal::accent(), 1.3);
     let coding = pcm::CODINGS.get(v[0].round() as usize).copied().unwrap_or("?");
-    p.text(rect.left_top() + vec2(4.0, 2.0), egui::Align2::LEFT_TOP, format!("{coding}, {:.0} Hz: 10 ms of a 220 Hz tone", v[2]), egui::FontId::proportional(9.0), pal::text_dim());
+    p.text(rect.left_top() + vec2(4.0, 2.0), egui::Align2::LEFT_TOP, format!("{coding}, {:.0} Hz: 10 ms of a 220 Hz tone", v[2]), fid(9.0), pal::text_dim());
 }
 
 // ---------------------------------------------------------------- meters
@@ -436,7 +436,7 @@ pub fn loudness_panel(ui: &mut Ui, sh: &Shared) {
     let (m, s, i, lra, tp) = (sh.meter(meters::L_M), sh.meter(meters::L_S), sh.meter(meters::L_I), sh.meter(meters::L_LRA), sh.meter(meters::L_TP));
     ui.horizontal(|ui| {
         for (label, v, unit, big) in [("Integrated", i, "LUFS", true), ("Short-term", s, "LUFS", false), ("Momentary", m, "LUFS", false), ("Range", lra, "LU", false), ("True peak", tp, "dBTP", false)] {
-            egui::Frame::new().fill(pal::bg_raised()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+            egui::Frame::new().fill(pal::bg_raised()).corner_radius(cr(6.0)).inner_margin(8.0).show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.label(RichText::new(label).small().color(pal::text_dim()));
                     let col = if label == "True peak" && v > -1.0 {
@@ -460,14 +460,14 @@ pub fn loudness_panel(ui: &mut Ui, sh: &Shared) {
     // the last minute
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().min(520.0), 110.0), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 4.0, pal::bg_deep());
+    p.rect_filled(rect, cr(4.0), pal::graph());
     let (lo, hi) = (-50.0f32, 0.0f32);
     let y_of = |v: f32| rect.bottom() - (v.clamp(lo, hi) - lo) / (hi - lo) * rect.height();
     for v in [-40.0, -30.0, -20.0, -10.0] {
-        p.line_segment([pos2(rect.left(), y_of(v)), pos2(rect.right(), y_of(v))], Stroke::new(1.0, Color32::from_gray(34)));
-        p.text(pos2(rect.left() + 3.0, y_of(v)), egui::Align2::LEFT_BOTTOM, format!("{v}"), egui::FontId::proportional(9.0), pal::text_dim());
+        p.line_segment([pos2(rect.left(), y_of(v)), pos2(rect.right(), y_of(v))], Stroke::new(lw(1.0), pal::graph_grid()));
+        p.text(pos2(rect.left() + 3.0, y_of(v)), egui::Align2::LEFT_BOTTOM, format!("{v}"), fid(9.0), pal::text_dim());
     }
-    p.line_segment([pos2(rect.left(), y_of(target)), pos2(rect.right(), y_of(target))], Stroke::new(1.0, pal::good()));
+    p.line_segment([pos2(rect.left(), y_of(target)), pos2(rect.right(), y_of(target))], Stroke::new(lw(1.0), pal::good()));
     if let Some(sc) = &sh.scope {
         let mut h = vec![crate::dsp::loudness::SILENT; meters::L_HISTORY];
         sc.read(&mut h);
@@ -478,16 +478,16 @@ pub fn loudness_panel(ui: &mut Ui, sh: &Shared) {
             if *v > lo - 20.0 {
                 seg.push(pos2(x, y_of(*v)));
             } else if seg.len() > 1 {
-                p.add(egui::Shape::line(std::mem::take(&mut seg), Stroke::new(1.3, pal::accent())));
+                p.add(egui::Shape::line(std::mem::take(&mut seg), Stroke::new(lw(1.3), pal::accent())));
             } else {
                 seg.clear();
             }
         }
         if seg.len() > 1 {
-            p.add(egui::Shape::line(seg, Stroke::new(1.3, pal::accent())));
+            p.add(egui::Shape::line(seg, Stroke::new(lw(1.3), pal::accent())));
         }
     }
-    p.text(rect.right_top() + vec2(-4.0, 2.0), egui::Align2::RIGHT_TOP, "momentary, last 60 s", egui::FontId::proportional(9.0), pal::text_dim());
+    p.text(rect.right_top() + vec2(-4.0, 2.0), egui::Align2::RIGHT_TOP, "momentary, last 60 s", fid(9.0), pal::text_dim());
     ui.horizontal(|ui| {
         switch(ui, sh, 0);
         if ui.button("Reset").hint("Start a new measurement (integrated, range and true peak)").clicked() {
@@ -504,15 +504,15 @@ pub fn correlation_panel(ui: &mut Ui, sh: &Shared) {
     ui.horizontal_top(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(170.0, 170.0), Sense::hover());
         let p = ui.painter_at(rect);
-        p.rect_filled(rect, 4.0, pal::bg_deep());
+        p.rect_filled(rect, cr(4.0), pal::graph());
         let c = rect.center();
         let r = rect.width() * 0.45;
         for (a, b) in [(vec2(0.0, -1.0), vec2(0.0, 1.0)), (vec2(-1.0, 0.0), vec2(1.0, 0.0)), (vec2(-0.707, -0.707), vec2(0.707, 0.707)), (vec2(0.707, -0.707), vec2(-0.707, 0.707))] {
-            p.line_segment([c + a * r, c + b * r], Stroke::new(1.0, Color32::from_gray(36)));
+            p.line_segment([c + a * r, c + b * r], Stroke::new(lw(1.0), pal::graph_grid()));
         }
-        p.text(c + vec2(0.0, -r - 1.0), egui::Align2::CENTER_BOTTOM, "M", egui::FontId::proportional(9.0), pal::text_dim());
-        p.text(c + vec2(-r * 0.72, -r * 0.72), egui::Align2::RIGHT_BOTTOM, "L", egui::FontId::proportional(9.0), pal::text_dim());
-        p.text(c + vec2(r * 0.72, -r * 0.72), egui::Align2::LEFT_BOTTOM, "R", egui::FontId::proportional(9.0), pal::text_dim());
+        p.text(c + vec2(0.0, -r - 1.0), egui::Align2::CENTER_BOTTOM, "M", fid(9.0), pal::text_dim());
+        p.text(c + vec2(-r * 0.72, -r * 0.72), egui::Align2::RIGHT_BOTTOM, "L", fid(9.0), pal::text_dim());
+        p.text(c + vec2(r * 0.72, -r * 0.72), egui::Align2::LEFT_BOTTOM, "R", fid(9.0), pal::text_dim());
         if let Some(sc) = &sh.scope {
             let mut x = vec![0f32; meters::C_SCOPE];
             sc.read(&mut x);
@@ -531,12 +531,12 @@ pub fn correlation_panel(ui: &mut Ui, sh: &Shared) {
                 ui.label(RichText::new(label).small().color(pal::text_dim()));
                 let (rect, _) = ui.allocate_exact_size(vec2(220.0, 14.0), Sense::hover());
                 let p = ui.painter_at(rect);
-                p.rect_filled(rect, 3.0, pal::bg_deep());
+                p.rect_filled(rect, cr(3.0), pal::graph());
                 let x_of = |v: f32| rect.left() + (v.clamp(lo, hi) - lo) / (hi - lo) * rect.width();
                 let z = x_of(0.0f32.clamp(lo, hi));
                 let x = x_of(v);
-                p.rect_filled(Rect::from_x_y_ranges(z.min(x)..=z.max(x).max(z.min(x) + 2.0), rect.y_range()), 3.0, if warn { pal::warn() } else { pal::accent() });
-                p.line_segment([pos2(z, rect.top()), pos2(z, rect.bottom())], Stroke::new(1.0, pal::text_dim()));
+                p.rect_filled(Rect::from_x_y_ranges(z.min(x)..=z.max(x).max(z.min(x) + 2.0), rect.y_range()), cr(3.0), if warn { pal::warn() } else { pal::accent() });
+                p.line_segment([pos2(z, rect.top()), pos2(z, rect.bottom())], Stroke::new(lw(1.0), pal::text_dim()));
                 ui.label(RichText::new(text).monospace().small());
             };
             bar(ui, "Correlation", corr, -1.0, 1.0, format!("{corr:+.2}"), corr < 0.0);

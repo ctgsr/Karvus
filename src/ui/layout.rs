@@ -8,7 +8,7 @@ use crate::dsp::effects::EffectType;
 use egui::{RichText, Ui};
 
 pub fn draw(app: &mut App, ui: &mut Ui) {
-    egui::Panel::top("menubar").frame(egui::Frame::new().fill(pal::bg_deep()).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| {
+    egui::Panel::top("menubar").frame(egui::Frame::new().fill(pal::top_bar()).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
             let logo = ui.add(egui::Label::new(RichText::new("KARVUS").strong().color(pal::accent())).sense(egui::Sense::click()));
             if logo.on_hover_cursor(egui::CursorIcon::PointingHand).hint("About Karvus").clicked() {
@@ -16,7 +16,10 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
             }
             ui.add_space(6.0);
             for (m, l) in [(Mode::Daw, "DAW"), (Mode::Editor, "Sample editor")] {
-                if ui.selectable_label(app.mode == m, RichText::new(l).strong()).clicked() {
+                let on = app.mode == m;
+                // (strong text has its own colour, which may not read on the chosen fill)
+                let text = RichText::new(l).strong();
+                if ui.selectable_label(on, if on { text.color(pal::selected_text()) } else { text }).clicked() {
                     app.mode = m;
                 }
             }
@@ -36,7 +39,11 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     if on(ui, Cmd::Settings) {
         app.settings_open = !app.settings_open;
     }
+    if on(ui, Cmd::Themes) {
+        app.themes.open = !app.themes.open;
+    }
     super::settings::window(app, ui);
+    super::themes::window(app, ui);
     super::about::window(app, ui);
     super::finder::window(app, ui);
     super::rawimport::window(app, ui);
@@ -274,11 +281,11 @@ fn menus(app: &mut App, ui: &mut Ui) {
 fn transport(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
         let playing = app.is_playing();
-        let big = |t: &str| egui::Button::new(RichText::new(t).size(16.0)).min_size(egui::vec2(38.0, 28.0));
+        let big = |t: &str| egui::Button::new(RichText::new(t).size(ts(16.0))).min_size(egui::vec2(38.0, 28.0));
         if ui.add(big(if playing { "Stop" } else { "Play" })).hint(format!("Play / stop ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Play))).clicked() {
             if playing { app.stop() } else { app.play() }
         }
-        let loop_btn = egui::Button::new(RichText::new("Loop").size(14.0)).selected(app.loop_play).min_size(egui::vec2(38.0, 28.0));
+        let loop_btn = egui::Button::new(RichText::new("Loop").size(ts(14.0))).selected(app.loop_play).min_size(egui::vec2(38.0, 28.0));
         if ui.add(loop_btn).hint("Loop playback").clicked() {
             app.loop_play = !app.loop_play;
         }
@@ -296,10 +303,10 @@ fn transport(app: &mut App, ui: &mut Ui) {
             let (r, _) = ui.allocate_exact_size(egui::vec2(60.0, 18.0), egui::Sense::hover());
             for (i, v) in m.iter().enumerate() {
                 let row = egui::Rect::from_min_size(r.min + egui::vec2(0.0, i as f32 * 9.0), egui::vec2(60.0, 7.0));
-                ui.painter().rect_filled(row, 2.0, pal::bg_deep());
+                ui.painter().rect_filled(row, cr(2.0), pal::meter_back());
                 let wfrac = v.clamp(0.0, 1.0);
-                let col = if *v > 0.98 { egui::Color32::RED } else if *v > 0.7 { pal::warn() } else { pal::good() };
-                ui.painter().rect_filled(egui::Rect::from_min_size(row.min, egui::vec2(60.0 * wfrac, 7.0)), 2.0, col);
+                let col = if *v > 0.98 { pal::meter_over() } else if *v > 0.7 { pal::meter_high() } else { pal::meter_low() };
+                ui.painter().rect_filled(egui::Rect::from_min_size(row.min, egui::vec2(60.0 * wfrac, 7.0)), cr(2.0), col);
             }
         }
         if app.link_label().is_some() || !app.buf.is_empty() {
@@ -313,7 +320,7 @@ fn transport(app: &mut App, ui: &mut Ui) {
             ui.checkbox(&mut app.send_video, RichText::new(if edited { "Video (edited)" } else { "Video" }).color(col)).hint(tip);
         }
         if let Some(l) = app.link_label() {
-            if ui.add(egui::Button::new(RichText::new("Send back to DAW").color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(150, 40, 95))).hint(format!("Replace the {l} with this edited sample{}", if app.send_video && app.video_src.is_some() { " and its video" } else { "" })).clicked() {
+            if ui.add(egui::Button::new(RichText::new("Send back to DAW").color(super::color::polarity_text(pal::apply()))).fill(pal::apply())).hint(format!("Replace the {l} with this edited sample{}", if app.send_video && app.video_src.is_some() { " and its video" } else { "" })).clicked() {
                 app.send_back_to_daw();
             }
         } else if !app.buf.is_empty() {
@@ -407,7 +414,7 @@ fn side_panel(app: &mut App, ui: &mut Ui) {
             (Tab::Settings, "Settings"),
         ] {
             let text = if t == Tab::Effects && !app.chain.is_empty() { format!("{label} ({})", app.chain.len()) } else { label.to_string() };
-            if ui.selectable_label(app.tab == t, RichText::new(text).size(14.0)).clicked() {
+            if ui.selectable_label(app.tab == t, RichText::new(text).size(ts(14.0))).clicked() {
                 app.tab = t;
             }
         }
@@ -436,10 +443,10 @@ pub fn preview_apply(ui: &mut Ui, busy: bool) -> Option<JobTarget> {
     let mut r = None;
     ui.horizontal(|ui| {
         ui.add_enabled_ui(!busy, |ui| {
-            if ui.add(egui::Button::new(RichText::new("Preview").size(15.0)).min_size(egui::vec2(110.0, 30.0))).hint("Render and listen without changing the sample").clicked() {
+            if ui.add(egui::Button::new(RichText::new("Preview").size(ts(15.0))).min_size(egui::vec2(110.0, 30.0))).hint("Render and listen without changing the sample").clicked() {
                 r = Some(JobTarget::Preview);
             }
-            if ui.add(egui::Button::new(RichText::new("Apply").size(15.0).color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(150, 40, 95)).min_size(egui::vec2(110.0, 30.0))).hint("Replace the selection / sample (undoable)").clicked() {
+            if ui.add(egui::Button::new(RichText::new("Apply").size(ts(15.0)).color(super::color::polarity_text(pal::apply()))).fill(pal::apply()).min_size(egui::vec2(110.0, 30.0))).hint("Replace the selection / sample (undoable)").clicked() {
                 r = Some(JobTarget::Apply);
             }
         });

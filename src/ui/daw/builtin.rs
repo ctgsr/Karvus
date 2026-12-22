@@ -237,13 +237,13 @@ pub fn level_meters(ui: &mut Ui, sh: &Shared, slots: &[(usize, &str)]) {
     for (k, (slot, label)) in slots.iter().enumerate() {
         let x = rect.left() + 2.0 + k as f32 * (w + 4.0);
         let bar = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + w, rect.top() + h));
-        p.rect_filled(bar, 2.0, pal::bg_deep());
+        p.rect_filled(bar, cr(2.0), pal::meter_back());
         let db = gain_to_db(sh.take_meter(*slot, 0.85));
         let top = y_of(db);
-        let col = if db > 0.0 { Color32::from_rgb(240, 80, 80) } else if db > -6.0 { pal::warn() } else { pal::good() };
-        p.rect_filled(egui::Rect::from_min_max(egui::pos2(x, top), bar.right_bottom()), 2.0, col);
-        p.line_segment([egui::pos2(x, y_of(0.0)), egui::pos2(x + w, y_of(0.0))], Stroke::new(1.0, pal::text_dim()));
-        p.text(egui::pos2(x + w * 0.5, rect.top() + h + 7.0), egui::Align2::CENTER_CENTER, *label, egui::FontId::proportional(10.0), pal::text_dim());
+        let col = if db > 0.0 { pal::meter_over() } else if db > -6.0 { pal::meter_high() } else { pal::meter_low() };
+        p.rect_filled(egui::Rect::from_min_max(egui::pos2(x, top), bar.right_bottom()), cr(2.0), col);
+        p.line_segment([egui::pos2(x, y_of(0.0)), egui::pos2(x + w, y_of(0.0))], Stroke::new(lw(1.0), pal::text_dim()));
+        p.text(egui::pos2(x + w * 0.5, rect.top() + h + 7.0), egui::Align2::CENTER_CENTER, *label, fid(10.0), pal::text_dim());
     }
 }
 
@@ -262,7 +262,7 @@ pub(super) fn f_of_x(r: Rect, x: f32) -> f32 {
 /// Frequency grid (100 Hz, 1 kHz, 10 kHz and the steps between) and dB lines.
 pub(super) fn freq_grid(ui: &Ui, r: Rect, db_range: f32) {
     let p = ui.painter_at(r);
-    p.rect_filled(r, 4.0, pal::bg_deep());
+    p.rect_filled(r, cr(4.0), pal::graph());
     for dec in [10.0f32, 100.0, 1000.0, 10000.0] {
         for k in 1..10 {
             let f = dec * k as f32;
@@ -271,10 +271,10 @@ pub(super) fn freq_grid(ui: &Ui, r: Rect, db_range: f32) {
             }
             let x = x_of_f(r, f);
             let strong = k == 1;
-            p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, Color32::from_gray(if strong { 48 } else { 30 })));
+            p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(lw(1.0), if strong { pal::graph_strong() } else { pal::graph_grid() }));
             if strong {
                 let t = if f >= 1000.0 { format!("{}k", f / 1000.0) } else { format!("{f}") };
-                p.text(pos2(x + 3.0, r.bottom() - 2.0), egui::Align2::LEFT_BOTTOM, t, egui::FontId::proportional(9.0), pal::text_dim());
+                p.text(pos2(x + 3.0, r.bottom() - 2.0), egui::Align2::LEFT_BOTTOM, t, fid(9.0), pal::text_dim());
             }
         }
     }
@@ -283,9 +283,9 @@ pub(super) fn freq_grid(ui: &Ui, r: Rect, db_range: f32) {
     for k in -steps..=steps {
         let db = k as f32 * step;
         let y = r.center().y - r.height() * 0.5 * db / db_range;
-        p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(1.0, Color32::from_gray(if db == 0.0 { 60 } else { 30 })));
+        p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(lw(1.0), if db == 0.0 { pal::graph_strong() } else { pal::graph_grid() }));
         if db != 0.0 {
-            p.text(pos2(r.left() + 3.0, y), egui::Align2::LEFT_CENTER, format!("{db:+}"), egui::FontId::proportional(9.0), pal::text_dim());
+            p.text(pos2(r.left() + 3.0, y), egui::Align2::LEFT_CENTER, format!("{db:+}"), fid(9.0), pal::text_dim());
         }
     }
 }
@@ -336,19 +336,8 @@ fn spectrum(ui: &Ui, r: Rect, sh: &Shared, key: egui::Id) {
     ui.data_mut(|d| d.insert_temp(key, prev.clone()));
     // -90..0 dBFS over the whole height
     let pts: Vec<Pos2> = prev.iter().enumerate().map(|(i, db)| pos2(r.left() + i as f32, r.bottom() - r.height() * ((db + 90.0) / 90.0).clamp(0.0, 1.0))).collect();
-    ui.painter_at(r).add(egui::Shape::line(pts, Stroke::new(1.0, Color32::from_rgba_unmultiplied(86, 214, 255, 90))));
+    ui.painter_at(r).add(egui::Shape::line(pts, Stroke::new(lw(1.0), pal::spectrum())));
 }
-
-const BAND_COLS: [Color32; 8] = [
-    Color32::from_rgb(255, 99, 132),
-    Color32::from_rgb(255, 160, 60),
-    Color32::from_rgb(250, 220, 80),
-    Color32::from_rgb(120, 230, 140),
-    Color32::from_rgb(86, 214, 255),
-    Color32::from_rgb(120, 140, 255),
-    Color32::from_rgb(190, 120, 255),
-    Color32::from_rgb(255, 120, 220),
-];
 
 fn is_cut(ty: usize) -> bool {
     ty >= 3
@@ -375,7 +364,7 @@ fn eq_panel(ui: &mut Ui, sh: &Shared) {
     spectrum(ui, r, sh, ui.scope_id().with("eq_spec"));
     for b in 0..eq::BANDS {
         if let Some((c, n)) = eq::band_filter(&p, b, sr) {
-            let col = BAND_COLS[b].gamma_multiply(0.35);
+            let col = pal::band(b).gamma_multiply(0.35);
             freq_curve(ui, r, RANGE, col, 1.0, |f| biquad_db(c, f, sr) * n as f32);
         }
     }
@@ -434,16 +423,16 @@ fn eq_panel(ui: &mut Ui, sh: &Shared) {
         }
         let c = dot(b);
         if b == sel {
-            painter.circle_stroke(c, 10.0, Stroke::new(1.5, Color32::WHITE));
+            painter.circle_stroke(c, 10.0, Stroke::new(lw(1.5), pal::handle()));
         }
-        painter.circle_filled(c, 7.0, BAND_COLS[b]);
-        painter.text(c, egui::Align2::CENTER_CENTER, format!("{}", b + 1), egui::FontId::proportional(9.0), Color32::BLACK);
+        painter.circle_filled(c, 7.0, pal::band(b));
+        painter.text(c, egui::Align2::CENTER_CENTER, format!("{}", b + 1), fid(9.0), crate::ui::color::polarity_text(pal::band(b)));
     }
     ui.add_space(4.0);
     // band buttons, then the selected band's controls
     ui.horizontal(|ui| {
         for b in 0..eq::BANDS {
-            let t = RichText::new(format!(" {} ", b + 1)).color(if on(b) { BAND_COLS[b] } else { pal::text_dim() });
+            let t = RichText::new(format!(" {} ", b + 1)).color(if on(b) { pal::band(b) } else { pal::text_dim() });
             if ui.add(egui::Button::new(t).selected(b == sel)).hint(format!("Band {}: {}", b + 1, eq::TYPES[p[b * eq::PER_BAND + eq::TYPE].round() as usize])).clicked() {
                 sel = b;
             }
@@ -495,20 +484,20 @@ fn eq_panel(ui: &mut Ui, sh: &Shared) {
 fn comp_graph(ui: &mut Ui, sh: &Shared) {
     let (r, _) = ui.allocate_exact_size(vec2(124.0, 124.0), Sense::hover());
     let p = ui.painter_at(r);
-    p.rect_filled(r, 4.0, pal::bg_deep());
+    p.rect_filled(r, cr(4.0), pal::graph());
     let at = |x_db: f32, y_db: f32| pos2(r.left() + r.width() * (x_db + 60.0) / 60.0, r.bottom() - r.height() * (y_db + 60.0) / 60.0);
-    p.line_segment([at(-60.0, -60.0), at(0.0, 0.0)], Stroke::new(1.0, pal::dk(50, 50, 50)));
+    p.line_segment([at(-60.0, -60.0), at(0.0, 0.0)], Stroke::new(lw(1.0), pal::graph_strong()));
     let (thr, ratio, knee) = (sh.get(comp::THRESHOLD), sh.get(comp::RATIO), sh.get(comp::KNEE));
     let pts: Vec<Pos2> = (0..=60).map(|i| {
         let x = -60.0 + i as f32;
         at(x, x + comp::curve_db(x, thr, ratio, knee))
     }).collect();
-    p.add(egui::Shape::line(pts, Stroke::new(2.0, pal::accent())));
+    p.add(egui::Shape::line(pts, Stroke::new(lw(2.0), pal::accent())));
     let tx = at(thr, -60.0).x;
-    p.line_segment([pos2(tx, r.top()), pos2(tx, r.bottom())], Stroke::new(1.0, pal::target().gamma_multiply(0.5)));
+    p.line_segment([pos2(tx, r.top()), pos2(tx, r.bottom())], Stroke::new(lw(1.0), pal::target().gamma_multiply(0.5)));
     let lvl = crate::dsp::rt::gain_to_db(sh.meter(comp::METER_IN)).max(-60.0);
     if lvl > -59.0 {
-        p.circle_filled(at(lvl, lvl + comp::curve_db(lvl, thr, ratio, knee)), 4.0, Color32::WHITE);
+        p.circle_filled(at(lvl, lvl + comp::curve_db(lvl, thr, ratio, knee)), 4.0, pal::handle());
     }
 }
 
@@ -518,12 +507,12 @@ fn gr_meter(ui: &mut Ui, sh: &Shared, slot: usize, range: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(22.0, h + 14.0), Sense::hover());
     let bar = Rect::from_min_size(pos2(rect.left() + 4.0, rect.top()), vec2(14.0, h));
     let p = ui.painter();
-    p.rect_filled(bar, 2.0, pal::bg_deep());
+    p.rect_filled(bar, cr(2.0), pal::meter_back());
     let gr = sh.take_meter(slot, 0.9).clamp(0.0, range);
-    p.rect_filled(Rect::from_min_max(bar.left_top(), pos2(bar.right(), bar.top() + h * gr / range)), 2.0, pal::target());
-    p.text(pos2(bar.center().x, rect.top() + h + 7.0), egui::Align2::CENTER_CENTER, "GR", egui::FontId::proportional(10.0), pal::text_dim());
+    p.rect_filled(Rect::from_min_max(bar.left_top(), pos2(bar.right(), bar.top() + h * gr / range)), cr(2.0), pal::target());
+    p.text(pos2(bar.center().x, rect.top() + h + 7.0), egui::Align2::CENTER_CENTER, "GR", fid(10.0), pal::text_dim());
     if gr > 0.05 {
-        p.text(pos2(bar.center().x, bar.top() + 8.0), egui::Align2::CENTER_CENTER, format!("{gr:.0}"), egui::FontId::monospace(9.0), Color32::BLACK);
+        p.text(pos2(bar.center().x, bar.top() + 8.0), egui::Align2::CENTER_CENTER, format!("{gr:.0}"), fmono(9.0), pal::primary_text());
     }
 }
 
@@ -532,8 +521,8 @@ fn gate_light(ui: &mut Ui, sh: &Shared) {
     let (rect, _) = ui.allocate_exact_size(vec2(40.0, 124.0), Sense::hover());
     let g = sh.meter(gate::METER_GAIN).clamp(0.0, 1.0);
     let c = pos2(rect.center().x, rect.top() + 20.0);
-    ui.painter().circle_filled(c, 10.0, Color32::from_rgb((40.0 + 80.0 * g) as u8, (50.0 + 180.0 * g) as u8, (50.0 + 90.0 * g) as u8));
-    ui.painter().text(pos2(c.x, c.y + 20.0), egui::Align2::CENTER_CENTER, if g > 0.5 { "open" } else { "closed" }, egui::FontId::proportional(10.0), pal::text_dim());
+    ui.painter().circle_filled(c, 10.0, crate::ui::color::blend(pal::dk(50, 50, 50), pal::good(), g.clamp(0.0, 1.0)));
+    ui.painter().text(pos2(c.x, c.y + 20.0), egui::Align2::CENTER_CENTER, if g > 0.5 { "open" } else { "closed" }, fid(10.0), pal::text_dim());
 }
 
 /// Response of the filter at its current (modulated) cutoff.
@@ -579,7 +568,7 @@ fn filter_graph(ui: &mut Ui, sh: &Shared) {
         }
     });
     let x = x_of_f(r, fc);
-    ui.painter_at(r).line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, pal::target().gamma_multiply(0.6)));
+    ui.painter_at(r).line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(lw(1.0), pal::target().gamma_multiply(0.6)));
 }
 
 /// Phaser response at the chain's current sweep position (left side).
@@ -601,13 +590,13 @@ fn phaser_graph(ui: &mut Ui, sh: &Shared) {
 fn lfo_dot(ui: &mut Ui, sh: &Shared) {
     let (r, _) = ui.allocate_exact_size(vec2(90.0, 60.0), Sense::hover());
     let p = ui.painter_at(r);
-    p.rect_filled(r, 4.0, pal::bg_deep());
+    p.rect_filled(r, cr(4.0), pal::graph());
     let v = sh.meter(modfx::ORBIT_METER).clamp(-1.0, 1.0);
     let x = r.left() + 10.0 + (r.width() - 20.0) * (0.5 + 0.5 * v);
-    p.line_segment([pos2(r.left() + 10.0, r.center().y), pos2(r.right() - 10.0, r.center().y)], Stroke::new(1.0, pal::text_dim()));
+    p.line_segment([pos2(r.left() + 10.0, r.center().y), pos2(r.right() - 10.0, r.center().y)], Stroke::new(lw(1.0), pal::text_dim()));
     p.circle_filled(pos2(x, r.center().y), 6.0, pal::accent());
-    p.text(pos2(r.left() + 4.0, r.bottom() - 4.0), egui::Align2::LEFT_BOTTOM, "L", egui::FontId::proportional(9.0), pal::text_dim());
-    p.text(pos2(r.right() - 4.0, r.bottom() - 4.0), egui::Align2::RIGHT_BOTTOM, "R", egui::FontId::proportional(9.0), pal::text_dim());
+    p.text(pos2(r.left() + 4.0, r.bottom() - 4.0), egui::Align2::LEFT_BOTTOM, "L", fid(9.0), pal::text_dim());
+    p.text(pos2(r.right() - 4.0, r.bottom() - 4.0), egui::Align2::RIGHT_BOTTOM, "R", fid(9.0), pal::text_dim());
 }
 
 // ---------------------------------------------------------------- analysis
@@ -619,26 +608,26 @@ fn spectrum_panel(ui: &mut Ui, sh: &Shared) {
     let w = ui.available_width().max(300.0);
     let (r, resp) = ui.allocate_exact_size(vec2(w, 220.0), Sense::hover());
     let p = ui.painter_at(r);
-    p.rect_filled(r, 4.0, pal::bg_deep());
+    p.rect_filled(r, cr(4.0), pal::graph());
     const TOP: f32 = 6.0;
     const RANGE: f32 = 96.0;
     let y_of = |db: f32| r.top() + r.height() * ((TOP - db) / RANGE).clamp(0.0, 1.0);
     // grid: decades, dB every 12, and every C (FL naming: C5 = middle C)
     for dec in [100.0f32, 1000.0, 10000.0] {
         let x = x_of_f(r, dec);
-        p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, pal::dk(44, 44, 44)));
+        p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(lw(1.0), pal::graph_grid()));
     }
     for k in 0..9 {
         let db = -(k as f32) * 12.0;
         let y = y_of(db);
-        p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(1.0, Color32::from_gray(if k == 0 { 56 } else { 28 })));
-        p.text(pos2(r.left() + 3.0, y + 1.0), egui::Align2::LEFT_TOP, format!("{db}"), egui::FontId::proportional(9.0), pal::text_dim());
+        p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(lw(1.0), if k == 0 { pal::graph_strong() } else { pal::graph_grid() }));
+        p.text(pos2(r.left() + 3.0, y + 1.0), egui::Align2::LEFT_TOP, format!("{db}"), fid(9.0), pal::text_dim());
     }
     for oct in 1..=9 {
         let f = 261.626 * 2f32.powi(oct - 5);
         let x = x_of_f(r, f);
-        p.line_segment([pos2(x, r.bottom() - 10.0), pos2(x, r.bottom())], Stroke::new(1.0, pal::dk(70, 70, 70)));
-        p.text(pos2(x + 2.0, r.bottom() - 1.0), egui::Align2::LEFT_BOTTOM, format!("C{oct}"), egui::FontId::proportional(9.0), pal::text_dim());
+        p.line_segment([pos2(x, r.bottom() - 10.0), pos2(x, r.bottom())], Stroke::new(lw(1.0), pal::dk(70, 70, 70)));
+        p.text(pos2(x + 2.0, r.bottom() - 1.0), egui::Align2::LEFT_BOTTOM, format!("C{oct}"), fid(9.0), pal::text_dim());
     }
     let vals = sh.values();
     let n = [2048usize, 8192, 16384][(vals[analysis::SP_RES].round() as usize).min(2)].min(sc.len());
@@ -682,18 +671,18 @@ fn spectrum_panel(ui: &mut Ui, sh: &Shared) {
     for w in pts.windows(2) {
         p.add(egui::Shape::convex_polygon(vec![w[0], w[1], pos2(w[1].x, base), pos2(w[0].x, base)], pal::wave().gamma_multiply(0.12), Stroke::NONE));
     }
-    p.add(egui::Shape::line(pts, Stroke::new(1.5, pal::wave())));
+    p.add(egui::Shape::line(pts, Stroke::new(lw(1.5), pal::wave())));
     if vals[analysis::SP_HOLD] > 0.5 {
         let pts: Vec<Pos2> = hold.iter().enumerate().map(|(i, db)| pos2(r.left() + i as f32, y_of(*db))).collect();
-        p.add(egui::Shape::line(pts, Stroke::new(1.0, pal::accent().gamma_multiply(0.6))));
+        p.add(egui::Shape::line(pts, Stroke::new(lw(1.0), pal::accent().gamma_multiply(0.6))));
     }
     if let Some(m) = resp.hover_pos() {
         let f = f_of_x(r, m.x);
         let midi = 69.0 + 12.0 * (f / 440.0).log2();
         let note = crate::dsp::notes::OctaveConvention::FlStudio.midi_to_name(midi.round() as i32);
         let cents = (midi - midi.round()) * 100.0;
-        p.line_segment([pos2(m.x, r.top()), pos2(m.x, r.bottom())], Stroke::new(1.0, pal::dk(110, 110, 110)));
-        p.text(pos2(r.right() - 6.0, r.top() + 4.0), egui::Align2::RIGHT_TOP, format!("{f:.0} Hz  {note} {cents:+.0} ct  {:.1} dB", level(f)), egui::FontId::proportional(11.0), Color32::WHITE);
+        p.line_segment([pos2(m.x, r.top()), pos2(m.x, r.bottom())], Stroke::new(lw(1.0), pal::dk(110, 110, 110)));
+        p.text(pos2(r.right() - 6.0, r.top() + 4.0), egui::Align2::RIGHT_TOP, format!("{f:.0} Hz  {note} {cents:+.0} ct  {:.1} dB", level(f)), fid(11.0), pal::text());
     }
 }
 
@@ -703,14 +692,14 @@ fn scope_panel(ui: &mut Ui, sh: &Shared) {
     let w = ui.available_width().max(300.0);
     let (r, _) = ui.allocate_exact_size(vec2(w, 180.0), Sense::hover());
     let p = ui.painter_at(r);
-    p.rect_filled(r, 4.0, pal::bg_deep());
+    p.rect_filled(r, cr(4.0), pal::graph());
     for k in 1..4 {
         let y = r.top() + r.height() * k as f32 / 4.0;
-        p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(1.0, Color32::from_gray(if k == 2 { 56 } else { 28 })));
+        p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(lw(1.0), if k == 2 { pal::graph_strong() } else { pal::graph_grid() }));
     }
     for k in 1..10 {
         let x = r.left() + r.width() * k as f32 / 10.0;
-        p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, pal::dk(26, 26, 26)));
+        p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(lw(1.0), pal::graph_grid()));
     }
     let vals = sh.values();
     let sr = sh.sample_rate();
@@ -732,8 +721,8 @@ fn scope_panel(ui: &mut Ui, sh: &Shared) {
             pos2(r.left() + i as f32, r.center().y - (v * zoom).clamp(-1.0, 1.0) * r.height() * 0.48)
         })
         .collect();
-    p.add(egui::Shape::line(pts, Stroke::new(1.5, pal::wave())));
-    p.text(pos2(r.right() - 6.0, r.top() + 4.0), egui::Align2::RIGHT_TOP, format!("{:.1} ms / div", vals[analysis::OS_TIME] / 10.0), egui::FontId::proportional(10.0), pal::text_dim());
+    p.add(egui::Shape::line(pts, Stroke::new(lw(1.5), pal::wave())));
+    p.text(pos2(r.right() - 6.0, r.top() + 4.0), egui::Align2::RIGHT_TOP, format!("{:.1} ms / div", vals[analysis::OS_TIME] / 10.0), fid(10.0), pal::text_dim());
 }
 
 /// Tuner: the note, its cents offset on a needle, and the frequency.
@@ -741,7 +730,7 @@ fn tuner_panel(ui: &mut Ui, sh: &Shared) {
     let Some(sc) = &sh.scope else { return };
     let (r, _) = ui.allocate_exact_size(vec2(260.0, 120.0), Sense::hover());
     let p = ui.painter_at(r);
-    p.rect_filled(r, 6.0, pal::bg_deep());
+    p.rect_filled(r, cr(6.0), pal::bg_deep());
     let mut x = vec![0.0f32; 4096.min(sc.len())];
     sc.read(&mut x);
     let sr = sh.sample_rate();
@@ -757,22 +746,22 @@ fn tuner_panel(ui: &mut Ui, sh: &Shared) {
     };
     ui.data_mut(|d| d.insert_temp(key, hz));
     let bar = Rect::from_min_max(pos2(r.left() + 14.0, r.bottom() - 30.0), pos2(r.right() - 14.0, r.bottom() - 22.0));
-    p.rect_filled(bar, 3.0, pal::dk(36, 36, 36));
-    p.line_segment([pos2(bar.center().x, bar.top() - 6.0), pos2(bar.center().x, bar.bottom() + 6.0)], Stroke::new(1.0, pal::text_dim()));
+    p.rect_filled(bar, cr(3.0), pal::dk(36, 36, 36));
+    p.line_segment([pos2(bar.center().x, bar.top() - 6.0), pos2(bar.center().x, bar.bottom() + 6.0)], Stroke::new(lw(1.0), pal::text_dim()));
     let Some(hz) = hz else {
-        p.text(r.center() - vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, "–", egui::FontId::proportional(36.0), pal::text_dim());
+        p.text(r.center() - vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, "–", fid(36.0), pal::text_dim());
         return;
     };
     let midi = 69.0 + 12.0 * (hz / reference).log2();
     let near = midi.round();
     let cents = (midi - near) * 100.0;
-    let col = if cents.abs() < 5.0 { Color32::from_rgb(120, 230, 140) } else if cents.abs() < 20.0 { Color32::from_rgb(250, 220, 80) } else { pal::target() };
+    let col = if cents.abs() < 5.0 { pal::good() } else if cents.abs() < 20.0 { pal::warn() } else { pal::target() };
     let name = crate::dsp::notes::OctaveConvention::FlStudio.midi_to_name(near as i32);
-    p.text(r.center() - vec2(0.0, 18.0), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(36.0), col);
+    p.text(r.center() - vec2(0.0, 18.0), egui::Align2::CENTER_CENTER, name, fid(36.0), col);
     let nx = bar.center().x + bar.width() * 0.5 * (cents / 50.0).clamp(-1.0, 1.0);
-    p.rect_filled(Rect::from_center_size(pos2(nx, bar.center().y), vec2(4.0, 16.0)), 2.0, col);
-    p.text(pos2(bar.left(), r.bottom() - 6.0), egui::Align2::LEFT_BOTTOM, format!("{cents:+.0} ct"), egui::FontId::proportional(11.0), col);
-    p.text(pos2(bar.right(), r.bottom() - 6.0), egui::Align2::RIGHT_BOTTOM, format!("{hz:.2} Hz"), egui::FontId::proportional(11.0), pal::text_dim());
+    p.rect_filled(Rect::from_center_size(pos2(nx, bar.center().y), vec2(4.0, 16.0)), cr(2.0), col);
+    p.text(pos2(bar.left(), r.bottom() - 6.0), egui::Align2::LEFT_BOTTOM, format!("{cents:+.0} ct"), fid(11.0), col);
+    p.text(pos2(bar.right(), r.bottom() - 6.0), egui::Align2::RIGHT_BOTTOM, format!("{hz:.2} Hz"), fid(11.0), pal::text_dim());
 }
 
 #[cfg(test)]

@@ -54,7 +54,7 @@ impl StretchAlgo {
     }
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(PartialEq, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StretchParams {
     pub algo: StretchAlgo,
     /// FFT size for spectral algorithms (power of two).

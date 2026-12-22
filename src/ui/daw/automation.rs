@@ -12,7 +12,7 @@ use crate::daw::project::{InstKind, Project};
 use crate::daw::DawState;
 use crate::ui::theme::*;
 use crate::ui::widgets;
-use egui::{pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Ui};
+use egui::{pos2, vec2, Align2, Color32, Rect, RichText, Sense, Stroke, Ui};
 
 const HEADER_W: f32 = 180.0;
 const LANE_H: f32 = 84.0;
@@ -308,25 +308,65 @@ pub fn view(d: &mut DawState, ui: &mut Ui) {
     ui.separator();
     // exact rects: sizes taken from what's left would add up to more than the window and
     // grow it every frame
-    let area = ui.available_rect_before_wrap();
-    ui.allocate_rect(area, Sense::hover());
+    let full = ui.available_rect_before_wrap();
+    ui.allocate_rect(full, Sense::hover());
+    // a time scrollbar along the bottom (under the lanes)
+    let bar_h = 12.0;
+    let area = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - bar_h - 4.0));
+    let lanes_right = if area.width() > 760.0 { area.right() - LFO_W - 8.0 } else { area.right() - 12.0 };
+    let bar = Rect::from_min_max(pos2(full.left() + HEADER_W + 4.0, full.bottom() - bar_h), pos2(lanes_right, full.bottom()));
+    time_bar(d, ui, bar);
     if area.width() > 760.0 {
         let split = area.right() - LFO_W;
         let left = Rect::from_min_max(area.min, pos2(split - 8.0, area.bottom()));
         let right = Rect::from_min_max(pos2(split, area.top()), area.max);
         ui.painter().vline(split - 4.0, area.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
         let mut l = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::top_down(egui::Align::Min)));
-        egui::ScrollArea::vertical().id_salt("auto_lanes").auto_shrink([false, false]).show(&mut l, |ui| lanes(d, ui));
+        let out = egui::ScrollArea::vertical().id_salt("auto_lanes").auto_shrink([false, false]).show(&mut l, |ui| lanes(d, ui));
+        ui.data_mut(|m| m.insert_temp(egui::Id::NULL.with("auto_scroll"), out.state.clamped_offset().y));
         let mut r = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::top_down(egui::Align::Min)));
         egui::ScrollArea::vertical().id_salt("auto_lfos").auto_shrink([false, false]).show(&mut r, |ui| lfos(d, ui));
     } else {
         // narrow: modulators below the lanes
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::top_down(egui::Align::Min)));
-        egui::ScrollArea::vertical().id_salt("auto_all").auto_shrink([false, false]).show(&mut c, |ui| {
+        let out = egui::ScrollArea::vertical().id_salt("auto_all").auto_shrink([false, false]).show(&mut c, |ui| {
             lanes(d, ui);
             lfos(d, ui);
         });
+        ui.data_mut(|m| m.insert_temp(egui::Id::NULL.with("auto_scroll"), out.state.clamped_offset().y));
     }
+}
+
+/// The time scrollbar: the song (and a little past it) with the visible part as a thumb to
+/// drag; click elsewhere to jump there. While playing, the view pages along with the playhead.
+fn time_bar(d: &mut DawState, ui: &mut Ui, bar: Rect) {
+    if bar.width() < 40.0 {
+        return;
+    }
+    let ppb = d.auto_ui.px_per_beat.max(1e-3) as f64;
+    let shown = bar.width() as f64 / ppb;
+    let pos = d.position_beats();
+    // follow the playhead: page when it leaves the view
+    if d.engine.shared.is_playing() && (pos < d.auto_ui.view_beat || pos > d.auto_ui.view_beat + shown * 0.95) {
+        d.auto_ui.view_beat = (pos - shown * 0.05).max(0.0);
+    }
+    let total = (d.project.song_end().max(pos) + shown * 0.5).max(d.auto_ui.view_beat + shown).max(1.0);
+    let x_of = |b: f64| bar.left() + (b / total) as f32 * bar.width();
+    let thumb = Rect::from_min_max(pos2(x_of(d.auto_ui.view_beat), bar.top()), pos2(x_of(d.auto_ui.view_beat + shown).max(x_of(d.auto_ui.view_beat) + 12.0), bar.bottom()));
+    let resp = ui.interact(bar, ui.scope_id().with("auto_time_bar"), Sense::click_and_drag());
+    let p = ui.painter();
+    p.rect_filled(bar, cr(4.0), pal::bg_raised());
+    p.rect_filled(thumb, cr(4.0), if resp.hovered() || resp.dragged() { pal::accent().gamma_multiply(0.8) } else { pal::text_dim().gamma_multiply(0.6) });
+    // the playhead
+    let px = x_of(pos);
+    p.vline(px, bar.y_range(), egui::Stroke::new(lw(1.5), pal::playhead()));
+    if let Some(at) = resp.interact_pointer_pos() {
+        let b = ((at.x - bar.left()) / bar.width()) as f64 * total;
+        if resp.dragged() || resp.clicked() {
+            d.auto_ui.view_beat = (b - shown * 0.5).max(0.0);
+        }
+    }
+    resp.hint("Drag (or click) to move through the song · Shift+wheel or sideways scrolling over a lane moves too, Ctrl+wheel zooms");
 }
 
 pub fn add_lane(d: &mut DawState, t: Target) {
@@ -386,8 +426,8 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, header: Rect, env: Rect, vie
     let mut delete = false;
     {
         let p = ui.painter_at(header);
-        p.rect_filled(header, 4.0, pal::bg_raised());
-        p.rect_filled(Rect::from_min_size(header.min, vec2(4.0, header.height())), 2.0, col);
+        p.rect_filled(header, cr(4.0), pal::bg_raised());
+        p.rect_filled(Rect::from_min_size(header.min, vec2(4.0, header.height())), cr(2.0), col);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(header.shrink2(vec2(10.0, 4.0))).layout(egui::Layout::top_down(egui::Align::Min)));
         child.add(egui::Label::new(RichText::new(&label).strong().color(col)).truncate());
         let snapv = d.engine.shared.is_playing().then(|| d.project.automation.lanes[li].points.as_slice()).and_then(|pts| envelope(pts, pos));
@@ -411,14 +451,18 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, header: Rect, env: Rect, vie
     let beat_of = |x: f32| vb + ((x - env.left()) / ppb) as f64;
     let y_of = |v: f32| env.bottom() - 4.0 - v.clamp(0.0, 1.0) * (env.height() - 8.0);
     let val_of = |y: f32| ((env.bottom() - 4.0 - y) / (env.height() - 8.0)).clamp(0.0, 1.0);
-    // wheel: Ctrl zooms, otherwise scrolls time when hovered with Shift
+    // wheel: Ctrl zooms; sideways scrolling (a trackpad, a tilt wheel, or Shift+wheel, which
+    // egui turns sideways) moves through time; the plain wheel scrolls the lane list
     if resp.hovered() && view.own_wheel {
         let (zoom, scroll, shift, hp) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta, i.modifiers.shift, i.pointer.hover_pos()));
         if zoom != 1.0 {
             let ax = hp.map(|p| p.x - env.left()).unwrap_or(0.0);
             super::arrange::zoom_time_at(&mut d.auto_ui.view_beat, &mut d.auto_ui.px_per_beat, zoom, ax, 2.0, 400.0);
-        } else if shift && scroll.y != 0.0 {
-            d.auto_ui.view_beat = (d.auto_ui.view_beat - (scroll.y / ppb) as f64).max(0.0);
+        } else {
+            let dx = if scroll.x != 0.0 { scroll.x } else if shift { scroll.y } else { 0.0 };
+            if dx != 0.0 {
+                d.auto_ui.view_beat = (d.auto_ui.view_beat - (dx / ppb) as f64).max(0.0);
+            }
         }
     }
     let alt = super::free(ui);
@@ -522,26 +566,26 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, header: Rect, env: Rect, vie
     });
     // draw
     let p = ui.painter_at(env);
-    p.rect_filled(env, 4.0, pal::bg_deep());
+    p.rect_filled(env, cr(4.0), pal::graph());
     let tempo = d.project.tempo();
     let first = vb.floor() as i64;
     let last = beat_of(env.right()).ceil() as i64;
     if ppb > 10.0 {
         for b in first..=last {
             let x = x_of(b as f64);
-            p.line_segment([pos2(x, env.top()), pos2(x, env.bottom())], Stroke::new(1.0, pal::dk(36, 38, 48)));
+            p.line_segment([pos2(x, env.top()), pos2(x, env.bottom())], Stroke::new(lw(1.0), pal::graph_grid()));
         }
     }
     if ppb * tempo.bar_len(vb) as f32 >= 3.0 {
         for (_, b) in tempo.bar_lines(vb, beat_of(env.right())) {
             let x = x_of(b);
-            p.line_segment([pos2(x, env.top()), pos2(x, env.bottom())], Stroke::new(1.0, pal::dk(60, 62, 78)));
+            p.line_segment([pos2(x, env.top()), pos2(x, env.bottom())], Stroke::new(lw(1.0), pal::graph_strong()));
         }
     }
     let lane = &d.project.automation.lanes[li];
     let mid = if target_is_bipolar(target) { Some(y_of(0.5)) } else { None };
     if let Some(y) = mid {
-        p.line_segment([pos2(env.left(), y), pos2(env.right(), y)], Stroke::new(1.0, pal::dk(50, 52, 66)));
+        p.line_segment([pos2(env.left(), y), pos2(env.right(), y)], Stroke::new(lw(1.0), pal::graph_grid()));
     }
     let mut line = Vec::new();
     let mut x = env.left();
@@ -559,15 +603,15 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, header: Rect, env: Rect, vie
         for w in line.windows(2) {
             p.add(egui::Shape::convex_polygon(vec![w[0], w[1], pos2(w[1].x, env.bottom()), pos2(w[0].x, env.bottom())], lc.gamma_multiply(0.12), Stroke::NONE));
         }
-        p.add(egui::Shape::line(line, Stroke::new(1.8, lc)));
+        p.add(egui::Shape::line(line, Stroke::new(lw(1.8), lc)));
     }
     for q in &lane.points {
         let c = pos2(x_of(q.beat), y_of(q.value));
-        p.circle(c, 4.5, pal::bg_deep(), Stroke::new(2.0, lc));
+        p.circle(c, 4.5, pal::graph(), Stroke::new(lw(2.0), lc));
     }
     let px = x_of(pos);
     if px >= env.left() && px <= env.right() {
-        p.line_segment([pos2(px, env.top()), pos2(px, env.bottom())], Stroke::new(1.5, pal::playhead()));
+        p.line_segment([pos2(px, env.top()), pos2(px, env.bottom())], Stroke::new(lw(1.5), pal::playhead()));
     }
     if resp.hovered() {
         resp.hint("Click: add a point · drag: move (Alt: free) · Ctrl+drag a segment: bend · right-click: delete · Ctrl+wheel: zoom");
@@ -586,14 +630,14 @@ fn target_is_bipolar(t: Target) -> bool {
 fn lfo_display(ui: &mut Ui, l: &Lfo, now: (f64, f32)) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 70.0), Sense::hover());
     let p = ui.painter_at(r);
-    p.rect_filled(r, 6.0, pal::dk(14, 15, 20));
+    p.rect_filled(r, cr(6.0), pal::graph());
     let inner = r.shrink(6.0);
     let bip = l.bipolar && matches!(l.kind, Kind::Lfo | Kind::Steps) || l.kind == Kind::Expression && l.expr == Expr::Key;
     let y_of = |v: f32| inner.bottom() - v * inner.height();
     // output (−1..1 or 0..1) to 0..1
     let norm = |v: f32| if bip { 0.5 + 0.5 * v } else { v };
     if bip {
-        p.line_segment([pos2(inner.left(), y_of(0.5)), pos2(inner.right(), y_of(0.5))], Stroke::new(1.0, pal::dk(40, 42, 54)));
+        p.line_segment([pos2(inner.left(), y_of(0.5)), pos2(inner.right(), y_of(0.5))], Stroke::new(lw(1.0), pal::graph_grid()));
     }
     let col = if l.enabled { pal::accent() } else { pal::text_dim() };
     let base = if bip { y_of(0.5) } else { inner.bottom() };
@@ -602,7 +646,7 @@ fn lfo_display(ui: &mut Ui, l: &Lfo, now: (f64, f32)) {
         for w in pts.windows(2) {
             p.add(egui::Shape::convex_polygon(vec![w[0], w[1], pos2(w[1].x, base), pos2(w[0].x, base)], col.gamma_multiply(0.15), Stroke::NONE));
         }
-        p.add(egui::Shape::line(pts.to_vec(), Stroke::new(2.0, col)));
+        p.add(egui::Shape::line(pts.to_vec(), Stroke::new(lw(2.0), col)));
     };
     match l.kind {
         Kind::Lfo | Kind::Steps => {
@@ -612,8 +656,8 @@ fn lfo_display(ui: &mut Ui, l: &Lfo, now: (f64, f32)) {
             let pts: Vec<egui::Pos2> = (0..=n).map(|i| pos2(inner.left() + i as f32, y_of(l.cyclic_at(start + cycles * i as f64 / n as f64)))).collect();
             fill(&pts);
             let x = inner.left() + ((now.0 - start) / cycles) as f32 * inner.width();
-            p.line_segment([pos2(x, inner.top()), pos2(x, inner.bottom())], Stroke::new(1.0, col.gamma_multiply(0.4)));
-            p.circle_filled(pos2(x, y_of(norm(now.1))), 4.0, Color32::WHITE);
+            p.line_segment([pos2(x, inner.top()), pos2(x, inner.bottom())], Stroke::new(lw(1.0), col.gamma_multiply(0.4)));
+            p.circle_filled(pos2(x, y_of(norm(now.1))), 4.0, pal::handle());
         }
         Kind::Envelope => {
             // attack, decay, a sustain stretch, release, on a shared time scale
@@ -637,13 +681,13 @@ fn lfo_display(ui: &mut Ui, l: &Lfo, now: (f64, f32)) {
                 pts.push(pos2(inner.left() + i as f32, y_of(v)));
             }
             fill(&pts);
-            p.line_segment([pos2(inner.left(), y_of(now.1)), pos2(inner.right(), y_of(now.1))], Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.6)));
+            p.line_segment([pos2(inner.left(), y_of(now.1)), pos2(inner.right(), y_of(now.1))], Stroke::new(lw(1.0), pal::handle().gamma_multiply(0.6)));
         }
         Kind::Expression => {
             let v = norm(now.1);
             let bar = Rect::from_min_max(pos2(inner.left(), y_of(v.max(if bip { 0.5 } else { 0.0 }))), pos2(inner.right(), y_of(v.min(if bip { 0.5 } else { 1.0 }).min(v.max(0.0)))));
-            p.rect_filled(Rect::from_x_y_ranges(inner.x_range(), bar.y_range()), 3.0, col.gamma_multiply(0.5));
-            p.text(inner.center(), Align2::CENTER_CENTER, l.expr.label(), FontId::proportional(13.0), Color32::WHITE);
+            p.rect_filled(Rect::from_x_y_ranges(inner.x_range(), bar.y_range()), cr(3.0), col.gamma_multiply(0.5));
+            p.text(inner.center(), Align2::CENTER_CENTER, l.expr.label(), fid(13.0), pal::text());
         }
     }
     let tag = match (l.kind, l.trigger) {
@@ -652,7 +696,7 @@ fn lfo_display(ui: &mut Ui, l: &Lfo, now: (f64, f32)) {
         (Kind::Lfo | Kind::Steps, Trigger::Single) => "1×",
         _ => "",
     };
-    p.text(r.right_top() + vec2(-6.0, 4.0), Align2::RIGHT_TOP, tag, FontId::proportional(11.0), pal::text_dim());
+    p.text(r.right_top() + vec2(-6.0, 4.0), Align2::RIGHT_TOP, tag, fid(11.0), pal::text_dim());
 }
 
 /// Step editor: drag across the bars to draw values.
@@ -669,12 +713,12 @@ fn steps_editor(ui: &mut Ui, steps: &mut [f32], bipolar: bool) -> bool {
         }
     }
     let p = ui.painter_at(r);
-    p.rect_filled(r, 4.0, pal::bg_deep());
+    p.rect_filled(r, cr(4.0), pal::graph());
     let mid = if bipolar { r.center().y } else { r.bottom() };
     for (k, v) in steps.iter().enumerate() {
         let x0 = r.left() + k as f32 * w + 1.0;
         let y = r.bottom() - v * r.height();
-        p.rect_filled(Rect::from_x_y_ranges(x0..=x0 + w - 2.0, y.min(mid)..=y.max(mid).max(y + 2.0)), 2.0, if k % 4 == 0 { pal::accent() } else { pal::accent().gamma_multiply(0.7) });
+        p.rect_filled(Rect::from_x_y_ranges(x0..=x0 + w - 2.0, y.min(mid)..=y.max(mid).max(y + 2.0)), cr(2.0), if k % 4 == 0 { pal::accent() } else { pal::accent().gamma_multiply(0.7) });
     }
     resp.hint("Drag to draw the steps");
     changed
@@ -709,13 +753,13 @@ fn amount_bar(ui: &mut Ui, v: &mut f32) -> bool {
         changed = true;
     }
     let p = ui.painter_at(r);
-    p.rect_filled(r, 3.0, pal::bg_deep());
+    p.rect_filled(r, cr(3.0), pal::graph());
     let cx = r.center().x;
     let x = cx + *v * r.width() * 0.5;
     let fill = Rect::from_x_y_ranges(cx.min(x)..=cx.max(x), r.top() + 2.0..=r.bottom() - 2.0);
-    p.rect_filled(fill, 2.0, if *v >= 0.0 { pal::wave() } else { pal::target() });
-    p.line_segment([pos2(cx, r.top()), pos2(cx, r.bottom())], Stroke::new(1.0, pal::text_dim()));
-    p.text(r.center(), Align2::CENTER_CENTER, format!("{:+.0}%", *v * 100.0), FontId::proportional(10.0), Color32::WHITE);
+    p.rect_filled(fill, cr(2.0), if *v >= 0.0 { pal::wave() } else { pal::target() });
+    p.line_segment([pos2(cx, r.top()), pos2(cx, r.bottom())], Stroke::new(lw(1.0), pal::text_dim()));
+    p.text(r.center(), Align2::CENTER_CENTER, format!("{:+.0}%", *v * 100.0), fid(10.0), pal::text());
     resp.hint("Amount: drag (double-click resets)");
     changed
 }
@@ -1042,5 +1086,44 @@ mod tests {
         // right-click deletes the point
         gesture(&ctx, &mut d, id, &mut t, at(8.0, 0.25), at(8.0, 0.25), PointerButton::Secondary, Default::default());
         assert_eq!(d.project.automation.lanes[0].points.len(), 1);
+    }
+
+    /// The wheel scrolls through the lanes (more lanes than fit in the window).
+    #[test]
+    fn wheel_scrolls_the_lanes() {
+        let mut d = DawState::new();
+        for _ in 0..3 {
+            d.project.add_track(crate::daw::project::TrackKind::Instrument, "x");
+        }
+        let ids: Vec<u64> = d.project.tracks.iter().map(|t| t.id).collect();
+        for t in ids {
+            add_lane(&mut d, Target::TrackVolume(t));
+            add_lane(&mut d, Target::TrackPan(t));
+        }
+        let ctx = egui::Context::default();
+        let mut tops = Vec::new();
+        for f in 0..30 {
+            let mut events = vec![Event::PointerMoved(pos2(500.0, 250.0))];
+            if (5..15).contains(&f) {
+                events.push(Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -60.0), modifiers: Default::default(), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel });
+            }
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 900.0))), time: Some(f as f64 / 60.0), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                egui::Window::new("Automation").default_rect(Rect::from_min_size(pos2(10.0, 10.0), vec2(1100.0, 400.0))).resizable(true).show(ui.ctx(), |ui| view(&mut d, ui));
+            });
+            tops.push(ctx.data(|m| m.get_temp::<f32>(egui::Id::NULL.with("auto_scroll"))).unwrap_or(0.0));
+        }
+        assert!(tops[29] > 50.0, "scrolled: {tops:?}");
+        // Shift+wheel over a lane moves through time
+        let before = d.auto_ui.view_beat;
+        for f in 30..40 {
+            let shift = egui::Modifiers::SHIFT;
+            let events = vec![Event::ModifiersChanged(shift), Event::PointerMoved(pos2(600.0, 200.0)), Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -60.0), modifiers: shift, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel }];
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 900.0))), time: Some(f as f64 / 60.0), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                egui::Window::new("Automation").default_rect(Rect::from_min_size(pos2(10.0, 10.0), vec2(1100.0, 400.0))).resizable(true).show(ui.ctx(), |ui| view(&mut d, ui));
+            });
+        }
+        assert!(d.auto_ui.view_beat > before + 1.0, "time moved: {before} -> {}", d.auto_ui.view_beat);
     }
 }

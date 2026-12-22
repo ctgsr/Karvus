@@ -108,13 +108,13 @@ fn display(app: &mut App, ui: &mut Ui) {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 170.0), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 3.0, pal::bg_deep());
+    p.rect_filled(rect, cr(3.0), pal::wave_back());
     let Some(v) = &app.sandbox.view else {
-        p.text(rect.center(), egui::Align2::CENTER_CENTER, "rendering…", egui::FontId::proportional(13.0), pal::text_dim());
+        p.text(rect.center(), egui::Align2::CENTER_CENTER, "rendering…", fid(13.0), pal::text_dim());
         return;
     };
     // the spectrogram as a texture, coloured from the background to the waveform colour
-    let (lo, hi) = (pal::bg_deep(), pal::wave());
+    let (lo, hi) = (pal::wave_back(), pal::wave());
     // uploaded once per rendered view
     let key = std::sync::Arc::as_ptr(&v.audio) as usize;
     let tid = egui::Id::NULL.with("sandbox_spec_tex");
@@ -149,21 +149,21 @@ fn display(app: &mut App, ui: &mut Ui) {
         if y < rect.top() + 8.0 || y > rect.bottom() {
             continue;
         }
-        p.hline(rect.x_range(), y, egui::Stroke::new(1.0, pal::text_dim().gamma_multiply(0.25)));
-        p.text(pos2(rect.left() + 3.0, y - 1.0), egui::Align2::LEFT_BOTTOM, app.convention.midi_to_name(c), egui::FontId::proportional(10.0), pal::text_dim());
+        p.hline(rect.x_range(), y, egui::Stroke::new(lw(1.0), pal::text_dim().gamma_multiply(0.25)));
+        p.text(pos2(rect.left() + 3.0, y - 1.0), egui::Align2::LEFT_BOTTOM, app.convention.midi_to_name(c), fid(10.0), pal::text_dim());
     }
     let mut prev: Option<(f32, egui::Pos2)> = None;
     for &(f, m) in &v.pitch {
         let pt = pos2(rect.left() + f * rect.width(), y_of(m).clamp(rect.top(), rect.bottom()));
         if let Some((pf, pp)) = prev {
             if f - pf < 0.02 {
-                p.line_segment([pp, pt], egui::Stroke::new(2.0, pal::contour()));
+                p.line_segment([pp, pt], egui::Stroke::new(lw(2.0), pal::contour()));
             }
         }
         prev = Some((f, pt));
     }
     let secs = v.audio.len() as f32 / v.audio.sample_rate.max(1) as f32;
-    p.text(rect.right_top() + vec2(-4.0, 3.0), egui::Align2::RIGHT_TOP, format!("{secs:.2} s"), egui::FontId::proportional(11.0), pal::text());
+    p.text(rect.right_top() + vec2(-4.0, 3.0), egui::Align2::RIGHT_TOP, format!("{secs:.2} s"), fid(11.0), pal::text());
     if let Some(h) = resp.hover_pos() {
         let hz = lo_hz * (hi_hz / lo_hz).powf((rect.bottom() - h.y) / rect.height());
         let m = 69.0 + 12.0 * (hz / 440.0).log2();

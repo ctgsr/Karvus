@@ -158,7 +158,7 @@ fn body(app: &mut App, ui: &mut Ui) {
     };
     let keys = s.keys(n);
     let ready = keys.is_some() && server.is_some() && !n.relays.is_empty() && !busy;
-    let b = egui::Button::new(RichText::new("Publish").strong().size(15.0).color(egui::Color32::BLACK)).fill(pal::accent()).min_size(egui::vec2(ui.available_width(), 30.0));
+    let b = egui::Button::new(RichText::new("Publish").strong().size(ts(15.0)).color(pal::primary_text())).fill(pal::primary()).min_size(egui::vec2(ui.available_width(), 30.0));
     let hint = if keys.is_none() { "Unlock or create a key first" } else { "Upload the file and post it" };
     if ui.add_enabled(ready, b).hint(hint).on_disabled_hover_text(hint).clicked() {
         let s = &mut app.daw.share;
@@ -191,14 +191,14 @@ fn body(app: &mut App, ui: &mut Ui) {
             }
             ui.horizontal(|ui| {
                 ui.label(dim_label("File"));
-                ui.add(egui::Label::new(RichText::new(&d.url).monospace().small()).truncate());
+                crate::ui::widgets::label_leaving(ui, 56.0, egui::Label::new(RichText::new(&d.url).monospace().small()));
                 if ui.small_button("Copy").clicked() {
                     ui.ctx().copy_text(d.url.clone());
                 }
             });
             ui.horizontal(|ui| {
                 ui.label(dim_label("Post"));
-                ui.add(egui::Label::new(RichText::new(&d.note).monospace().small()).truncate());
+                crate::ui::widgets::label_leaving(ui, 56.0, egui::Label::new(RichText::new(&d.note).monospace().small()));
                 if ui.small_button("Copy").clicked() {
                     ui.ctx().copy_text(d.note.clone());
                 }
@@ -221,9 +221,57 @@ fn account(app: &mut App, ui: &mut Ui) {
         s.migrated = true;
         save |= nostr::migrate(&mut app.prefs.nostr);
     }
-    save |= account_body(s, &mut app.prefs.nostr, ui);
+    save |= account_body(s, &mut app.prefs.nostr, ui, false);
     if save {
         save_prefs(app);
+    }
+}
+
+/// Nostr in the Settings window: the accounts (the manager always open), the default
+/// account, where posts go and the post defaults. Nothing is sent from here.
+pub fn settings_section(app: &mut App, ui: &mut Ui) {
+    let s = &mut app.daw.share;
+    let mut save = false;
+    if !s.migrated {
+        s.migrated = true;
+        save |= nostr::migrate(&mut app.prefs.nostr);
+    }
+    ui.label(RichText::new("Accounts").strong());
+    save |= account_body(s, &mut app.prefs.nostr, ui, true);
+    if save {
+        save_prefs(app);
+    }
+    ui.add_space(6.0);
+    destinations_body(app, ui);
+    ui.add_space(6.0);
+    ui.label(RichText::new("Posts").strong());
+    let n = &mut app.prefs.nostr;
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(dim_label("Videos go out as"));
+        changed |= ui.selectable_value(&mut n.post_kind, PostKind::Note, "Note").hint("A text note with the link: every Nostr app shows it").changed();
+        changed |= ui.selectable_value(&mut n.post_kind, PostKind::Video, "Video event").hint("A NIP-71 video (vertical videos as shorts): shown by video apps").changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label(dim_label("Hashtags"));
+        changed |= ui.add(egui::TextEdit::singleline(&mut n.hashtags).hint_text("karvus music").desired_width(f32::INFINITY)).lost_focus();
+    });
+    ui.label(dim_label("Share a render from the Render window once it's done."));
+    if changed {
+        save_prefs(app);
+    }
+}
+
+/// The Settings window closed: forget typed passwords and half-done key setups (unless the
+/// Share window still uses them).
+pub fn settings_closed(app: &mut App) {
+    let s = &mut app.daw.share;
+    if s.file.is_none() {
+        s.wipe_secrets();
+        s.setup = KeySetup::No;
+        s.show_secret = false;
+        s.confirm_remove = None;
+        s.names.clear();
     }
 }
 
@@ -233,7 +281,8 @@ fn account_label(s: &ShareUi, a: &crate::settings::NostrAccount) -> String {
 }
 
 /// Returns true when the settings changed.
-fn account_body(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui: &mut Ui) -> bool {
+/// `always_manage`: the manager shows without its Manage… switch (Settings).
+fn account_body(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui: &mut Ui, always_manage: bool) -> bool {
     let mut save = false;
     if let Some(e) = &s.error {
         ui.label(RichText::new(e).small().color(pal::warn()));
@@ -260,7 +309,7 @@ fn account_body(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui:
                 }
             }
         });
-        if ui.selectable_label(s.manage, "Manage…").hint("Add, rename, back up or remove accounts").clicked() {
+        if !always_manage && ui.selectable_label(s.manage, "Manage…").hint("Add, rename, back up or remove accounts").clicked() {
             s.manage = !s.manage;
             s.names.clear();
             s.confirm_remove = None;
@@ -285,7 +334,7 @@ fn account_body(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui:
         if s.show_secret {
             ui.label(RichText::new("Anyone with this key can post as you. Keep it private.").small().color(pal::warn()));
             ui.horizontal(|ui| {
-                ui.add(egui::Label::new(RichText::new(k.nsec()).monospace().small()).truncate());
+                crate::ui::widgets::label_leaving(ui, 56.0, egui::Label::new(RichText::new(k.nsec()).monospace().small()));
                 if ui.small_button("Copy").clicked() {
                     ui.ctx().copy_text(k.nsec());
                 }
@@ -326,7 +375,7 @@ fn account_body(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui:
         ui.label(RichText::new("This account's key file is missing: remove the account or add its key again.").small().color(pal::warn()));
     }
 
-    if s.manage {
+    if s.manage || always_manage {
         save |= manager(s, prefs, ui);
     }
     save
@@ -550,6 +599,10 @@ fn url_list(ui: &mut Ui, list: &mut Vec<String>, new: &mut String, hint: &str, c
 
 fn destinations(app: &mut App, ui: &mut Ui) {
     super::render::heading(ui, "Where");
+    destinations_body(app, ui);
+}
+
+fn destinations_body(app: &mut App, ui: &mut Ui) {
     let n = &mut app.prefs.nostr;
     let s = &mut app.daw.share;
     let mut changed = false;

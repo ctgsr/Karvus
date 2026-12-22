@@ -30,14 +30,10 @@ use egui::{Color32, Id, Key, Modifiers, RichText, Ui};
 /// How many track colours there are (`Track::color` indexes them, wrapping).
 pub const TRACK_COLOR_COUNT: usize = 12;
 
-/// A track colour: hues spread around the circle at one lightness and chroma (OKLCH, see
-/// `ui::color::track_hue_color`), in an order that keeps neighbouring tracks apart.
+/// A track colour of the theme (by default hues spread around the circle at one lightness and
+/// chroma, see `ui::color::track_hue_color`, in an order that keeps neighbouring tracks apart).
 pub fn track_color(i: usize) -> Color32 {
-    use std::sync::OnceLock;
-    const ORDER: [usize; TRACK_COLOR_COUNT] = [0, 6, 3, 9, 1, 7, 4, 10, 2, 8, 5, 11];
-    static CACHE: OnceLock<[[Color32; TRACK_COLOR_COUNT]; 2]> = OnceLock::new();
-    let c = CACHE.get_or_init(|| [true, false].map(|dark| std::array::from_fn(|k| crate::ui::color::track_hue_color(crate::ui::color::TRACK_HUES[ORDER[k]], dark))));
-    c[pal::is_light() as usize][i % TRACK_COLOR_COUNT]
+    current().track(i)
 }
 
 /// Audio files and videos (whose sound is used, and whose picture shows in the video).
@@ -77,15 +73,20 @@ pub fn is_audio(p: &std::path::Path) -> bool {
 pub fn draw(app: &mut App, ui: &mut Ui) {
     shortcuts(app, ui);
     computer_keyboard(app, ui);
+    let p = crate::prof::scope("transport + status");
     egui::Panel::top("daw_transport").frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::symmetric(10, 6))).show(ui, |ui| transport(app, ui));
     egui::Panel::bottom("daw_status").frame(egui::Frame::new().fill(pal::bg_deep()).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| status(app, ui));
+    drop(p);
     if app.daw.inspector.open {
         egui::Panel::left("daw_inspector")
             .resizable(true)
             .default_size(250.0)
             .size_range(200.0..=420.0)
             .frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::same(6)))
-            .show(ui, |ui| inspector::view(app, ui));
+            .show(ui, |ui| {
+                let _p = crate::prof::scope("inspector");
+                inspector::view(app, ui)
+            });
     }
     if app.daw.inspector.browser {
         egui::Panel::right("daw_browser")
@@ -93,13 +94,25 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
             .default_size(240.0)
             .size_range(160.0..=480.0)
             .frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::same(6)))
-            .show(ui, |ui| side_browser(app, ui));
+            .show(ui, |ui| {
+                let _p = crate::prof::scope("browser");
+                side_browser(app, ui)
+            });
     }
-    dock::bottom(app, ui);
+    {
+        let _p = crate::prof::scope("dock");
+        dock::bottom(app, ui);
+    }
     if !dock::central(app, ui) {
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal::bg_deep())).show(ui, |ui| arrange::view(app, ui));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal::bg_deep())).show(ui, |ui| {
+            let _p = crate::prof::scope("arrange");
+            arrange::view(app, ui)
+        });
     }
-    windows(app, ui);
+    {
+        let _p = crate::prof::scope("windows");
+        windows(app, ui);
+    }
     transcribe::window(app, ui);
     chorus::window(app, ui);
     share::window(app, ui);
@@ -124,6 +137,18 @@ fn save_layout(app: &mut App) {
 
 /// The contents of a panel, in its window or in the dock.
 pub fn panel_body(app: &mut App, ui: &mut Ui, w: Win) {
+    let _p = crate::prof::scope(match w {
+        Win::Instrument => "panel Instrument",
+        Win::Devices => "panel Devices",
+        Win::PianoRoll => "panel PianoRoll",
+        Win::Patterns => "panel Patterns",
+        Win::Mixer => "panel Mixer",
+        Win::Automation => "panel Automation",
+        Win::Video => "panel Video",
+        Win::Preview => "panel Preview",
+        Win::Render => "panel Render",
+        Win::Session => "panel Session",
+    });
     match w {
         Win::Instrument => instrument::view(app, ui),
         Win::Devices => devices::view(app, ui),
@@ -246,7 +271,7 @@ fn window_buttons(app: &mut App, ui: &mut Ui) {
         Some(p) => format!("Rendering {p:.0}%"),
         None => "Render…".into(),
     };
-    let b = egui::Button::new(RichText::new(label).strong().color(if app.daw.is_open(Win::Render) { Color32::BLACK } else { pal::accent() })).fill(if app.daw.is_open(Win::Render) { pal::accent() } else { pal::bg_raised() });
+    let b = egui::Button::new(RichText::new(label).strong().color(if app.daw.is_open(Win::Render) { pal::primary_text() } else { pal::primary() })).fill(if app.daw.is_open(Win::Render) { pal::primary() } else { pal::bg_raised() });
     if ui.add(b).hint(format!("Render the song to an audio or video file ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::WinRender))).clicked() {
         app.daw.toggle(Win::Render);
     }
@@ -734,7 +759,7 @@ fn transport(app: &mut App, ui: &mut Ui) {
     let d = &mut app.daw;
     ui.horizontal_wrapped(|ui| {
         let playing = d.engine.shared.is_playing();
-        let big = |t: &str| egui::Button::new(RichText::new(t).size(16.0)).min_size(egui::vec2(52.0, 34.0));
+        let big = |t: &str| egui::Button::new(RichText::new(t).size(ts(16.0))).min_size(egui::vec2(52.0, 34.0));
         if ui.add(big(if playing { "Pause" } else { "Play" }).selected(playing)).hint(format!("Play / pause ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Play))).clicked() {
             if playing {
                 d.finish_recording();
@@ -747,7 +772,7 @@ fn transport(app: &mut App, ui: &mut Ui) {
             d.stop();
         }
         let rec = d.recording.is_some();
-        let rb = egui::Button::new(RichText::new("Rec").size(16.0).color(if rec { Color32::WHITE } else { Color32::from_rgb(230, 80, 80) })).fill(if rec { Color32::from_rgb(200, 40, 40) } else { pal::bg_raised() }).min_size(egui::vec2(46.0, 34.0));
+        let rb = egui::Button::new(RichText::new("Rec").size(ts(16.0)).color(if rec { crate::ui::color::polarity_text(pal::record()) } else { pal::record_text() })).fill(if rec { pal::record() } else { pal::bg_raised() }).min_size(egui::vec2(46.0, 34.0));
         if ui.add(rb).hint(format!("Record the audio input onto the armed audio track (R in the inspector), else the selected audio track or a new one ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Record))).clicked() {
             d.record();
         }
@@ -769,7 +794,7 @@ fn transport(app: &mut App, ui: &mut Ui) {
         let editing: Option<String> = ui.data(|m| m.get_temp(edit_id));
         if let Some(mut text) = editing {
             let shown = format!("{:.2}", d.project.bpm);
-            let field = egui::TextEdit::singleline(&mut text).id(te_id).font(egui::FontId::monospace(17.0)).hint_text(shown).align(egui::Align2::RIGHT_CENTER);
+            let field = egui::TextEdit::singleline(&mut text).id(te_id).font(fmono(17.0)).hint_text(shown).align(egui::Align2::RIGHT_CENTER);
             let r = ui.add_sized(egui::vec2(84.0, 34.0), field).hint("Type the tempo, Enter to apply, Esc to cancel");
             if r.lost_focus() {
                 let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
@@ -888,7 +913,7 @@ pub fn frozen_banner(d: &mut crate::daw::DawState, ui: &mut Ui, track: u64) -> b
     let sr = d.engine.sample_rate();
     let Some(stale) = d.project.track(track).filter(|t| t.frozen.is_some()).map(|t| t.freeze_stale(&d.project, sr)) else { return false };
     let mut act = None;
-    egui::Frame::new().fill(pal::bg_raised()).inner_margin(egui::Margin::symmetric(8, 4)).corner_radius(3.0).show(ui, |ui| {
+    egui::Frame::new().fill(pal::bg_raised()).inner_margin(egui::Margin::symmetric(8, 4)).corner_radius(cr(3.0)).show(ui, |ui| {
         ui.horizontal(|ui| {
             let (text, c) = if stale { ("Frozen, out of date: refreeze it, or unfreeze to edit", pal::target()) } else { ("Frozen: unfreeze the track to edit it", pal::accent()) };
             ui.label(RichText::new(text).color(c));
@@ -935,9 +960,9 @@ pub fn meter(ui: &mut Ui, m: [f32; 2], w: f32) {
     let (r, _) = ui.allocate_exact_size(egui::vec2(w, 16.0), egui::Sense::hover());
     for (i, v) in m.iter().enumerate() {
         let row = egui::Rect::from_min_size(r.min + egui::vec2(0.0, i as f32 * 8.0), egui::vec2(w, 6.0));
-        ui.painter().rect_filled(row, 2.0, pal::bg_deep());
-        let col = if *v > 0.98 { Color32::RED } else if *v > 0.7 { pal::warn() } else { pal::good() };
-        ui.painter().rect_filled(egui::Rect::from_min_size(row.min, egui::vec2(w * v.clamp(0.0, 1.0), 6.0)), 2.0, col);
+        ui.painter().rect_filled(row, cr(2.0), pal::meter_back());
+        let col = if *v > 0.98 { pal::meter_over() } else if *v > 0.7 { pal::meter_high() } else { pal::meter_low() };
+        ui.painter().rect_filled(egui::Rect::from_min_size(row.min, egui::vec2(w * v.clamp(0.0, 1.0), 6.0)), cr(2.0), col);
     }
 }
 
@@ -953,7 +978,7 @@ fn status(app: &mut App, ui: &mut Ui) {
             let d = &app.daw;
             let e = &d.engine;
             let chip = |ui: &mut Ui, t: String, c: Color32, help: &str| {
-                egui::Frame::new().fill(pal::bg()).corner_radius(3.0).inner_margin(egui::Margin::symmetric(6, 1)).show(ui, |ui| ui.label(RichText::new(t).small().monospace().color(c))).response.hint(help);
+                egui::Frame::new().fill(pal::bg()).corner_radius(cr(3.0)).inner_margin(egui::Margin::symmetric(6, 1)).show(ui, |ui| ui.label(RichText::new(t).small().monospace().color(c))).response.hint(help);
             };
             if let Some(err) = &e.error {
                 ui.label(RichText::new(format!("Audio: {err}")).color(pal::warn()));

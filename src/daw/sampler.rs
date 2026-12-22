@@ -73,7 +73,7 @@ pub enum LoopMode {
     PingPong,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SamplerSettings {
     /// MIDI note (with fraction = cents) at which the sample plays unshifted.
     pub root: f64,
@@ -344,7 +344,18 @@ impl SamplerRt {
     /// shape the rendered audio (pitch algorithm, root, region...) keep the values these
     /// renders were made with, so a stale sampler can play the new envelope right away
     /// while its replacement is still being prepared.
-    pub fn with_play_settings(&self, mut play: SamplerSettings) -> Arc<Self> {
+    pub fn with_play_settings(&self, play: SamplerSettings) -> Arc<Self> {
+        self.with_merged(self.merged(play))
+    }
+
+    /// Settings already merged by `merged`.
+    pub fn with_merged(&self, play: SamplerSettings) -> Arc<Self> {
+        Arc::new(Self { inner: self.inner.clone(), play, tx: Mutex::new(self.tx.lock().clone()), key: self.key.clone() })
+    }
+
+    /// `play`'s playback settings with this render's render fields: what
+    /// `with_play_settings` would play (compare it with `settings()` before building one).
+    pub fn merged(&self, mut play: SamplerSettings) -> SamplerSettings {
         let r = &self.inner.settings;
         play.pitch = r.pitch.clone();
         play.root = r.root;
@@ -359,7 +370,7 @@ impl SamplerRt {
         play.start = r.start;
         play.end = r.end;
         play.reverse = r.reverse;
-        Arc::new(Self { inner: self.inner.clone(), play, tx: Mutex::new(self.tx.lock().clone()), key: self.key.clone() })
+        play
     }
 
     pub fn settings(&self) -> &SamplerSettings {

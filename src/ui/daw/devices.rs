@@ -35,8 +35,8 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let mut act: Option<Act> = None;
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(4.0, 18.0), Sense::hover());
-        ui.painter().rect_filled(r, 1.0, col);
-        ui.label(RichText::new(&title).strong().size(15.0).color(col));
+        ui.painter().rect_filled(r, cr(1.0), col);
+        ui.label(RichText::new(&title).strong().size(ts(15.0)).color(col));
         ui.label(RichText::new(if track.is_some() { "instruments, then inserts, left to right" } else { "master inserts (select a track for its chain)" }).small().color(pal::text_dim()));
         let add = ui.button("+ Effect").hint("Add an effect at the end of the chain");
         egui::Popup::menu(&add).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
@@ -89,7 +89,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     device_frame(ui, w, h, col, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("INST").small().monospace().color(col));
-                            ui.add(egui::Label::new(RichText::new(&name).strong().color(if enabled { pal::text() } else { pal::text_dim() })).truncate());
+                            crate::ui::widgets::label_leaving(ui, 56.0, egui::Label::new(RichText::new(&name).strong().color(if enabled { pal::text() } else { pal::text_dim() })));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.small_button("Rack").hint("Open the instrument rack (layers, key ranges, sampler)").clicked() {
                                     act = Some(Act::ShowInstrument);
@@ -126,7 +126,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 device_frame(ui, w, h, if slot.enabled { pal::accent() } else { pal::text_dim() }, |ui| {
                     ui.horizontal(|ui| {
                         dirty |= ui.checkbox(&mut slot.enabled, "").hint("On / bypassed").changed();
-                        let handle = ui.add(egui::Label::new(RichText::new(&slot.name).strong().color(if slot.enabled { pal::text() } else { pal::text_dim() })).sense(Sense::click_and_drag()).truncate()).hint("Drag to move it in the chain");
+                        let handle = crate::ui::widgets::label_leaving(ui, 140.0, egui::Label::new(RichText::new(&slot.name).strong().color(if slot.enabled { pal::text() } else { pal::text_dim() })).sense(Sense::click_and_drag())).hint("Drag to move it in the chain");
                         order.item(&handle);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("×").hint("Remove").clicked() {
@@ -176,7 +176,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
 
 /// One device: a fixed-size card with a coloured top edge.
 fn device_frame(ui: &mut Ui, w: f32, h: f32, edge: Color32, add: impl FnOnce(&mut Ui)) {
-    let r = egui::Frame::new().fill(pal::bg_raised()).corner_radius(4.0).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+    let r = egui::Frame::new().fill(pal::bg_raised()).corner_radius(cr(4.0)).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
         ui.set_width(w);
         ui.set_height(h - 14.0);
         ui.vertical(|ui| add(ui));
@@ -189,7 +189,7 @@ fn device_frame(ui: &mut Ui, w: f32, h: f32, edge: Color32, add: impl FnOnce(&mu
 fn arrow(ui: &mut Ui, h: f32) {
     let (r, _) = ui.allocate_exact_size(vec2(10.0, h - 2.0), Sense::hover());
     let c = r.center();
-    let s = egui::Stroke::new(1.5, pal::text_dim());
+    let s = egui::Stroke::new(lw(1.5), pal::text_dim());
     ui.painter().line_segment([c - vec2(4.0, 0.0), c + vec2(3.0, 0.0)], s);
     ui.painter().line_segment([c + vec2(3.0, 0.0), c + vec2(-1.0, -4.0)], s);
     ui.painter().line_segment([c + vec2(3.0, 0.0), c + vec2(-1.0, 4.0)], s);

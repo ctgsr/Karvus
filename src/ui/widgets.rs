@@ -5,19 +5,30 @@ use egui::{RichText, Ui};
 
 pub fn section(ui: &mut Ui, title: &str) {
     ui.add_space(6.0);
-    ui.label(RichText::new(title).strong().color(pal::accent()).size(14.0));
+    ui.label(RichText::new(title).strong().color(pal::section()).size(ts(14.0)));
 }
 
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::new()
-        .fill(pal::bg_raised())
-        .corner_radius(6.0)
+        .fill(pal::card())
+        .corner_radius(cr(6.0))
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
         })
         .inner
+}
+
+/// A label cut short so that `room` points are left in the row for what comes after it. (A
+/// plain truncated label takes the whole row, and widgets after it widen the panel.)
+pub fn label_leaving(ui: &mut Ui, room: f32, label: egui::Label) -> egui::Response {
+    let w = (ui.available_width() - ts(room)).max(24.0);
+    ui.scope(|ui| {
+        ui.set_max_width(w);
+        ui.add(label.truncate())
+    })
+    .inner
 }
 
 /// Combo box over a list of labels; returns true if changed.
@@ -53,9 +64,17 @@ pub fn param(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, d: &ParamD
             PK::Shown(show) => {
                 changed |= ui.add(egui::Slider::new(v, d.min..=d.max).custom_formatter(move |x, _| show(x as f32))).changed();
             }
-            PK::Int | PK::Text(_) => {
+            PK::Int => {
                 let mut i = v.round() as i32;
                 if ui.add(egui::Slider::new(&mut i, d.min as i32..=d.max as i32)).changed() {
+                    *v = i as f32;
+                    changed = true;
+                }
+            }
+            PK::Text(show) => {
+                // whole numbers, shown in the parameter's own words
+                let mut i = v.round() as i32;
+                if ui.add(egui::Slider::new(&mut i, d.min as i32..=d.max as i32).custom_formatter(move |x, _| show(x as f32))).changed() {
                     *v = i as f32;
                     changed = true;
                 }
@@ -77,7 +96,7 @@ pub fn param(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, d: &ParamD
                 }
             }
         }
-        if ui.small_button("r").hint("Reset").clicked() {
+        if reset_button(ui, *v != d.default).clicked() {
             *v = d.default;
             changed = true;
         }
@@ -85,11 +104,35 @@ pub fn param(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, d: &ParamD
     changed
 }
 
+/// A small painted "reset to default" button (a turning arrow); dim when the value is the
+/// default already.
+pub fn reset_button(ui: &mut Ui, differs: bool) -> egui::Response {
+    use egui::{pos2, vec2, Sense, Stroke};
+    let (rect, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
+    let col = if resp.hovered() { pal::accent() } else if differs { pal::text_dim() } else { pal::text_dim().gamma_multiply(0.4) };
+    let c = rect.center();
+    let r = 4.5;
+    // three quarters of a circle, from the top round anticlockwise to the right
+    let pts: Vec<egui::Pos2> = (0..=18).map(|i| {
+        let a = -std::f32::consts::FRAC_PI_2 - i as f32 / 18.0 * 1.5 * std::f32::consts::PI;
+        pos2(c.x + r * a.cos(), c.y + r * a.sin())
+    }).collect();
+    let p = ui.painter();
+    p.add(egui::Shape::line(pts, Stroke::new(lw(1.4), col)));
+    // the arrowhead at the top end, pointing right
+    let tip = pos2(c.x + 2.6, c.y - r);
+    p.add(egui::Shape::convex_polygon(vec![tip, pos2(tip.x - 3.2, tip.y - 2.6), pos2(tip.x - 3.2, tip.y + 2.6)], col, Stroke::NONE));
+    resp.hint("Reset to the default")
+}
+
 /// Rotary knob: drag up/down (Shift = fine), double-click resets, wheel nudges.
 /// `log` maps the range logarithmically (min must be > 0 for that).
 pub fn knob(ui: &mut Ui, v: &mut f64, min: f64, max: f64, default: f64, log: bool, label: &str, fmt: impl Fn(f64) -> String) -> egui::Response {
     use egui::{pos2, vec2, Sense, Stroke};
-    let size = vec2(54.0, 66.0);
+    // larger labels move down and take more room
+    let room = label_room();
+    let (y_value, y_label) = (32.0 + 12.0 * room, 32.0 + 25.0 * room);
+    let size = vec2(54.0 * room, 32.0 + 34.0 * room);
     let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let to_t = |x: f64| -> f64 {
         if log {
@@ -152,17 +195,19 @@ pub fn knob(ui: &mut Ui, v: &mut f64, min: f64, max: f64, default: f64, log: boo
         }).collect();
         p.add(egui::Shape::line(pts, Stroke::new(w, col)));
     };
-    arc(a0, a0 + sweep, pal::bg_deep(), 4.0);
     // bipolar knobs (range around 0) fill from the centre
     let zero_t = if min < 0.0 && max > 0.0 && !log { to_t(0.0) as f32 } else { 0.0 };
-    let (fa, fb) = (a0 + sweep * zero_t.min(t as f32), a0 + sweep * zero_t.max(t as f32));
-    let col = if resp.hovered() || resp.dragged() { egui::Color32::from_rgb(255, 120, 180) } else { pal::accent() };
-    arc(fa, fb, col, 4.0);
-    p.circle_filled(c, r - 5.0, pal::bg_raised());
-    let a = a0 + sweep * t as f32;
-    p.line_segment([c + vec2(a.cos(), a.sin()) * 4.0, c + vec2(a.cos(), a.sin()) * (r - 5.0)], Stroke::new(2.0, egui::Color32::WHITE));
-    p.text(pos2(c.x, rect.top() + 44.0), egui::Align2::CENTER_CENTER, fmt(*v), egui::FontId::monospace(10.0), egui::Color32::WHITE);
-    p.text(pos2(c.x, rect.top() + 57.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.0), pal::text_dim());
+    let col = if resp.hovered() || resp.dragged() { pal::knob_hover() } else { pal::knob_value() };
+    let shape = super::parts::Knob { centre: c, radius: r, from: a0, to: a0 + sweep, zero: zero_t, t: t as f32, value: col };
+    if !shape.draw(p, current().style.knob) {
+        arc(a0, a0 + sweep, pal::knob_track(), 4.0);
+        arc(a0 + sweep * zero_t.min(t as f32), a0 + sweep * zero_t.max(t as f32), col, 4.0);
+        p.circle_filled(c, r - 5.0, pal::knob_body());
+        let a = a0 + sweep * t as f32;
+        p.line_segment([c + vec2(a.cos(), a.sin()) * 4.0, c + vec2(a.cos(), a.sin()) * (r - 5.0)], Stroke::new(lw(2.0), pal::knob_pointer()));
+    }
+    p.text(pos2(c.x, rect.top() + y_value), egui::Align2::CENTER_CENTER, fmt(*v), fmono(10.0), pal::knob_text());
+    p.text(pos2(c.x, rect.top() + y_label), egui::Align2::CENTER_CENTER, label, fid(10.0), pal::knob_label());
     resp.hint(format!("{label}: {}\nDrag up/down (Shift = fine), double-click = reset", fmt(*v)))
 }
 
@@ -211,7 +256,7 @@ impl Reorder {
                 (None, None) => return None,
             };
             let r = self.rects[from];
-            let stroke = egui::Stroke::new(2.0, pal::accent());
+            let stroke = egui::Stroke::new(lw(2.0), pal::accent());
             let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL.with("reorder")));
             if self.vertical {
                 p.line_segment([egui::pos2(r.left(), at), egui::pos2(r.right(), at)], stroke);
@@ -228,6 +273,26 @@ pub fn move_item<T>(v: &mut Vec<T>, from: usize, to: usize) {
     if from < v.len() {
         let x = v.remove(from);
         v.insert(to.min(v.len()), x);
+    }
+}
+
+/// A row you can drag (the payload goes to drop targets, as `Ui::dnd_drag_source`) that
+/// also takes clicks and right-clicks.
+/// (egui's own senses drags only, so a click or a right-click never reaches the row.)
+pub fn drag_source<P: std::any::Any + Send + Sync, R>(ui: &mut Ui, id: egui::Id, payload: P, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    if ui.ctx().is_being_dragged(id) {
+        // follows the pointer, drawn above everything (as egui does it)
+        egui::DragAndDrop::set_payload(ui.ctx(), payload);
+        let layer = egui::LayerId::new(egui::Order::Tooltip, id);
+        let egui::InnerResponse { inner, response } = ui.scope_builder(egui::UiBuilder::new().layer_id(layer), add);
+        if let Some(p) = ui.ctx().pointer_interact_pos() {
+            ui.ctx().transform_layer_shapes(layer, egui::emath::TSTransform::from_translation(p - response.rect.center()));
+        }
+        egui::InnerResponse::new(inner, response)
+    } else {
+        let egui::InnerResponse { inner, response } = ui.scope(add);
+        let r = ui.interact(response.rect, id, egui::Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Grab);
+        egui::InnerResponse::new(inner, r | response)
     }
 }
 
@@ -302,5 +367,49 @@ mod tests {
         }
         frame(vec![Event::PointerButton { pos: at - vec2(0.0, 200.0), button: PointerButton::Primary, pressed: false, modifiers: Default::default() }], &mut v);
         assert_eq!(seen, vec![0.0, 1.0, 2.0]);
+    }
+
+    /// A drag-source row still takes a click and a right-click (file and bin menus).
+    #[test]
+    fn drag_source_takes_clicks() {
+        use egui::{pos2, vec2, Event, PointerButton, RawInput, Rect};
+        let ctx = egui::Context::default();
+        let mut rect = Rect::NOTHING;
+        let (mut clicked, mut right) = (false, false);
+        let at = pos2(40.0, 15.0);
+        let frames: Vec<Vec<Event>> = vec![
+            vec![],
+            vec![Event::PointerMoved(at)],
+            vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }],
+            vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+            vec![Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed: true, modifiers: Default::default() }],
+            vec![Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed: false, modifiers: Default::default() }],
+        ];
+        for (f, events) in frames.into_iter().enumerate() {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))), time: Some(f as f64 / 60.0), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                let r = super::drag_source(ui, egui::Id::NULL.with("row"), 7u32, |ui| ui.label("a file.wav")).response;
+                rect = r.rect;
+                clicked |= r.clicked();
+                right |= r.secondary_clicked();
+            });
+        }
+        assert!(rect.contains(at), "{rect:?}");
+        assert!(clicked, "a click registers");
+        assert!(right, "a right-click registers");
+        // dragging carries the payload
+        let mut carried = false;
+        let mut evs = vec![vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }]];
+        for i in 1..=6 {
+            evs.push(vec![Event::PointerMoved(at + vec2(0.0, 12.0 * i as f32))]);
+        }
+        for (f, events) in evs.into_iter().enumerate() {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))), time: Some(1.0 + f as f64 / 60.0), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                let _ = super::drag_source(ui, egui::Id::NULL.with("row"), 7u32, |ui| ui.label("a file.wav"));
+            });
+            carried |= egui::DragAndDrop::payload::<u32>(&ctx).is_some_and(|p| *p == 7);
+        }
+        assert!(carried, "the drag carries its payload");
     }
 }

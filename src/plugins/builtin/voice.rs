@@ -283,6 +283,11 @@ impl Dsp for Vocoder {
         // more bands each pass less: keep the level about the same
         let gain = 100.0 / (bands as f32).sqrt();
         let voices = (chord.len() as f32).sqrt();
+        // each chord note's frequency, once per block
+        let mut freqs = [0.0f32; 4];
+        for (f, st) in freqs.iter_mut().zip(chord.iter()) {
+            *f = f0 * 2f32.powf(*st as f32 / 12.0);
+        }
         let [ol, or] = output;
         for i in 0..ol.len() {
             let (l, r) = (input[0][i], input[1][i]);
@@ -292,8 +297,8 @@ impl Dsp for Vocoder {
                 // another track plays the synth
                 Some(k) => carrier = 0.5 * (k[0][i] + k[1][i]) * 2.0,
                 None => {
-                    for (k, st) in chord.iter().enumerate() {
-                        carrier += self.saws[k].next(f0 * 2f32.powf(*st as f32 / 12.0), sr);
+                    for k in 0..chord.len().min(4) {
+                        carrier += self.saws[k].next(freqs[k], sr);
                     }
                     carrier /= voices;
                 }

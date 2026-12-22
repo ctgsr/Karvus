@@ -8,7 +8,7 @@ use super::widgets::combo;
 use crate::app::App;
 use crate::audio::AudioBuf;
 use crate::rawimport::{self, Combine, Encoding, RawFormat};
-use egui::{pos2, vec2, Color32, Rect, RichText, Sense, Stroke, Ui};
+use egui::{pos2, vec2, Rect, RichText, Sense, Stroke, Ui};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -242,7 +242,7 @@ fn overview(ui: &mut Ui, buf: &AudioBuf, regions: &[(usize, usize)]) -> Option<u
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 160.0), Sense::click());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 4.0, pal::bg_deep());
+    p.rect_filled(rect, cr(4.0), pal::wave_back());
     let len = buf.len().max(1);
     let x_of = |i: usize| rect.left() + i as f32 / len as f32 * rect.width();
     let hover = resp.hover_pos().map(|h| ((h.x - rect.left()) / rect.width() * len as f32) as usize);
@@ -267,8 +267,8 @@ fn overview(ui: &mut Ui, buf: &AudioBuf, regions: &[(usize, usize)]) -> Option<u
         }
         let (lo, hi) = x[a..b].iter().fold((0f32, 0f32), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
         let px = rect.left() + c as f32 + 0.5;
-        p.line_segment([pos2(px, mid - hi * h), pos2(px, mid - lo * h)], Stroke::new(1.0, pal::wave()));
+        p.line_segment([pos2(px, mid - hi * h), pos2(px, mid - lo * h)], Stroke::new(lw(1.0), pal::wave()));
     }
-    p.line_segment([pos2(rect.left(), mid), pos2(rect.right(), mid)], Stroke::new(1.0, Color32::from_white_alpha(20)));
+    p.line_segment([pos2(rect.left(), mid), pos2(rect.right(), mid)], Stroke::new(lw(1.0), pal::wave_centre()));
     if resp.clicked() { hit } else { None }
 }

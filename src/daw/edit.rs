@@ -93,6 +93,17 @@ pub fn snapshots(project: &Path) -> Vec<(String, PathBuf)> {
     v.into_iter().map(|(_, n, p)| (n, p)).collect()
 }
 
+/// The looks of `DawState::gradient_tracks`.
+pub const GRADIENTS: &[(&str, &str)] = &[
+    ("Trippy colours", "Strong colours, the hue turned a step further on each track"),
+    ("Negative every other", "Every second track in negative"),
+    ("Grey every other", "Every second track in black and white"),
+    ("Rainbow", "A rainbow tint across the tracks"),
+    ("Gradually saturated", "From grey on the first track to full colour on the last"),
+    ("Gradually contrasted", "From flat on the first track to hard contrast on the last"),
+    ("Threshold", "Black and white cut-outs, the threshold moving across the tracks"),
+];
+
 impl DawState {
     /// Split every selected clip the beat `at` falls inside (else the clip under the playhead
     /// on the selected track): the part after `at` becomes a new clip. Notes go to the part
@@ -139,6 +150,11 @@ impl DawState {
             left.len = cut;
             match (&mut left.data, &mut right.data) {
                 (ClipData::Midi(ln), ClipData::Midi(rn)) => {
+                    // what the clip plays, from its own start
+                    *ln = c.played_notes();
+                    *rn = ln.clone();
+                    left.offset = 0.0;
+                    right.offset = 0.0;
                     ln.retain(|n| n.start < cut);
                     for n in ln.iter_mut() {
                         n.len = n.len.min(cut - n.start);
@@ -170,6 +186,105 @@ impl DawState {
             self.snap_dirty = true;
             rid
         }
+    }
+
+    /// Legato clips: each selected clip reaches to the next clip on its track (at most
+    /// `longest` beats; a longer clip keeps its length up to the next one). The last clip
+    /// of a track stays. Returns how many changed.
+    pub fn legato_clips(&mut self, ids: &[u64], longest: f64) -> usize {
+        let mut changed = 0;
+        for t in self.project.tracks.iter_mut() {
+            let mut starts: Vec<f64> = t.clips.iter().map(|c| c.start).collect();
+            starts.sort_by(f64::total_cmp);
+            for c in t.clips.iter_mut().filter(|c| ids.contains(&c.id)) {
+                let Some(next) = starts.iter().copied().find(|s| *s > c.start + 1e-9) else { continue };
+                let len = (next - c.start).min(longest.max(c.len));
+                if (len - c.len).abs() > 1e-9 {
+                    c.len = len;
+                    changed += 1;
+                }
+            }
+        }
+        if changed > 0 {
+            self.snap_dirty = true;
+        }
+        changed
+    }
+
+    /// Gradient across tracks: one colour effect per track that shows video (in the
+    /// arrangement's order, or the other way round), graded from the first to the last:
+    /// `look` indexes `GRADIENTS`. Returns how many tracks got one.
+    pub fn gradient_tracks(&mut self, look: usize, reversed: bool) -> usize {
+        use crate::video::fx::{VideoFx, VideoFxType};
+        let mut ids: Vec<u64> = self.project.tree(false).into_iter().map(|(id, _)| id).filter(|id| {
+            self.project.track(*id).is_some_and(|t| t.video.enabled && (t.instruments.iter().any(|s| s.video.is_some()) || t.clips.iter().any(|c| matches!(&c.data, ClipData::Audio(a) if a.video.is_some()))))
+        }).collect();
+        if reversed {
+            ids.reverse();
+        }
+        let n = ids.len();
+        let fx = |kind: VideoFxType, ps: &[(usize, f32)]| {
+            let mut f = VideoFx::new(kind);
+            for &(i, v) in ps {
+                f.params[i] = v;
+            }
+            f
+        };
+        for (i, id) in ids.iter().enumerate() {
+            // 0 at the first track, 1 at the last
+            let x = if n > 1 { i as f32 / (n - 1) as f32 } else { 0.0 };
+            let odd = i % 2 == 1;
+            let add: Vec<VideoFx> = match look {
+                // hues spread round the wheel, strong and contrasty
+                0 => vec![fx(VideoFxType::Color, &[(1, 1.3), (2, 1.8), (3, -180.0 + 360.0 * i as f32 / n.max(1) as f32)])],
+                1 if odd => vec![fx(VideoFxType::Invert, &[])],
+                2 if odd => vec![fx(VideoFxType::Color, &[(2, 0.0)])],
+                3 => vec![fx(VideoFxType::Tint, &[(0, 360.0 * i as f32 / n.max(1) as f32), (1, 0.55)])],
+                4 => vec![fx(VideoFxType::Color, &[(2, x)])],
+                5 => vec![fx(VideoFxType::Color, &[(1, 0.3 + 1.5 * x)])],
+                6 => vec![fx(VideoFxType::Color, &[(0, 0.45 - 0.9 * x), (1, 3.0), (2, 0.0)]), fx(VideoFxType::Posterize, &[(0, 2.0)])],
+                _ => vec![],
+            };
+            if let Some(t) = self.project.track_mut(*id) {
+                for f in add {
+                    t.video.add_fx(f);
+                }
+            }
+        }
+        self.snap_dirty = true;
+        n
+    }
+
+    /// Select interval: of the selected clips (in time order), keep every `every`-th from
+    /// the `from`-th (0-based) selected.
+    pub fn select_interval(&mut self, every: usize, from: usize) -> usize {
+        let mut sel: Vec<(f64, u64)> = self.selected_clips().into_iter().filter_map(|id| self.project.clip(id).map(|(_, c)| (c.start, id))).collect();
+        sel.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let keep: Vec<u64> = sel.iter().enumerate().filter(|(i, _)| *i >= from && (i - from) % every.max(1) == 0).map(|(_, c)| c.1).collect();
+        let n = keep.len();
+        self.select_clips(keep);
+        n
+    }
+
+    /// Increase spacing: the selected clips move apart so each later one (in time order)
+    /// starts `by` beats further from the one before (negative: closer, never before 0).
+    pub fn space_clips(&mut self, by: f64) -> usize {
+        let mut sel: Vec<(f64, u64)> = self.selected_clips().into_iter().filter_map(|id| self.project.clip(id).map(|(_, c)| (c.start, id))).collect();
+        sel.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // clips starting together move together
+        let mut k = 0usize;
+        let mut prev = f64::NAN;
+        for (start, id) in &sel {
+            if !prev.is_nan() && *start > prev + 1e-9 {
+                k += 1;
+            }
+            prev = *start;
+            if let Some(c) = self.project.clip_mut(*id) {
+                c.start = (c.start + by * k as f64).max(0.0);
+            }
+        }
+        self.snap_dirty = true;
+        sel.len()
     }
 
     /// Cut audio clip `cid` into one clip per sound, leaving out the silences (short fades
@@ -288,7 +403,7 @@ mod tests {
     fn audio_clip(d: &mut DawState, buf: AudioBuf, start: f64, len: f64) -> (u64, u64) {
         let tid = d.add_track(TrackKind::Audio);
         let cid = d.project.new_id();
-        let c = Clip { id: cid, name: "a".into(), start, len, data: ClipData::Audio(AudioClip { buf: Arc::new(buf), offset: 0, gain: 1.0, path: None, video: None, fade_in: Default::default(), fade_out: Default::default() }), ..Default::default() };
+        let c = Clip { id: cid, name: "a".into(), start, len, data: ClipData::Audio(AudioClip { buf: Arc::new(buf), offset: 0, gain: 1.0, path: None, video: None, video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() }), ..Default::default() };
         d.project.track_mut(tid).unwrap().clips.push(c);
         (tid, cid)
     }
@@ -372,5 +487,37 @@ mod tests {
         assert_eq!(snapshots(&proj).first().map(|s| s.1.clone()), Some(snap));
         assert_eq!(d.project.path.as_deref(), Some(proj.as_path()), "the open project keeps its file");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn legato_interval_and_spacing() {
+        let mut d = DawState::new();
+        let tid = d.project.tracks.iter().find(|t| t.kind == TrackKind::Instrument).unwrap().id;
+        let ids: Vec<u64> = [0.0, 2.0, 10.0, 11.0].iter().map(|&b| d.add_midi_clip(tid, b, 1.0).unwrap()).collect();
+        // legato, at most 4 beats: 0 -> 2, 2 -> 6 (not 10); 10 already meets 11; the last stays
+        assert_eq!(d.legato_clips(&ids, 4.0), 2);
+        let lens: Vec<f64> = ids.iter().map(|i| d.project.clip(*i).unwrap().1.len).collect();
+        assert_eq!(lens, vec![2.0, 4.0, 1.0, 1.0]);
+        // every other one
+        d.select_clips(ids.clone());
+        assert_eq!(d.select_interval(2, 1), 2);
+        let mut sel = d.selected_clips();
+        sel.sort();
+        let mut want = vec![ids[1], ids[3]];
+        want.sort();
+        assert_eq!(sel, want);
+        // two beats more between each
+        d.select_clips(ids.clone());
+        d.space_clips(2.0);
+        let starts: Vec<f64> = ids.iter().map(|i| d.project.clip(*i).unwrap().1.start).collect();
+        assert_eq!(starts, vec![0.0, 4.0, 14.0, 17.0]);
+        // gradient: only tracks with video, graded first to last
+        let t2 = d.project.add_track(TrackKind::Instrument, "B");
+        for t in [tid, t2] {
+            d.project.track_mut(t).unwrap().instruments[0].video = Some("v.mp4".into());
+        }
+        assert_eq!(d.gradient_tracks(4, false), 2);
+        let sat = |t: u64| d.project.track(t).unwrap().video.fx.last().unwrap().params[2];
+        assert_eq!((sat(tid), sat(t2)), (0.0, 1.0));
     }
 }

@@ -338,7 +338,7 @@ fn body(app: &mut App, ui: &mut Ui) {
             } else if f.path.is_some() {
                 let stale = f.scan.as_ref().is_some_and(|s| s.detect != app.prefs.finder_detect);
                 let label = if f.scan.is_none() { "Scan" } else { "Scan again" };
-                let b = egui::Button::new(RichText::new(label).strong().color(if stale { Color32::BLACK } else { ui.visuals().text_color() }));
+                let b = egui::Button::new(RichText::new(label).strong().color(if stale { pal::primary_text() } else { ui.visuals().text_color() }));
                 let b = if stale { b.fill(pal::target()) } else { b };
                 if ui.add(b).hint(if stale { "The detection settings changed: scan again to use them" } else { "Listen through the file again" }).clicked() {
                     start_scan(app);
@@ -625,7 +625,7 @@ fn results(app: &mut App, ui: &mut Ui) {
                     .dnd_drag_source(id, s.clone(), |ui| {
                         ui.horizontal(|ui| {
                             let (rect, _) = ui.allocate_exact_size(egui::vec2(THUMB.0 as f32, THUMB.1 as f32), egui::Sense::hover());
-                            ui.painter().rect_filled(rect, 3.0, pal::bg_deep());
+                            ui.painter().rect_filled(rect, cr(3.0), pal::bg_deep());
                             if scan.has_video {
                                 if let Some(t) = thumb(&mut app.finder, &scan.path, c.t) {
                                     ui.painter().image(t.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);

@@ -79,33 +79,14 @@ pub fn tab_row(ws: &mut Windows, ui: &mut Ui) {
     let (open, max, cur) = (ws.dock_open, ws.dock_max, ws.tab);
     let dragging_window = ui.ctx().data(|d| d.get_temp::<bool>(Id::NULL.with("karvus_window_dragging"))).unwrap_or(false);
     let mut pop_out: Option<(Win, Option<egui::Pos2>)> = None;
-    let row = ui.horizontal(|ui| {
-        ui.set_min_height(TAB_H);
-        ui.spacing_mut().item_spacing.x = 2.0;
-        for w in &tabs {
-            let on = open && *w == cur;
-            let text = RichText::new(w.title()).color(if on { pal::bg_deep() } else { pal::text() });
-            let b = egui::Button::new(text).fill(if on { pal::text() } else { pal::bg_raised() }).min_size(vec2(0.0, TAB_H - 4.0)).sense(Sense::click_and_drag());
-            let r = ui.add(b).hint(format!("{} ({}). Click: show / hide. Drag up: its own window", w.title(), crate::ui::shortcuts::label(w.cmd())));
-            if r.clicked() {
-                if on {
-                    ws.dock_open = false;
-                } else {
-                    ws.show(*w);
-                }
-            }
-            if r.dragged() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            }
-            if r.drag_stopped() {
-                let pos = ui.input(|i| i.pointer.latest_pos());
-                let row_top = r.rect.top();
-                if pos.is_some_and(|p| p.y < row_top - 30.0) {
-                    pop_out = Some((*w, pos));
-                }
-            }
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    // the row never asks for more width than there is: the dock's buttons sit at the right,
+    // the tabs scroll sideways in what's left (a wide row would widen the whole dock)
+    let full = ui.available_rect_before_wrap();
+    let rect = Rect::from_min_size(full.min, vec2(full.width(), TAB_H));
+    ui.allocate_rect(rect, Sense::hover());
+    let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    {
+        let ui = &mut buttons;
             ui.spacing_mut().item_spacing.x = 4.0;
             if open {
                 if ui.small_button("Hide").hint("Fold the dock down to its tabs").clicked() {
@@ -123,11 +104,42 @@ pub fn tab_row(ws: &mut Windows, ui: &mut Ui) {
             if dragging_window {
                 ui.label(RichText::new("Drop here to dock").small().color(pal::accent()));
             }
+    }
+    let used = buttons.min_rect().width();
+    let tabs_rect = Rect::from_min_max(rect.min, egui::pos2((rect.right() - used - 8.0).max(rect.left() + 40.0), rect.bottom()));
+    let mut tui = ui.new_child(egui::UiBuilder::new().max_rect(tabs_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    tui.set_clip_rect(tabs_rect.intersect(ui.clip_rect()));
+    egui::ScrollArea::horizontal().id_salt("dock_tabs_scroll").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).auto_shrink([false, true]).show(&mut tui, |ui| {
+        ui.horizontal(|ui| {
+            ui.set_min_height(TAB_H);
+            ui.spacing_mut().item_spacing.x = 2.0;
+                for w in &tabs {
+                    let on = open && *w == cur;
+                    let text = RichText::new(w.title()).color(if on { crate::ui::color::polarity_text(pal::text()) } else { pal::text() });
+                    let b = egui::Button::new(text).fill(if on { pal::text() } else { pal::bg_raised() }).min_size(vec2(0.0, TAB_H - 4.0)).sense(Sense::click_and_drag());
+                    let r = ui.add(b).hint(format!("{} ({}). Click: show / hide. Drag up: its own window", w.title(), crate::ui::shortcuts::label(w.cmd())));
+                    if r.clicked() {
+                        if on {
+                            ws.dock_open = false;
+                        } else {
+                            ws.show(*w);
+                        }
+                    }
+                    if r.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    }
+                    if r.drag_stopped() {
+                        let pos = ui.input(|i| i.pointer.latest_pos());
+                        let row_top = r.rect.top();
+                        if pos.is_some_and(|p| p.y < row_top - 30.0) {
+                            pop_out = Some((*w, pos));
+                        }
+                    }
+                }
         });
     });
-    let rect = row.response.rect;
     if dragging_window {
-        ui.painter().rect_stroke(rect.expand(1.0), 3.0, egui::Stroke::new(1.5, pal::accent()), egui::StrokeKind::Outside);
+        ui.painter().rect_stroke(rect.expand(1.0), cr(3.0), egui::Stroke::new(lw(1.5), pal::accent()), egui::StrokeKind::Outside);
     }
     ui.ctx().data_mut(|d| d.insert_temp(tab_row_id(), rect));
     if let Some((w, pos)) = pop_out {
@@ -235,5 +247,26 @@ mod tests {
         assert!(!ws.is_docked(Win::Mixer), "dragged out of the dock");
         assert!(ws.is_open(Win::Mixer), "and open in its own window");
         assert!(ctx.data(|d| d.get_temp::<egui::Pos2>(super::float_at_id(Win::Mixer))).is_some(), "placed where it was dropped");
+    }
+
+    /// In a narrow dock the tab row keeps to the width it has (it used to push the dock
+    /// wider, under the side panels, with its buttons drawn over the tabs).
+    #[test]
+    fn tab_row_fits_a_narrow_dock() {
+        use egui::{pos2, vec2, RawInput, Rect};
+        let mut ws = Windows::new();
+        let ctx = egui::Context::default();
+        for f in 0..3 {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1400.0, 900.0))), time: Some(f as f64 / 60.0), ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                let area = Rect::from_min_size(pos2(100.0, 500.0), vec2(320.0, 300.0));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::top_down(egui::Align::Min)));
+                super::tab_row(&mut ws, &mut child);
+                let used = child.min_rect();
+                assert!(used.right() <= area.right() + 0.5, "row is {used:?}, room {area:?}");
+            });
+        }
+        let row = super::tab_row_rect(&ctx).unwrap();
+        assert!(row.width() <= 320.5, "{row:?}");
     }
 }

@@ -72,11 +72,13 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     }
     let full = ui.available_rect_before_wrap();
     let has_panel = app.daw.fx_sel.is_some();
-    let strips_rect = if has_panel { egui::Rect::from_min_max(full.min, egui::pos2(full.right() - PANEL_W - 8.0, full.bottom())) } else { full };
+    // in a narrow dock the effect panel gives up width so the master keeps its place
+    let panel_w = PANEL_W.min(full.width() - MASTER_W - 30.0).max(240.0);
+    let strips_rect = if has_panel { egui::Rect::from_min_max(full.min, egui::pos2((full.right() - panel_w - 8.0).max(full.left()), full.bottom())) } else { full };
     ui.allocate_rect(full, egui::Sense::hover());
     // the master sits at the trailing edge; the tracks scroll beside it
-    let master_rect = egui::Rect::from_min_max(egui::pos2(strips_rect.right() - MASTER_W - 12.0, strips_rect.top()), strips_rect.max);
-    let tracks_rect = egui::Rect::from_min_max(strips_rect.min, egui::pos2(master_rect.left() - 6.0, strips_rect.bottom()));
+    let master_rect = egui::Rect::from_min_max(egui::pos2((strips_rect.right() - MASTER_W - 12.0).max(strips_rect.left()), strips_rect.top()), strips_rect.max);
+    let tracks_rect = egui::Rect::from_min_max(strips_rect.min, egui::pos2((master_rect.left() - 6.0).max(strips_rect.left()), strips_rect.bottom()));
     let ids: Vec<u64> = app.daw.project.tree(true).into_iter().map(|(id, _)| id).collect();
     let p = &app.daw.project;
     let most_fx = ids.iter().filter_map(|id| p.track(*id)).map(|t| t.fx.len()).chain(std::iter::once(p.master_fx.len())).max().unwrap_or(0);
@@ -102,15 +104,30 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     egui::ScrollArea::both().id_salt("mixer_strips").auto_shrink([false, false]).show(&mut sui, |ui| {
         ui.horizontal_top(|ui| {
             // group order; a folded group hides its tracks here too
+            // strips scrolled out of view only take their room (they are all one size)
+            let size_id = egui::Id::NULL.with("mixer_strip_size");
+            // (the size measured last frame: the tallest strip drawn)
+            let last: Option<egui::Vec2> = ui.data(|d| d.get_temp(size_id));
+            let mut measured: Option<egui::Vec2> = None;
             for id in &ids {
-                strip(app, ui, Some(*id), &mut action, &mut select, &lay, &mut open_now);
+                if let Some(sz) = measured.or(last) {
+                    if !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, sz)) {
+                        ui.allocate_exact_size(sz, egui::Sense::hover());
+                        continue;
+                    }
+                }
+                let r = ui.scope(|ui| strip(app, ui, Some(*id), &mut action, &mut select, &lay, &mut open_now)).response.rect;
+                measured = Some(measured.map_or(r.size(), |s| s.max(r.size())));
+            }
+            if let Some(sz) = measured {
+                ui.data_mut(|d| d.insert_temp(size_id, sz));
             }
             if ids.is_empty() {
                 ui.label(RichText::new("No tracks yet").color(pal::text_dim()));
             }
         });
     });
-    ui.painter().line_segment([egui::pos2(master_rect.left() - 3.0, master_rect.top() + 4.0), egui::pos2(master_rect.left() - 3.0, master_rect.bottom() - 4.0)], egui::Stroke::new(1.0, pal::bg_raised()));
+    ui.painter().line_segment([egui::pos2(master_rect.left() - 3.0, master_rect.top() + 4.0), egui::pos2(master_rect.left() - 3.0, master_rect.bottom() - 4.0)], egui::Stroke::new(lw(1.0), pal::bg_raised()));
     let mut mui = ui.new_child(egui::UiBuilder::new().max_rect(master_rect).layout(egui::Layout::top_down(egui::Align::Min)));
     mui.set_clip_rect(master_rect);
     egui::ScrollArea::vertical().id_salt("mixer_master").auto_shrink([false, false]).show(&mut mui, |ui| {
@@ -120,8 +137,8 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         ui.data_mut(|d| d.insert_temp(fold_id, open_now));
     }
     if has_panel {
-        let pr = egui::Rect::from_min_max(egui::pos2(full.right() - PANEL_W, full.top()), full.max);
-        ui.painter().rect_filled(pr, 6.0, pal::bg_raised());
+        let pr = egui::Rect::from_min_max(egui::pos2((full.right() - panel_w).max(full.left()), full.top()), full.max);
+        ui.painter().rect_filled(pr, cr(6.0), pal::bg_raised());
         let mut pui = ui.new_child(egui::UiBuilder::new().max_rect(pr.shrink(8.0)).layout(egui::Layout::top_down(egui::Align::Min)));
         pui.set_clip_rect(pr);
         fx_panel(app, &mut pui, &mut action);
@@ -210,7 +227,7 @@ fn section(ui: &mut Ui, title: &str, count: usize, open: &mut bool, extra: impl 
         let tri = if *open { vec![egui::pos2(x - 3.5, y - 2.0), egui::pos2(x + 3.5, y - 2.0), egui::pos2(x, y + 2.5)] } else { vec![egui::pos2(x - 2.0, y - 3.5), egui::pos2(x + 2.5, y), egui::pos2(x - 2.0, y + 3.5)] };
         p.add(egui::Shape::convex_polygon(tri, c, egui::Stroke::NONE));
         let t = if count > 0 && !*open { format!("{title} ({count})") } else { title.to_string() };
-        p.text(egui::pos2(rect.left() + 12.0, y), egui::Align2::LEFT_CENTER, t, egui::FontId::proportional(10.0), c);
+        p.text(egui::pos2(rect.left() + 12.0, y), egui::Align2::LEFT_CENTER, t, fid(10.0), c);
         if r.hint("Fold or unfold this section in every strip").clicked() {
             *open = !*open;
         }
@@ -268,7 +285,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
     let card = pal::bg_raised();
     let fill = if selected { crate::ui::color::blend(card, pal::text(), 0.06) } else { card };
     let mut reset_peak = false;
-    egui::Frame::new().fill(fill).corner_radius(6.0).stroke(egui::Stroke::new(1.0, if selected { pal::text().gamma_multiply(0.7) } else { crate::ui::color::blend(card, pal::text(), 0.05) })).inner_margin(egui::Margin { left: 5, right: 5, top: 0, bottom: 5 }).show(ui, |ui| {
+    egui::Frame::new().fill(fill).corner_radius(cr(6.0)).stroke(egui::Stroke::new(lw(1.0), if selected { pal::text().gamma_multiply(0.7) } else { crate::ui::color::blend(card, pal::text(), 0.05) })).inner_margin(egui::Margin { left: 5, right: 5, top: 0, bottom: 5 }).show(ui, |ui| {
         ui.set_width(if track.is_none() { MASTER_W } else { STRIP_W });
         ui.vertical(|ui| {
             // header: a colour bar and the name (dimmed when muted)
@@ -310,7 +327,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                 None => d.project.master_fx.len(),
             };
             section(ui, "Inserts", n_fx, &mut open.0, |ui| {
-                let paste = ui.add_enabled(!clip_names.is_empty(), egui::Button::new(RichText::new("P").size(9.0)).small());
+                let paste = ui.add_enabled(!clip_names.is_empty(), egui::Button::new(RichText::new("P").size(ts(9.0))).small());
                 let paste = paste.hint(format!("Paste the copied effects into this chain: {}. Right-click to replace the chain.", clip_names.join(", ")));
                 if paste.clicked() {
                     *action = Some(Action::Paste(track, false));
@@ -325,7 +342,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                         ui.close();
                     }
                 });
-                let copy = ui.add(egui::Button::new(RichText::new("C").size(9.0)).small()).hint("Copy this whole chain (right-click: copy to a track)");
+                let copy = ui.add(egui::Button::new(RichText::new("C").size(ts(9.0))).small()).hint("Copy this whole chain (right-click: copy to a track)");
                 if copy.clicked() {
                     *action = Some(Action::Copy(track, None));
                 }
@@ -355,10 +372,10 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                                 slot.enabled = !slot.enabled;
                                 dirty = true;
                             }
-                            let has_ed = slot.plugin.lock().has_editor();
+                            let has_ed = crate::plugins::caps(&slot.plugin).has_editor;
                             let sel = fx_sel == Some((track, slot.id));
-                            let name = RichText::new(&slot.name).size(10.0).color(if slot.enabled { pal::text() } else { pal::text_dim() });
-                            let r = ui.add_sized([ui.available_width(), ROW], egui::Button::new(name).selected(sel).truncate().corner_radius(4));
+                            let name = RichText::new(&slot.name).size(ts(10.0)).color(if slot.enabled { pal::text() } else { pal::text_dim() });
+                            let r = ui.add_sized([ui.available_width(), ROW], egui::Button::new(name).selected(sel).truncate().corner_radius(cr(4.0)));
                             let r = r.hint(format!("{}: click for its parameters, double-click for its window; right-click for more", slot.name));
                             if r.double_clicked() && has_ed {
                                 *action = Some(Action::Edit(track, slot.id));
@@ -397,7 +414,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                     }
                 }
                 // the empty slot, then padding to the longest chain
-                let r = ui.add_sized([ui.available_width(), ROW], egui::Button::new(RichText::new("+ insert").size(10.0).color(pal::text_dim())).fill(pal::bg_deep()).corner_radius(4));
+                let r = ui.add_sized([ui.available_width(), ROW], egui::Button::new(RichText::new("+ insert").size(ts(10.0)).color(pal::text_dim())).fill(pal::bg_deep()).corner_radius(cr(4.0)));
                 egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                     ui.set_width(440.0);
                     ui.set_max_height(460.0);
@@ -434,7 +451,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                                     dirty = true;
                                 }
                                 let n = group_names.get(&s.to).cloned().unwrap_or_default();
-                                let r = ui.add(egui::Label::new(RichText::new(n).size(10.0)).truncate().sense(egui::Sense::click()));
+                                let r = ui.add(egui::Label::new(RichText::new(n).size(ts(10.0))).truncate().sense(egui::Sense::click()));
                                 dirty |= ui.add(egui::Slider::new(&mut s.amount, 0.0..=1.5).show_value(false)).hint(format!("{} dB{}", db_text(s.amount), if s.pre { " (before the fader)" } else { "" })).changed();
                                 r.context_menu(|ui| {
                                     if ui.checkbox(&mut s.pre, "Before the fader").hint("The send doesn't follow the track's fader and pan").changed() {
@@ -453,7 +470,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                         }
                         let tid = t.id;
                         ui.add_enabled_ui(!send_dests.is_empty(), |ui| {
-                            ui.menu_button(RichText::new("+ send").size(10.0).color(pal::text_dim()), |ui| {
+                            ui.menu_button(RichText::new("+ send").size(ts(10.0)).color(pal::text_dim()), |ui| {
                                 for (g, name) in &send_dests {
                                     if ui.button(name).clicked() {
                                         *action = Some(Action::AddSend(tid, *g));
@@ -491,7 +508,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                         });
                         ui.horizontal(|ui| {
                             ui.set_height(ROW);
-                            if ui.add_enabled(f != 0, egui::Button::new(RichText::new("Reset").size(10.0)).small()).hint("Monitor back to normal").clicked() {
+                            if ui.add_enabled(f != 0, egui::Button::new(RichText::new("Reset").size(ts(10.0))).small()).hint("Monitor back to normal").clicked() {
                                 sh.monitor.store(0, std::sync::atomic::Ordering::Relaxed);
                             }
                         });
@@ -526,8 +543,8 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                 ui.spacing_mut().item_spacing.x = 3.0;
                 let w = (ui.available_width() - 3.0) / 2.0;
                 let (rect, _) = ui.allocate_exact_size(vec2(w, 16.0), egui::Sense::hover());
-                ui.painter().rect_filled(rect, 4.0, pal::bg_deep());
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, db_text(v), egui::FontId::monospace(9.5), pal::text());
+                ui.painter().rect_filled(rect, cr(4.0), pal::bg_deep());
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, db_text(v), fmono(9.5), pal::text());
                 reset_peak = peak_box(ui, pk.hold, w);
             });
             // ---- state chips
@@ -598,7 +615,7 @@ fn fx_panel(app: &mut App, ui: &mut Ui, action: &mut Option<Action>) {
     let Some(slot) = list.and_then(|l| l.iter_mut().find(|s| s.id == id)) else { return };
     let mut dirty = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(&slot.name).strong().size(15.0).color(pal::wave()));
+        ui.label(RichText::new(&slot.name).strong().size(ts(15.0)).color(pal::wave()));
         ui.label(RichText::new(format!("{} · on {where_}", slot.r.format.label())).small().color(pal::text_dim())).hint(slot.r.path.display().to_string());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.small_button("Close").hint("Close this panel").clicked() {
@@ -620,7 +637,7 @@ fn fx_panel(app: &mut App, ui: &mut Ui, action: &mut Option<Action>) {
     // sidechain: another track's output drives the detector / carrier
     let keyed = match &shared {
         Some(sh) => crate::plugins::builtin::takes_sidechain(sh.desc.id),
-        None => plugin.lock().takes_sidechain(),
+        None => crate::plugins::caps(&plugin).takes_sidechain,
     };
     if keyed {
         let tracks: Vec<(u64, String)> = d.project.tracks.iter().filter(|t| Some(t.id) != track).map(|t| (t.id, t.name.clone())).collect();

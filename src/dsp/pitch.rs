@@ -53,7 +53,7 @@ impl PitchAlgo {
     }
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PitchParams {
     pub algo: PitchAlgo,
     pub interp: Interp,

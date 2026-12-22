@@ -181,8 +181,9 @@ impl Dsp for Distortion {
         // the bias's own offset is removed so silence stays silent
         let rest = shape(ty, 0.0, bias);
         let [ol, or] = output;
+        let drive_to = db_to_gain(p[1]);
         for i in 0..ol.len() {
-            let drive = self.drive.next(db_to_gain(p[1]));
+            let drive = self.drive.next(drive_to);
             for c in 0..2 {
                 let x = input[c][i];
                 let f = |v: f32| shape(ty, v * drive, bias) - rest;

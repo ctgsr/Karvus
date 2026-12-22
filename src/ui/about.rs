@@ -69,7 +69,7 @@ fn body(app: &mut App, ui: &mut Ui) {
         if let Some(tex) = icon(ui.ctx()) {
             ui.add(egui::Image::new((tex.id(), vec2(96.0, 96.0))));
         }
-        ui.label(RichText::new("KARVUS").size(28.0).strong().color(pal::accent()));
+        ui.label(RichText::new("KARVUS").size(ts(28.0)).strong().color(pal::accent()));
         ui.label("A DAW and sample editor for YTPMV work.");
         ui.hyperlink_to(REPO, REPO);
     });
@@ -133,7 +133,7 @@ fn body(app: &mut App, ui: &mut Ui) {
     });
     egui::CollapsingHeader::new("GNU Affero General Public License, version 3").id_salt(ui.scope_id().with("licence")).show(ui, |ui| {
         egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
-            ui.label(RichText::new(LICENCE).monospace().size(11.0));
+            ui.label(RichText::new(LICENCE).monospace().size(ts(11.0)));
         });
     });
 }

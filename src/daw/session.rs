@@ -901,7 +901,7 @@ impl DawState {
         let secs = buf.len() as f64 / buf.sample_rate.max(1) as f64;
         let len = self.project.tempo().add_secs(0.0, secs);
         let video = Some(path.to_path_buf()).filter(|p| crate::video::is_video(p));
-        let c = Clip { name, len, data: ClipData::Audio(super::project::AudioClip { buf, offset: 0, gain: 1.0, video, path: Some(path.to_path_buf()), fade_in: Default::default(), fade_out: Default::default() }), ..Default::default() };
+        let c = Clip { name, len, data: ClipData::Audio(super::project::AudioClip { buf, offset: 0, gain: 1.0, video, path: Some(path.to_path_buf()), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() }), ..Default::default() };
         self.push_undo();
         self.put_slot(tid, row, &c);
         Ok(())
@@ -968,8 +968,8 @@ impl DawState {
                             _ => {
                                 let mut notes = Vec::new();
                                 for c in &inside {
-                                    if let ClipData::Midi(ns) = &c.data {
-                                        for n in ns.iter().filter(|n| n.start < c.len) {
+                                    if c.is_midi() {
+                                        for n in c.played_notes().iter() {
                                             let at = c.start + n.start;
                                             if at >= a - 1e-9 && at < b - 1e-9 {
                                                 let mut n = *n;
@@ -1107,6 +1107,8 @@ impl DawState {
                     // starts inside the loop (legato or a take begun mid-clip): its own notes
                     match &mut k.data {
                         ClipData::Midi(ns) => {
+                            *ns = sc.played_notes();
+                            k.offset = 0.0;
                             ns.retain(|n| n.start >= phase - 1e-9);
                             for n in ns.iter_mut() {
                                 n.start -= phase;

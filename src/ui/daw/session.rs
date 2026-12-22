@@ -41,7 +41,7 @@ fn toolbar(d: &mut DawState, ui: &mut Ui) {
         }
         // the Session is in charge: say so, and how to hand back
         let engaged = d.launcher.engaged;
-        let back = egui::Button::new(RichText::new("Back to arrangement").color(if engaged { Color32::BLACK } else { pal::text_dim() })).fill(if engaged { pal::accent() } else { pal::bg_raised() });
+        let back = egui::Button::new(RichText::new("Back to arrangement").color(if engaged { pal::primary_text() } else { pal::text_dim() })).fill(if engaged { pal::primary() } else { pal::bg_raised() });
         if ui.add_enabled(engaged || d.launcher.is_active(), back).hint("While you launch clips here, the arrangement is silent on every track. This stops every session clip now and lets the arrangement play again (stopping the transport does too)").clicked() {
             d.back_to_arrangement();
         }
@@ -58,7 +58,7 @@ fn toolbar(d: &mut DawState, ui: &mut Ui) {
         ui.checkbox(&mut d.project.session.follow_on, "Follow actions").hint("Off: clips keep their follow actions but none fire");
         ui.separator();
         let writing = d.launcher.writing.is_some();
-        let b = egui::Button::new(RichText::new(if writing { "Writing to arrangement…" } else { "Write to arrangement" }).color(if writing { Color32::WHITE } else { pal::text() })).fill(if writing { Color32::from_rgb(190, 40, 40) } else { pal::bg_raised() });
+        let b = egui::Button::new(RichText::new(if writing { "Writing to arrangement…" } else { "Write to arrangement" }).color(if writing { crate::ui::color::polarity_text(pal::record()) } else { pal::text() })).fill(if writing { pal::record() } else { pal::bg_raised() });
         if ui.add(b).hint("Write what you launch into the arrangement, at the times it plays (stop to finish; one undo step). On the tracks that played, it replaces what was there over that time").clicked() {
             d.toggle_session_take();
         }
@@ -120,9 +120,9 @@ fn grid(d: &mut DawState, ui: &mut Ui) {
     // header: track names
     for (c, (_, name, col, _)) in cols.iter().enumerate() {
         let r = Rect::from_min_size(origin + vec2(SCENE_W + c as f32 * COL_W, 0.0), vec2(COL_W, ROW_H)).shrink(2.0);
-        p.rect_filled(r, 3.0, col.gamma_multiply(0.35));
-        p.rect_filled(Rect::from_min_size(r.min, vec2(r.width(), 3.0)), 1.0, *col);
-        p.text(r.left_center() + vec2(6.0, 1.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), pal::text());
+        p.rect_filled(r, cr(3.0), col.gamma_multiply(0.35));
+        p.rect_filled(Rect::from_min_size(r.min, vec2(r.width(), 3.0)), cr(1.0), *col);
+        p.text(r.left_center() + vec2(6.0, 1.0), egui::Align2::LEFT_CENTER, name, fid(13.0), pal::text());
     }
     let mut action: Option<Box<dyn FnOnce(&mut DawState)>> = None;
     // scenes
@@ -130,11 +130,11 @@ fn grid(d: &mut DawState, ui: &mut Ui) {
         let sr = Rect::from_min_size(origin + vec2(0.0, (r + 1) as f32 * ROW_H), vec2(SCENE_W, ROW_H)).shrink(2.0);
         let id = ui.scope_id().with(("scene", r));
         let resp = ui.interact(sr, id, Sense::click());
-        p.rect_filled(sr, 3.0, if resp.hovered() { pal::bg_raised() } else { pal::bg() });
+        p.rect_filled(sr, cr(3.0), if resp.hovered() { pal::bg_raised() } else { pal::bg() });
         play_icon(&p, Rect::from_center_size(sr.left_center() + vec2(12.0, 0.0), vec2(10.0, 10.0)), pal::text_dim());
         let sc = &d.project.session.scenes[r];
         let label = if sc.follow { format!("{}  → {:.0}", sc.name, sc.follow_beats) } else { sc.name.clone() };
-        p.text(sr.left_center() + vec2(24.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), pal::text());
+        p.text(sr.left_center() + vec2(24.0, 0.0), egui::Align2::LEFT_CENTER, label, fid(13.0), pal::text());
         let resp = resp.hint("Launch the scene: every track plays its clip in this row (empty slots stop their track). Right-click: rename, follow, copy to the arrangement");
         if resp.clicked() {
             action = Some(Box::new(move |d: &mut DawState| d.launch_scene(r)));
@@ -160,7 +160,7 @@ fn grid(d: &mut DawState, ui: &mut Ui) {
             match &slot {
                 Some((name, _, _, _)) => {
                     let fill = if is_playing { *col } else { col.gamma_multiply(if resp.hovered() { 0.7 } else { 0.5 }) };
-                    p.rect_filled(rect, 3.0, fill);
+                    p.rect_filled(rect, cr(3.0), fill);
                     if is_playing {
                         let prog = d.launcher.progress(&d.project, tid, now).map(|x| x.1).unwrap_or(0.0);
                         pie(&p, icon.center(), 6.0, prog, Color32::WHITE);
@@ -168,27 +168,27 @@ fn grid(d: &mut DawState, ui: &mut Ui) {
                         play_icon(&p, icon, if is_queued && blink { pal::accent() } else { Color32::WHITE });
                     }
                     let text = crate::ui::color::polarity_text(fill);
-                    p.text(rect.left_center() + vec2(22.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(12.0), text);
+                    p.text(rect.left_center() + vec2(22.0, 0.0), egui::Align2::LEFT_CENTER, name, fid(12.0), text);
                     if is_queued {
-                        p.rect_stroke(rect, 3.0, Stroke::new(if blink { 2.0 } else { 1.0 }, pal::accent()), egui::StrokeKind::Inside);
+                        p.rect_stroke(rect, cr(3.0), Stroke::new(if blink { 2.0 } else { 1.0 }, pal::accent()), egui::StrokeKind::Inside);
                     }
                     if d.selected_clip == Some(slot.as_ref().map_or(0, |s| s.1)) {
-                        p.rect_stroke(rect, 3.0, Stroke::new(1.0, pal::text()), egui::StrokeKind::Inside);
+                        p.rect_stroke(rect, cr(3.0), Stroke::new(lw(1.0), pal::text()), egui::StrokeKind::Inside);
                     }
                 }
                 None => {
-                    p.rect_filled(rect, 3.0, if resp.hovered() { pal::bg_raised() } else { pal::bg() });
+                    p.rect_filled(rect, cr(3.0), if resp.hovered() { pal::bg_raised() } else { pal::bg() });
                     if playing.is_some() || queued.is_some_and(|q| q.slot.is_some()) {
                         // an empty slot is a stop button for a track that plays
                         let s = Rect::from_center_size(rect.center(), vec2(8.0, 8.0));
-                        p.rect_filled(s, 1.0, pal::text_dim().gamma_multiply(0.5));
+                        p.rect_filled(s, cr(1.0), pal::text_dim().gamma_multiply(0.5));
                     }
                 }
             }
             // something dragged over this slot: show where it lands
             let over = pointer.is_some_and(|q| rect.contains(q));
             if over && (clip_dragging || dnd) {
-                p.rect_stroke(rect.expand(1.0), 3.0, Stroke::new(2.0, pal::accent()), egui::StrokeKind::Outside);
+                p.rect_stroke(rect.expand(1.0), cr(3.0), Stroke::new(lw(2.0), pal::accent()), egui::StrokeKind::Outside);
             }
             // Gate / Repeat clips and the play triangle launch on press (on time); the rest of a
             // clip launches on click, so it can be dragged instead
@@ -242,8 +242,8 @@ fn grid(d: &mut DawState, ui: &mut Ui) {
                     let layer = egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with("slot_drag"));
                     let lp = ui.ctx().layer_painter(layer);
                     let rr = Rect::from_min_size(q + vec2(8.0, 4.0), vec2(COL_W - 4.0, ROW_H - 4.0));
-                    lp.rect_filled(rr, 3.0, col.gamma_multiply(0.8));
-                    lp.text(rr.left_center() + vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, if copy { format!("+ {name}") } else { name.clone() }, egui::FontId::proportional(12.0), Color32::WHITE);
+                    lp.rect_filled(rr, cr(3.0), col.gamma_multiply(0.8));
+                    lp.text(rr.left_center() + vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, if copy { format!("+ {name}") } else { name.clone() }, fid(12.0), pal::text());
                 }
             }
             if let Some(from) = resp.dnd_release_payload::<SlotDrag>() {
@@ -279,8 +279,8 @@ fn grid(d: &mut DawState, ui: &mut Ui) {
         let sr = cell(c, rows);
         let id = ui.scope_id().with(("stop", tid));
         let resp = ui.interact(sr, id, Sense::click());
-        p.rect_filled(sr, 3.0, if resp.hovered() { pal::bg_raised() } else { pal::bg() });
-        p.rect_filled(Rect::from_center_size(sr.center(), vec2(9.0, 9.0)), 1.0, if playing.is_some() { pal::text() } else { pal::text_dim() });
+        p.rect_filled(sr, cr(3.0), if resp.hovered() { pal::bg_raised() } else { pal::bg() });
+        p.rect_filled(Rect::from_center_size(sr.center(), vec2(9.0, 9.0)), cr(1.0), if playing.is_some() { pal::text() } else { pal::text_dim() });
         if resp.hint("Stop this track's clip on the next launch point").clicked() {
             action = Some(Box::new(move |d: &mut DawState| d.stop_track_clip(tid)));
         }
@@ -301,7 +301,7 @@ fn grid(d: &mut DawState, ui: &mut Ui) {
     } else {
         ""
     };
-    p.text(pos2(area.left() + 6.0, cell(0, rows).bottom() + 12.0), egui::Align2::LEFT_CENTER, tip, egui::FontId::proportional(12.0), pal::text_dim());
+    p.text(pos2(area.left() + 6.0, cell(0, rows).bottom() + 12.0), egui::Align2::LEFT_CENTER, tip, fid(12.0), pal::text_dim());
 }
 
 /// A session clip being dragged: (track, row).
@@ -314,7 +314,7 @@ fn play_icon(p: &egui::Painter, r: Rect, c: Color32) {
 
 /// How far through the loop: a filled wedge.
 fn pie(p: &egui::Painter, c: egui::Pos2, r: f32, t: f32, col: Color32) {
-    p.circle_stroke(c, r, Stroke::new(1.0, col));
+    p.circle_stroke(c, r, Stroke::new(lw(1.0), col));
     let n = (t * 24.0).ceil().max(1.0) as usize;
     let mut pts = vec![c];
     for k in 0..=n {

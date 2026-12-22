@@ -678,7 +678,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     fn ev(start: f64, end: f64, index: u32) -> Event {
-        Event { start, end, index, key: 60, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 1.0, flip: (false, false), voice: 1, mods: None, fx: None }
+        Event { start, end, index, steps: [0, 0], key: 60, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 1.0, flip: (false, false), voice: 1, mods: None, fx: None }
     }
 
     fn layer(track: u64, fx: Vec<VideoFx>) -> Layer {
@@ -819,7 +819,7 @@ mod tests {
             assert!(mean < 1.5 && far < 0.01, "look: mean {mean:.3}, far {:.2}%", far * 100.0);
         }
         // the warps, blurs, looks and patterns, a round of four cells at a time
-        let more: [[&[VideoFx]; 4]; 3] = [
+        let more: [[&[VideoFx]; 4]; 5] = [
             [
                 &[fx(VideoFxType::Bulge, &[(0, 0.8), (2, 0.4)])],
                 &[fx(VideoFxType::Ripple, &[(0, 0.05)]), fx(VideoFxType::MotionBlur, &[(0, 20.0), (1, 30.0)])],
@@ -837,6 +837,19 @@ mod tests {
                 &[fx(VideoFxType::Pattern, &[(0, 4.0), (7, 1.0)])],
                 &[fx(VideoFxType::Pattern, &[(0, 5.0), (7, 3.0), (6, 0.6)]), fx(VideoFxType::Halftone, &[(3, 1.0)])],
                 &[fx(VideoFxType::Pattern, &[(0, 6.0), (7, 2.0)]), fx(VideoFxType::Halftone, &[(0, 6.0)])],
+            ],
+            // the Rhythm looks (start steps so the stepped ones show)
+            [
+                &[fx(VideoFxType::Rhythm, &[(0, 2.0), (4, 2.0)]), fx(VideoFxType::Rhythm, &[(0, 11.0), (4, 1.0)])],
+                &[fx(VideoFxType::Rhythm, &[(0, 4.0), (4, 1.0)]), fx(VideoFxType::Rhythm, &[(0, 14.0), (4, 1.0)])],
+                &[fx(VideoFxType::Rhythm, &[(0, 9.0), (4, 3.0)]), fx(VideoFxType::Rhythm, &[(0, 10.0), (4, 1.0)])],
+                &[fx(VideoFxType::Rhythm, &[(0, 13.0), (4, 2.0)]), fx(VideoFxType::Rhythm, &[(0, 15.0), (4, 1.0)])],
+            ],
+            [
+                &[fx(VideoFxType::Rhythm, &[(0, 20.0), (3, 0.8)])],
+                &[fx(VideoFxType::Rhythm, &[(0, 22.0), (4, 1.0)]), fx(VideoFxType::Rhythm, &[(0, 16.0), (4, 1.0)])],
+                &[fx(VideoFxType::Rhythm, &[(0, 23.0), (3, 0.7)]), fx(VideoFxType::Rhythm, &[(0, 24.0)])],
+                &[fx(VideoFxType::Rhythm, &[(0, 25.0)]), fx(VideoFxType::Rhythm, &[(0, 26.0)])],
             ],
         ];
         for (round, look) in more.into_iter().enumerate() {

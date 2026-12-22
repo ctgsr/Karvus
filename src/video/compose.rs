@@ -7,7 +7,7 @@
 use super::fx::{BlendMode, VideoFx, VideoFxType};
 use super::media::{Image, Source};
 use super::model::{Cell, Fit, Lens, Roam, Scene, Transition};
-use super::snap::{Layer, VideoSnap};
+use super::snap::{Event, Layer, VideoSnap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -348,6 +348,20 @@ fn scene_placements<'a>(snap: &'a VideoSnap, sc: &Scene, w: f32, h: f32, alpha: 
     out.extend(sc.cells(w, h).iter().filter_map(|c| Placement::of(snap, c, alpha)));
 }
 
+const RH_PINGPONG: usize = 15;
+const RH_WHIRL: usize = 16;
+
+/// Which of `n` steps a Rhythm effect is on for this event: counted over every note, pitch
+/// changes or same-pitch repeats, from its start step.
+fn rhythm_step(fx: &VideoFx, ev: &Event, n: u32) -> u32 {
+    let count = match fx.p(1).round() as usize {
+        1 => ev.steps[0],
+        2 => ev.steps[1],
+        _ => ev.index,
+    };
+    (count + fx.p(4).round().max(0.0) as u32) % n.max(1)
+}
+
 pub(super) fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
     let [x0, y0, x1, y1] = p.rect;
     let (w, h) = (x1 - x0, y1 - y0);
@@ -391,6 +405,10 @@ pub(super) fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<P
     let t = t - p.delay;
     let (ev, at) = layer.active_voice(t, p.voice)?;
     let path = layer.sources.get(ev.source)?;
+    // a Rhythm ping-pong / whirl plays its notes backwards on every other step
+    let fxs = || layer.fx.iter().chain(ev.fx.iter().flat_map(|v| v.iter())).filter(|f| f.enabled);
+    let backwards = fxs().filter(|f| f.kind == VideoFxType::Rhythm).any(|f| matches!(f.p(0).round() as usize, RH_PINGPONG | RH_WHIRL) && rhythm_step(f, ev, 2) == 1);
+    let at = if backwards { (ev.start + ev.end - at).clamp(ev.start, ev.end) } else { at };
     let img = frames(path)?.frame_at(ev.src_time(at))?;
     let cr = p.roam.crop_rect();
     let src = [cr[0] * img.w as f32, cr[1] * img.h as f32, (cr[2] - cr[0]) * img.w as f32, (cr[3] - cr[1]) * img.h as f32];
@@ -438,8 +456,11 @@ pub(super) fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<P
     let mut blend_mode = BlendMode::Normal;
     let mut lut = None;
     let mut look = Look { frame: (t * 30.0).max(0.0) as u32, half: [w * 0.5, h * 0.5], ..Default::default() };
+    // flips from Rhythm effects; how far into its note the event is (0..1)
+    let mut rflip = (false, false);
+    let u = ((t - ev.start) / (ev.end - ev.start).max(1e-3)).clamp(0.0, 1.0) as f32;
     // the track's effects, then those of the clip the event comes from
-    for fx in layer.fx.iter().chain(ev.fx.iter().flat_map(|v| v.iter())).filter(|f| f.enabled) {
+    for fx in fxs() {
         let v = |i: usize| VideoFx::p(fx, i);
         match fx.kind {
             VideoFxType::Transform => {
@@ -457,6 +478,11 @@ pub(super) fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<P
                 cx += amp * noise(ev.index, step * 2);
                 cy += amp * noise(ev.index, step * 2 + 1);
             }
+            VideoFxType::Flip => {
+                let way = v(0).round() as u8;
+                rflip.0 ^= way != 1;
+                rflip.1 ^= way >= 1;
+            }
             VideoFxType::Mirror => mirror = Some(v(0).round() as u8),
             VideoFxType::Pixelate => pix = v(0) * k,
             VideoFxType::Color => ops.push(color_matrix(v(0), v(1), v(2), v(3))),
@@ -472,7 +498,105 @@ pub(super) fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<P
                 let (cb, cr) = cbcr(hue_rgb(v(0)));
                 ops.push(Op::Key { cb, cr, tol: v(1), soft: v(2), spill: v(3) });
             }
-            VideoFxType::Opacity => alpha *= v(0),
+            VideoFxType::Opacity => alpha *= v(0) * (1.0 - v(1) + v(1) * ev.vel as f32 / 127.0),
+            VideoFxType::Rhythm => {
+                let look_i = v(0).round() as usize;
+                let amt = v(3);
+                // eased progress through the note
+                let out = 1.0 - (1.0 - u) * (1.0 - u);
+                let s = |n: u32| rhythm_step(fx, ev, n);
+                match look_i {
+                    0 => rflip.0 ^= s(2) == 1,
+                    1 => rflip.1 ^= s(2) == 1,
+                    2 | 3 => {
+                        // four steps: plain, h, h+v, v (anticlockwise; clockwise the other way)
+                        let k = if look_i == 2 { s(4) } else { (4 - s(4)) % 4 };
+                        rflip.0 ^= k == 1 || k == 2;
+                        rflip.1 ^= k == 2 || k == 3;
+                    }
+                    4 => rot -= 90.0 * s(4) as f32,
+                    5 => rot += 90.0 * s(4) as f32,
+                    6 => rot += 180.0 * s(2) as f32,
+                    7 => mirror = Some(s(2) as u8),
+                    8 => mirror = Some(2 + s(2) as u8),
+                    9 => mirror = Some([0u8, 2, 1, 3][s(4) as usize]),
+                    10 => {
+                        if s(2) == 1 {
+                            ops.push(Op::Invert(1.0));
+                        }
+                    }
+                    11 => {
+                        // brightness flips, the colours stay
+                        if s(2) == 1 {
+                            ops.push(Op::Invert(1.0));
+                            ops.push(color_matrix(0.0, 1.0, 1.0, 180.0));
+                        }
+                    }
+                    12 => {
+                        if s(2) == 1 {
+                            ops.push(color_matrix(0.0, 1.0, 1.0, 180.0));
+                        }
+                    }
+                    13 => {
+                        let n = v(2).round().clamp(3.0, 8.0) as u32;
+                        let k = s(n);
+                        if k > 0 {
+                            ops.push(color_matrix(0.0, 1.0, 1.0, 360.0 * k as f32 / n as f32));
+                        }
+                    }
+                    14 => {
+                        if s(2) == 1 {
+                            ops.push(color_matrix(0.0, 1.0, 0.0, 0.0));
+                        }
+                    }
+                    RH_PINGPONG => {}
+                    RH_WHIRL => rflip.0 ^= s(2) == 1,
+                    17..=21 => {
+                        // stretch / squash: the height between (1 - amount) and full, feet on the ground
+                        let lo = 1.0 - amt * 0.6;
+                        let tri = 1.0 - (2.0 * u - 1.0).abs();
+                        let f = match look_i {
+                            17 => lo + (1.0 - lo) * out,
+                            18 => lo + (1.0 - lo) * tri,
+                            19 => 1.0 - (1.0 - lo) * out,
+                            20 => 1.0 - (1.0 - lo) * tri,
+                            _ => lo + (1.0 - lo) * out,
+                        };
+                        sy *= f;
+                        if look_i != 21 {
+                            cy += (1.0 - f) * h * 0.5;
+                        }
+                    }
+                    22 => {
+                        // wide to tall (or tall to wide on the other step)
+                        let a = 1.0 - amt * 0.6;
+                        let (fx0, fy0, fx1, fy1) = if s(2) == 0 { (1.0, a, a, 1.0) } else { (a, 1.0, 1.0, a) };
+                        sx *= fx0 + (fx1 - fx0) * out;
+                        sy *= fy0 + (fy1 - fy0) * out;
+                    }
+                    23 => {
+                        // swing from one side to the other, zoomed so the corners stay covered
+                        let dir = if s(2) == 0 { 1.0 } else { -1.0 };
+                        let ang = amt * 30.0 * dir * (2.0 * out - 1.0);
+                        let r = ang.abs().to_radians();
+                        zoom *= r.cos() + (w.max(h) / w.min(h)) * r.sin();
+                        rot += ang;
+                    }
+                    24 => look.blur += amt * 30.0 * k * (1.0 - u),
+                    25 => {
+                        let a = amt * (1.0 - u);
+                        if a > 1e-3 {
+                            look.zblur = [a, 0.5, 0.5];
+                        }
+                    }
+                    26 => {
+                        let tri = 1.0 - (2.0 * u - 1.0).abs();
+                        let e = 1.0 - (1.0 - tri) * (1.0 - tri);
+                        zoom *= (1.0 - amt * 0.9) + amt * 0.9 * e;
+                    }
+                    _ => {}
+                }
+            }
             VideoFxType::Grade => {
                 let (temp, tint) = (v(2), v(3));
                 ops.push(Op::Grade {
@@ -622,8 +746,8 @@ pub(super) fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<P
         sin,
         inv_sx: 1.0 / sx,
         inv_sy: 1.0 / sy,
-        flip_h: ev.flip.0 != p.lens.flip_h,
-        flip_v: ev.flip.1 != p.lens.flip_v,
+        flip_h: (ev.flip.0 ^ rflip.0) != p.lens.flip_h,
+        flip_v: (ev.flip.1 ^ rflip.1) != p.lens.flip_v,
         mirror,
         pix,
         ops,
@@ -1558,7 +1682,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn ev(start: f64, end: f64, key: u8) -> Event {
-        Event { start, end, index: 0, key, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 1.0, flip: (false, false), voice: 1, mods: None, fx: None }
+        Event { start, end, index: 0, steps: [0, 0], key, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 1.0, flip: (false, false), voice: 1, mods: None, fx: None }
     }
 
     /// A layer showing the file `name` (a solid colour in the tests) during `events`.
@@ -1657,6 +1781,39 @@ mod tests {
         assert_eq!(at(2.5), [true, false, false], "voice 2 has no note now");
     }
 
+    /// Rhythm looks step along: by note, by pitch change, by same-pitch repeat; and a
+    /// ping-pong plays every other note backwards.
+    #[test]
+    fn rhythm_steps() {
+        let mut f = VideoFx::new(VideoFxType::Rhythm);
+        let mut e = ev(0.0, 1.0, 60);
+        e.index = 3;
+        e.steps = [1, 2];
+        assert_eq!(rhythm_step(&f, &e, 2), 1);
+        assert_eq!(rhythm_step(&f, &e, 4), 3);
+        f.params[1] = 1.0;
+        assert_eq!(rhythm_step(&f, &e, 4), 1);
+        f.params[1] = 2.0;
+        f.params[4] = 1.0;
+        assert_eq!(rhythm_step(&f, &e, 4), 3, "repeats, from step 1");
+        // on the picture: red | blue halves, flipped on the second note only
+        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+        let mut evs = vec![ev(0.0, 1.0, 60), ev(1.0, 2.0, 62)];
+        evs[1].index = 1;
+        let mut l = layer(1, "halves", evs, NoteEnd::Hold);
+        l.fx = vec![VideoFx::new(VideoFxType::Rhythm)];
+        let s = snap(sc, vec![l]);
+        let src = halves();
+        let draw = |t: f64| {
+            let mut out = Image::new(120, 120);
+            let src = src.clone();
+            render(&s, t, &mut out, &move |_: &Path| Some(src.clone()));
+            px(&out, 10, 60)
+        };
+        assert!(draw(0.5)[0] > 200, "first note: as it is");
+        assert!(draw(1.5)[2] > 200, "second note: flipped");
+    }
+
     #[test]
     fn smart_hold_bridges_short_rests_only() {
         let mut l = layer(1, "red", vec![ev(0.0, 1.0, 60), ev(1.2, 2.0, 60), ev(6.0, 7.0, 60)], NoteEnd::Smart);
@@ -1664,8 +1821,19 @@ mod tests {
         assert_eq!(l.active(1.1).map(|(e, at)| (e.start, at)), Some((0.0, 1.0)), "short rest: frozen");
         assert!(l.active(3.0).is_none(), "long rest: blank");
         assert!(l.active(8.0).is_none(), "after the last note: blank");
+        // every rest short (unlimited hold): still blank after the last note
+        let mut l2 = layer(1, "red", vec![ev(0.0, 1.0, 60), ev(1.2, 2.0, 60)], NoteEnd::Smart);
+        l2.hold_gap = f64::INFINITY;
+        assert!(l2.active(1.1).is_some(), "the short rest is held");
+        assert!(l2.active(5.0).is_none(), "nothing after the last note");
+        l2.end = NoteEnd::SmartPlay;
+        assert!(l2.active(5.0).is_none());
         l.end = NoteEnd::SmartPlay;
         assert_eq!(l.active(1.1).map(|(_, at)| at), Some(1.1));
+        // a short note inside a long one: once it ends, the long note shows (playing)
+        let l = layer(1, "red", vec![ev(0.0, 4.0, 48), ev(1.0, 1.5, 60)], NoteEnd::Hide);
+        assert_eq!(l.active(2.0).map(|(e, at)| (e.key, at)), Some((48, 2.0)));
+        assert!(l.active(4.5).is_none());
     }
 
     #[test]

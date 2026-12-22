@@ -176,6 +176,8 @@ pub struct App {
     pub confirm_project: Option<bool>,
     /// The window may close (nothing to save, or the user chose).
     pub allow_close: bool,
+    /// The last frame had input (see `DawState::video_snap`).
+    input_last_frame: bool,
     /// Close the window on the next frame (after "Don't save" or a save).
     pub quit_requested: bool,
     pub undo: Vec<(Arc<AudioBuf>, SampleMeta, String, TimeMap)>,
@@ -234,6 +236,8 @@ pub struct App {
     pub settings_open: bool,
     /// The About window (click KARVUS in the top-left corner).
     pub about_open: bool,
+    /// The Theme window.
+    pub themes: ui::themes::ThemesUi,
     /// A models folder picked in Settings, waiting for "move / use".
     pub models_change: Option<PathBuf>,
     /// Models being moved to a folder: the result when done.
@@ -252,7 +256,7 @@ impl App {
     pub fn apply_settings(&mut self, ctx: &egui::Context) {
         let s = crate::settings::get();
         ui::shortcuts::reload();
-        ui::theme::set(ctx, s.palette);
+        ui::theme::set(ctx, &s.theme());
         if (ctx.zoom_factor() - s.ui_scale).abs() > 1e-4 {
             ctx.set_zoom_factor(s.ui_scale);
         }
@@ -266,7 +270,7 @@ impl App {
 
     pub fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>) -> Self {
         let prefs = crate::settings::load();
-        ui::theme::set(&cc.egui_ctx, prefs.palette);
+        ui::theme::set(&cc.egui_ctx, &prefs.theme());
         cc.egui_ctx.set_zoom_factor(prefs.ui_scale);
         let (player, player_error) = match Player::new() {
             Ok(p) => (Some(p), None),
@@ -286,6 +290,7 @@ impl App {
             mcp: None,
             confirm_project: None,
             allow_close: false,
+            input_last_frame: true,
             quit_requested: false,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -371,6 +376,7 @@ impl App {
             midi: None,
             settings_open: false,
             about_open: false,
+            themes: Default::default(),
             models_change: None,
             models_moving: None,
             finder: Default::default(),
@@ -385,6 +391,12 @@ impl App {
         app.settings_open = std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("settings")).unwrap_or(false);
         // ... with "About", the About window
         app.about_open = std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("about")).unwrap_or(false);
+        // ... with "Themes", the Theme window; KARVUS_THEME=NAME uses a built-in theme
+        app.themes.open = std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("themes")).unwrap_or(false);
+        if let Some(t) = std::env::var("KARVUS_THEME").ok().and_then(|n| ui::theme::presets::find(&n)) {
+            app.prefs.set_theme(t.name, t.theme());
+            ui::theme::set(&cc.egui_ctx, &app.prefs.theme());
+        }
         // ... with "Finder", the Find sounds window (scanning KARVUS_FINDER, a file, if set)
         if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("finder")).unwrap_or(false) {
             app.finder.open = true;
@@ -445,10 +457,11 @@ impl App {
                 // GUI checks: with the piano roll open, show the first pattern in it
                 if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("pianoroll")).unwrap_or(false) {
                     app.daw.selected_clip = app.daw.patterns().first().map(|p| p.first_clip);
-                    // ... with "NoteTool" too, the strum tool open on it
+                    // ... with "NoteTool" too, a note tool open on it (KARVUS_NOTE_TOOL=NAME, else Chop)
                     if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("notetool")).unwrap_or(false) {
                         if let Some(c) = app.daw.selected_clip {
-                            ui::daw::pianoroll::open_tool(&mut app.daw, c, crate::daw::notefn::NoteFn::Chop);
+                            let f = std::env::var("KARVUS_NOTE_TOOL").ok().and_then(|n| crate::daw::notefn::NoteFn::from_name(&n)).unwrap_or(crate::daw::notefn::NoteFn::Chop);
+                            ui::daw::pianoroll::open_tool(&mut app.daw, c, f);
                         }
                     }
                     // ... with "Type", the quick notation bar
@@ -482,6 +495,9 @@ impl App {
                     let ids: Vec<u64> = app.daw.project.tracks.iter().flat_map(|t| t.clips.iter()).take(2).map(|c| c.id).collect();
                     for (i, id) in ids.into_iter().enumerate() {
                         app.daw.set_clip_key(id, i as u8 + 1);
+                    }
+                    if let Ok(p) = std::env::var("KARVUS_CHORUS") {
+                        app.daw.chorus.text = p;
                     }
                     ui::daw::chorus::open(&mut app.daw.chorus);
                 }
@@ -1300,6 +1316,7 @@ impl App {
             let (daw, db) = (&mut self.daw, &mut self.browser.db);
             let reply = crate::mcp::handle(&r.msg, &mut |name, args| crate::mcp::tools::call(&mut crate::mcp::tools::Ctx { daw, db, headless: false }, name, args));
             let _ = r.reply.send(reply);
+            self.daw.invalidate_video();
             ctx.request_repaint();
         }
     }
@@ -1307,6 +1324,10 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let _p = crate::prof::scope("logic");
+        if crate::prof::on() {
+            ctx.request_repaint();
+        }
         ui::dialog::set_parent(frame);
         self.poll_job();
         self.midi_input();
@@ -1337,12 +1358,20 @@ impl eframe::App for App {
         }
         // DAW: editors, sampler rebuilds, snapshot, meters
         let pointer_down = ctx.input(|i| i.pointer.any_down());
+        // anything the user does may change the project (in this frame or, drawn after the
+        // preview, the last one): the preview's video snapshot is built again
+        let input = pointer_down || ctx.input(|i| !i.raw.dropped_files.is_empty() || i.events.iter().any(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_) | egui::Event::PointerGone)));
+        if input || self.input_last_frame {
+            self.daw.invalidate_video();
+        }
+        self.input_last_frame = input;
         // undo history: after a finished gesture (button released, key pressed, files
         // dropped), record a step if the project changed. Typing into a field
         // counts as one step, taken when the field loses focus.
         // (not while a note tool is being tried: Apply or Cancel makes it one step)
         if self.mode == Mode::Daw && self.daw.commit_pending && !pointer_down && !ctx.egui_wants_keyboard_input() && self.confirm.is_none() && self.daw.pr.tool.is_none() {
             self.daw.commit_pending = false;
+            let _p = crate::prof::scope("checkpoint");
             self.daw.checkpoint();
         }
         let finished = ctx.input(|i| {
@@ -1350,7 +1379,12 @@ impl eframe::App for App {
                 || i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. } | egui::Event::Key { pressed: true, .. }))
         });
         self.daw.commit_pending |= finished || ctx.egui_wants_keyboard_input();
-        self.daw.tick_autosave(!pointer_down);
+        {
+            let _p = crate::prof::scope("autosave tick");
+            self.daw.tick_autosave(!pointer_down);
+        }
+        crate::ui::daw::chorus::tick(self, ctx);
+        let _u = crate::prof::scope("daw.update");
         if self.daw.update(pointer_down) {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
@@ -1409,8 +1443,12 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        ui::layout::draw(self, ui);
-        ui::daw::confirm_dialog(self, ui);
-        ui::daw::recover_dialog(self, ui);
+        {
+            let _p = crate::prof::scope("ui");
+            ui::layout::draw(self, ui);
+            ui::daw::confirm_dialog(self, ui);
+            ui::daw::recover_dialog(self, ui);
+        }
+        crate::prof::frame_end();
     }
 }

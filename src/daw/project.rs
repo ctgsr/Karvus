@@ -78,8 +78,37 @@ pub struct AudioClip {
     pub path: Option<PathBuf>,
     /// The video this audio came from: shown in the track's video cell.
     pub video: Option<PathBuf>,
+    /// Where in `video` the audio's first sample is.
+    pub video_at: VideoAt,
     pub fade_in: Fade,
     pub fade_out: Fade,
+}
+
+/// Where in its video a clip's audio starts, and whether both run backwards there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoAt {
+    pub secs: f64,
+    pub back: bool,
+}
+
+impl VideoAt {
+    /// Seconds of video per second of audio (1, or -1 backwards).
+    pub fn rate(&self) -> f64 {
+        if self.back { -1.0 } else { 1.0 }
+    }
+    /// The video's time at `secs` into the audio.
+    pub fn time(&self, secs: f64) -> f64 {
+        self.secs + self.rate() * secs
+    }
+}
+
+impl AudioClip {
+    /// Which part of the video goes with the whole buffer.
+    pub fn video_map(&self) -> crate::video::timemap::TimeMap {
+        let end = self.buf.len() as f64 / self.buf.sample_rate.max(1) as f64;
+        crate::video::timemap::TimeMap { segs: vec![crate::video::timemap::Seg { len: self.buf.len(), src: Some((self.video_at.time(0.0), self.video_at.time(end))) }] }
+    }
 }
 
 /// A clip fade: its length in beats and the shape of the curve.
@@ -149,11 +178,23 @@ pub struct Clip {
     /// Video effects on what this clip shows (its own video, or its notes' video), after
     /// the track's.
     pub video_fx: Vec<crate::video::fx::VideoFx>,
+    /// MIDI clips: the pattern beat the clip starts at (trimming the left edge moves it, so
+    /// the notes stay where they are in the pattern and linked copies keep theirs). Negative:
+    /// empty room before the pattern's start.
+    pub offset: f64,
 }
 
 impl Clip {
     pub fn end(&self) -> f64 {
         self.start + self.len
+    }
+    /// The notes the clip plays, in beats from the clip start: shifted by `offset`, without
+    /// the ones that start before the clip or at / after its end (trimmed away).
+    pub fn played_notes(&self) -> Vec<Note> {
+        match &self.data {
+            ClipData::Midi(n) => window_notes(n, self.offset, self.len),
+            ClipData::Audio(_) => Vec::new(),
+        }
     }
     pub fn is_midi(&self) -> bool {
         matches!(self.data, ClipData::Midi(_))
@@ -765,7 +806,7 @@ impl Project {
             (Arc::as_ptr(&s.plugin) as *const () as usize, s.enabled, s.mix.to_bits(), s.sidechain).hash(h);
         };
         for c in &t.clips {
-            (c.start.to_bits(), c.len.to_bits(), c.muted).hash(&mut h);
+            (c.start.to_bits(), c.len.to_bits(), c.muted, c.offset.to_bits()).hash(&mut h);
             match &c.data {
                 ClipData::Midi(n) => json(&mut h, n),
                 ClipData::Audio(a) => {
@@ -975,6 +1016,14 @@ pub enum ClipSnapData {
     Midi(Arc<Vec<Note>>),
 }
 
+/// Notes of a pattern seen through a clip window starting at pattern beat `offset`, `len` long.
+pub fn window_notes(n: &[Note], offset: f64, len: f64) -> Vec<Note> {
+    if offset == 0.0 {
+        return n.iter().filter(|n| n.start < len - 1e-9).copied().collect();
+    }
+    n.iter().map(|x| Note { start: x.start - offset, ..*x }).filter(|n| n.start > -1e-9 && n.start < len - 1e-9).collect()
+}
+
 /// What the engine needs of a clip.
 pub fn clip_snap(c: &Clip) -> ClipSnap {
     ClipSnap {
@@ -983,7 +1032,8 @@ pub fn clip_snap(c: &Clip) -> ClipSnap {
         fx: c.fx.iter().map(FxSnap::from).collect(),
         data: match &c.data {
             ClipData::Audio(a) => ClipSnapData::Audio { buf: a.buf.clone(), offset: a.offset, gain: a.gain, fade_in: a.fade_in, fade_out: a.fade_out },
-            ClipData::Midi(n) => ClipSnapData::Midi(Arc::new(n.clone())),
+            ClipData::Midi(n) if c.offset == 0.0 => ClipSnapData::Midi(Arc::new(n.clone())),
+            ClipData::Midi(_) => ClipSnapData::Midi(Arc::new(c.played_notes())),
         },
     }
 }

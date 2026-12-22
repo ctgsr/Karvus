@@ -52,10 +52,43 @@ pub enum VideoFxType {
     Halftone,
     GradientMap,
     Pattern,
+    Rhythm,
+    Flip,
 }
 
+/// The Rhythm effect's looks: each steps along on every note (or pitch change / repeat).
+pub const RHYTHM: &[&str] = &[
+    "Flip left / right",
+    "Flip up / down",
+    "Flip around (anticlockwise)",
+    "Flip around (clockwise)",
+    "Turn 90° anticlockwise",
+    "Turn 90° clockwise",
+    "Turn 180°",
+    "Mirror left / right",
+    "Mirror up / down",
+    "Mirror around",
+    "Negative",
+    "Invert brightness",
+    "Invert hue",
+    "Hue steps",
+    "Colour / grey",
+    "Ping-pong (backwards)",
+    "Whirl (flip + backwards)",
+    "Stretch up",
+    "Stretch up and back",
+    "Squash down",
+    "Squash down and back",
+    "Bounce",
+    "Puyo (squash and stretch)",
+    "Pendulum",
+    "Blur out",
+    "Zoom blur out",
+    "Zoom out and in",
+];
+
 impl VideoFxType {
-    pub const ALL: [VideoFxType; 43] = [
+    pub const ALL: [VideoFxType; 45] = [
         Self::Transform,
         Self::Pulse,
         Self::Hit,
@@ -99,6 +132,8 @@ impl VideoFxType {
         Self::Halftone,
         Self::GradientMap,
         Self::Pattern,
+        Self::Rhythm,
+        Self::Flip,
     ];
 
     pub fn name(self) -> &'static str {
@@ -147,6 +182,8 @@ impl VideoFxType {
             Halftone => "Halftone",
             GradientMap => "Gradient map",
             Pattern => "Pattern",
+            Rhythm => "Rhythm (per note)",
+            Flip => "Flip",
         }
     }
 
@@ -158,6 +195,7 @@ impl VideoFxType {
             Hit => "A zoom curve on every note: punch, punch and drift in, or swell to the middle of the note",
             Spin => "Turn the video a step further on every note",
             Shake => "Shake the video on every note, dying away",
+            Flip => "Turn the picture around, left to right or upside down",
             Mirror => "Reflect one half of the video onto the other",
             Pixelate => "Big square pixels",
             Color => "Brightness, contrast, saturation and hue",
@@ -195,6 +233,7 @@ impl VideoFxType {
             Edges => "Find the outlines: cartoon lines over the colours, lines alone, or glowing neon lines",
             Halftone => "Print-style dots, big where the picture is dark",
             GradientMap => "Recolour from a dark colour to a light one by brightness (duotone)",
+            Rhythm => "A look that steps along on every note, as in PVs: flips and turns, mirrors, negative, hue steps, grey, ping-pong, stretches and squashes, puyo, pendulum, blurs that clear",
             Pattern => "Draw a moving pattern (plasma, rings, stripes, checker, tunnel, spiral, gradient) over or instead of the picture: with a colour source it makes backgrounds",
         }
     }
@@ -220,6 +259,10 @@ impl VideoFxType {
             }
             Shake => {
                 const P: &[ParamDesc] = &[lin("Amount", 0.0, 0.3, 0.04, ""), lin("Decay", 10.0, 2000.0, 250.0, "ms")];
+                P
+            }
+            Flip => {
+                const P: &[ParamDesc] = &[choice("Way", &["Left / right", "Up / down", "Both"], 0.0)];
                 P
             }
             Mirror => {
@@ -270,7 +313,7 @@ impl VideoFxType {
                 P
             }
             Opacity => {
-                const P: &[ParamDesc] = &[lin("Opacity", 0.0, 1.0, 1.0, "")];
+                const P: &[ParamDesc] = &[lin("Opacity", 0.0, 1.0, 1.0, ""), lin("By velocity", 0.0, 1.0, 0.0, "")];
                 P
             }
             NoteFade => {
@@ -448,6 +491,16 @@ impl VideoFxType {
                     lin("Saturation", 0.0, 1.0, 0.8, ""),
                     lin("Amount", 0.0, 1.0, 1.0, ""),
                     choice("Mix", &["Replace", "Multiply", "Add", "Screen"], 0.0),
+                ];
+                P
+            }
+            Rhythm => {
+                const P: &[ParamDesc] = &[
+                    choice("Look", RHYTHM, 0.0),
+                    choice("Step on", &["Every note", "Pitch changes", "Same-pitch repeats"], 0.0),
+                    int("Hue steps", 3.0, 8.0, 6.0),
+                    lin("Amount", 0.0, 1.0, 0.5, ""),
+                    int("Start at step", 0.0, 7.0, 0.0),
                 ];
                 P
             }

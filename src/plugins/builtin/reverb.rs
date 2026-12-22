@@ -63,6 +63,11 @@ const LINES_MS: [f32; 8] = [43.1, 51.7, 59.3, 67.9, 73.7, 81.1, 87.3, 93.7];
 /// Diffuser stage spans at size 1, ms.
 const STAGES_MS: [f32; 4] = [5.3, 10.9, 21.7, 41.3];
 const MAX_SIZE: f32 = 2.0;
+/// (sin, cos) of k/8 turn.
+const ROT8: [(f32, f32); 8] = {
+    const H: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    [(0.0, 1.0), (H, H), (1.0, 0.0), (H, -H), (0.0, -1.0), (-H, -H), (-1.0, 0.0), (-H, H)]
+};
 const IN_SIGNS: [f32; 8] = [1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0];
 const OUT_L: [f32; 8] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0];
 const OUT_R: [f32; 8] = [1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0];
@@ -222,9 +227,11 @@ impl Dsp for Reverb {
             // tank
             self.mod_phase = (self.mod_phase + rate).fract();
             let mut y = [0.0f32; 8];
+            // the 8 taps sit 1/8 turn apart: one sin / cos, then rotate
+            let (s0, c0) = (self.mod_phase * std::f32::consts::TAU).sin_cos();
             for k in 0..8 {
-                let ph = (self.mod_phase + k as f32 * 0.125) * std::f32::consts::TAU;
-                let m = ph.sin() * depth * if k % 2 == 0 { 1.0 } else { -1.0 };
+                let (rs, rc) = ROT8[k];
+                let m = (s0 * rc + c0 * rs) * depth * if k % 2 == 0 { 1.0 } else { -1.0 };
                 let len = self.len[k].next(LINES_MS[k] * size * 0.001 * sr);
                 let v = self.tank[k].read(len + m + depth + 1.0);
                 // two-band decay: split at the damping frequency

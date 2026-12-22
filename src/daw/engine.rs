@@ -39,6 +39,10 @@ pub struct Shared {
     /// The sub-sampler MIDI input notes play (the piano roll's choice; 0 = the main one).
     pub midi_sub: std::sync::atomic::AtomicU8,
     rt: Mutex<Rt>,
+    /// Peaks since the UI last read them: (track id, peak) and the master's. The audio
+    /// thread hands them over after each block (with `try_lock`, keeping them in `Rt` when
+    /// the UI holds this), so reading meters never waits for a block to finish.
+    meters: Mutex<(Vec<(u64, [f32; 2])>, [f32; 2])>,
     pub suspended: AtomicBool,
     preview: Mutex<Option<Preview>>,
     pub sample_rate: u32,
@@ -86,8 +90,8 @@ struct TrackRt {
     ev2: Vec<MidiEvent>,
     il: Vec<f32>,
     ir: Vec<f32>,
-    /// Notes started by the arrangement and not yet released.
-    held: Vec<u8>,
+    /// Notes started by the arrangement and not yet released: (key, song sample of its note-off).
+    held: Vec<(u8, u64)>,
     /// VST2 slots: the pitch bend last sent (-1..1).
     bend_sent: HashMap<u64, f64>,
     flush: bool,
@@ -328,7 +332,7 @@ impl Rt {
             trt.gr[..n].fill(0.0);
             trt.events.clear();
             if trt.flush {
-                for k in trt.held.drain(..) {
+                for (k, _) in trt.held.drain(..) {
                     trt.events.push(MidiEvent::note_off(0, k));
                 }
                 trt.flush = false;
@@ -347,7 +351,7 @@ impl Rt {
                 let session = snap.session_only || t.launch.iter().any(|l| l.live(b0, b1));
                 if session != trt.session {
                     trt.session = session;
-                    for k in trt.held.drain(..) {
+                    for (k, _) in trt.held.drain(..) {
                         trt.events.push(MidiEvent::note_off(0, k));
                     }
                 }
@@ -372,14 +376,9 @@ impl Rt {
                         if has_slides && on < p_end && off > p {
                             slide_events(&mut trt.events, notes, note, c_start, &smp, &beat_of, p, n, on, off, c_len);
                         }
-                        if off >= p && off < p_end {
-                            if let Some(i) = trt.held.iter().position(|k| *k == note.key) {
-                                trt.held.remove(i);
-                                trt.events.push(MidiEvent::note_off((off - p) as u32, note.key));
-                            }
-                        }
                         if on >= p && on < p_end && off > on && c_start + note.start >= from - 1e-9 {
-                            trt.held.push(note.key);
+                            // the note-off is due at `off`, whatever happens to the clip meanwhile
+                            trt.held.push((note.key, off));
                             if note.sub > 0 {
                                 trt.events.push(MidiEvent::sub((on - p) as u32, note.key, note.sub));
                             }
@@ -389,6 +388,19 @@ impl Rt {
                             }
                             trt.events.push(MidiEvent::note_on((on - p) as u32, note.key, note.vel));
                         }
+                    }
+                }
+                // the note-offs due in this block, kept from their note-ons: they never depend
+                // on finding the clip again (it may have ended on this block's first sample, been
+                // moved, muted, shortened or deleted since)
+                let mut i = 0;
+                while i < trt.held.len() {
+                    let (k, off) = trt.held[i];
+                    if off < p_end {
+                        trt.held.remove(i);
+                        trt.events.push(MidiEvent::note_off(off.saturating_sub(p) as u32, k));
+                    } else {
+                        i += 1;
                     }
                 }
             }
@@ -891,6 +903,7 @@ impl Shared {
             midi_targets: Mutex::new(Vec::new()),
             midi_sub: std::sync::atomic::AtomicU8::new(0),
             rt: Mutex::new(Rt::new(sr as f64)),
+            meters: Mutex::new((Vec::with_capacity(64), [0.0; 2])),
             suspended: AtomicBool::new(false),
             monitor: AtomicU32::new(0),
             preview: Mutex::new(None),
@@ -955,15 +968,29 @@ impl Shared {
 
     /// Take decayed peak meters (track id -> [l, r]).
     pub fn take_meters(&self) -> (HashMap<u64, [f32; 2]>, [f32; 2]) {
-        let mut rt = self.rt.lock();
-        let mut m = HashMap::new();
+        let mut g = self.meters.lock();
+        let mut m = HashMap::with_capacity(g.0.len());
+        for (id, p) in g.0.iter_mut() {
+            m.insert(*id, *p);
+            *p = [0.0; 2];
+        }
+        let mm = g.1;
+        g.1 = [0.0; 2];
+        (m, mm)
+    }
+
+    /// Hand the block's peaks to `meters` (audio thread; never waits).
+    fn publish_meters(&self, rt: &mut Rt) {
+        let Some(mut g) = self.meters.try_lock() else { return };
         for (id, t) in rt.tracks.iter_mut() {
-            m.insert(*id, t.peak);
+            match g.0.iter_mut().find(|e| e.0 == *id) {
+                Some(e) => e.1 = [e.1[0].max(t.peak[0]), e.1[1].max(t.peak[1])],
+                None => g.0.push((*id, t.peak)),
+            }
             t.peak = [0.0; 2];
         }
-        let mm = rt.master_peak;
+        g.1 = [g.1[0].max(rt.master_peak[0]), g.1[1].max(rt.master_peak[1])];
         rt.master_peak = [0.0; 2];
-        (m, mm)
     }
 
     /// Offline mixdown of `len` samples from the song start (no loop). The realtime stream
@@ -1043,7 +1070,9 @@ where
                 if jumped {
                     rt.release_all(false);
                 }
-                rt.process(&snap, playing, pos, &live, &mut l[..frames], &mut r[..frames], true)
+                let p = rt.process(&snap, playing, pos, &live, &mut l[..frames], &mut r[..frames], true);
+                shared.publish_meters(&mut rt);
+                p
             };
             if playing {
                 let mut t = shared.transport.lock();
@@ -1167,6 +1196,52 @@ mod tests {
         assert_eq!(bends, vec![(10, 8192 + 4096), (30, 8192)]);
         assert_eq!(sent, 0.0);
         assert!(ev.iter().all(|e| !e.is_tuning()));
+    }
+}
+
+#[cfg(test)]
+mod held_note_tests {
+    use super::*;
+    use crate::daw::project::{ClipData, Note, TrackKind};
+
+    /// A note that lasts to its clip's end gets its note-off even when the clip ends just
+    /// before a block boundary (the off rounds onto the next block's first sample).
+    #[test]
+    fn note_off_at_a_clip_end_on_a_block_boundary() {
+        let sr = 48000.0;
+        let mut d = crate::daw::DawState::new();
+        d.project.bpm = 120.0;
+        let tid = d.project.tracks.iter().find(|t| t.kind == TrackKind::Instrument).unwrap().id;
+        // 1023.7 samples long: the end rounds to 1024, the start of the third block
+        let len = 1023.7 / 24000.0;
+        let cid = d.add_midi_clip(tid, 0.0, len).unwrap();
+        if let Some(c) = d.project.clip_mut(cid) {
+            c.len = len;
+            c.data = ClipData::Midi(vec![Note { start: 0.0, len, key: 60, vel: 100, ..Default::default() }]);
+        }
+        let snap = d.project.snapshot();
+        let mut rt = Rt::new(sr);
+        let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+        let mut pos = 0;
+        for _ in 0..4 {
+            pos = rt.process(&snap, true, pos, &[], &mut l, &mut r, false);
+        }
+        let held = rt.tracks.get(&tid).map(|t| t.held.clone()).unwrap_or_default();
+        assert!(held.is_empty(), "still held after the clip ended: {held:?}");
+        // a clip deleted while its note sounds: the note still ends on time
+        if let Some(c) = d.project.clip_mut(cid) {
+            c.len = 1.0;
+            c.data = ClipData::Midi(vec![Note { start: 0.0, len: 0.5, key: 62, vel: 100, ..Default::default() }]);
+        }
+        let mut rt = Rt::new(sr);
+        let mut pos = rt.process(&d.project.snapshot(), true, 0, &[], &mut l, &mut r, false);
+        assert_eq!(rt.tracks[&tid].held.len(), 1, "the note started");
+        d.project.tracks.iter_mut().for_each(|t| t.clips.clear());
+        let empty = d.project.snapshot();
+        for _ in 0..30 {
+            pos = rt.process(&empty, true, pos, &[], &mut l, &mut r, false);
+        }
+        assert!(rt.tracks[&tid].held.is_empty(), "still held after its clip was deleted");
     }
 }
 

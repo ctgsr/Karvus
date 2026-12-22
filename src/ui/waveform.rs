@@ -3,7 +3,7 @@
 use super::theme::*;
 use crate::app::App;
 use crate::audio::AudioBuf;
-use egui::{pos2, vec2, Color32, Pos2, Rect, Sense, Stroke, Ui};
+use egui::{pos2, vec2, Pos2, Rect, Sense, Stroke, Ui};
 
 const BLOCK: usize = 256;
 
@@ -71,7 +71,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let rect = Rect::from_min_max(pos2(full.left(), ruler.bottom()), pos2(full.right(), overview.top() - 4.0));
     ui.allocate_rect(full, Sense::hover());
     let painter = ui.painter_at(full);
-    painter.rect_filled(full, 6.0, pal::bg_deep());
+    painter.rect_filled(full, cr(6.0), pal::wave_back());
 
     let len = app.buf.len();
     if len == 0 {
@@ -79,7 +79,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             rect.center(),
             egui::Align2::CENTER_CENTER,
             "Drop an audio file here  ·  Ctrl+O to open",
-            egui::FontId::proportional(20.0),
+            fid(20.0),
             pal::text_dim(),
         );
         return;
@@ -172,7 +172,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let s2x = |s: f64| -> f32 { rect.left() + ((s - app.view_start) / app.spp) as f32 };
 
     // ---------------- ruler
-    painter.rect_filled(ruler, 0.0, pal::bg());
+    painter.rect_filled(ruler, 0.0, pal::ruler());
     let sr = app.buf.sample_rate as f64;
     let secs_per_px = app.spp / sr;
     let nice = [0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0];
@@ -183,10 +183,10 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     while t <= view_end_t + step {
         let x = s2x(t * sr);
         if x >= rect.left() && x <= rect.right() {
-            painter.line_segment([pos2(x, ruler.bottom() - 6.0), pos2(x, ruler.bottom())], Stroke::new(1.0, pal::text_dim()));
-            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, pal::dk(30, 32, 40)));
+            painter.line_segment([pos2(x, ruler.bottom() - 6.0), pos2(x, ruler.bottom())], Stroke::new(lw(1.0), pal::text_dim()));
+            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(lw(1.0), pal::wave_grid()));
             let label = if step < 0.01 { format!("{:.4}s", t) } else if step < 1.0 { format!("{:.2}s", t) } else { format!("{:.0}s", t) };
-            painter.text(pos2(x + 3.0, ruler.top() + 2.0), egui::Align2::LEFT_TOP, label, egui::FontId::monospace(10.0), pal::text_dim());
+            painter.text(pos2(x + 3.0, ruler.top() + 2.0), egui::Align2::LEFT_TOP, label, fmono(10.0), pal::ruler_text());
         }
         t += step;
     }
@@ -196,16 +196,16 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         let r = Rect::from_min_max(pos2(s2x(a as f64).max(rect.left()), rect.top()), pos2(s2x(b as f64).min(rect.right()), rect.bottom()));
         if r.width() > 0.0 {
             painter.rect_filled(r, 0.0, pal::sel());
-            painter.line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0, pal::accent()));
-            painter.line_segment([r.right_top(), r.right_bottom()], Stroke::new(1.0, pal::accent()));
+            painter.line_segment([r.left_top(), r.left_bottom()], Stroke::new(lw(1.0), pal::accent()));
+            painter.line_segment([r.right_top(), r.right_bottom()], Stroke::new(lw(1.0), pal::accent()));
         }
     }
     if let Some((a, b)) = app.meta.loop_points {
         for (s, lbl) in [(a, "L"), (b, "R")] {
             let x = s2x(s as f64);
             if x >= rect.left() && x <= rect.right() {
-                painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.5, pal::good()));
-                painter.text(pos2(x + 2.0, rect.top() + 2.0), egui::Align2::LEFT_TOP, lbl, egui::FontId::monospace(11.0), pal::good());
+                painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(lw(1.5), pal::good()));
+                painter.text(pos2(x + 2.0, rect.top() + 2.0), egui::Align2::LEFT_TOP, lbl, fmono(11.0), pal::good());
             }
         }
     }
@@ -217,9 +217,9 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         let lane = Rect::from_min_size(pos2(rect.left(), rect.top() + lane_h * ch as f32), vec2(rect.width(), lane_h));
         let mid = lane.center().y;
         let amp = lane_h * 0.46;
-        painter.line_segment([pos2(lane.left(), mid), pos2(lane.right(), mid)], Stroke::new(1.0, pal::dk(45, 48, 60)));
+        painter.line_segment([pos2(lane.left(), mid), pos2(lane.right(), mid)], Stroke::new(lw(1.0), pal::wave_centre()));
         if ch > 0 {
-            painter.line_segment([lane.left_top(), lane.right_top()], Stroke::new(1.0, pal::dk(40, 42, 52)));
+            painter.line_segment([lane.left_top(), lane.right_top()], Stroke::new(lw(1.0), pal::wave_centre()));
         }
         if app.spp > 1.5 {
             let cols = rect.width() as usize;
@@ -232,7 +232,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     let y0 = mid - hi.clamp(-1.0, 1.0) * amp;
                     let y1 = (mid - lo.clamp(-1.0, 1.0) * amp).max(y0 + 1.0);
                     let sel = app.selection.map(|(s, e)| a >= s && a < e).unwrap_or(true);
-                    shapes.push(egui::Shape::line_segment([pos2(x, y0), pos2(x, y1)], Stroke::new(1.0, if sel { pal::wave() } else { pal::wave_dim() })));
+                    shapes.push(egui::Shape::line_segment([pos2(x, y0), pos2(x, y1)], Stroke::new(lw(1.0), if sel { pal::wave() } else { pal::wave_dim() })));
                 }
             }
             painter.extend(shapes);
@@ -242,7 +242,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             let first = app.view_start.floor().max(0.0) as usize;
             let last = ((app.view_start + w * app.spp).ceil() as usize + 1).min(data.len());
             let pts: Vec<Pos2> = (first..last).map(|i| pos2(s2x(i as f64), mid - data[i].clamp(-1.0, 1.0) * amp)).collect();
-            painter.add(egui::Shape::line(pts.clone(), Stroke::new(1.5, pal::wave())));
+            painter.add(egui::Shape::line(pts.clone(), Stroke::new(lw(1.5), pal::wave())));
             if app.spp < 0.15 {
                 for p in pts {
                     painter.circle_filled(p, 2.5, pal::wave());
@@ -256,8 +256,8 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         for (i, &o) in app.drums.onsets.iter().enumerate() {
             let x = s2x(o as f64);
             if x >= rect.left() && x <= rect.right() {
-                painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, pal::warn()));
-                painter.text(pos2(x + 2.0, rect.bottom() - 14.0), egui::Align2::LEFT_TOP, format!("{}", i + 1), egui::FontId::monospace(10.0), pal::warn());
+                painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(lw(1.0), pal::warn()));
+                painter.text(pos2(x + 2.0, rect.bottom() - 14.0), egui::Align2::LEFT_TOP, format!("{}", i + 1), fmono(10.0), pal::warn());
             }
         }
     }
@@ -288,8 +288,8 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     while (m as f64) <= hi {
                         if m.rem_euclid(step) == 0 {
                             let y = my(m as f64);
-                            painter.line_segment([pos2(rect.left(), y), pos2(rect.left() + 6.0, y)], Stroke::new(1.0, pal::contour().gamma_multiply(0.5)));
-                            painter.text(pos2(rect.left() + 8.0, y), egui::Align2::LEFT_CENTER, app.convention.midi_to_name(m), egui::FontId::monospace(10.0), pal::contour().gamma_multiply(0.7));
+                            painter.line_segment([pos2(rect.left(), y), pos2(rect.left() + 6.0, y)], Stroke::new(lw(1.0), pal::contour().gamma_multiply(0.5)));
+                            painter.text(pos2(rect.left() + 8.0, y), egui::Align2::LEFT_CENTER, app.convention.midi_to_name(m), fmono(10.0), pal::contour().gamma_multiply(0.7));
                         }
                         m += 1;
                     }
@@ -297,10 +297,10 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                         let y = my(t);
                         let mut x = rect.left();
                         while x < rect.right() {
-                            painter.line_segment([pos2(x, y), pos2((x + 8.0).min(rect.right()), y)], Stroke::new(1.5, pal::target()));
+                            painter.line_segment([pos2(x, y), pos2((x + 8.0).min(rect.right()), y)], Stroke::new(lw(1.5), pal::target()));
                             x += 14.0;
                         }
-                        painter.text(pos2(rect.right() - 4.0, y - 2.0), egui::Align2::RIGHT_BOTTOM, format!("target {}", app.convention.midi_to_name(t.round() as i32)), egui::FontId::proportional(11.0), pal::target());
+                        painter.text(pos2(rect.right() - 4.0, y - 2.0), egui::Align2::RIGHT_BOTTOM, format!("target {}", app.convention.midi_to_name(t.round() as i32)), fid(11.0), pal::target());
                     }
                     let mut seg: Vec<Pos2> = Vec::new();
                     for (f, m) in a.track.frames.iter().zip(&midis) {
@@ -308,14 +308,14 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                             Some(m) => seg.push(pos2(s2x(off + f.pos as f64), my(*m))),
                             None => {
                                 if seg.len() > 1 {
-                                    painter.add(egui::Shape::line(std::mem::take(&mut seg), Stroke::new(2.0, pal::contour())));
+                                    painter.add(egui::Shape::line(std::mem::take(&mut seg), Stroke::new(lw(2.0), pal::contour())));
                                 }
                                 seg.clear();
                             }
                         }
                     }
                     if seg.len() > 1 {
-                        painter.add(egui::Shape::line(seg, Stroke::new(2.0, pal::contour())));
+                        painter.add(egui::Shape::line(seg, Stroke::new(lw(2.0), pal::contour())));
                     }
                 }
             }
@@ -325,12 +325,12 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     // ---------------- cursor & playhead
     let cx = s2x(app.cursor as f64);
     if cx >= rect.left() && cx <= rect.right() {
-        painter.line_segment([pos2(cx, rect.top()), pos2(cx, rect.bottom())], Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.6)));
+        painter.line_segment([pos2(cx, rect.top()), pos2(cx, rect.bottom())], Stroke::new(lw(1.0), pal::wave_cursor()));
     }
     if let Some(ph) = playhead {
         let x = s2x(ph as f64);
         if x >= rect.left() && x <= rect.right() {
-            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(2.0, pal::playhead()));
+            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(lw(2.0), pal::playhead()));
         }
     }
 
@@ -341,13 +341,13 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             pos2(rect.right() - 6.0, rect.top() + 4.0),
             egui::Align2::RIGHT_TOP,
             format!("{:.4} s  ·  sample {}", s / sr, s as usize),
-            egui::FontId::monospace(11.0),
+            fmono(11.0),
             pal::text_dim(),
         );
     }
 
     // ---------------- overview
-    painter.rect_filled(overview, 4.0, pal::bg());
+    painter.rect_filled(overview, cr(4.0), pal::bg());
     let ow = overview.width() as usize;
     let mono_ch = 0;
     let mut shapes = Vec::new();
@@ -358,13 +358,13 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             let mid = overview.center().y;
             let amp = overview.height() * 0.45;
             let x = overview.left() + px as f32 + 0.5;
-            shapes.push(egui::Shape::line_segment([pos2(x, mid - hi.clamp(-1.0, 1.0) * amp), pos2(x, mid - lo.clamp(-1.0, 1.0) * amp + 1.0)], Stroke::new(1.0, pal::wave_dim())));
+            shapes.push(egui::Shape::line_segment([pos2(x, mid - hi.clamp(-1.0, 1.0) * amp), pos2(x, mid - lo.clamp(-1.0, 1.0) * amp + 1.0)], Stroke::new(lw(1.0), pal::wave_dim())));
         }
     }
     painter.extend(shapes);
     let vx0 = overview.left() + (app.view_start / len as f64) as f32 * overview.width();
     let vx1 = overview.left() + ((app.view_start + w * app.spp) / len as f64).min(1.0) as f32 * overview.width();
-    painter.rect_stroke(Rect::from_min_max(pos2(vx0, overview.top()), pos2(vx1.max(vx0 + 2.0), overview.bottom())), 2.0, Stroke::new(1.5, pal::accent()), egui::StrokeKind::Inside);
+    painter.rect_stroke(Rect::from_min_max(pos2(vx0, overview.top()), pos2(vx1.max(vx0 + 2.0), overview.bottom())), cr(2.0), Stroke::new(lw(1.5), pal::accent()), egui::StrokeKind::Inside);
     let oresp = ui.interact(overview, ui.scope_id().with("overview"), Sense::click_and_drag());
     if let Some(p) = oresp.interact_pointer_pos() {
         if oresp.clicked() || oresp.dragged() {

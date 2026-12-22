@@ -56,7 +56,7 @@ impl Summary {
     }
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(PartialEq, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DetectSettings {
     pub algo: DetectAlgo,
     pub min_hz: f32,

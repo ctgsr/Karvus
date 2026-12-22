@@ -50,6 +50,8 @@ getrandom = "0.4"
 wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
 ab_glyph = "0.2"
+# background pictures of themes (the version egui already pulls in)
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 epaint_default_fonts = "0.38"
 pollster = "1"
 

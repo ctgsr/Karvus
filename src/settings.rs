@@ -6,7 +6,7 @@
 //! `models::dir()`), so a change applies at once.
 
 use crate::dsp::notes::OctaveConvention;
-use crate::ui::theme::Palette;
+use crate::ui::theme::{Look, Palette, Theme};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -14,9 +14,11 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Name of the theme preset the palette came from ("Custom" once edited).
+    /// Name of the built-in or saved theme the colours came from (they may be edited since).
     pub theme: String,
     pub palette: Palette,
+    /// The rest of the theme: single colours, style, background picture.
+    pub look: Look,
     /// Size of the whole interface (1 = normal).
     pub ui_scale: f32,
     /// How the window opens (Shift+F11 switches fullscreen while running).
@@ -221,8 +223,9 @@ impl WindowMode {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: crate::ui::theme::PRESETS[0].0.into(),
+            theme: crate::ui::theme::presets::ALL[0].name.into(),
             palette: Palette::default(),
+            look: Look::default(),
             ui_scale: 1.0,
             window: WindowMode::default(),
             window_chosen: false,
@@ -301,7 +304,16 @@ pub fn save(s: &Settings) -> anyhow::Result<()> {
 }
 
 impl Settings {
+    pub fn theme(&self) -> Theme {
+        Theme { palette: self.palette, look: self.look.clone() }
+    }
+    pub fn set_theme(&mut self, name: &str, t: Theme) {
+        self.theme = name.into();
+        self.palette = t.palette;
+        self.look = t.look;
+    }
     pub fn sanitize(&mut self) {
+        self.look.sanitize();
         if !self.window_chosen {
             self.window = WindowMode::default();
         }
@@ -342,6 +354,7 @@ mod tests {
     fn settings_round_trip() {
         let mut s = Settings { ui_scale: 9.0, models_dir: Some(PathBuf::from("/x/models")), autosave_secs: 1, ..Default::default() };
         s.palette.accent = [1, 2, 3];
+        s.look = crate::ui::theme::presets::find("Terminal").unwrap().theme().look;
         s.sanitize();
         assert_eq!((s.ui_scale, s.autosave_secs), (2.5, 10));
         let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();

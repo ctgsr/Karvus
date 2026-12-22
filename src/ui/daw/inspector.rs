@@ -54,7 +54,7 @@ fn track(app: &mut App, ui: &mut Ui, tid: u64) {
     let mut add_send = None;
 
     // title bar in the track's colour
-    egui::Frame::new().fill(col.gamma_multiply(0.35)).corner_radius(4.0).inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
+    egui::Frame::new().fill(col.gamma_multiply(0.35)).corner_radius(cr(4.0)).inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let Some(t) = d.project.track_mut(tid) else { return };
         ui.add(egui::TextEdit::singleline(&mut t.name).font(egui::TextStyle::Heading).desired_width(f32::INFINITY).frame(egui::Frame::NONE));
@@ -67,9 +67,9 @@ fn track(app: &mut App, ui: &mut Ui, tid: u64) {
             ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
             for i in 0..super::TRACK_COLOR_COUNT {
                 let (r, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::click());
-                ui.painter().rect_filled(r, 3.0, track_color(i));
+                ui.painter().rect_filled(r, cr(3.0), track_color(i));
                 if t.color % super::TRACK_COLOR_COUNT == i {
-                    ui.painter().rect_stroke(r, 3.0, egui::Stroke::new(2.0, pal::text()), egui::StrokeKind::Outside);
+                    ui.painter().rect_stroke(r, cr(3.0), egui::Stroke::new(lw(2.0), pal::text()), egui::StrokeKind::Outside);
                 }
                 if resp.hint("Track colour").clicked() {
                     t.color = i;
@@ -260,7 +260,7 @@ fn clip(app: &mut App, ui: &mut Ui, cid: u64) {
     let key = c.key;
     let mut dirty = false;
     let mut set_key = None;
-    egui::Frame::new().fill(col.gamma_multiply(0.2)).corner_radius(4.0).inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
+    egui::Frame::new().fill(col.gamma_multiply(0.2)).corner_radius(cr(4.0)).inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(RichText::new(if is_audio { "AUDIO CLIP" } else { "PATTERN CLIP" }).small().strong().color(col));
         if let Some((t, i)) = d.project.find_clip_mut(cid) {
@@ -332,7 +332,7 @@ fn clip(app: &mut App, ui: &mut Ui, cid: u64) {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&slot.name).strong().color(pal::wave()));
-                    let has_ed = slot.plugin.lock().has_editor();
+                    let has_ed = crate::plugins::caps(&slot.plugin).has_editor;
                     if has_ed && ui.small_button("Window").clicked() {
                         let mut p = slot.plugin.lock();
                         if p.editor_open() {

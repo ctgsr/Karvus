@@ -2,7 +2,7 @@
 
 use super::theme::*;
 use crate::app::App;
-use egui::{pos2, vec2, Color32, Key, Rect, RichText, Sense, Stroke, Ui};
+use egui::{pos2, vec2, Key, Rect, RichText, Sense, Stroke, Ui};
 
 pub const KEYMAP: [(Key, i32); 29] = [
     (Key::Z, 0), (Key::S, 1), (Key::X, 2), (Key::D, 3), (Key::C, 4), (Key::V, 5), (Key::G, 6), (Key::B, 7),
@@ -84,17 +84,17 @@ pub fn keyboard(app: &mut App, ui: &mut Ui) {
                     continue;
                 }
                 let Some(r) = key_rect(m) else { continue };
-                let mut fill = if pass == 1 { Color32::from_rgb(30, 30, 38) } else { Color32::from_rgb(220, 222, 230) };
+                let mut fill = if pass == 1 { pal::key_black() } else { pal::key_white() };
                 if m == root_key {
                     fill = pal::target();
                 }
                 if held.contains(&m) {
-                    fill = pal::accent();
+                    fill = pal::key_down();
                 }
-                painter.rect_filled(r, 2.0, fill);
-                painter.rect_stroke(r, 2.0, Stroke::new(1.0, pal::dk(60, 60, 70)), egui::StrokeKind::Inside);
+                painter.rect_filled(r, cr(2.0), fill);
+                painter.rect_stroke(r, cr(2.0), Stroke::new(lw(1.0), pal::dk(60, 60, 70)), egui::StrokeKind::Inside);
                 if m % 12 == 0 && pass == 0 {
-                    painter.text(pos2(r.center().x, r.bottom() - 4.0), egui::Align2::CENTER_BOTTOM, app.convention.midi_to_name(m), egui::FontId::proportional(9.0), Color32::from_rgb(70, 70, 80));
+                    painter.text(pos2(r.center().x, r.bottom() - 4.0), egui::Align2::CENTER_BOTTOM, app.convention.midi_to_name(m), fid(9.0), pal::key_text());
                 }
                 if let Some(p) = pointer {
                     if r.contains(p) {

@@ -6,7 +6,7 @@ use super::theme::*;
 use super::widgets::{card, section};
 use crate::app::App;
 use crate::dsp::clean::{Harmonics, MAX_HARMONICS};
-use egui::{pos2, vec2, Color32, RichText, Sense, Stroke, Ui};
+use egui::{pos2, vec2, RichText, Sense, Stroke, Ui};
 
 #[derive(Default)]
 pub struct CleanUi {
@@ -84,13 +84,13 @@ fn graph(ui: &mut Ui, h: &Harmonics, offsets: &mut [f32], drag: &mut Option<usiz
     let w = ui.available_width().min(720.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 200.0), Sense::click_and_drag());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 4.0, pal::bg());
+    p.rect_filled(rect, cr(4.0), pal::graph());
     let y_of = |db: f32| rect.top() + (DB_TOP - db.clamp(DB_BOTTOM, DB_TOP)) / (DB_TOP - DB_BOTTOM) * rect.height();
     let db_of = |y: f32| DB_TOP - (y - rect.top()) / rect.height() * (DB_TOP - DB_BOTTOM);
     for db in (-80..=0).step_by(20) {
         let y = y_of(db as f32);
-        p.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], Stroke::new(1.0, pal::text_dim().gamma_multiply(0.2)));
-        p.text(pos2(rect.left() + 3.0, y - 1.0), egui::Align2::LEFT_BOTTOM, format!("{db}"), egui::FontId::proportional(9.0), pal::text_dim());
+        p.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], Stroke::new(lw(1.0), pal::text_dim().gamma_multiply(0.2)));
+        p.text(pos2(rect.left() + 3.0, y - 1.0), egui::Align2::LEFT_BOTTOM, format!("{db}"), fid(9.0), pal::text_dim());
     }
     let n = h.peak_db.len().max(1);
     // the average spectrum, on the same harmonic axis (x = frequency / f0)
@@ -105,7 +105,7 @@ fn graph(ui: &mut Ui, h: &Harmonics, offsets: &mut [f32], drag: &mut Option<usiz
         .map(|(hz, db)| pos2(x_of_hz(hz), y_of(db)))
         .collect();
     if pts.len() > 1 {
-        p.add(egui::Shape::line(pts, Stroke::new(1.0, pal::wave().gamma_multiply(0.5))));
+        p.add(egui::Shape::line(pts, Stroke::new(lw(1.0), pal::wave().gamma_multiply(0.5))));
     }
     let x_of = |i: usize| x_of_hz((i + 1) as f64 * h.f0);
     let handle = |i: usize, offsets: &[f32]| pos2(x_of(i), y_of(h.peak_db[i] + offsets[i]));
@@ -130,15 +130,15 @@ fn graph(ui: &mut Ui, h: &Harmonics, offsets: &mut [f32], drag: &mut Option<usiz
     for i in 0..h.peak_db.len() {
         let x = x_of(i);
         let top = y_of(h.peak_db[i]);
-        p.line_segment([pos2(x, rect.bottom()), pos2(x, top)], Stroke::new(5.0, pal::accent().gamma_multiply(0.45)));
+        p.line_segment([pos2(x, rect.bottom()), pos2(x, top)], Stroke::new(lw(5.0), pal::accent().gamma_multiply(0.45)));
         let rms = y_of(h.rms_db[i]);
-        p.line_segment([pos2(x - 4.0, rms), pos2(x + 4.0, rms)], Stroke::new(1.0, pal::text_dim()));
+        p.line_segment([pos2(x - 4.0, rms), pos2(x + 4.0, rms)], Stroke::new(lw(1.0), pal::text_dim()));
         let hp = handle(i, offsets);
         if offsets[i] < -0.01 {
-            p.line_segment([pos2(x, top), hp], Stroke::new(5.0, Color32::from_rgb(220, 80, 80).gamma_multiply(0.7)));
-            p.text(hp + vec2(7.0, 0.0), egui::Align2::LEFT_CENTER, format!("{:.1}", offsets[i]), egui::FontId::proportional(9.0), pal::text());
+            p.line_segment([pos2(x, top), hp], Stroke::new(lw(5.0), pal::error().gamma_multiply(0.7)));
+            p.text(hp + vec2(7.0, 0.0), egui::Align2::LEFT_CENTER, format!("{:.1}", offsets[i]), fid(9.0), pal::text());
         }
         p.circle_filled(hp, if *drag == Some(i) { 6.0 } else { 4.5 }, pal::target());
-        p.text(pos2(x, rect.bottom() - 2.0), egui::Align2::CENTER_BOTTOM, format!("{}", i + 1), egui::FontId::proportional(9.0), pal::text());
+        p.text(pos2(x, rect.bottom() - 2.0), egui::Align2::CENTER_BOTTOM, format!("{}", i + 1), fid(9.0), pal::text());
     }
 }

@@ -241,7 +241,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             }
             None => {
-                let b = egui::Button::new(RichText::new("Render").strong().size(15.0).color(egui::Color32::BLACK)).fill(pal::accent()).min_size(egui::vec2(ui.available_width(), 30.0));
+                let b = egui::Button::new(RichText::new("Render").strong().size(ts(15.0)).color(pal::primary_text())).fill(pal::primary()).min_size(egui::vec2(ui.available_width(), 30.0));
                 if ui.add(b).clicked() {
                     d.start_render();
                 }

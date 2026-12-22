@@ -9,7 +9,7 @@ use egui::{RichText, Ui};
 
 pub fn panel(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
-        ui.menu_button(RichText::new("+ Add effect").size(14.0), |ui| {
+        ui.menu_button(RichText::new("+ Add effect").size(ts(14.0)), |ui| {
             egui::ScrollArea::vertical().max_height(500.0).show(ui, |ui| {
                 let mut cat = "";
                 for &ty in EffectType::ALL {
@@ -43,7 +43,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
     for (i, slot) in app.chain.iter_mut().enumerate() {
         egui::Frame::new()
             .fill(if slot.enabled { pal::bg_raised() } else { pal::bg_deep() })
-            .corner_radius(6.0)
+            .corner_radius(cr(6.0))
             .inner_margin(egui::Margin::same(6))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());

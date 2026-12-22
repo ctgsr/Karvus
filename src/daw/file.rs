@@ -80,12 +80,18 @@ enum ClipKind {
         gain: f32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         video: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "is_video_start")]
+        video_at: super::project::VideoAt,
         #[serde(default, skip_serializing_if = "is_no_fade")]
         fade_in: super::project::Fade,
         #[serde(default, skip_serializing_if = "is_no_fade")]
         fade_out: super::project::Fade,
     },
     Midi { notes: Vec<Note> },
+}
+
+fn is_video_start(v: &super::project::VideoAt) -> bool {
+    *v == Default::default()
 }
 
 fn is_no_fade(f: &super::project::Fade) -> bool {
@@ -110,6 +116,13 @@ struct ClipFile {
     fx: Vec<PluginFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     video_fx: Vec<crate::video::fx::VideoFx>,
+    /// MIDI clips: the pattern beat the clip starts at (left-trimmed).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    offset: f64,
+}
+
+fn is_zero_f64(x: &f64) -> bool {
+    *x == 0.0
 }
 
 fn is_zero_u8(x: &u8) -> bool {
@@ -172,11 +185,11 @@ struct SlotClipFile {
 
 fn clip_file(w: &mut Writer, c: &Clip) -> Result<ClipFile> {
     let kind = match &c.data {
-        ClipData::Audio(a) => ClipKind::Audio { file: w.audio(&a.buf, &c.name)?, offset: a.offset, gain: a.gain, video: a.video.clone(), fade_in: a.fade_in, fade_out: a.fade_out },
+        ClipData::Audio(a) => ClipKind::Audio { file: w.audio(&a.buf, &c.name)?, offset: a.offset, gain: a.gain, video: a.video.clone(), video_at: a.video_at, fade_in: a.fade_in, fade_out: a.fade_out },
         ClipData::Midi(n) => ClipKind::Midi { notes: n.clone() },
     };
     let fx = c.fx.iter().map(|s| w.plugin(s)).collect::<Result<Vec<_>>>()?;
-    Ok(ClipFile { pattern: c.pattern, name: c.name.clone(), start: c.start, len: c.len, muted: c.muted, kind, key: c.key, fx, video_fx: c.video_fx.clone() })
+    Ok(ClipFile { pattern: c.pattern, name: c.name.clone(), start: c.start, len: c.len, muted: c.muted, kind, key: c.key, fx, video_fx: c.video_fx.clone(), offset: c.offset })
 }
 
 /// Everything loading a clip needs besides the clip.
@@ -196,7 +209,7 @@ fn load_clip(d: &mut DawState, cf: &ClipFile, l: &mut ClipLoad) -> (Option<Clip>
     let cfx: Vec<PluginSlot> = cfx.into_iter().flatten().collect();
     let data = match &cf.kind {
         ClipKind::Midi { notes } => ClipData::Midi(notes.clone()),
-        ClipKind::Audio { file, offset, gain, video, fade_in, fade_out } => {
+        ClipKind::Audio { file, offset, gain, video, video_at, fade_in, fade_out } => {
             let buf = match l.audio.get(file) {
                 Some(b) => b.clone(),
                 None => match project_file(l.dir, file).and_then(|f| DawState::load_audio(&f, l.sr).map_err(|e| anyhow!("{e}"))) {
@@ -210,7 +223,7 @@ fn load_clip(d: &mut DawState, cf: &ClipFile, l: &mut ClipLoad) -> (Option<Clip>
                     }
                 },
             };
-            ClipData::Audio(AudioClip { buf, offset: *offset, gain: *gain, path: None, video: video.clone(), fade_in: *fade_in, fade_out: *fade_out })
+            ClipData::Audio(AudioClip { buf, offset: *offset, gain: *gain, path: None, video: video.clone(), video_at: if video_at.secs.is_finite() { *video_at } else { Default::default() }, fade_in: *fade_in, fade_out: *fade_out })
         }
     };
     let cid = d.project.new_id();
@@ -220,7 +233,7 @@ fn load_clip(d: &mut DawState, cf: &ClipFile, l: &mut ClipLoad) -> (Option<Clip>
         (_, 0) => d.project.new_id(),
         (_, p) => *l.patterns.entry(p).or_insert_with(|| d.project.new_id()),
     };
-    (Some(Clip { id: cid, name: cf.name.clone(), start: cf.start, len: cf.len, data, muted: cf.muted, pattern, key: cf.key.min(9), fx: cfx, video_fx: cf.video_fx.clone() }), ids)
+    (Some(Clip { id: cid, name: cf.name.clone(), start: cf.start, len: cf.len, data, muted: cf.muted, pattern, key: cf.key.min(9), fx: cfx, video_fx: cf.video_fx.clone(), offset: if cf.offset.is_finite() { cf.offset } else { 0.0 } }), ids)
 }
 
 #[derive(Serialize, Deserialize)]

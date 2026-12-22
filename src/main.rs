@@ -12,6 +12,7 @@ mod models;
 mod multisample;
 mod nostr;
 mod platform;
+mod prof;
 mod presets;
 mod rawimport;
 mod finder;

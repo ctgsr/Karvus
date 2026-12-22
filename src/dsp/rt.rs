@@ -325,7 +325,10 @@ impl Delay {
     pub fn push(&mut self, x: f32) -> f32 {
         let y = self.buf[self.pos];
         self.buf[self.pos] = x;
-        self.pos = (self.pos + 1) % self.buf.len();
+        self.pos += 1;
+        if self.pos == self.buf.len() {
+            self.pos = 0;
+        }
         y
     }
 }
@@ -468,16 +471,24 @@ impl DelayLine {
     fn at(&self, back: isize) -> f32 {
         let n = self.buf.len();
         let back = (back.max(0) as usize).min(n - 1);
-        self.buf[(self.w + n - 1 - back) % n]
+        // w + n - 1 - back is in 0..2n: one compare instead of a division
+        let k = self.w + n - 1 - back;
+        self.buf[if k >= n { k - n } else { k }]
     }
     /// The sample written `d` samples ago (`d` >= 1 is the last one written), interpolated.
     #[inline]
     pub fn read(&self, d: f32) -> f32 {
+        let n = self.buf.len();
         let d = d.clamp(1.0, self.max_delay().max(1.0));
-        let i = d.floor() as isize;
+        let i = d as usize;
         let t = d - i as f32;
-        // Hermite over the samples around the read point
-        let (xm1, x0, x1, x2) = (self.at(i - 2), self.at(i - 1), self.at(i), self.at(i + 1));
+        // Hermite over the samples around the read point (as `at`, without its conversions)
+        let base = self.w + n - 1;
+        let get = |back: usize| {
+            let k = base - back.min(n - 1);
+            self.buf[if k >= n { k - n } else { k }]
+        };
+        let (xm1, x0, x1, x2) = (get(i.saturating_sub(2)), get(i - 1), get(i), get(i + 1));
         let c1 = 0.5 * (x1 - xm1);
         let c2 = xm1 - 2.5 * x0 + 2.0 * x1 - 0.5 * x2;
         let c3 = 0.5 * (x2 - xm1) + 1.5 * (x0 - x1);

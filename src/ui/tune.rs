@@ -119,14 +119,14 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
             Some(h) => {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Detected").color(pal::text_dim()));
-                    ui.label(RichText::new(describe_hz(h, a4, conv)).size(22.0).strong().color(pal::contour()));
+                    ui.label(RichText::new(describe_hz(h, a4, conv)).size(ts(22.0)).strong().color(pal::contour()));
                     ui.label(RichText::new(format!("{h:.2} Hz")).monospace());
                 });
                 ui.label(RichText::new(format!("voiced {:.0}% of frames", a.track.voiced_ratio() * 100.0)).color(pal::text_dim()).small());
                 if let Some(t) = a.target_hz {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Target").color(pal::text_dim()));
-                        ui.label(RichText::new(describe_hz(t, a4, conv)).size(22.0).strong().color(pal::target()));
+                        ui.label(RichText::new(describe_hz(t, a4, conv)).size(ts(22.0)).strong().color(pal::target()));
                         ui.label(RichText::new(format!("{t:.2} Hz")).monospace());
                     });
                     let st = a.shift_semitones();

@@ -84,6 +84,13 @@ pub fn all() -> &'static [Tool] {
         },
         Tool { name: "get_notes", description: "The notes of a MIDI clip (key as MIDI number and name, start / length in beats, velocity).", schema: || obj(json!({ "clip": { "type": "integer" } }), &["clip"]), run: get_notes, edits: false },
         Tool {
+            name: "transform_notes",
+            description: "Run a piano-roll note tool on MIDI clips (all their notes), as one undo step. Tools: Quantize, Humanize, Strum, Flam, Arpeggiate, Chop, Velocity, Length, Reverse, Mirror, Meter (time signature: From / To like \"4/4\" and \"3/4\", Mode \"Drop / repeat a beat\" or \"Squeeze / stretch bars\", Beat: 0 = the last, \"Set the song's signature\"), Swing (Rate 1/8 1/16 1/32, From / To in %: 50 straight, 66 triplet shuffle; From 66 To 50 straightens), Stretch (Amount %: 200 half time, 50 double time), ChangeScale (From key, From scale, To key, To scale: e.g. C Major to A \"Natural minor\"). params maps a parameter name to a number, or to a choice's label; leave one out for its default. Meter and Stretch move the clips too.",
+            schema: || obj(json!({ "clips": { "type": "array", "items": { "type": "integer" }, "description": "MIDI clip ids" }, "tool": { "type": "string" }, "params": { "type": "object" } }), &["clips", "tool"]),
+            run: transform_notes,
+            edits: true,
+        },
+        Tool {
             name: "move_clip",
             description: "Move or resize a clip: start (beat), length (beats), track, mute.",
             schema: || obj(json!({ "clip": { "type": "integer" }, "start": { "type": "number" }, "length": { "type": "number" }, "track": track_arg(), "mute": { "type": "boolean" } }), &["clip"]),
@@ -541,6 +548,46 @@ fn set_notes(c: &mut Ctx, a: &Value) -> Result<Value> {
     c.daw.selected_clip = Some(clip);
     c.daw.sync_patterns();
     Ok(json!({ "notes": n }))
+}
+
+fn transform_notes(c: &mut Ctx, a: &Value) -> Result<Value> {
+    use crate::daw::notefn::NoteFn;
+    use crate::dsp::effects::PK;
+    let name = a.get("tool").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("tool is missing"))?;
+    let f = NoteFn::from_name(name).ok_or_else(|| anyhow!("no note tool {name:?} (one of: {})", NoteFn::ALL.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>().join(", ")))?;
+    let clips: Vec<u64> = a.get("clips").and_then(|v| v.as_array()).map(|v| v.iter().filter_map(|x| x.as_u64()).collect()).unwrap_or_default();
+    if clips.is_empty() {
+        bail!("clips is empty");
+    }
+    for &id in &clips {
+        midi_notes_mut(c.daw, id)?;
+    }
+    let mut params = f.defaults();
+    if let Some(m) = a.get("params").and_then(|v| v.as_object()) {
+        let norm = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+        for (k, v) in m {
+            let i = f.params().iter().position(|p| norm(p.name) == norm(k)).ok_or_else(|| anyhow!("{} has no parameter {k:?} (it has: {})", f.name(), f.params().iter().map(|p| p.name).collect::<Vec<_>>().join(", ")))?;
+            let pd = &f.params()[i];
+            params[i] = match (v, pd.kind) {
+                (Value::Number(n), _) => n.as_f64().unwrap_or(0.0) as f32,
+                (Value::Bool(b), _) => *b as u8 as f32,
+                (Value::String(s), PK::Choice(opts)) => opts.iter().position(|o| norm(o) == norm(s)).ok_or_else(|| anyhow!("{k}: {s:?} is not one of {}", opts.join(", ")))? as f32,
+                _ => bail!("{k}: give a number"),
+            }
+            .clamp(pd.min, pd.max);
+        }
+    }
+    let grid = c.daw.pr.snap;
+    c.daw.transform_clips(f, &params, clips[0], &clips, grid);
+    // linked copies follow
+    c.daw.selected_clip = Some(clips[0]);
+    c.daw.sync_patterns();
+    if f == NoteFn::Meter && params[4] > 0.5 {
+        let (num, den) = crate::daw::notefn::sig(params[1]);
+        c.daw.set_song_signature(num, den);
+    }
+    let out: Vec<Value> = clips.iter().filter_map(|&id| c.daw.project.clip(id)).map(|(_, cl)| json!({ "clip": cl.id, "start": cl.start, "length": cl.len, "notes": match &cl.data { ClipData::Midi(n) => n.len(), _ => 0 } })).collect();
+    Ok(json!({ "tool": f.name(), "clips": out }))
 }
 
 fn get_notes(c: &mut Ctx, a: &Value) -> Result<Value> {

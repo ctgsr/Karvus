@@ -23,12 +23,15 @@ pub fn window(app: &mut App, ui: &mut Ui) {
         .show(ui.ctx(), |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| panel(app, ui));
         });
+    if !open {
+        crate::ui::daw::share::settings_closed(app);
+    }
     app.settings_open = open;
 }
 
 /// Save changed settings once the pointer is up (not on every frame of a drag), and apply
 /// the ones that only apply then (the UI scale).
-fn commit(app: &mut App, ui: &Ui) {
+pub(super) fn commit(app: &mut App, ui: &Ui) {
     if app.prefs != crate::settings::get() && !ui.input(|i| i.pointer.any_down()) {
         app.prefs.sanitize();
         if let Err(e) = crate::settings::save(&app.prefs) {
@@ -39,82 +42,9 @@ fn commit(app: &mut App, ui: &Ui) {
 }
 
 fn appearance(app: &mut App, ui: &mut Ui) {
-    use crate::ui::theme::PRESETS;
     section(ui, "Appearance");
     card(ui, |ui| {
-        let p = &mut app.prefs;
-        ui.horizontal(|ui| {
-            ui.label("Theme");
-            egui::ComboBox::from_id_salt("set_theme").selected_text(p.theme.clone()).show_ui(ui, |ui| {
-                for (name, pal) in PRESETS {
-                    if ui.selectable_label(p.theme == *name, *name).clicked() {
-                        p.theme = name.to_string();
-                        p.palette = *pal;
-                    }
-                }
-            });
-            if let Some((_, pal)) = PRESETS.iter().find(|(n, _)| *n == p.theme).filter(|(_, pal)| *pal != p.palette) {
-                if ui.small_button("Reset colours").clicked() {
-                    p.palette = *pal;
-                }
-            }
-        });
-        // the colours, live
-        let before = p.palette;
-        let c = &mut p.palette;
-        egui::Grid::new("set_colours").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
-            let rows: [(&str, &mut [u8; 3], &str); 11] = [
-                ("Accent", &mut c.accent, "Highlights, selections, notes"),
-                ("Waveform", &mut c.wave, "Waveforms and second highlights"),
-                ("Playhead", &mut c.playhead, "The playhead"),
-                ("Markers", &mut c.target, "Targets, roots, scenes"),
-                ("Contour", &mut c.contour, "Pitch contours"),
-                ("Good", &mut c.good, "OK messages"),
-                ("Warning", &mut c.warn, "Warnings"),
-                ("Editors", &mut c.bg_deep, "Behind grids and editors"),
-                ("Panels", &mut c.bg, "Panels"),
-                ("Windows", &mut c.bg_raised, "Windows and cards"),
-                ("Dim text", &mut c.text_dim, "Secondary text"),
-            ];
-            for (i, (name, rgb, help)) in rows.into_iter().enumerate() {
-                ui.label(name).hint(help);
-                egui::color_picker::color_edit_button_srgb(ui, rgb).hint(help);
-                if i % 2 == 1 {
-                    ui.end_row();
-                }
-            }
-        });
-        if p.palette != before {
-            if !PRESETS.iter().any(|(n, pal)| *n == p.theme && *pal == p.palette) {
-                p.theme = PRESETS.iter().find(|(_, pal)| *pal == p.palette).map(|(n, _)| n.to_string()).unwrap_or_else(|| "Custom".into());
-            }
-            // colours show at once
-            crate::ui::theme::set(ui.ctx(), p.palette);
-        }
-        ui.horizontal(|ui| {
-            if ui.button("Export theme…").hint("Save these colours to a .json file").clicked() {
-                let name = p.theme.clone();
-                if let Some(f) = rfd::FileDialog::new().add_filter("Karvus theme", &["json"]).set_file_name(format!("{name}.json")).save_file() {
-                    let t = crate::ui::theme::ThemeFile { name, palette: p.palette };
-                    app.status = match t.save(&f) {
-                        Ok(()) => format!("Theme saved to {}", f.display()),
-                        Err(e) => format!("Couldn't save the theme: {e}"),
-                    };
-                }
-            }
-            if ui.button("Import theme…").hint("Load colours from a theme file").clicked() {
-                if let Some(f) = rfd::FileDialog::new().add_filter("Karvus theme", &["json"]).pick_file() {
-                    match crate::ui::theme::ThemeFile::load(&f) {
-                        Ok(t) => {
-                            p.theme = t.name;
-                            p.palette = t.palette;
-                            crate::ui::theme::set(ui.ctx(), p.palette);
-                        }
-                        Err(e) => app.status = format!("Couldn't load the theme: {e}"),
-                    }
-                }
-            }
-        });
+        super::themes::picker(&mut app.themes, &mut app.prefs, ui);
         let p = &mut app.prefs;
         ui.horizontal(|ui| {
             ui.label("Interface size");
@@ -463,6 +393,9 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         });
         ui.checkbox(&mut app.prefs.video_hw_encode, "Encode MP4 renders on the graphics card").hint("H.264 / H.265 through NVENC, Quick Sync, AMF or VA-API when ffmpeg can use one here; software otherwise");
     });
+
+    section(ui, "Nostr sharing");
+    card(ui, |ui| crate::ui::daw::share::settings_section(app, ui));
 
     section(ui, "Assistants (MCP)");
     card(ui, |ui| {

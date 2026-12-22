@@ -129,17 +129,17 @@ pub struct Editor<'a> {
 pub fn edit<P: CurvePoint>(ui: &mut Ui, e: &Editor, pts: &mut Vec<P>, sel: &mut Option<usize>, background: impl FnOnce(&Painter, Rect)) -> bool {
     let (rect, resp) = ui.allocate_exact_size(e.size, Sense::click_and_drag());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 4.0, pal::bg());
-    let grid = Stroke::new(1.0, pal::text_dim().gamma_multiply(0.18));
+    p.rect_filled(rect, cr(4.0), pal::graph());
+    let grid = Stroke::new(lw(1.0), pal::text_dim().gamma_multiply(0.18));
     for (y, l) in e.grid_y {
         let a = e.axes.pos(rect, e.axes.x0, *y);
         p.line_segment([pos2(rect.left(), a.y), pos2(rect.right(), a.y)], grid);
-        p.text(pos2(rect.left() + 3.0, a.y - 1.0), egui::Align2::LEFT_BOTTOM, *l, egui::FontId::proportional(9.0), pal::text_dim());
+        p.text(pos2(rect.left() + 3.0, a.y - 1.0), egui::Align2::LEFT_BOTTOM, *l, fid(9.0), pal::text_dim());
     }
     for (x, l) in e.grid_x {
         let a = e.axes.pos(rect, *x, e.axes.y0);
         p.line_segment([pos2(a.x, rect.top()), pos2(a.x, rect.bottom())], grid);
-        p.text(pos2(a.x + 2.0, rect.bottom() - 2.0), egui::Align2::LEFT_BOTTOM, *l, egui::FontId::proportional(9.0), pal::text_dim());
+        p.text(pos2(a.x + 2.0, rect.bottom() - 2.0), egui::Align2::LEFT_BOTTOM, *l, fid(9.0), pal::text_dim());
     }
     background(&p, rect);
     let mut changed = false;
@@ -212,7 +212,7 @@ pub fn edit<P: CurvePoint>(ui: &mut Ui, e: &Editor, pts: &mut Vec<P>, sel: &mut 
                 e.axes.pos(rect, x, f(x))
             })
             .collect();
-        p.add(egui::Shape::line(line, Stroke::new(2.0, pal::accent())));
+        p.add(egui::Shape::line(line, Stroke::new(lw(2.0), pal::accent())));
     }
     for (i, q) in pts.iter().enumerate() {
         let (x, y) = q.xy();
@@ -246,7 +246,7 @@ pub fn wave_behind(p: &Painter, r: Rect, buf: &AudioBuf) {
         let (a, b) = (c * x.len() / cols, ((c + 1) * x.len() / cols).max(c * x.len() / cols + 1).min(x.len()));
         let pk = x[a..b].iter().fold(0.0f32, |m, s| m.max(s.abs())).min(1.0);
         let xx = r.left() + c as f32;
-        p.line_segment([pos2(xx, mid - pk * r.height() * 0.45), pos2(xx, mid + pk * r.height() * 0.45)], Stroke::new(1.0, pal::wave().gamma_multiply(0.25)));
+        p.line_segment([pos2(xx, mid - pk * r.height() * 0.45), pos2(xx, mid + pk * r.height() * 0.45)], Stroke::new(lw(1.0), pal::wave().gamma_multiply(0.25)));
     }
 }
 
@@ -277,7 +277,7 @@ pub fn reduction_map(input: &AudioBuf, output: &AudioBuf) -> Vec<Vec<f32>> {
 pub fn heatmap(ui: &mut Ui, map: &[Vec<f32>], size: egui::Vec2) {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 4.0, pal::bg());
+    p.rect_filled(rect, cr(4.0), pal::graph());
     if map.is_empty() {
         return;
     }

@@ -12,9 +12,9 @@
 //! a digital readout.
 
 use crate::ui::HintExt as _;
-use crate::ui::color;
+use crate::ui::{color, parts};
 use crate::ui::theme::*;
-use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Response, Sense, Stroke, StrokeKind, Ui};
+use egui::{pos2, vec2, Align2, Color32, CornerRadius, Rect, Response, Sense, Stroke, StrokeKind, Ui};
 
 /// Linear gain (0..2, +6 dB at the top) -> fader position (0..1).
 pub fn to_pos(amp: f32) -> f32 {
@@ -69,74 +69,42 @@ pub fn fader(ui: &mut Ui, v: &mut f32, height: f32, _col: Color32) -> Response {
     // no mouse wheel: scrolling a panel past a fader must not move it
     let p = ui.painter();
     let ink = pal::text();
-    p.rect(groove, 4.0, pal::bg_deep(), Stroke::new(1.0, ink.gamma_multiply(0.1)), StrokeKind::Inside);
+    let look = current().style.fader;
+    let cy = y_of(to_pos(*v));
+    parts::fader_groove(p, look, groove, cy);
     for db in DB_STOPS {
         let y = y_of(to_pos(10f32.powf(db / 20.0)));
         let unity = db == 0.0;
-        let (w, c) = if unity { (groove.width(), pal::accent().gamma_multiply(0.55)) } else { (groove.width() - 8.0, ink.gamma_multiply(0.12)) };
-        p.line_segment([pos2(groove.center().x - w / 2.0, y), pos2(groove.center().x + w / 2.0, y)], Stroke::new(1.0, c));
+        let (w, c) = if unity { (groove.width(), pal::fader_fill().gamma_multiply(0.55)) } else { (groove.width() - 8.0, ink.gamma_multiply(0.12)) };
+        p.line_segment([pos2(groove.center().x - w / 2.0, y), pos2(groove.center().x + w / 2.0, y)], Stroke::new(lw(1.0), c));
         let label = if db > 0.0 { format!("+{db:.0}") } else { format!("{db:.0}") };
         let ly = y.clamp(rect.top() + 4.0, rect.bottom() - 4.0);
-        p.text(pos2(rect.left() + LEGEND_W, ly), Align2::RIGHT_CENTER, label, FontId::proportional(8.0), if unity { pal::accent().gamma_multiply(0.8) } else { ink.gamma_multiply(0.4) });
+        p.text(pos2(rect.left() + LEGEND_W, ly), Align2::RIGHT_CENTER, label, fid(8.0), if unity { pal::fader_fill().gamma_multiply(0.8) } else { ink.gamma_multiply(0.4) });
     }
     // the cap
-    let cy = y_of(to_pos(*v));
     let cap = Rect::from_center_size(pos2(groove.center().x, cy), vec2(30.0, HANDLE_H));
-    let base = pal::dk(0x50, 0x50, 0x50);
+    let base = pal::fader_cap();
     let fill = if r.dragged() { color::pressed(base) } else if r.hovered() { color::hovered(base) } else { base };
-    p.rect_filled(cap.translate(vec2(0.0, 2.0)), 3.0, Color32::from_black_alpha(110));
-    p.rect_filled(cap, 3.0, fill);
-    p.rect_filled(Rect::from_center_size(cap.center(), vec2(16.0, 2.0)), 1.0, pal::bg());
+    parts::fader_cap(p, look, cap, fill);
     r.hint(format!("{} dB (double-click: 0 dB, Shift: fine)", db_text(*v)))
-}
-
-/// The meter colour at a position along the bar (0 = bottom, 1 = full): green, through
-/// yellow at three quarters, to orange at the top.
-fn meter_color(pos: f32) -> Color32 {
-    let (g, y, o) = (Color32::from_rgb(0x2B, 0xD7, 0x00), Color32::from_rgb(0xF7, 0xFF, 0x11), Color32::from_rgb(0xFF, 0x9C, 0x11));
-    let p = pos.clamp(0.0, 1.0);
-    if p < 0.75 { lerp(g, y, p / 0.75) } else { lerp(y, o, (p - 0.75) / 0.25) }
-}
-
-fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
-    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
 }
 
 /// A vertical stereo meter (levels and peak markers as linear amplitude). Over full
 /// scale the marker turns red.
 pub fn vmeter_peak(ui: &mut Ui, m: [f32; 2], peak: [f32; 2], height: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(11.0, height), Sense::hover());
+    let theme = current();
     let p = ui.painter();
     for (i, v) in m.iter().enumerate() {
         let bar = Rect::from_min_size(pos2(rect.left() + i as f32 * 6.0, rect.top()), vec2(5.0, rect.height()));
-        p.rect_filled(bar, 2.0, pal::bg_deep());
-        let t = to_pos(*v);
-        if t > 0.0 {
-            // a gradient: the hot colour at the top of the bar's range
-            let top = bar.bottom() - t * bar.height();
-            let mut mesh = egui::Mesh::default();
-            let steps = 4;
-            for k in 0..=steps {
-                let f = k as f32 / steps as f32 * t;
-                let y = bar.bottom() - f * bar.height();
-                let c = meter_color(f);
-                mesh.colored_vertex(pos2(bar.left(), y.max(top)), c);
-                mesh.colored_vertex(pos2(bar.right(), y.max(top)), c);
-            }
-            for k in 0..steps as u32 {
-                let a = k * 2;
-                mesh.add_triangle(a, a + 1, a + 2);
-                mesh.add_triangle(a + 1, a + 3, a + 2);
-            }
-            p.add(mesh);
-        }
+        p.rect_filled(bar, cr(2.0), pal::meter_back());
+        parts::meter(p, theme.style.meter, bar, to_pos(*v), |f| parts::meter_color(&theme, f));
         let pk = peak[i].max(*v);
         if pk > 1e-4 {
             let over = pk > 1.0;
             let y = bar.bottom() - to_pos(pk) * bar.height();
             let h = if over { 2.0 } else { 1.5 };
-            let c = if over { Color32::from_rgb(0xFF, 0x47, 0x47) } else { pal::text().gamma_multiply(0.25 + 0.6 * pk.min(1.0)) };
+            let c = if over { pal::meter_over() } else { pal::text().gamma_multiply(0.25 + 0.6 * pk.min(1.0)) };
             p.rect_filled(Rect::from_min_size(pos2(bar.left(), y), vec2(bar.width(), h)), 0.0, c);
         }
     }
@@ -147,9 +115,9 @@ pub fn peak_box(ui: &mut Ui, hold: f32, width: f32) -> bool {
     let (rect, r) = ui.allocate_exact_size(vec2(width, 16.0), Sense::click());
     let over = hold > 1.0;
     let p = ui.painter();
-    p.rect_filled(rect, 4.0, if over { Color32::from_rgb(0xFF, 0x47, 0x47) } else { pal::bg_deep() });
+    p.rect_filled(rect, cr(4.0), if over { pal::meter_over() } else { pal::meter_back() });
     let txt = if hold <= 1e-5 { "-inf".to_string() } else { format!("{:.1}", 20.0 * hold.log10()) };
-    p.text(rect.center(), Align2::CENTER_CENTER, txt, FontId::monospace(9.5), if over { color::DARK_INK } else { pal::text().gamma_multiply(0.8) });
+    p.text(rect.center(), Align2::CENTER_CENTER, txt, fmono(9.5), if over { color::polarity_text(pal::meter_over()) } else { pal::text().gamma_multiply(0.8) });
     r.hint("Highest peak (click to reset)").clicked()
 }
 
@@ -181,17 +149,21 @@ pub fn knob(ui: &mut Ui, v: &mut f32, min: f32, max: f32, zero: f32, size: f32) 
         let pts: Vec<egui::Pos2> = (0..=n).map(|i| a + (b - a) * i as f32 / n as f32).map(|t| c + vec2(t.cos(), t.sin()) * rad).collect();
         p.add(egui::Shape::line(pts, Stroke::new(w, col)));
     };
-    arc(start, end, color::hovered(pal::bg()));
     let (nz, nv) = (norm(zero), norm(*v));
+    let shape = parts::Knob { centre: c, radius: scale * 0.46, from: start, to: end, zero: nz, t: nv, value: if r.hovered() || r.dragged() { pal::knob_hover() } else { pal::knob_value() } };
+    if shape.draw(p, current().style.knob) {
+        return r;
+    }
+    arc(start, end, color::hovered(pal::knob_track()));
     let intensity = (nv - nz).abs() / nz.max(1.0 - nz).max(1e-6);
-    arc(ang(nz.min(nv)), ang(nz.max(nv)), lerp(color::hovered(pal::text_dim()), pal::accent(), intensity));
+    arc(ang(nz.min(nv)), ang(nz.max(nv)), color::blend(color::hovered(pal::text_dim()), pal::knob_value(), intensity));
     let body = scale * 0.33;
-    p.circle_filled(c, body, ui.visuals().widgets.inactive.bg_fill);
+    p.circle_filled(c, body, pal::knob_body());
     let a = ang(nv);
     let dir = vec2(a.cos(), a.sin());
-    p.line_segment([c + dir * body, c + dir * body * 0.4], Stroke::new((3.0 * scale / 80.0).max(1.5), pal::text()));
+    p.line_segment([c + dir * body, c + dir * body * 0.4], Stroke::new((3.0 * scale / 80.0).max(1.5), pal::knob_pointer()));
     if r.hovered() {
-        p.circle_filled(c, body, Color32::from_white_alpha(30));
+        p.circle_filled(c, body, pal::text().gamma_multiply(0.12));
     }
     r
 }
@@ -201,10 +173,10 @@ pub fn balance(ui: &mut Ui, v: &mut f32) -> Response {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let dim = pal::text().gamma_multiply(0.4);
-        ui.label(egui::RichText::new("L").size(8.0).color(dim));
+        ui.label(egui::RichText::new("L").size(ts(8.0)).color(dim));
         let r = knob(ui, v, -1.0, 1.0, 0.0, 26.0);
-        ui.label(egui::RichText::new("R").size(8.0).color(dim));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(egui::RichText::new(pan_text(*v)).size(10.0)));
+        ui.label(egui::RichText::new("R").size(ts(8.0)).color(dim));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(egui::RichText::new(pan_text(*v)).size(ts(10.0))));
         r.hint("Balance (double-click: centre)")
     })
     .inner
@@ -218,12 +190,12 @@ pub fn pan_text(v: f32) -> String {
 
 /// A digital readout: a dark box with a small caption over large monospace digits.
 pub fn lcd(ui: &mut Ui, caption: &str, text: &str, width: f32, col: Color32) -> Response {
-    let (rect, r) = ui.allocate_exact_size(vec2(width, 34.0), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(vec2(width, 34.0) * label_room(), Sense::click());
     let p = ui.painter();
-    p.rect_filled(rect, 4.0, pal::bg_deep());
-    p.rect_stroke(rect, 4.0, Stroke::new(1.0, pal::bg_raised()), StrokeKind::Inside);
-    p.text(pos2(rect.left() + 6.0, rect.top() + 3.0), Align2::LEFT_TOP, caption, FontId::proportional(8.5), pal::text_dim());
-    p.text(pos2(rect.right() - 6.0, rect.bottom() - 2.0), Align2::RIGHT_BOTTOM, text, FontId::monospace(17.0), col);
+    p.rect_filled(rect, cr(4.0), pal::lcd());
+    p.rect_stroke(rect, cr(4.0), Stroke::new(lw(1.0), pal::bg_raised()), StrokeKind::Inside);
+    p.text(pos2(rect.left() + 6.0, rect.top() + 3.0), Align2::LEFT_TOP, caption, fid(8.5), pal::text_dim());
+    p.text(pos2(rect.right() - 6.0, rect.bottom() - 2.0), Align2::RIGHT_BOTTOM, text, fmono(17.0), col);
     r
 }
 
@@ -245,16 +217,13 @@ pub enum ChipKind {
 /// One chip of a pill: label, set, kind, help.
 pub struct Chip<'a>(pub &'a str, pub bool, pub ChipKind, pub &'a str);
 
-pub const SOLO_GREEN: Color32 = Color32::from_rgb(0x00, 0x9B, 0x86);
-pub const RECORD_PINK: Color32 = Color32::from_rgb(0xD9, 0x03, 0x68);
-
 /// A pill of 18×18 channel-state chips (mute, solo, record, phase…) joined with flat inner
 /// corners. Returns the index of the chip clicked.
 pub fn chips(ui: &mut Ui, chips: &[Chip]) -> Option<usize> {
     const S: f32 = 18.0;
     let n = chips.len();
     // letters are square; words get room
-    let font = FontId::proportional(9.0);
+    let font = fid(9.0);
     let widths: Vec<f32> = chips.iter().map(|c| if c.0.chars().count() <= 1 { S } else { (ui.fonts_mut(|f| f.layout_no_wrap(c.0.to_string(), font.clone(), Color32::WHITE).size().x) + 10.0).max(S) }).collect();
     // the pill's own id (unique where it sits), so pills side by side in one scope (the
     // mixer's strips) don't share chip ids and click each other
@@ -268,9 +237,9 @@ pub fn chips(ui: &mut Ui, chips: &[Chip]) -> Option<usize> {
         let resp = ui.interact(r, pill.id.with(("chip", i)), Sense::click());
         let set_fill = match kind {
             ChipKind::Accent | ChipKind::Ghost => pal::accent(),
-            ChipKind::Solo => SOLO_GREEN,
-            ChipKind::Mute => pal::text(),
-            ChipKind::Record => RECORD_PINK,
+            ChipKind::Solo => pal::solo(),
+            ChipKind::Mute => pal::mute(),
+            ChipKind::Record => pal::record(),
         };
         let ghost = matches!(kind, ChipKind::Ghost);
         let base = if *on {
@@ -281,7 +250,7 @@ pub fn chips(ui: &mut Ui, chips: &[Chip]) -> Option<usize> {
             button
         };
         let fill = if ghost && !*on && resp.hovered() {
-            Color32::from_white_alpha(26)
+            pal::text().gamma_multiply(0.1)
         } else if resp.is_pointer_button_down_on() {
             color::pressed(base)
         } else if resp.hovered() {
@@ -294,7 +263,7 @@ pub fn chips(ui: &mut Ui, chips: &[Chip]) -> Option<usize> {
         } else if ghost {
             pal::text().gamma_multiply(0.62)
         } else if matches!(kind, ChipKind::Record) {
-            Color32::from_rgb(0xFF, 0x5F, 0x9E)
+            pal::record_text()
         } else {
             pal::text()
         };

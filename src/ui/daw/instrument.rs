@@ -59,7 +59,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let rack_rect = Rect::from_min_size(full.min, vec2(RACK_W, full.height()));
     let edit_rect = Rect::from_min_max(pos2(full.left() + RACK_W + 10.0, full.top()), full.max);
     ui.allocate_rect(full, Sense::hover());
-    ui.painter().line_segment([pos2(full.left() + RACK_W + 4.0, full.top()), pos2(full.left() + RACK_W + 4.0, full.bottom())], Stroke::new(1.0, pal::bg_raised()));
+    ui.painter().line_segment([pos2(full.left() + RACK_W + 4.0, full.top()), pos2(full.left() + RACK_W + 4.0, full.bottom())], Stroke::new(lw(1.0), pal::bg_raised()));
 
     let mut rack_ui = ui.new_child(egui::UiBuilder::new().max_rect(rack_rect).layout(egui::Layout::top_down(egui::Align::Min)));
     rack(app, &mut rack_ui, tid);
@@ -74,7 +74,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         _ => {
             ed.add_space(30.0);
             ed.vertical_centered(|ui| {
-                ui.label(RichText::new("The rack is empty.").size(15.0));
+                ui.label(RichText::new("The rack is empty.").size(ts(15.0)));
                 ui.label(RichText::new("Use '+ Add instrument' to load the Karvus Sampler or any VST / CLAP instrument. Add several to layer them.").color(pal::text_dim()));
             });
         }
@@ -120,8 +120,8 @@ fn rack_cards(d: &mut crate::daw::DawState, conv: OctaveConvention, ui: &mut Ui,
         let card = ui.scope_builder(egui::UiBuilder::new().id_salt(("slot", slot.id)).sense(Sense::click()), |ui| {
             egui::Frame::new()
             .fill(if selected { pal::bg_raised() } else { pal::dk(28, 29, 37) })
-            .stroke(Stroke::new(1.0, if selected { col } else { pal::dk(44, 46, 58) }))
-            .corner_radius(6.0)
+            .stroke(Stroke::new(lw(1.0), if selected { col } else { pal::dk(44, 46, 58) }))
+            .corner_radius(cr(6.0))
             .inner_margin(egui::Margin::same(6))
             .show(ui, |ui| {
                 ui.set_width(RACK_W - 22.0);
@@ -185,8 +185,15 @@ fn rack_cards(d: &mut crate::daw::DawState, conv: OctaveConvention, ui: &mut Ui,
                     match &slot.video {
                         Some(v) => {
                             let file = crate::video::source_label(v);
-                            ui.add(egui::Label::new(RichText::new(&file).small().color(pal::target())).truncate()).hint(format!("{}\nThe notes this instrument plays show this video. Flip, effects and layout are in the Video window.", v.display()));
-                            if ui.small_button("×").hint("Stop sending the video (the sound stays)").clicked() {
+                            // the button first, from the right: the name gets the room left over
+                            let clear = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let clear = ui.small_button("×").hint("Stop sending the video (the sound stays)").clicked();
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(&file).small().color(pal::target())).truncate()).hint(format!("{}\nThe notes this instrument plays show this video. Flip, effects and layout are in the Video window.", v.display()));
+                                });
+                                clear
+                            });
+                            if clear.inner {
                                 slot.video = None;
                                 actions.push(RackAction::Changed);
                             }
@@ -256,7 +263,7 @@ fn plugin_panel(app: &mut App, ui: &mut Ui, tid: u64, sid: u64) {
     let fmt = p.r.format.label();
     let path = p.r.path.display().to_string();
     ui.horizontal(|ui| {
-        ui.label(RichText::new(&name).strong().size(16.0).color(pal::wave()));
+        ui.label(RichText::new(&name).strong().size(ts(16.0)).color(pal::wave()));
         ui.label(RichText::new(fmt).small().monospace().color(pal::text_dim())).hint(path);
     });
     plugin_controls(ui, &plugin, shared.as_deref(), &format!("inst{sid}"), &mut app.daw.plugin_filter);
@@ -359,7 +366,7 @@ struct Deferred {
 fn module<R>(ui: &mut Ui, title: &str, w: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::new()
         .fill(pal::bg_raised())
-        .corner_radius(8.0)
+        .corner_radius(cr(8.0))
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.set_width(w);
@@ -456,7 +463,9 @@ fn sub_tabs(ui: &mut Ui, s: &mut Sampler, col: Color32) -> SubAct {
         for i in 0..=s.subs.len() {
             let sel = s.sel_sub == i;
             let c = if i == 0 { col } else { super::pianoroll::sub_color(i as u8) };
-            let label = RichText::new(format!("{} {}", if i == 0 { "·".to_string() } else { i.to_string() }, s.unit_name(i))).color(if sel { Color32::BLACK } else { c });
+            let name = s.unit_name(i);
+            let short = if name.chars().count() > 26 { format!("{}…", name.chars().take(25).collect::<String>()) } else { name };
+            let label = RichText::new(format!("{} {short}", if i == 0 { "·".to_string() } else { i.to_string() })).color(if sel { crate::ui::color::polarity_text(c) } else { c });
             let r = ui.add(egui::Button::new(label).fill(if sel { c } else { pal::bg_raised() })).hint(if i == 0 { "The main sample: notes without a sub-sampler play it" } else { "A sub-sampler: notes pick it in the piano roll (Shift+number)" });
             if r.clicked() {
                 s.sel_sub = i;
@@ -643,7 +652,7 @@ fn waveform(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention) 
     let h = (ui.available_height() * 0.3).clamp(56.0, 120.0);
     let (wr, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click_and_drag());
     let p = ui.painter_at(wr);
-    p.rect_filled(wr, 6.0, pal::bg_deep());
+    p.rect_filled(wr, cr(6.0), pal::wave_back());
     let mut dropped = None;
     if let Some(path) = resp.dnd_release_payload::<PathBuf>() {
         dropped = Some((*path).clone());
@@ -652,17 +661,17 @@ fn waveform(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention) 
         dropped = Some(f);
     }
     if resp.dnd_hover_payload::<PathBuf>().is_some() {
-        p.rect_stroke(wr, 6.0, Stroke::new(2.0, pal::accent()), egui::StrokeKind::Inside);
+        p.rect_stroke(wr, cr(6.0), Stroke::new(lw(2.0), pal::accent()), egui::StrokeKind::Inside);
     }
     let Some(b) = s.sample.clone() else {
-        p.text(wr.center(), egui::Align2::CENTER_CENTER, "Drop a sample here (or on the track)", egui::FontId::proportional(15.0), pal::text_dim());
+        p.text(wr.center(), egui::Align2::CENTER_CENTER, "Drop a sample here (or on the track)", fid(15.0), pal::text_dim());
         return dropped;
     };
     draw_wave(&p, wr.shrink2(vec2(0.0, 10.0)), &b, col);
     let st = &mut s.settings;
     let xs = |f: f64| wr.left() + (f as f32) * wr.width();
     let fx = |x: f32| ((x - wr.left()) / wr.width()).clamp(0.0, 1.0) as f64;
-    let shade = Color32::from_black_alpha(160);
+    let shade = pal::trim_shade();
     p.rect_filled(Rect::from_x_y_ranges(wr.left()..=xs(st.start), wr.y_range()), 0.0, shade);
     p.rect_filled(Rect::from_x_y_ranges(xs(st.end)..=wr.right(), wr.y_range()), 0.0, shade);
     let reg = (st.end - st.start).max(1e-6);
@@ -670,19 +679,19 @@ fn waveform(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention) 
     let la = st.start + st.loop_start * reg;
     let lb = st.start + st.loop_end * reg;
     if looping {
-        p.rect_filled(Rect::from_x_y_ranges(xs(la)..=xs(lb), wr.top()..=wr.top() + 8.0), 2.0, pal::target());
-        p.rect_filled(Rect::from_x_y_ranges(xs(la)..=xs(lb), wr.y_range()), 0.0, Color32::from_rgba_unmultiplied(255, 160, 60, 18));
+        p.rect_filled(Rect::from_x_y_ranges(xs(la)..=xs(lb), wr.top()..=wr.top() + 8.0), cr(2.0), pal::target());
+        p.rect_filled(Rect::from_x_y_ranges(xs(la)..=xs(lb), wr.y_range()), 0.0, pal::target().gamma_multiply(0.07));
     }
     // syllables: numbered parts, banded
     for (i, sy) in st.syllables.iter().enumerate() {
         let r = Rect::from_x_y_ranges(xs(sy.start)..=xs(sy.end), wr.top() + 22.0..=wr.top() + 38.0);
-        p.rect_filled(r.shrink2(vec2(1.0, 0.0)), 3.0, pal::accent().gamma_multiply(if i % 2 == 0 { 0.30 } else { 0.18 }));
+        p.rect_filled(r.shrink2(vec2(1.0, 0.0)), cr(3.0), pal::accent().gamma_multiply(if i % 2 == 0 { 0.30 } else { 0.18 }));
         let label = if sy.text.is_empty() { format!("{}", i + 1) } else { format!("{} {}", i + 1, sy.text) };
-        p.with_clip_rect(r).text(r.left_center() + vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(11.0), pal::text());
+        p.with_clip_rect(r).text(r.left_center() + vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, label, fid(11.0), pal::text());
     }
     // handles: 0 start, 1 end, 2 loop start, 3 loop end, 4 + i syllable marker i
     let handles: Vec<(usize, f32, Color32, &str)> = {
-        let mut v = vec![(0, xs(st.start), pal::good(), "S"), (1, xs(st.end), Color32::from_rgb(255, 90, 90), "E")];
+        let mut v = vec![(0, xs(st.start), pal::good(), "S"), (1, xs(st.end), pal::error(), "E")];
         if looping {
             v.push((2, xs(la), pal::target(), "L"));
             v.push((3, xs(lb), pal::target(), "L"));
@@ -694,18 +703,18 @@ fn waveform(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention) 
     };
     for (i, x, c, l) in &handles {
         if *i >= 4 {
-            p.line_segment([pos2(*x, wr.top() + 20.0), pos2(*x, wr.bottom())], Stroke::new(1.5, *c));
-            p.rect_filled(Rect::from_min_size(pos2(*x - 4.0, wr.top() + 22.0), vec2(8.0, 16.0)), 2.0, *c);
+            p.line_segment([pos2(*x, wr.top() + 20.0), pos2(*x, wr.bottom())], Stroke::new(lw(1.5), *c));
+            p.rect_filled(Rect::from_min_size(pos2(*x - 4.0, wr.top() + 22.0), vec2(8.0, 16.0)), cr(2.0), *c);
             continue;
         }
         let top = if *i >= 2 { wr.top() } else { wr.bottom() - 14.0 };
-        p.line_segment([pos2(*x, wr.top()), pos2(*x, wr.bottom())], Stroke::new(2.0, *c));
-        p.rect_filled(Rect::from_min_size(pos2(*x - 7.0, top), vec2(14.0, 14.0)), 3.0, *c);
-        p.text(pos2(*x, top + 7.0), egui::Align2::CENTER_CENTER, *l, egui::FontId::proportional(10.0), Color32::BLACK);
+        p.line_segment([pos2(*x, wr.top()), pos2(*x, wr.bottom())], Stroke::new(lw(2.0), *c));
+        p.rect_filled(Rect::from_min_size(pos2(*x - 7.0, top), vec2(14.0, 14.0)), cr(3.0), *c);
+        p.text(pos2(*x, top + 7.0), egui::Align2::CENTER_CENTER, *l, fid(10.0), crate::ui::color::polarity_text(*c));
     }
     // root info
     let root_hz = midi_to_hz(st.root, 440.0);
-    p.text(wr.left_top() + vec2(8.0, 12.0), egui::Align2::LEFT_TOP, format!("root {}  ({root_hz:.1} Hz)", describe_hz(root_hz, 440.0, conv)), egui::FontId::proportional(12.0), pal::target());
+    p.text(wr.left_top() + vec2(8.0, 12.0), egui::Align2::LEFT_TOP, format!("root {}  ({root_hz:.1} Hz)", describe_hz(root_hz, 440.0, conv)), fid(12.0), pal::target());
     // drag nearest handle (decided at press position)
     let id = ui.scope_id().with("wave_handle");
     if resp.drag_started() || resp.clicked() {
@@ -770,7 +779,7 @@ fn tune_module(ui: &mut Ui, s: &mut Sampler, conv: OctaveConvention, sid: u64, d
             let cents = ((st.root - st.root.round()) * 100.0).round();
             ui.vertical(|ui| {
                 ui.label(RichText::new("ROOT").small().color(pal::text_dim()));
-                ui.label(RichText::new(conv.midi_to_name(r)).size(26.0).strong().color(pal::target()));
+                ui.label(RichText::new(conv.midi_to_name(r)).size(ts(26.0)).strong().color(pal::target()));
                 ui.label(RichText::new(format!("{cents:+.0} ct · {:.1} Hz", midi_to_hz(st.root, 440.0))).small().color(pal::text_dim()));
             });
             ui.vertical(|ui| {
@@ -961,7 +970,7 @@ fn ms_fmt(v: f64) -> String {
 fn adsr_graph(ui: &mut Ui, st: &mut SamplerSettings) {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 70.0), Sense::click_and_drag());
     let p = ui.painter_at(r);
-    p.rect_filled(r, 4.0, pal::bg_deep());
+    p.rect_filled(r, cr(4.0), pal::graph());
     let seg = r.width() / 4.0;
     let tx = |ms: f64, max: f64| ((ms.max(0.0) / max).sqrt().min(1.0) as f32) * seg;
     let x0 = r.left() + 2.0;
@@ -976,11 +985,11 @@ fn adsr_graph(ui: &mut Ui, st: &mut SamplerSettings) {
     // filled area as vertical strips (shape isn't convex)
     for w in pts.windows(2) {
         let quad = vec![w[0], w[1], pos2(w[1].x, ybot), pos2(w[0].x, ybot)];
-        p.add(egui::Shape::convex_polygon(quad, Color32::from_rgba_unmultiplied(255, 79, 154, 28), Stroke::NONE));
+        p.add(egui::Shape::convex_polygon(quad, pal::graph_fill(), Stroke::NONE));
     }
-    p.add(egui::Shape::line(pts.clone(), Stroke::new(2.0, pal::accent())));
+    p.add(egui::Shape::line(pts.clone(), Stroke::new(lw(2.0), pal::accent())));
     for q in [pts[1], pts[2], pts[4]] {
-        p.circle_filled(q, 4.0, Color32::WHITE);
+        p.circle_filled(q, 4.0, pal::handle());
     }
     let id = ui.scope_id().with("adsr_drag");
     if resp.drag_started() {
@@ -1209,19 +1218,19 @@ fn key_strip(ui: &mut Ui, st: &SamplerSettings, cached: &[u8], held: &[u8], conv
                 continue;
             }
             let kr = key_rect(k);
-            let mut fill = if pass == 1 { Color32::from_rgb(30, 30, 38) } else { Color32::from_rgb(214, 216, 226) };
+            let mut fill = if pass == 1 { pal::key_black() } else { pal::key_white() };
             if k == root {
                 fill = pal::target();
             }
             if held.contains(&(k as u8)) {
-                fill = pal::accent();
+                fill = pal::key_down();
             }
-            p.rect_filled(kr, 2.0, fill);
+            p.rect_filled(kr, cr(2.0), fill);
             if st.needs_render() && cached.contains(&(k as u8)) {
                 p.circle_filled(pos2(kr.center().x, kr.bottom() - 5.0), 2.5, pal::good());
             }
             if pass == 0 && k % 12 == 0 {
-                p.text(pos2(kr.center().x, kr.bottom() - 12.0), egui::Align2::CENTER_CENTER, conv.midi_to_name(k), egui::FontId::proportional(9.0), Color32::from_rgb(70, 70, 80));
+                p.text(pos2(kr.center().x, kr.bottom() - 12.0), egui::Align2::CENTER_CENTER, conv.midi_to_name(k), fid(9.0), pal::key_text());
             }
             if let Some(pp) = ptr {
                 if kr.contains(pp) {
@@ -1342,7 +1351,7 @@ fn draw_wave(p: &egui::Painter, r: Rect, b: &crate::audio::AudioBuf, col: Color3
     let w = r.width().max(1.0) as usize;
     let mid = r.center().y;
     let h = r.height() * 0.48;
-    p.line_segment([pos2(r.left(), mid), pos2(r.right(), mid)], Stroke::new(1.0, pal::dk(40, 42, 54)));
+    p.line_segment([pos2(r.left(), mid), pos2(r.right(), mid)], Stroke::new(lw(1.0), pal::dk(40, 42, 54)));
     for x in 0..w {
         let a = x * n / w;
         let e = ((x + 1) * n / w).min(n).max(a + 1);
@@ -1355,7 +1364,7 @@ fn draw_wave(p: &egui::Painter, r: Rect, b: &crate::audio::AudioBuf, col: Color3
             i += stride;
         }
         let xx = r.left() + x as f32;
-        p.line_segment([pos2(xx, mid - hi * h), pos2(xx, mid - lo * h)], Stroke::new(1.0, col));
+        p.line_segment([pos2(xx, mid - hi * h), pos2(xx, mid - lo * h)], Stroke::new(lw(1.0), col));
     }
 }
 
@@ -1429,5 +1438,25 @@ mod tests {
         let p = find(&labels, "Remove", 0);
         click(&ctx, &mut d, tid, &mut t, p);
         assert!(d.project.track(tid).unwrap().instruments.is_empty(), "remove last");
+    }
+
+    /// A long video or sample name is cut short instead of widening the card over the sampler.
+    #[test]
+    fn long_names_stay_in_the_card() {
+        let mut d = crate::daw::DawState::new();
+        let tid = d.project.tracks.iter().find(|t| t.kind == TrackKind::Instrument).unwrap().id;
+        let long = "room tour yeah ".repeat(12);
+        let slot = &mut d.project.track_mut(tid).unwrap().instruments[0];
+        slot.video = Some(format!("/tmp/{long}.mp4").into());
+        let ctx = egui::Context::default();
+        let mut labels = Vec::new();
+        for i in 0..4 {
+            labels = frame(&ctx, &mut d, tid, i as f64 / 60.0, vec![]);
+        }
+        let x = labels.iter().find(|l| l.0 == "×").expect("the clear button").1;
+        assert!(x.x < RACK_W - 8.0, "{x:?}");
+        let mut t = 1.0;
+        click(&ctx, &mut d, tid, &mut t, x);
+        assert!(d.project.track(tid).unwrap().instruments[0].video.is_none(), "the button works");
     }
 }

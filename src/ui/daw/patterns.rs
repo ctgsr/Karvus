@@ -7,12 +7,12 @@ use super::track_color;
 use crate::app::App;
 use crate::daw::{PatternDrag, PatternInfo, Win};
 use crate::ui::theme::*;
-use egui::{pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Ui};
+use egui::{pos2, vec2, Align2, Color32, Rect, RichText, Sense, Stroke, Ui};
 
 /// Notes of a pattern drawn small.
 fn preview(ui: &Ui, r: Rect, p: &PatternInfo, col: Color32) {
     let painter = ui.painter_at(r);
-    painter.rect_filled(r, 3.0, pal::bg_deep());
+    painter.rect_filled(r, cr(3.0), pal::bg_deep());
     if p.notes.is_empty() || p.len <= 0.0 {
         return;
     }
@@ -27,7 +27,7 @@ fn preview(ui: &Ui, r: Rect, p: &PatternInfo, col: Color32) {
         let x0 = r.left() + (n.start / p.len) as f32 * r.width();
         let x1 = r.left() + (((n.start + n.len).min(p.len)) / p.len) as f32 * r.width();
         let y = r.bottom() - 2.0 - ((n.key as f32 - lo) / span) * (r.height() - 4.0) - kh;
-        painter.rect_filled(Rect::from_min_max(pos2(x0, y), pos2(x1.max(x0 + 1.5), y + kh)), 1.0, col);
+        painter.rect_filled(Rect::from_min_max(pos2(x0, y), pos2(x1.max(x0 + 1.5), y + kh)), cr(1.0), col);
     }
 }
 
@@ -89,24 +89,23 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             let selected = cur == Some(p.id);
             let w = ui.available_width();
             // the row is a drag source (drop it on a track); its own click selects
-            let resp = ui
-                .dnd_drag_source(id, PatternDrag(p.id), |ui| {
+            let resp = crate::ui::widgets::drag_source(ui, id, PatternDrag(p.id), |ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
                     let painter = ui.painter_at(r);
-                    painter.rect_filled(r, 4.0, if selected { pal::bg_raised() } else { pal::dk(28, 29, 37) });
+                    painter.rect_filled(r, cr(4.0), if selected { pal::bg_raised() } else { pal::header() });
                     if selected {
-                        painter.rect_stroke(r, 4.0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
+                        painter.rect_stroke(r, cr(4.0), Stroke::new(lw(1.0), col), egui::StrokeKind::Inside);
                     }
-                    painter.rect_filled(Rect::from_min_size(r.min, vec2(4.0, r.height())), 2.0, col);
+                    painter.rect_filled(Rect::from_min_size(r.min, vec2(4.0, r.height())), cr(2.0), col);
                     preview(ui, Rect::from_min_size(r.min + vec2(10.0, 5.0), vec2(64.0, 30.0)), p, col);
                     let tx = r.left() + 82.0;
                     if d.pattern_rename.as_ref().is_some_and(|(id, _)| *id == p.id) {
                         // rename box drawn below
                     } else {
-                        painter.text(pos2(tx, r.top() + 5.0), Align2::LEFT_TOP, &p.name, FontId::proportional(13.0), Color32::WHITE);
+                        painter.text(pos2(tx, r.top() + 5.0), Align2::LEFT_TOP, &p.name, fid(13.0), pal::text());
                     }
                     let copies = if p.count == 1 { "1 copy".to_string() } else { format!("{} copies", p.count) };
-                    painter.text(pos2(tx, r.bottom() - 5.0), Align2::LEFT_BOTTOM, format!("{track_name} · {copies} · {:.0} beats", p.len), FontId::proportional(10.5), pal::text_dim());
+                    painter.text(pos2(tx, r.bottom() - 5.0), Align2::LEFT_BOTTOM, format!("{track_name} · {copies} · {:.0} beats", p.len), fid(10.5), pal::text_dim());
                 })
                 .response;
             if let Some((rid, name)) = d.pattern_rename.as_mut().filter(|(rid, _)| *rid == p.id) {

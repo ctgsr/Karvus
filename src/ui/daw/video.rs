@@ -11,14 +11,15 @@ use crate::ui::widgets;
 use crate::video::fx::{VideoFx, VideoFxType};
 use crate::video::media::Image;
 use crate::video::model::*;
-use crate::video::snap::VideoSnap;
-use egui::{pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Ui};
+use egui::{pos2, vec2, Align2, Color32, Rect, RichText, Sense, Stroke, Ui};
 
 // ---------------------------------------------------------------- preview
 
 pub fn preview(app: &mut App, ui: &mut Ui) {
     let d = &mut app.daw;
-    let snap = VideoSnap::build(&d.project);
+    let p = crate::prof::scope("preview: snap");
+    let snap = d.video_snap();
+    drop(p);
     let t = d.project.beats_to_secs(d.position_beats());
     // the window's size decides the picture's, never the other way round: the picture and
     // the status row share exactly the space there is
@@ -43,13 +44,17 @@ pub fn preview(app: &mut App, ui: &mut Ui) {
     let mut img = img;
     let cache = d.video_cache.clone();
     let get = |p: &std::path::Path| Some(cache.preview(p));
+    let p = crate::prof::scope("preview: render");
     crate::video::render(&snap, t, &mut img, &get);
+    drop(p);
+    let p = crate::prof::scope("preview: upload");
     let ci = egui::ColorImage::from_rgba_unmultiplied([pw as usize, ph as usize], &img.px);
     let filter = if q.smooth { egui::TextureOptions::LINEAR } else { egui::TextureOptions::NEAREST };
     match &mut d.video.tex {
         Some(tex) => tex.set(ci, filter),
         None => d.video.tex = Some(ui.ctx().load_texture("video_preview", ci, filter)),
     }
+    drop(p);
     d.video.frame = Some(img);
     let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
     let pic_rect = egui::Rect::from_center_size(egui::pos2(pic_area.center().x, pic_area.min.y + size.y / 2.0), size);
@@ -357,7 +362,7 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
     let mut sources_changed = false;
 
     // where the picture comes from
-    egui::Frame::new().fill(pal::bg_deep()).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+    egui::Frame::new().fill(pal::stage()).corner_radius(cr(4.0)).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         match t.kind {
             TrackKind::Instrument => {
@@ -370,9 +375,9 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
                             Some(v) => {
                                 if let Some(c) = crate::video::source_color(v) {
                                     let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                                    ui.painter().rect_filled(r, 2.0, Color32::from_rgb(c[0], c[1], c[2]));
+                                    ui.painter().rect_filled(r, cr(2.0), Color32::from_rgb(c[0], c[1], c[2]));
                                 }
-                                ui.add(egui::Label::new(RichText::new(crate::video::source_label(v)).color(pal::wave())).truncate()).hint(v.display().to_string());
+                                crate::ui::widgets::label_leaving(ui, 260.0, egui::Label::new(RichText::new(crate::video::source_label(v)).color(pal::wave()))).hint(v.display().to_string());
                                 if ui.small_button("Change…").hint("A video, a picture or a GIF").clicked() {
                                     if let Some(p) = pick_video() {
                                         slot.video = Some(p);
@@ -445,6 +450,13 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
             ui.label(dim("After a note"));
             enum_combo(ui, "vid_end", &mut v.end, &NoteEnd::ALL, NoteEnd::label);
             ui.end_row();
+            ui.label(dim("Chords")).hint("Notes starting together. A cell shows one of them (voice cells show one note each), and the flips and rhythm looks can move on once per chord");
+            ui.horizontal(|ui| {
+                enum_combo(ui, "vid_chord_show", &mut v.chords.show, &crate::video::model::ChordShow::ALL, crate::video::model::ChordShow::label);
+                ui.checkbox(&mut v.chords.step_per_chord, "Flip per chord").hint("On: a chord flips (and steps the rhythm looks) once, like a single note. Off: every note of it counts");
+                ui.add(egui::DragValue::new(&mut v.chords.window_ms).range(0.0..=200.0).speed(0.5).suffix(" ms")).hint("Notes starting within this time of each other make one chord");
+            });
+            ui.end_row();
             ui.label(dim("Fit"));
             enum_combo(ui, "vid_fit", &mut v.fit, &Fit::ALL, Fit::label);
             ui.end_row();
@@ -494,6 +506,23 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
         ui.add_space(6.0);
         removed = effects(ui, v);
     }
+    ui.add_space(4.0);
+    ui.menu_button("Gradient across tracks…", |ui| {
+        ui.label(RichText::new("Adds a colour effect to every track with video, graded from the first to the last").small().color(pal::text_dim()));
+        let rev = ui.scope_id().with("grad_rev");
+        let mut reversed: bool = ui.data(|m| m.get_temp(rev)).unwrap_or(false);
+        if ui.checkbox(&mut reversed, "Last track first").changed() {
+            ui.data_mut(|m| m.insert_temp(rev, reversed));
+        }
+        for (i, (name, help)) in crate::daw::edit::GRADIENTS.iter().enumerate() {
+            if ui.button(*name).hint(*help).clicked() {
+                d.push_undo();
+                let n = d.gradient_tracks(i, reversed);
+                d.status = Some(format!("{name} over {n} track(s)"));
+                ui.close();
+            }
+        }
+    });
     for fx in removed {
         d.project.automation.forget(|t| matches!(t, crate::daw::automation::Target::VideoFx { track, fx: f, .. } if track == tid && f == fx));
     }
@@ -528,7 +557,7 @@ fn effects(ui: &mut Ui, v: &mut TrackVideo) -> Vec<u64> {
     let n = v.fx.len();
     for (i, fx) in v.fx.iter_mut().enumerate() {
         let id = ui.scope_id().with(("vfx", i, fx.kind as usize));
-        egui::Frame::new().fill(pal::bg_raised()).corner_radius(4.0).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+        egui::Frame::new().fill(pal::bg_raised()).corner_radius(cr(4.0)).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
                 .show_header(ui, |ui| {
@@ -945,7 +974,7 @@ fn scene_edit(d: &mut DawState, ui: &mut Ui, tracks: &[(u64, String, usize)]) {
         ui.spacing_mut().item_spacing.x = 3.0;
         for (id, name, col) in tracks {
             let sel = !d.video.eraser && d.video.paint == Some(*id);
-            let b = egui::Button::new(RichText::new(name).small().color(if sel { Color32::BLACK } else { track_color(*col) })).fill(if sel { track_color(*col) } else { pal::bg_raised() });
+            let b = egui::Button::new(RichText::new(name).small().color(if sel { crate::ui::color::polarity_text(track_color(*col)) } else { track_color(*col) })).fill(if sel { track_color(*col) } else { pal::bg_raised() });
             if ui.add(b).hint("Paint this track: drag over the grid").clicked() {
                 d.video.paint = Some(*id);
                 d.video.eraser = false;
@@ -1059,7 +1088,7 @@ fn cell_list(ui: &mut Ui, g: &mut Grid, tracks: &[(u64, String, usize)], open: &
 /// Lens and roam settings of one cell.
 fn frame_editor(ui: &mut Ui, s: &mut Slot) {
     use crate::video::model::{Lens, Roam};
-    egui::Frame::new().fill(pal::bg_deep()).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+    egui::Frame::new().fill(pal::stage()).corner_radius(cr(4.0)).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
         let pct = |ui: &mut Ui, v: &mut f32, lo: f32, hi: f32, tip: &str| {
             let mut x = *v * 100.0;
             if ui.add(egui::DragValue::new(&mut x).range(lo * 100.0..=hi * 100.0).speed(0.5).suffix("%").max_decimals(0)).hint(tip).changed() {
@@ -1117,7 +1146,7 @@ pub fn layout_grid(d: &mut DawState, ui: &mut Ui, size: egui::Vec2) -> Rect {
         None => rect,
     };
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, Color32::from_rgb(sc.bg[0], sc.bg[1], sc.bg[2]));
+    painter.rect_filled(rect, cr(4.0), Color32::from_rgb(sc.bg[0], sc.bg[1], sc.bg[2]));
     // every other layer, faint, for context
     let me = layer.map(|i| i + 1).unwrap_or(0);
     for c in sc.cells(rect.width(), rect.height()).iter().filter(|c| c.layer != me) {
@@ -1125,7 +1154,7 @@ pub fn layout_grid(d: &mut DawState, ui: &mut Ui, size: egui::Vec2) -> Rect {
         match c.slot {
             Some(s) => {
                 let col = names.iter().find(|n| n.0 == s.track).map(|n| track_color(n.2)).unwrap_or(pal::text_dim());
-                painter.rect_filled(r.shrink(1.0), 2.0, col.gamma_multiply(0.12));
+                painter.rect_filled(r.shrink(1.0), cr(2.0), col.gamma_multiply(0.12));
             }
             None => {
                 painter.rect_filled(r, 0.0, Color32::from_rgb(c.fill[0], c.fill[1], c.fill[2]).gamma_multiply(0.5));
@@ -1168,22 +1197,22 @@ pub fn layout_grid(d: &mut DawState, ui: &mut Ui, size: egui::Vec2) -> Rect {
         }
     }
     // the edited grid
-    painter.rect_stroke(area, 2.0, Stroke::new(1.0, pal::accent().gamma_multiply(if layer.is_some() { 0.8 } else { 0.0 })), egui::StrokeKind::Inside);
+    painter.rect_stroke(area, cr(2.0), Stroke::new(lw(1.0), pal::accent().gamma_multiply(if layer.is_some() { 0.8 } else { 0.0 })), egui::StrokeKind::Inside);
     for c in 1..cols {
         let x = area.left() + area.width() * c as f32 / cols as f32;
-        painter.line_segment([pos2(x, area.top()), pos2(x, area.bottom())], Stroke::new(1.0, pal::dk(60, 62, 78)));
+        painter.line_segment([pos2(x, area.top()), pos2(x, area.bottom())], Stroke::new(lw(1.0), pal::stage_grid()));
     }
     for r in 1..rows {
         let y = area.top() + area.height() * r as f32 / rows as f32;
-        painter.line_segment([pos2(area.left(), y), pos2(area.right(), y)], Stroke::new(1.0, pal::dk(60, 62, 78)));
+        painter.line_segment([pos2(area.left(), y), pos2(area.right(), y)], Stroke::new(lw(1.0), pal::stage_grid()));
     }
     let local = [0.0, 0.0, area.width(), area.height()];
     for s in &g.slots {
         let [x0, y0, x1, y1] = g.slot_rect_in(s, local);
         let r = Rect::from_min_max(area.min + vec2(x0, y0), area.min + vec2(x1, y1)).shrink(1.5);
         let (name, col) = names.iter().find(|n| n.0 == s.track).map(|n| (n.1.clone(), track_color(n.2))).unwrap_or(("?".into(), pal::text_dim()));
-        painter.rect_filled(r, 3.0, col.gamma_multiply(0.35));
-        painter.rect_stroke(r, 3.0, Stroke::new(1.5, col), egui::StrokeKind::Inside);
+        painter.rect_filled(r, cr(3.0), col.gamma_multiply(0.35));
+        painter.rect_stroke(r, cr(3.0), Stroke::new(lw(1.5), col), egui::StrokeKind::Inside);
         let mut tag = String::new();
         if s.voice > 0 {
             tag += &format!("v{}", s.voice);
@@ -1192,7 +1221,7 @@ pub fn layout_grid(d: &mut DawState, ui: &mut Ui, size: egui::Vec2) -> Rect {
             tag += &format!("{}+{}", if tag.is_empty() { "" } else { " " }, (s.delay * 100.0).round() / 100.0);
         }
         // the full label if it fits, else just the voice / trail tag; clipped to the cell
-        let font = FontId::proportional(11.0);
+        let font = fid(11.0);
         let full = if tag.is_empty() { name.clone() } else { format!("{name} {tag}") };
         let fits = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x) <= r.width() - 4.0;
         let label = if fits(&full) { full } else if tag.is_empty() { name } else { tag };
@@ -1204,7 +1233,7 @@ pub fn layout_grid(d: &mut DawState, ui: &mut Ui, size: egui::Vec2) -> Rect {
             area.min + vec2(c0.min(c1) as f32 * cw, r0.min(r1) as f32 * ch),
             area.min + vec2((c0.max(c1) + 1) as f32 * cw, (r0.max(r1) + 1) as f32 * ch),
         );
-        painter.rect_stroke(r, 3.0, Stroke::new(2.0, if d.video.eraser { pal::warn() } else { pal::accent() }), egui::StrokeKind::Inside);
+        painter.rect_stroke(r, cr(3.0), Stroke::new(lw(2.0), if d.video.eraser { pal::warn() } else { pal::accent() }), egui::StrokeKind::Inside);
     }
     rect
 }

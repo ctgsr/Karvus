@@ -177,8 +177,7 @@ fn item(ui: &mut Ui, b: &BinItem, folders: &[String], has_sampler: bool, act: &m
     let missing = !b.path.is_file();
     let col = if missing { pal::warn() } else if video { pal::target() } else { pal::wave() };
     let id = ui.scope_id().with(("bin_item", b.id));
-    let r = ui
-        .dnd_drag_source(id, b.path.clone(), |ui| {
+    let r = crate::ui::widgets::drag_source(ui, id, b.path.clone(), |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(if video { "V" } else { "A" }).small().monospace().color(col));
                 ui.add(egui::Label::new(RichText::new(&b.name).color(col)).selectable(false).truncate());

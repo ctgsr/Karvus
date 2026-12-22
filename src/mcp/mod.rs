@@ -506,6 +506,21 @@ mod tests {
         tool(&mut daw, &mut db, "undo", json!({}));
         let (_, v) = tool(&mut daw, &mut db, "get_notes", json!({ "clip": cid }));
         assert_eq!(v["result"].as_array().unwrap().len(), 3, "and the appended note");
+
+        // note tools: choices by label, half the length (the clip shrinks), errors for bad names
+        let (err, v) = tool(&mut daw, &mut db, "transform_notes", json!({ "clips": [cid], "tool": "change scale", "params": { "To key": "A", "to scale": "Natural minor" } }));
+        assert!(!err, "{v}");
+        let (err, v) = tool(&mut daw, &mut db, "transform_notes", json!({ "clips": [cid], "tool": "Stretch", "params": { "amount": 50 } }));
+        assert!(!err && v["clips"][0]["length"] == 2.0, "{v}");
+        let (_, v) = tool(&mut daw, &mut db, "get_notes", json!({ "clip": cid }));
+        let got: Vec<(f64, u64)> = v["result"].as_array().unwrap().iter().map(|n| (n["start"].as_f64().unwrap(), n["key"].as_u64().unwrap())).collect();
+        assert_eq!(got, vec![(0.0, 57), (0.5, 51), (1.0, 69)]);
+        for args in [json!({ "clips": [cid], "tool": "nope" }), json!({ "clips": [cid], "tool": "Swing", "params": { "depth": 3 } }), json!({ "clips": [cid], "tool": "Meter", "params": { "to": "13/8" } })] {
+            let (err, v) = tool(&mut daw, &mut db, "transform_notes", args);
+            assert!(err, "{v}");
+        }
+        tool(&mut daw, &mut db, "undo", json!({}));
+        assert_eq!(daw.project.clip(cid).unwrap().1.len, 4.0, "one undo step per call");
     }
 
     /// Video through MCP: scenes with gaps and slots by track name, a sub-scene, cues by scene

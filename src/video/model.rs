@@ -103,10 +103,11 @@ pub fn phrase_gap(mut gaps: Vec<f64>) -> f64 {
             best = Some((ratio, (lo * hi).sqrt()));
         }
     }
+    // a rest of two beats or more is never held: the picture would sit frozen through it
     match best {
-        Some((_, cut)) => cut,
+        Some((_, cut)) => cut.min(2.0),
         None if *gaps.last().unwrap() < 1.0 => f64::INFINITY,
-        None => 4.0,
+        None => 1.0,
     }
 }
 
@@ -119,15 +120,18 @@ pub enum Speed {
     Auto,
     Normal,
     FollowPitch,
+    /// Every note shows the first frame of its part, still.
+    Still,
 }
 
 impl Speed {
-    pub const ALL: [Speed; 3] = [Self::Auto, Self::Normal, Self::FollowPitch];
+    pub const ALL: [Speed; 4] = [Self::Auto, Self::Normal, Self::FollowPitch, Self::Still];
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto (like the sampler)",
             Self::Normal => "Normal speed",
             Self::FollowPitch => "Follow pitch",
+            Self::Still => "Still picture (first frame)",
         }
     }
 }
@@ -177,6 +181,52 @@ pub struct TrackVideo {
     pub arp: Arp,
     /// Beats per arpeggio step.
     pub arp_rate: f64,
+    /// How chords (notes starting together) show.
+    pub chords: Chords,
+}
+
+/// How a track's chords show in a cell (as OtomadHelper does it: the chord's top note shows
+/// and the flips and rhythm looks step once per chord).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Chords {
+    /// Which note of a chord a single cell shows (voice cells still show one note each).
+    pub show: ChordShow,
+    /// Flips, spins and rhythm looks move on once per chord, not once per note.
+    pub step_per_chord: bool,
+    /// Notes starting within this many milliseconds of each other make one chord.
+    pub window_ms: f32,
+}
+
+impl Default for Chords {
+    fn default() -> Self {
+        Self { show: ChordShow::Top, step_per_chord: true, window_ms: 15.0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChordShow {
+    /// The highest note (the melody, usually).
+    #[default]
+    Top,
+    /// The lowest note (the bass).
+    Bottom,
+    /// The loudest note (the highest of equals).
+    Loudest,
+    /// The note that starts last (the old behaviour: the highest on a tie).
+    Last,
+}
+
+impl ChordShow {
+    pub const ALL: [ChordShow; 4] = [Self::Top, Self::Bottom, Self::Loudest, Self::Last];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Top => "Top note",
+            Self::Bottom => "Bottom note",
+            Self::Loudest => "Loudest note",
+            Self::Last => "Last to start",
+        }
+    }
 }
 
 /// How the picture steps through held notes.
@@ -250,7 +300,7 @@ impl TrackVideo {
 
 impl Default for TrackVideo {
     fn default() -> Self {
-        Self { legacy_source: None, enabled: true, sync_sampler: true, offset: 0.0, speed: Speed::Auto, flip: FlipMode::AlternateH, end: NoteEnd::Smart, fit: Fit::Cover, fx: Vec::new(), arp: Arp::Off, arp_rate: 0.25 }
+        Self { legacy_source: None, enabled: true, sync_sampler: true, offset: 0.0, speed: Speed::Auto, flip: FlipMode::AlternateH, end: NoteEnd::Smart, fit: Fit::Cover, fx: Vec::new(), arp: Arp::Off, arp_rate: 0.25, chords: Chords::default() }
     }
 }
 
@@ -852,8 +902,10 @@ mod tests {
         assert!(cut > 0.5 && cut < 8.0, "{cut}");
         // all short: hold everything
         assert_eq!(phrase_gap(vec![0.25, 0.5]), f64::INFINITY);
-        // all the same length, a bar or more: hold under a bar
-        assert_eq!(phrase_gap(vec![4.0, 4.0]), 4.0);
+        // all the same length, a bar or more: hold under a beat
+        assert_eq!(phrase_gap(vec![4.0, 4.0]), 1.0);
+        // never hold two beats or more
+        assert!(phrase_gap(vec![1.0, 1.0, 16.0]) <= 2.0);
         assert_eq!(phrase_gap(vec![]), f64::INFINITY);
     }
 }

@@ -143,8 +143,14 @@ enum Act {
     Preview(PathBuf),
     OpenProject(PathBuf),
     AddTracks(PathBuf),
-    ToTrack(PathBuf),
-    ToSampler(PathBuf),
+    /// An audio clip at the playhead: on this track (None: the selected one, else a new track).
+    ToTrack(PathBuf, Option<u64>),
+    /// Into a sampler: (track, slot, sub-sampler; 0 = the main one), or the selected track's.
+    ToSampler(PathBuf, Option<(u64, u64, usize)>),
+    /// Into a new sub-sampler of (track, slot).
+    NewSub(PathBuf, u64, u64),
+    /// A new sampler track playing it.
+    NewSamplerTrack(PathBuf),
     ToEditor(PathBuf),
     ToBin(PathBuf),
     Find(PathBuf),
@@ -153,6 +159,30 @@ enum Act {
     Place(PathBuf, bool),
     Rename(PathBuf, String),
     NewFolder(String),
+}
+
+/// A sampler the menu can load into.
+struct SamplerSpot {
+    track: u64,
+    slot: u64,
+    label: String,
+    /// The sub-samplers' names, 1 onwards.
+    subs: Vec<String>,
+}
+
+fn sampler_spots(app: &App) -> Vec<SamplerSpot> {
+    let mut v = Vec::new();
+    for t in &app.daw.project.tracks {
+        let n = t.instruments.iter().filter(|s| s.sampler().is_some()).count();
+        for (i, sl) in t.instruments.iter().filter(|s| s.sampler().is_some()).enumerate() {
+            let s = sl.sampler().unwrap();
+            let what = if s.sample_name.is_empty() { "empty".to_string() } else { s.sample_name.clone() };
+            let label = if n > 1 { format!("{} · sampler {} ({what})", t.name, i + 1) } else { format!("{} ({what})", t.name) };
+            let subs = s.subs.iter().enumerate().map(|(k, u)| if u.s.sample_name.is_empty() { format!("Sub-sampler {} (empty)", k + 1) } else { format!("Sub-sampler {} ({})", k + 1, u.s.sample_name) }).collect();
+            v.push(SamplerSpot { track: t.id, slot: sl.id, label, subs });
+        }
+    }
+    v
 }
 
 fn size_text(n: u64) -> String {
@@ -172,6 +202,8 @@ fn selected_sampler(app: &App) -> bool {
 pub fn view(app: &mut App, ui: &mut Ui) {
     let has_sampler = selected_sampler(app);
     let track = app.daw.selected_track.and_then(|t| app.daw.project.track(t)).map(|t| t.name.clone());
+    let samplers = sampler_spots(app);
+    let audio_tracks: Vec<(u64, String)> = app.daw.project.tracks.iter().filter(|t| t.kind == crate::daw::project::TrackKind::Audio).map(|t| (t.id, t.name.clone())).collect();
     let places = app.prefs.browser_places.clone();
     let mut act: Option<Act> = None;
     let f = &mut app.daw.files;
@@ -310,7 +342,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             let video = crate::video::is_video(path);
             let picture = crate::video::is_image(path);
             let col = if e.dir {
-                pal::warn()
+                pal::folder()
             } else if is_project(path) {
                 pal::good()
             } else if video || picture {
@@ -338,10 +370,10 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             } else {
                 // files drag onto tracks, the sampler and the bin
                 let id = ui.scope_id().with(("browser_file", path));
-                ui.dnd_drag_source(id, path.clone(), |ui| row(ui)).response
+                crate::ui::widgets::drag_source(ui, id, path.clone(), |ui| row(ui)).response
             };
             if sel {
-                ui.painter().rect_filled(r.rect, 2.0, pal::accent().gamma_multiply(0.15));
+                ui.painter().rect_filled(r.rect, cr(2.0), pal::accent().gamma_multiply(0.15));
             }
             if r.clicked() {
                 f.selected = Some(path.clone());
@@ -391,16 +423,52 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                         if ui.button("Preview").clicked() {
                             chosen = Some(Act::Preview(path.clone()));
                         }
-                        let to = match &track {
-                            Some(t) => format!("Add to “{t}” at the playhead"),
-                            None => "Add as a new track at the playhead".into(),
-                        };
-                        if ui.button(to).clicked() {
-                            chosen = Some(Act::ToTrack(path.clone()));
-                        }
-                        if ui.add_enabled(has_sampler, egui::Button::new("Load into the sampler")).hint("The selected track's sampler").on_disabled_hover_text("Select a track with a sampler").clicked() {
-                            chosen = Some(Act::ToSampler(path.clone()));
-                        }
+                        ui.menu_button("Put on a track as a clip", |ui| {
+                            if let Some(t) = &track {
+                                if ui.button(format!("“{t}” (selected)")).hint("At the playhead (an instrument track gets a new audio track)").clicked() {
+                                    chosen = Some(Act::ToTrack(path.clone(), None));
+                                }
+                                ui.separator();
+                            }
+                            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                                for (id, name) in &audio_tracks {
+                                    if ui.button(name).hint("At the playhead").clicked() {
+                                        chosen = Some(Act::ToTrack(path.clone(), Some(*id)));
+                                    }
+                                }
+                            });
+                            if ui.button("New audio track").hint("At the playhead").clicked() {
+                                chosen = Some(Act::ToTrack(path.clone(), Some(0)));
+                            }
+                        });
+                        ui.menu_button("Load into a sampler", |ui| {
+                            if has_sampler && ui.button("The selected track's sampler").clicked() {
+                                chosen = Some(Act::ToSampler(path.clone(), None));
+                            }
+                            if ui.button("New sampler track").hint("A new instrument track with this as its sample").clicked() {
+                                chosen = Some(Act::NewSamplerTrack(path.clone()));
+                            }
+                            if !samplers.is_empty() {
+                                ui.separator();
+                            }
+                            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                                for s in &samplers {
+                                    ui.menu_button(&s.label, |ui| {
+                                        if ui.button("Main sample").clicked() {
+                                            chosen = Some(Act::ToSampler(path.clone(), Some((s.track, s.slot, 0))));
+                                        }
+                                        for (k, name) in s.subs.iter().enumerate() {
+                                            if ui.button(name).clicked() {
+                                                chosen = Some(Act::ToSampler(path.clone(), Some((s.track, s.slot, k + 1))));
+                                            }
+                                        }
+                                        if s.subs.len() < crate::daw::sampler::MAX_SUBS && ui.button("New sub-sampler").hint("Notes pick a sub-sampler to play a different sample").clicked() {
+                                            chosen = Some(Act::NewSub(path.clone(), s.track, s.slot));
+                                        }
+                                    });
+                                }
+                            });
+                        });
                         if ui.button("Open in the sample editor").clicked() {
                             chosen = Some(Act::ToEditor(path.clone()));
                         }
@@ -484,6 +552,25 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// Load file `p` into sampler `slot` of track `tid` (sub-sampler `sub`, 0 = the main sample).
+/// `undo`: take an undo step first (off when the caller already took one for this action).
+fn load_into(d: &mut crate::daw::DawState, p: &Path, tid: u64, slot: u64, sub: usize, undo: bool) {
+    match crate::audio::load_file(p) {
+        Ok((buf, meta)) => {
+            let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let root = meta.root_note.map(|n| (n, meta.fine_cents));
+            if undo {
+                d.push_undo();
+            }
+            d.selected_track = Some(tid);
+            d.load_sample_into_sub(tid, slot, sub, std::sync::Arc::new(buf), &name, Some(p.to_path_buf()), root);
+            d.show(crate::daw::Win::Instrument);
+            d.status = Some(format!("Loaded {name}"));
+        }
+        Err(e) => d.status = Some(format!("Could not open {}: {e:#}", p.display())),
+    }
+}
+
 fn save_prefs(app: &mut App) {
     app.prefs.sanitize();
     if let Err(e) = crate::settings::save(&app.prefs) {
@@ -511,25 +598,47 @@ fn run(app: &mut App, ui: &mut Ui, a: Act) {
             Ok(w) => app.daw.status = Some(format!("Added the project's tracks: {}", w.join("; "))),
             Err(e) => app.daw.status = Some(format!("Couldn't add its tracks: {e:#}")),
         },
-        Act::ToTrack(p) => {
+        Act::ToTrack(p, t) => {
             let at = app.daw.position_beats();
-            let t = app.daw.selected_track;
+            // Some(0): a new track (no track has id 0)
+            let t = match t {
+                None => app.daw.selected_track,
+                Some(id) => Some(id),
+            };
             super::import_audio(app, &p, t, at);
         }
-        Act::ToSampler(p) => {
+        Act::ToSampler(p, to) => {
             let d = &mut app.daw;
-            let Some(tid) = d.selected_track else { return };
-            let slot = d.project.track(tid).and_then(|t| t.sel_inst.filter(|s| t.instruments.iter().any(|x| x.id == *s && x.sampler().is_some())).or_else(|| t.instruments.iter().find(|s| s.sampler().is_some()).map(|s| s.id)));
-            match crate::audio::load_file(&p) {
-                Ok((buf, meta)) => {
-                    let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                    let root = meta.root_note.map(|n| (n, meta.fine_cents));
-                    d.push_undo();
-                    d.load_sample_into(tid, slot, std::sync::Arc::new(buf), &name, Some(p.clone()), root);
-                    d.show(crate::daw::Win::Instrument);
+            let (tid, slot, sub) = match to {
+                Some(x) => x,
+                None => {
+                    let Some(tid) = d.selected_track else { return };
+                    let Some(slot) = d.project.track(tid).and_then(|t| t.sel_inst.filter(|s| t.instruments.iter().any(|x| x.id == *s && x.sampler().is_some())).or_else(|| t.instruments.iter().find(|s| s.sampler().is_some()).map(|s| s.id))) else { return };
+                    (tid, slot, 0)
                 }
-                Err(e) => d.status = Some(format!("Could not open {}: {e:#}", p.display())),
+            };
+            load_into(d, &p, tid, slot, sub, true);
+        }
+        Act::NewSub(p, tid, slot) => {
+            let d = &mut app.daw;
+            if crate::audio::load_file(&p).is_err() {
+                d.status = Some(format!("Could not open {}", p.display()));
+                return;
             }
+            if let Some(sub) = d.add_sub_sampler(tid, slot) {
+                load_into(d, &p, tid, slot, sub, false);
+            }
+        }
+        Act::NewSamplerTrack(p) => {
+            let d = &mut app.daw;
+            d.push_undo();
+            let tid = d.add_track(crate::daw::project::TrackKind::Instrument);
+            let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            if let Some(t) = d.project.track_mut(tid) {
+                t.name = name.chars().take(24).collect();
+            }
+            let Some(slot) = d.project.track(tid).and_then(|t| t.sel_inst) else { return };
+            load_into(d, &p, tid, slot, 0, false);
         }
         Act::ToEditor(p) => {
             if app.dirty && !app.buf.is_empty() {
@@ -642,5 +751,36 @@ mod tests {
         f.go(base.join("missing"));
         assert_eq!(f.dir, b);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The menu's sampler entries: a file loads into a main sampler and a new sub-sampler,
+    /// each one undo step.
+    #[test]
+    fn load_into_samplers() {
+        let dir = std::env::temp_dir().join(format!("karvus_files_load_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("tone.wav");
+        let buf = crate::audio::AudioBuf { channels: vec![(0..4410).map(|i| (i as f32 * 0.06).sin() * 0.5).collect()], sample_rate: 44100 };
+        crate::audio::save_wav(&wav, &buf, crate::audio::WavFormat::Pcm16, &Default::default()).unwrap();
+        let mut d = crate::daw::DawState::new();
+        let tid = d.project.tracks.iter().find(|t| t.kind == crate::daw::project::TrackKind::Instrument).unwrap().id;
+        let slot = d.project.track(tid).unwrap().sel_inst.unwrap();
+        d.checkpoint();
+        load_into(&mut d, &wav, tid, slot, 0, true);
+        let s = d.project.track(tid).unwrap().instruments[0].sampler().unwrap();
+        assert_eq!(s.sample_name, "tone");
+        assert!(s.sample.is_some());
+        let sub = d.add_sub_sampler(tid, slot).unwrap();
+        load_into(&mut d, &wav, tid, slot, sub, false);
+        d.checkpoint();
+        let s = d.project.track(tid).unwrap().instruments[0].sampler().unwrap();
+        assert_eq!(s.subs.len(), 1);
+        assert_eq!(s.subs[0].s.sample_name, "tone");
+        // one undo takes the new sub-sampler (and its sample) away in one go
+        d.undo();
+        let s = d.project.track(tid).unwrap().instruments[0].sampler().unwrap();
+        assert!(s.subs.is_empty(), "one step");
+        assert!(s.sample.is_some(), "the main sample stays");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

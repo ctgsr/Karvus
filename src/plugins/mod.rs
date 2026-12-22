@@ -305,6 +305,40 @@ pub(crate) fn copy_outputs(bufs: &[Vec<f32>], output: [&mut [f32]; 2], frames: u
 /// Shared, lockable plugin instance (UI thread + audio thread).
 pub type SharedPlugin = std::sync::Arc<parking_lot::Mutex<Box<dyn Plugin>>>;
 
+/// What a plugin instance can do, which doesn't change while it lives: asked once (with a
+/// lock) and remembered, so drawing a chain every frame never waits for the audio thread.
+#[derive(Clone, Copy)]
+pub struct Caps {
+    pub has_editor: bool,
+    pub takes_sidechain: bool,
+}
+
+pub fn caps(p: &SharedPlugin) -> Caps {
+    type Seen = std::collections::HashMap<usize, (std::sync::Weak<parking_lot::Mutex<Box<dyn Plugin>>>, Caps)>;
+    thread_local! {
+        static SEEN: std::cell::RefCell<Seen> = std::cell::RefCell::new(Default::default());
+    }
+    let key = std::sync::Arc::as_ptr(p) as *const () as usize;
+    SEEN.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some((w, c)) = s.get(&key) {
+            if w.strong_count() > 0 {
+                return *c;
+            }
+        }
+        let c = {
+            let mut g = p.lock();
+            Caps { has_editor: g.has_editor(), takes_sidechain: g.takes_sidechain() }
+        };
+        // forget instances that are gone now and then
+        if s.len() > 256 {
+            s.retain(|_, (w, _)| w.strong_count() > 0);
+        }
+        s.insert(key, (std::sync::Arc::downgrade(p), c));
+        c
+    })
+}
+
 pub fn share(p: Box<dyn Plugin>) -> SharedPlugin {
     std::sync::Arc::new(parking_lot::Mutex::new(p))
 }

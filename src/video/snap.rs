@@ -16,6 +16,9 @@ pub struct Event {
     pub end: f64,
     /// Position among the track's events (drives flips and spins).
     pub index: u32,
+    /// How many times the pitch changed before this event, and how many same-pitch repeats
+    /// (the Rhythm effect's other ways to step).
+    pub steps: [u32; 2],
     pub key: u8,
     pub vel: u8,
     /// Index into `Layer::sources`.
@@ -95,6 +98,12 @@ impl Layer {
     pub fn active(&self, t: f64) -> Option<(&Event, f64)> {
         let n = self.events.partition_point(|e| e.start <= t);
         let e = self.events.get(n.checked_sub(1)?)?;
+        // a shorter note ended inside a longer one that still sounds: show the long one
+        if t >= e.end {
+            if let Some(h) = self.events[..n].iter().rev().take(64).find(|h| h.end > t) {
+                return Some((h, t));
+            }
+        }
         self.after(e, t, self.events.get(n).map(|x| x.start))
     }
 
@@ -114,7 +123,9 @@ impl Layer {
         if t < e.end {
             return Some((e, t));
         }
-        let short = || next.map(|n| n - e.end).unwrap_or(f64::INFINITY) <= self.hold_gap;
+        // after the track's last note there is nothing to bridge to: never hold (even when
+        // every rest of the track is short and `hold_gap` is unlimited)
+        let short = || next.is_some_and(|n| n - e.end <= self.hold_gap);
         match self.end {
             NoteEnd::Hold => Some((e, e.end)),
             NoteEnd::Play => Some((e, t)),
@@ -125,12 +136,78 @@ impl Layer {
     }
 }
 
+/// Group notes starting together into chords, order each chord so the note it shows is
+/// drawn (the last to start; the others start with it), and number the events for the flips
+/// and rhythm looks: per chord (the shown note's key counts for pitch changes) or per note.
+/// `events` are sorted by start, then key.
+pub fn number_chords(events: &mut [Event], ch: &super::model::Chords, flip: impl Fn(u32, &Event) -> (bool, bool)) {
+    use super::model::ChordShow;
+    let win = (ch.window_ms.max(0.0) as f64 / 1000.0).max(1e-9);
+    let (mut prev, mut steps, mut index) = (None::<u8>, [0u32; 2], 0u32);
+    let mut i = 0;
+    while i < events.len() {
+        let mut j = i + 1;
+        while j < events.len() && events[j].start - events[i].start < win {
+            j += 1;
+        }
+        let chord = &mut events[i..j];
+        if chord.len() > 1 && ch.show != ChordShow::Last {
+            // the shown note last, everyone starting with the first
+            let t0 = chord[0].start;
+            let key = |e: &Event| -> (i32, i32) {
+                match ch.show {
+                    ChordShow::Top => (e.key as i32, 0),
+                    ChordShow::Bottom => (-(e.key as i32), 0),
+                    _ => (e.vel as i32, e.key as i32),
+                }
+            };
+            chord.sort_by_key(key);
+            for e in chord.iter_mut() {
+                e.start = t0;
+            }
+        }
+        let per_chord = ch.step_per_chord;
+        for (k, e) in chord.iter_mut().enumerate() {
+            let last = k + 1 == j - i;
+            if per_chord && !last {
+                continue;
+            }
+            match prev {
+                Some(p) if p != e.key => steps[0] += 1,
+                Some(_) => steps[1] += 1,
+                None => {}
+            }
+            prev = Some(e.key);
+            if !per_chord {
+                e.index = index;
+                e.steps = steps;
+                index += 1;
+            }
+        }
+        if per_chord {
+            for e in chord.iter_mut() {
+                e.index = index;
+                e.steps = steps;
+            }
+            index += 1;
+        }
+        for e in chord.iter_mut() {
+            e.flip = flip(e.index, e);
+        }
+        i = j;
+    }
+}
+
 /// Give overlapping events their voices: each takes the lowest voice that is free when it
 /// starts (events sorted by start, then key). Returns the events of each voice.
 pub fn assign_voices(events: &mut [Event]) -> Vec<Vec<usize>> {
     let mut busy: Vec<f64> = Vec::new();
     let mut voices: Vec<Vec<usize>> = Vec::new();
-    for (i, e) in events.iter_mut().enumerate() {
+    // by start, then key (a chord's draw order may differ: voice 1 is still its lowest note)
+    let mut order: Vec<usize> = (0..events.len()).collect();
+    order.sort_by(|&a, &b| events[a].start.total_cmp(&events[b].start).then(events[a].key.cmp(&events[b].key)));
+    for i in order {
+        let e = &mut events[i];
         let k = match busy.iter().position(|end| *end <= e.start + 1e-9) {
             Some(k) => k,
             None => {
@@ -347,14 +424,18 @@ impl VideoSnap {
                                 Speed::Auto => sm.is_some_and(|sm| sm.settings.keytrack && sm.settings.pitch.algo == PitchAlgo::Resample),
                                 Speed::Normal => false,
                                 Speed::FollowPitch => true,
+                                Speed::Still => false,
                             };
                             for c in t.clips.iter().filter(|c| !c.muted) {
-                                let ClipData::Midi(notes) = &c.data else { continue };
+                                if !c.is_midi() {
+                                    continue;
+                                }
+                                let notes = c.played_notes();
                                 let cfx = clip_fx(c);
                                 for n in notes.iter().filter(|n| !n.slide && n.start < c.len && n.key >= slot.key_lo && n.key <= slot.key_hi && unit_of(n) == unit) {
                                     let start = tm.secs(c.start + n.start);
                                     let end = tm.secs(c.start + (n.start + n.len).min(c.len));
-                                    let mut e = Event { start, end, index: 0, key: n.key, vel: n.vel, source: si, src_start: v.offset, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1, mods: None, fx: cfx.clone() };
+                                    let mut e = Event { start, end, index: 0, steps: [0, 0], key: n.key, vel: n.vel, source: si, src_start: v.offset, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1, mods: None, fx: cfx.clone() };
                                     if follow {
                                         let semis = match sm {
                                             Some(sm) => n.key as f64 + slot.transpose as f64 + sm.settings.transpose as f64 + sm.settings.fine_cents / 100.0 - sm.settings.root,
@@ -389,6 +470,10 @@ impl VideoSnap {
                                         }
                                         e.mods = Some(Arc::new(m));
                                     }
+                                    if v.speed == Speed::Still {
+                                        e.rate = 0.0;
+                                        e.mods = None;
+                                    }
                                     events.push(e);
                                 }
                             }
@@ -406,7 +491,7 @@ impl VideoSnap {
                                 sources.len() - 1
                             }
                         };
-                        let off = a.offset as f64 / a.buf.sample_rate.max(1) as f64 + v.offset;
+                        let off = a.video_at.time(a.offset as f64 / a.buf.sample_rate.max(1) as f64) + v.offset;
                         // the clip's fades fade its picture too (after its own effects)
                         let mut fx = clip_fx(c);
                         if a.fade_in.len > 0.0 || a.fade_out.len > 0.0 {
@@ -417,7 +502,7 @@ impl VideoSnap {
                             list.push(fade);
                             fx = Some(Arc::new(list));
                         }
-                        events.push(Event { start: tm.secs(c.start), end: tm.secs(c.end()), index: 0, key: 60, vel: 100, source: si, src_start: off, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1, mods: None, fx });
+                        events.push(Event { start: tm.secs(c.start), end: tm.secs(c.end()), index: 0, steps: [0, 0], key: 60, vel: 100, source: si, src_start: off, rate: a.video_at.rate(), src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1, mods: None, fx });
                     }
                 }
             }
@@ -430,10 +515,7 @@ impl VideoSnap {
             }
             let root = t.instruments.iter().find_map(|s| s.sampler()).map(|s| s.settings.root).unwrap_or(60.0);
             let bpb = p.beats_per_bar.max(1) as f64;
-            for (i, e) in events.iter_mut().enumerate() {
-                e.index = i as u32;
-                e.flip = v.flip.flips(i as u32, e.key, root, tm.beat(e.start), bpb);
-            }
+            number_chords(&mut events, &v.chords, |i, e| v.flip.flips(i, e.key, root, tm.beat(e.start), bpb));
             let voices = assign_voices(&mut events);
             let hold_gap = phrase_gap(rests(&events, spb)) * spb;
             layers.push(Layer { track: t.id, fit: v.fit, end: v.end, fx: v.fx.clone(), sources, events: Arc::new(events), voices: Arc::new(voices), hold_gap });
@@ -505,7 +587,7 @@ mod tests {
             id: 7,
             start: 2.0,
             len: 4.0,
-            data: ClipData::Audio(AudioClip { buf: buf.clone(), offset: 0, gain: 1.0, path: None, video: Some("a.mp4".into()), fade_in: Fade { len: fin, curve: 0.0 }, fade_out: Fade { len: fout, curve: 0.0 } }),
+            data: ClipData::Audio(AudioClip { buf: buf.clone(), offset: 0, gain: 1.0, path: None, video: Some("a.mp4".into()), video_at: Default::default(), fade_in: Fade { len: fin, curve: 0.0 }, fade_out: Fade { len: fout, curve: 0.0 } }),
             ..Default::default()
         };
         p.track_mut(t).unwrap().clips.push(clip(0.0, 0.0));
@@ -605,7 +687,7 @@ mod tests {
 
     #[test]
     fn src_time_clamps_to_region() {
-        let e = Event { start: 1.0, end: 2.0, index: 0, key: 60, vel: 100, source: 0, src_start: 3.0, rate: -2.0, src_lo: 2.0, src_hi: 3.0, flip: (false, false), voice: 1, mods: None, fx: None };
+        let e = Event { start: 1.0, end: 2.0, index: 0, steps: [0, 0], key: 60, vel: 100, source: 0, src_start: 3.0, rate: -2.0, src_lo: 2.0, src_hi: 3.0, flip: (false, false), voice: 1, mods: None, fx: None };
         assert_eq!(e.src_time(1.25), 2.5);
         assert_eq!(e.src_time(1.9), 2.0);
     }
@@ -626,13 +708,60 @@ mod tests {
         assert_eq!(l.sources, vec![std::path::PathBuf::from("v.mp4")]);
         assert_eq!(l.events.len(), 1);
         assert!((l.events[0].rate - 2.0).abs() < 1e-9 && l.events[0].src_start == 0.0);
+        // a still picture: the first frame, whatever the time
+        p.track_mut(t).unwrap().video.speed = Speed::Still;
+        let s = VideoSnap::build(&p);
+        let e = &s.layer(t).unwrap().events[0];
+        assert_eq!((e.rate, e.src_time(0.4)), (0.0, 0.0));
+        // and the events count pitch changes and same-pitch repeats
+        let tr = p.track_mut(t).unwrap();
+        if let ClipData::Midi(n) = &mut tr.clips[0].data {
+            for (i, k) in [72u8, 72, 74, 74, 72].into_iter().enumerate().skip(1) {
+                n.push(Note { start: i as f64 * 0.75, len: 0.5, key: k, vel: 100, ..Default::default() });
+            }
+        }
+        let s = VideoSnap::build(&p);
+        assert_eq!(s.layer(t).unwrap().events.iter().map(|e| e.steps).collect::<Vec<_>>(), vec![[0, 0], [0, 1], [1, 1], [1, 2], [2, 2]]);
     }
 
+
+    /// Chords flip once, showing their top note (or bottom / loudest); per note they step on
+    /// every note as before; voice 1 stays the lowest note.
+    #[test]
+    fn chords_flip_once() {
+        use crate::video::model::{ChordShow, Chords, FlipMode};
+        let ev = |start: f64, key: u8, vel: u8| Event { start, end: start + 0.5, index: 0, steps: [0, 0], key, vel, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 9.0, flip: (false, false), voice: 1, mods: None, fx: None };
+        // three two-note chords, the second note 5 ms late
+        let base: Vec<Event> = (0..3).flat_map(|c| [ev(c as f64, 60, 100), ev(c as f64 + 0.005, 67, 80)]).collect();
+        let flip = |i: u32, _: &Event| FlipMode::AlternateH.flips(i, 60, 60.0, 0.0, 4.0);
+        let shown = |evs: &[Event], t: f64| {
+            let l = Layer { track: 1, fit: Default::default(), end: NoteEnd::Hide, fx: vec![], sources: vec![], events: Arc::new(evs.to_vec()), voices: Arc::new(vec![]), hold_gap: 0.0 };
+            l.active(t).map(|(e, _)| (e.key, e.flip.0))
+        };
+        let mut evs = base.clone();
+        number_chords(&mut evs, &Chords::default(), flip);
+        assert_eq!([0.2, 1.2, 2.2].map(|t| shown(&evs, t)), [Some((67, false)), Some((67, true)), Some((67, false))], "top note, flipping every chord");
+        let mut evs = base.clone();
+        number_chords(&mut evs, &Chords { show: ChordShow::Bottom, ..Default::default() }, flip);
+        assert_eq!(shown(&evs, 1.2), Some((60, true)));
+        let mut evs = base.clone();
+        number_chords(&mut evs, &Chords { show: ChordShow::Loudest, ..Default::default() }, flip);
+        assert_eq!(shown(&evs, 0.2), Some((60, false)));
+        // per note (the old way): the top note is always the second, so it never flips
+        let mut evs = base.clone();
+        number_chords(&mut evs, &Chords { step_per_chord: false, show: ChordShow::Last, ..Default::default() }, flip);
+        assert_eq!([0.2, 1.2].map(|t| shown(&evs, t)), [Some((67, true)), Some((67, true))]);
+        // voices: 1 is the lowest note, whatever the drawing order
+        let mut evs = base.clone();
+        number_chords(&mut evs, &Chords { show: ChordShow::Bottom, ..Default::default() }, flip);
+        assign_voices(&mut evs);
+        assert!(evs.iter().all(|e| e.voice == if e.key == 60 { 1 } else { 2 }));
+    }
 
     /// A held chord turns into steps that walk its notes; a lone note retriggers each step.
     #[test]
     fn arpeggio_steps() {
-        let ev = |start: f64, end: f64, key: u8| Event { start, end, index: 0, key, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 9.0, flip: (false, false), voice: 1, mods: None, fx: None };
+        let ev = |start: f64, end: f64, key: u8| Event { start, end, index: 0, steps: [0, 0], key, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 9.0, flip: (false, false), voice: 1, mods: None, fx: None };
         let chord = vec![ev(0.0, 1.0, 60), ev(0.0, 1.0, 64), ev(0.0, 1.0, 67)];
         let up = arpeggiate(&chord, Arp::Up, 0.25);
         assert_eq!(up.iter().map(|e| (e.start, e.key)).collect::<Vec<_>>(), vec![(0.0, 60), (0.25, 64), (0.5, 67), (0.75, 60)]);
@@ -645,3 +774,4 @@ mod tests {
         assert_eq!(solo.iter().map(|e| (e.start, e.end)).collect::<Vec<_>>(), vec![(0.1, 0.25), (0.25, 0.3), (2.0, 2.25), (2.25, 2.5)]);
     }
 }
+

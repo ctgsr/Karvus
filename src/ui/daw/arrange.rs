@@ -6,7 +6,7 @@ use crate::app::App;
 use crate::daw::project::{ClipData, TrackKind};
 use crate::daw::{ClipDrag, ClipDragKind};
 use crate::ui::theme::*;
-use egui::{pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Ui};
+use egui::{pos2, vec2, Align2, Color32, Rect, RichText, Sense, Stroke, Ui};
 use std::path::PathBuf;
 
 const HEADER_W: f32 = 210.0;
@@ -100,9 +100,14 @@ pub fn view(app: &mut App, ui: &mut Ui) {
 
     // grid
     let lane_painter = ui.painter_at(lanes);
+    // the theme's picture, and how much the lanes cover it
+    let veil = backdrop::draw(&lane_painter, lanes, backdrop::Place::Arrangement);
+    if veil < 1.0 && content_bottom < lanes.bottom() {
+        lane_painter.rect_filled(Rect::from_min_max(pos2(lanes.left(), content_bottom), lanes.max), 0.0, pal::bg_deep().gamma_multiply(veil));
+    }
     for (i, (_, r)) in rows.iter().enumerate() {
-        let fill = if i % 2 == 0 { pal::dk(22, 23, 30) } else { pal::dk(26, 27, 35) };
-        lane_painter.rect_filled(*r, 0.0, fill);
+        let fill = if i % 2 == 0 { pal::lane_a() } else { pal::lane_b() };
+        lane_painter.rect_filled(*r, 0.0, fill.gamma_multiply(veil));
     }
     let (first, last) = (view_beat, beat_of(full.right()));
     // bar lines (every 4th when zoomed far out), beats between them when there's room
@@ -111,7 +116,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     for (i, &(n, b)) in bars.iter().enumerate() {
         let x = x_of(b);
         if n % bar_every == 0 {
-            lane_painter.line_segment([pos2(x, lanes.top()), pos2(x, lanes.bottom())], Stroke::new(1.0, pal::dk(52, 54, 68)));
+            lane_painter.line_segment([pos2(x, lanes.top()), pos2(x, lanes.bottom())], Stroke::new(lw(1.0), pal::bar_line()));
         }
         if ppb >= 12.0 {
             let end = bars.get(i + 1).map(|b| b.1).unwrap_or(b + tempo.bar_len(b));
@@ -119,23 +124,26 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             let mut k = b + unit;
             while k < end - 1e-9 {
                 let x = x_of(k);
-                lane_painter.line_segment([pos2(x, lanes.top()), pos2(x, lanes.bottom())], Stroke::new(1.0, pal::dk(34, 35, 45)));
+                lane_painter.line_segment([pos2(x, lanes.top()), pos2(x, lanes.bottom())], Stroke::new(lw(1.0), pal::beat_line()));
                 k += unit;
             }
         }
     }
     if let Some((_, r)) = rows.last() {
-        lane_painter.line_segment([pos2(lanes.left(), r.bottom()), pos2(lanes.right(), r.bottom())], Stroke::new(1.0, pal::dk(52, 54, 68)));
+        lane_painter.line_segment([pos2(lanes.left(), r.bottom()), pos2(lanes.right(), r.bottom())], Stroke::new(lw(1.0), pal::bar_line()));
     }
     // loop shading
     if d.project.loop_on {
         let a = x_of(d.project.loop_start);
         let b = x_of(d.project.loop_end);
-        lane_painter.rect_filled(Rect::from_x_y_ranges(a..=b, lanes.y_range()), 0.0, Color32::from_rgba_unmultiplied(255, 79, 154, 10));
+        lane_painter.rect_filled(Rect::from_x_y_ranges(a..=b, lanes.y_range()), 0.0, pal::loop_area());
     }
 
     // ---------------------------------------------------------------- clips
     let sel_clip = d.selected_clip;
+    let theme = current();
+    // rounded less than half a clip's height, so small rows keep their shape
+    let round = |r: Rect| theme.style.clip_corner.min(r.height() * 0.5);
     for t in d.project.tracks.iter() {
         // (tracks in a folded group have no row)
         let Some(row) = rows.iter().find(|(id, _)| *id == t.id).map(|(_, r)| *r) else { continue };
@@ -150,11 +158,11 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 lines.extend(o.clips.iter().filter(|c| !c.muted).map(|c| (c.start, c.end())));
             }
             let band = Rect::from_min_max(pos2(lanes.left(), row.top() + 3.0), pos2(lanes.right(), row.bottom() - 3.0));
-            lane_painter.rect_filled(band, 3.0, col.gamma_multiply(0.06));
+            lane_painter.rect_filled(band, cr(3.0), col.gamma_multiply(0.06));
             for (a, b) in lines {
                 let r = Rect::from_min_max(pos2(x_of(a), row.top() + 3.0), pos2(x_of(b).max(x_of(a) + 2.0), row.bottom() - 3.0));
                 if r.right() >= lanes.left() && r.left() <= lanes.right() {
-                    lane_painter.rect_filled(r, 2.0, col.gamma_multiply(0.22));
+                    lane_painter.rect_filled(r, cr(2.0), col.gamma_multiply(0.22));
                 }
             }
             continue;
@@ -168,16 +176,16 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             // the clip recipe: a quiet body in the track's hue, a lighter border, a darker
             // header band behind the name, and the content in a vivid ink of the same hue;
             // muted clips lose their colour and fade, selected ones lighten with an outline
-            let rc = crate::ui::color::recipe(col, c.muted, !pal::is_light());
+            let rc = theme.clip(col, c.muted);
             let fade = if c.muted { crate::ui::color::MUTED_OPACITY } else { 1.0 };
             let ink_c = rc.ink.gamma_multiply(fade);
             let col = ink_c;
             let surf = |x: Color32| if selected { crate::ui::color::blend(x, pal::text(), 0.2) } else { x };
-            lane_painter.rect_filled(r, 6.0, surf(rc.body).gamma_multiply(crate::ui::color::BODY_ALPHA * fade));
+            lane_painter.rect_filled(r, round(r), surf(rc.body).gamma_multiply(crate::ui::color::BODY_ALPHA * fade));
             let head = Rect::from_min_size(r.min, vec2(r.width(), 14.0f32.min(r.height())));
             let scrim = surf(rc.scrim).gamma_multiply(fade);
-            lane_painter.rect_filled(head, egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, scrim);
-            lane_painter.rect_stroke(r, 6.0, if selected { Stroke::new(1.0, pal::text()) } else { Stroke::new(1.0, rc.border.gamma_multiply(fade)) }, egui::StrokeKind::Inside);
+            lane_painter.rect_filled(head, egui::CornerRadius { nw: round(r) as u8, ne: round(r) as u8, sw: 0, se: 0 }, scrim);
+            lane_painter.rect_stroke(r, round(r), if selected { Stroke::new(lw(1.0), pal::clip_selected()) } else { Stroke::new(lw(1.0), rc.border.gamma_multiply(fade)) }, egui::StrokeKind::Inside);
             let name_ink = crate::ui::color::polarity_text(surf(rc.scrim)).gamma_multiply(if c.muted { 0.6 } else { 1.0 });
             let mut text_x = r.left().max(lanes.left()) + 4.0;
             let label_clip = head.shrink2(vec2(2.0, 0.0)).intersect(lane_painter.clip_rect());
@@ -186,40 +194,41 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 // its number key: a dark square with the digit
                 if c.key > 0 {
                     let kr = Rect::from_min_size(pos2(text_x - 2.0, r.top() + 1.0), vec2(12.0, 12.0f32.min(head.height() - 1.0)));
-                    lp.rect_filled(kr, 2.0, Color32::from_black_alpha(190));
-                    lp.text(kr.center(), Align2::CENTER_CENTER, c.key.to_string(), FontId::monospace(10.0), Color32::WHITE);
+                    lp.rect_filled(kr, cr(2.0), Color32::from_black_alpha(190));
+                    lp.text(kr.center(), Align2::CENTER_CENTER, c.key.to_string(), fmono(10.0), Color32::WHITE);
                     text_x += 13.0;
                 }
                 // effects on the clip
                 if !c.fx.is_empty() || !c.video_fx.is_empty() {
-                    let g = lp.layout_no_wrap("fx".into(), FontId::proportional(9.0), Color32::WHITE);
+                    let g = lp.layout_no_wrap("fx".into(), fid(9.0), Color32::WHITE);
                     let fr = Rect::from_min_size(pos2(text_x - 2.0, r.top() + 1.0), vec2(g.size().x + 4.0, 12.0f32.min(head.height() - 1.0)));
-                    lp.rect_filled(fr, 2.0, Color32::from_black_alpha(120));
+                    lp.rect_filled(fr, cr(2.0), Color32::from_black_alpha(120));
                     lp.galley(pos2(fr.left() + 2.0, fr.center().y - g.size().y * 0.5), g, Color32::WHITE);
                     text_x += fr.width() + 2.0;
                 }
                 if selected {
                     // bold: the name drawn twice, a hair apart
-                    lp.text(pos2(text_x + 0.6, r.top() + 1.0), Align2::LEFT_TOP, &c.name, FontId::proportional(11.0), name_ink);
+                    lp.text(pos2(text_x + 0.6, r.top() + 1.0), Align2::LEFT_TOP, &c.name, fid(11.0), name_ink);
                 }
-                lp.text(pos2(text_x, r.top() + 1.0), Align2::LEFT_TOP, &c.name, FontId::proportional(11.0), name_ink);
+                lp.text(pos2(text_x, r.top() + 1.0), Align2::LEFT_TOP, &c.name, fid(11.0), name_ink);
             }
             let inner = Rect::from_min_max(pos2(r.left(), r.top() + 15.0), pos2(r.right(), r.bottom() - 2.0));
             match &c.data {
-                ClipData::Midi(notes) => {
+                ClipData::Midi(_) => {
+                    let notes = c.played_notes();
                     if !notes.is_empty() && inner.height() > 4.0 {
                         let lo = notes.iter().map(|n| n.key).min().unwrap_or(60) as f32;
                         let hi = notes.iter().map(|n| n.key).max().unwrap_or(60) as f32;
                         let span = (hi - lo).max(8.0);
                         let kh = (inner.height() / (span + 1.0)).clamp(1.5, 5.0);
-                        for n in notes {
+                        for n in &notes {
                             if n.start >= c.len {
                                 continue;
                             }
                             let x0 = x_of(c.start + n.start);
                             let x1 = x_of(c.start + (n.start + n.len).min(c.len));
                             let yy = inner.bottom() - ((n.key as f32 - lo) / span) * (inner.height() - kh) - kh;
-                            lane_painter.rect_filled(Rect::from_min_size(pos2(x0, yy), vec2((x1 - x0).max(1.5), kh)), 1.0, col);
+                            lane_painter.rect_filled(Rect::from_min_size(pos2(x0, yy), vec2((x1 - x0).max(1.5), kh)), cr(1.0), col);
                         }
                     }
                 }
@@ -251,7 +260,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                                 i += stride;
                             }
                             let v = (m * a.gain).min(1.0) * h;
-                            lane_painter.line_segment([pos2(x, mid - v), pos2(x, mid + v)], Stroke::new(1.0, col));
+                            lane_painter.line_segment([pos2(x, mid - v), pos2(x, mid + v)], Stroke::new(lw(1.0), col));
                             x += 1.0;
                         }
                     }
@@ -496,10 +505,9 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                                 }
                                 ca.offset = (oa.offset as f64 + tempo.dur(o.start, ns) * sr).max(0.0).round() as usize;
                             }
-                            (ClipData::Midi(on), ClipData::Midi(cn)) => {
-                                for (a, b) in on.iter().zip(cn.iter_mut()) {
-                                    b.start = a.start - db;
-                                }
+                            (ClipData::Midi(_), ClipData::Midi(_)) => {
+                                // the notes stay put in the pattern: the window onto it moves
+                                c.offset = o.offset + db;
                             }
                             _ => {}
                         }
@@ -523,8 +531,8 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         if let Some(p) = pointer.filter(|_| resp.dragged()) {
             d.clip_box = Some((a, p, add));
             let r = Rect::from_two_pos(a, p);
-            lane_painter.rect_filled(r, 2.0, pal::sel());
-            lane_painter.rect_stroke(r, 2.0, Stroke::new(1.0, pal::accent()), egui::StrokeKind::Inside);
+            lane_painter.rect_filled(r, cr(2.0), pal::sel());
+            lane_painter.rect_stroke(r, cr(2.0), Stroke::new(lw(1.0), pal::accent()), egui::StrokeKind::Inside);
         }
         if resp.drag_stopped() {
             let (a, b, add) = d.clip_box.take().unwrap_or((a, a, add));
@@ -617,11 +625,26 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     d.make_unique(cid);
                     ui.close();
                 }
+                ui.menu_button(if n > 1 { format!("Transform notes ({n} clips)") } else { "Transform notes".into() }, |ui| {
+                    ui.label(RichText::new("Opens the tool in the piano roll, previewed on this clip; Apply does the other selected clips too").small().color(pal::text_dim()));
+                    for f in crate::daw::notefn::NoteFn::ALL {
+                        if f == crate::daw::notefn::NoteFn::Meter {
+                            ui.separator();
+                        }
+                        if ui.button(f.name()).hint(f.help()).clicked() {
+                            d.show(crate::daw::Win::PianoRoll);
+                            focus_piano_roll(d, cid);
+                            // (the rest of the selection stays, for Apply)
+                            super::pianoroll::open_tool(d, cid, f);
+                            ui.close();
+                        }
+                    }
+                });
                 if ui.button("Export as MIDI file…").clicked() {
                     ui.close();
                     if let Some((_, c)) = d.project.clip(cid) {
-                        if let ClipData::Midi(notes) = &c.data {
-                            let notes: Vec<_> = notes.iter().filter(|n| n.start < c.len).copied().collect();
+                        if c.is_midi() {
+                            let notes = c.played_notes();
                             let bytes = crate::daw::midi_import::write(&notes, d.project.bpm, 480);
                             if let Some(f) = rfd::FileDialog::new().add_filter("MIDI file", &["mid"]).set_file_name(format!("{}.mid", c.name)).save_file() {
                                 d.status = Some(match std::fs::write(&f, bytes) {
@@ -659,6 +682,52 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     ui.close();
                     super::chorus::open(&mut d.chorus);
                 }
+            });
+            ui.menu_button(format!("Arrange{what}"), |ui| {
+                ui.label(RichText::new("Legato: each clip reaches the next one on its track").small().color(pal::text_dim()));
+                ui.horizontal(|ui| {
+                    let bar = d.project.tempo().bar_len(d.project.clip(cid).map(|(_, c)| c.start).unwrap_or(0.0));
+                    for (label, longest) in [("No limit", f64::INFINITY), ("1 beat", 1.0), ("1 bar", bar)] {
+                        if ui.button(label).hint(format!("Fill the gaps after the selected clips, {}", if longest.is_finite() { format!("at most {label}") } else { "all the way".into() })).clicked() {
+                            d.push_undo();
+                            let ids = d.selected_clips();
+                            let n = d.legato_clips(&ids, longest);
+                            d.status = Some(format!("Lengthened {n} clip(s)"));
+                            ui.close();
+                        }
+                    }
+                });
+                ui.separator();
+                ui.label(RichText::new("Select interval: keep every n-th selected clip").small().color(pal::text_dim()));
+                ui.horizontal(|ui| {
+                    for every in 2..=4usize {
+                        for from in 0..every.min(2) {
+                            let label = if from == 0 { format!("1st of {every}") } else { format!("2nd of {every}") };
+                            if ui.button(label).clicked() {
+                                let n = d.select_interval(every, from);
+                                d.status = Some(format!("{n} clip(s) selected"));
+                                ui.close();
+                            }
+                        }
+                    }
+                });
+                ui.separator();
+                ui.label(RichText::new("Spacing: move the selected clips apart (or together)").small().color(pal::text_dim()));
+                ui.horizontal(|ui| {
+                    let step = if d.pr.snap > 0.0 { d.pr.snap.max(0.25) } else { 1.0 };
+                    let mut steps = vec![("− 1 beat".to_string(), -1.0), ("+ 1 beat".to_string(), 1.0)];
+                    if (step - 1.0).abs() > 1e-9 {
+                        steps.insert(1, (format!("− {step} beat"), -step));
+                        steps.insert(2, (format!("+ {step} beat"), step));
+                    }
+                    for (label, by) in steps {
+                        if ui.button(label).clicked() {
+                            d.push_undo();
+                            d.space_clips(by);
+                            ui.close();
+                        }
+                    }
+                });
             });
             if ui.button("Clip effects…").hint("Effects and video effects on this clip alone (the inspector's Clip section)").clicked() {
                 d.inspector.show_clip = true;
@@ -715,10 +784,14 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 if ui.button("Load into a new sampler track").clicked() {
                     if let Some((_, c)) = d.project.clip(cid) {
                         if let ClipData::Audio(a) = &c.data {
-                            let (buf, name, video) = (a.buf.clone(), c.name.clone(), a.video.clone());
+                            let (buf, name, video, a_map) = (a.buf.clone(), c.name.clone(), a.video.clone(), a.video_map());
                             let tid = d.add_track(TrackKind::Instrument);
+                            let (map, sr) = (a_map, buf.sample_rate);
                             if let Some(sid) = d.load_sample_into(tid, None, buf, &name, video.clone(), None) {
-                                d.set_slot_video(tid, sid, video);
+                                match video {
+                                    Some(v) => d.set_edited_video(crate::daw::VideoTarget::Slot(tid, sid), v, map, sr),
+                                    None => d.set_slot_video(tid, sid, None),
+                                }
                             }
                             d.show(crate::daw::Win::Instrument);
                         }
@@ -752,7 +825,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         }
     }
     if let Some(p) = resp.dnd_hover_payload::<PathBuf>().and(ui.input(|i| i.pointer.hover_pos())) {
-        lane_painter.line_segment([pos2(p.x, lanes.top()), pos2(p.x, lanes.bottom())], Stroke::new(1.0, pal::accent()));
+        lane_painter.line_segment([pos2(p.x, lanes.top()), pos2(p.x, lanes.bottom())], Stroke::new(lw(1.0), pal::accent()));
     }
     let os_files: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
     if !os_files.is_empty() {
@@ -766,7 +839,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let _ = d;
     // a sound dragged from Find sounds: the sampler on an instrument track, else a clip
     if let Some(p) = resp.dnd_hover_payload::<crate::ui::finder::Found>().and(ui.input(|i| i.pointer.hover_pos())) {
-        lane_painter.line_segment([pos2(p.x, lanes.top()), pos2(p.x, lanes.bottom())], Stroke::new(1.0, pal::accent()));
+        lane_painter.line_segment([pos2(p.x, lanes.top()), pos2(p.x, lanes.bottom())], Stroke::new(lw(1.0), pal::accent()));
     }
     if let Some(s) = resp.dnd_release_payload::<crate::ui::finder::Found>() {
         if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
@@ -790,7 +863,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         }
     }
     if let Some(p) = resp.dnd_hover_payload::<super::session::SlotDrag>().and(ui.input(|i| i.pointer.hover_pos())) {
-        lane_painter.line_segment([pos2(p.x, lanes.top()), pos2(p.x, lanes.bottom())], Stroke::new(1.0, pal::accent()));
+        lane_painter.line_segment([pos2(p.x, lanes.top()), pos2(p.x, lanes.bottom())], Stroke::new(lw(1.0), pal::accent()));
     }
     // a pattern dragged from the Patterns window
     if let Some(pd) = resp.dnd_release_payload::<crate::daw::PatternDrag>() {
@@ -849,7 +922,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let d = &mut app.daw;
     // ---------------------------------------------------------------- ruler
     let rp = ui.painter_at(ruler);
-    rp.rect_filled(ruler, 0.0, pal::bg());
+    rp.rect_filled(ruler, 0.0, pal::ruler());
     // labels at least ~44 px apart (wider numbers further out), ticks at least 5
     let digits = format!("{}", bars.last().map(|b| b.0 + 1).unwrap_or(1)).len() as f32;
     let label_every = every(ppb * bpb as f32, 14.0 + 8.0 * digits);
@@ -857,10 +930,10 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     for (i, &(bar, b)) in bars.iter().enumerate() {
         let x = x_of(b);
         if bar % tick_every == 0 {
-            rp.line_segment([pos2(x, ruler.top() + if bar % label_every == 0 { 12.0 } else { 18.0 }), pos2(x, ruler.bottom())], Stroke::new(1.0, pal::text_dim()));
+            rp.line_segment([pos2(x, ruler.top() + if bar % label_every == 0 { 12.0 } else { 18.0 }), pos2(x, ruler.bottom())], Stroke::new(lw(1.0), pal::ruler_text()));
         }
         if bar % label_every == 0 {
-            rp.text(pos2(x + 3.0, ruler.top() + 2.0), Align2::LEFT_TOP, format!("{}", bar + 1), FontId::monospace(11.0), pal::text_dim());
+            rp.text(pos2(x + 3.0, ruler.top() + 2.0), Align2::LEFT_TOP, format!("{}", bar + 1), fmono(11.0), pal::ruler_text());
         }
         if ppb > 10.0 {
             let end = bars.get(i + 1).map(|b| b.1).unwrap_or(b + tempo.bar_len(b));
@@ -868,7 +941,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             let mut k = b + unit;
             while k < end - 1e-9 {
                 let x = x_of(k);
-                rp.line_segment([pos2(x, ruler.bottom() - 5.0), pos2(x, ruler.bottom())], Stroke::new(1.0, pal::dk(70, 72, 90)));
+                rp.line_segment([pos2(x, ruler.bottom() - 5.0), pos2(x, ruler.bottom())], Stroke::new(lw(1.0), pal::ruler_text().gamma_multiply(0.45)));
                 k += unit;
             }
         }
@@ -877,7 +950,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         let a = x_of(d.project.loop_start);
         let b = x_of(d.project.loop_end);
         let col = if d.project.loop_on { pal::accent() } else { pal::text_dim() };
-        rp.rect_filled(Rect::from_x_y_ranges(a..=b, ruler.bottom() - 6.0..=ruler.bottom()), 1.0, col);
+        rp.rect_filled(Rect::from_x_y_ranges(a..=b, ruler.bottom() - 6.0..=ruler.bottom()), cr(1.0), col);
     }
     let rr = ui.interact(ruler, ui.scope_id().with("ruler"), Sense::click_and_drag());
     if let Some(p) = rr.interact_pointer_pos() {
@@ -923,13 +996,13 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         // a pennant in the label-object colours (the clip body treatment of the marker hue)
         let lc = crate::ui::color::recipe(crate::ui::color::track_hue_color(320.0, !pal::is_light()), false, !pal::is_light());
         let ink = crate::ui::color::polarity_text(lc.body);
-        let g = rp.layout_no_wrap(m.name.clone(), FontId::proportional(10.0), ink);
+        let g = rp.layout_no_wrap(m.name.clone(), fid(10.0), ink);
         let flag = Rect::from_min_size(pos2(x, ruler.top() + 13.0), vec2(g.size().x + 10.0, 12.0));
         let tip = vec![pos2(flag.left(), flag.top()), pos2(flag.right(), flag.top()), pos2(flag.right() + 5.0, flag.center().y), pos2(flag.right(), flag.bottom()), pos2(flag.left(), flag.bottom())];
-        rp.add(egui::Shape::convex_polygon(tip, lc.body, Stroke::new(1.0, lc.border)));
-        rp.line_segment([pos2(x + 0.5, flag.top()), pos2(x + 0.5, flag.bottom())], Stroke::new(2.0, lc.ink));
+        rp.add(egui::Shape::convex_polygon(tip, lc.body, Stroke::new(lw(1.0), lc.border)));
+        rp.line_segment([pos2(x + 0.5, flag.top()), pos2(x + 0.5, flag.bottom())], Stroke::new(lw(2.0), lc.ink));
         rp.galley(pos2(flag.left() + 5.0, flag.center().y - g.size().y * 0.5), g, ink);
-        painter.line_segment([pos2(x, ruler.top() + 13.0), pos2(x, full.bottom())], Stroke::new(1.0, lc.ink.gamma_multiply(0.45)));
+        painter.line_segment([pos2(x, ruler.top() + 13.0), pos2(x, full.bottom())], Stroke::new(lw(1.0), lc.ink.gamma_multiply(0.45)));
         let r = ui.interact(flag.intersect(ruler), ui.scope_id().with(("marker", m.id)), Sense::click_and_drag());
         if r.clicked() {
             jump = Some(m.beat);
@@ -982,17 +1055,17 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     if px >= lane_x0 {
         // 2 px with a soft glow; red while recording, with a blinking REC tag on the ruler
         let rec = d.recording.is_some();
-        let c = if rec { super::strip::RECORD_PINK } else { pal::playhead() };
+        let c = if rec { pal::record() } else { pal::playhead() };
         for (w, a) in [(8.0, 0.08), (4.0, 0.18)] {
             painter.line_segment([pos2(px, full.top()), pos2(px, full.bottom())], Stroke::new(w, c.gamma_multiply(a)));
         }
-        painter.line_segment([pos2(px, full.top()), pos2(px, full.bottom())], Stroke::new(2.0, c));
+        painter.line_segment([pos2(px, full.top()), pos2(px, full.bottom())], Stroke::new(lw(2.0), c));
         if rec {
             let t = ui.input(|i| i.time);
             if (t * 2.0) as i64 % 2 == 0 {
                 let tag = Rect::from_min_size(pos2(px + 4.0, ruler.top() + 1.0), vec2(28.0, 12.0));
-                painter.rect_filled(tag, 3.0, c);
-                painter.text(tag.center(), Align2::CENTER_CENTER, "REC", FontId::proportional(9.0), crate::ui::color::polarity_text(c));
+                painter.rect_filled(tag, cr(3.0), c);
+                painter.text(tag.center(), Align2::CENTER_CENTER, "REC", fid(9.0), crate::ui::color::polarity_text(c));
             }
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
@@ -1025,7 +1098,7 @@ fn automation_rows(d: &mut crate::daw::DawState, ui: &mut Ui, auto_rows: &[AutoR
         let header = Rect::from_min_max(pos2(area.left() + indent + 14.0, row.rect.top() + 1.0), pos2(lane_x0 - 2.0, row.rect.bottom() - 1.0));
         // a thin line in the track's colour ties the lanes to their track
         let col = d.project.track(row.track).map(|t| track_color(t.color)).unwrap_or(pal::accent());
-        c.painter().rect_filled(Rect::from_min_size(pos2(area.left() + indent + 6.0, row.rect.top()), vec2(3.0, row.rect.height())), 1.0, col.gamma_multiply(0.6));
+        c.painter().rect_filled(Rect::from_min_size(pos2(area.left() + indent + 6.0, row.rect.top()), vec2(3.0, row.rect.height())), cr(1.0), col.gamma_multiply(0.6));
         match row.lane {
             Some(lid) => {
                 let env = Rect::from_min_max(pos2(lane_x0, row.rect.top() + 1.0), pos2(row.rect.right(), row.rect.bottom() - 1.0));
@@ -1096,7 +1169,7 @@ fn tempo_lane(d: &mut crate::daw::DawState, ui: &mut Ui, rect: Rect, view_beat: 
     let tempo = d.project.tempo();
     let map = &d.project.tempo_map;
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 0.0, pal::dk(22, 24, 30));
+    p.rect_filled(rect, 0.0, pal::auto_lane());
     // the curve's range
     let (mut lo, mut hi) = map.points.iter().fold((d.project.bpm, d.project.bpm), |(lo, hi), t| (lo.min(t.bpm), hi.max(t.bpm)));
     if hi - lo < 20.0 {
@@ -1111,8 +1184,8 @@ fn tempo_lane(d: &mut crate::daw::DawState, ui: &mut Ui, rect: Rect, view_beat: 
         pts.push(pos2(x, y_of(tempo.bpm(beat_of(x).max(0.0)))));
         x += 3.0;
     }
-    p.add(egui::Shape::line(pts, Stroke::new(1.5, pal::wave().gamma_multiply(0.8))));
-    p.text(pos2(rect.left().max(x_of(0.0)) + 4.0, rect.top() + 1.0), Align2::LEFT_TOP, format!("{:.0} bpm", d.project.bpm), FontId::proportional(9.0), pal::text_dim());
+    p.add(egui::Shape::line(pts, Stroke::new(lw(1.5), pal::wave().gamma_multiply(0.8))));
+    p.text(pos2(rect.left().max(x_of(0.0)) + 4.0, rect.top() + 1.0), Align2::LEFT_TOP, format!("{:.0} bpm", d.project.bpm), fid(9.0), pal::text_dim());
     // tempo points
     let pointer = ui.input(|i| i.pointer.hover_pos());
     for (i, t) in map.points.iter().enumerate() {
@@ -1122,10 +1195,10 @@ fn tempo_lane(d: &mut crate::daw::DawState, ui: &mut Ui, rect: Rect, view_beat: 
         }
         let c = pos2(x, y_of(t.bpm));
         let active = d.tempo_ui.drag.is_some_and(|g| g.0 == TempoHit::Point(i)) || d.tempo_ui.menu == Some(TempoHit::Point(i));
-        p.circle_filled(c, if active { 4.5 } else { 3.5 }, if t.ramp { pal::wave() } else { Color32::WHITE });
+        p.circle_filled(c, if active { 4.5 } else { 3.5 }, if t.ramp { pal::wave() } else { pal::handle() });
         // (a glide shows as "~")
         let label = format!("{}{}", if t.ramp { "~" } else { "" }, if t.bpm.fract().abs() < 1e-6 { format!("{:.0}", t.bpm) } else { format!("{:.2}", t.bpm) });
-        p.text(pos2(x + 5.0, rect.top() + 1.0), Align2::LEFT_TOP, label, FontId::proportional(9.0), pal::text());
+        p.text(pos2(x + 5.0, rect.top() + 1.0), Align2::LEFT_TOP, label, fid(9.0), pal::text());
     }
     // signatures
     for s in map.sigs.iter() {
@@ -1133,8 +1206,8 @@ fn tempo_lane(d: &mut crate::daw::DawState, ui: &mut Ui, rect: Rect, view_beat: 
         if x < rect.left() - 30.0 || x > rect.right() {
             continue;
         }
-        p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, pal::accent().gamma_multiply(0.7)));
-        p.text(pos2(x + 3.0, rect.bottom() - 1.0), Align2::LEFT_BOTTOM, format!("{}/{}", s.num, s.den), FontId::proportional(10.0), pal::accent());
+        p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(lw(1.0), pal::accent().gamma_multiply(0.7)));
+        p.text(pos2(x + 3.0, rect.bottom() - 1.0), Align2::LEFT_BOTTOM, format!("{}/{}", s.num, s.den), fid(10.0), pal::accent());
     }
     let hit = |d: &crate::daw::DawState, pos: egui::Pos2| -> TempoHit {
         let m = &d.project.tempo_map;
@@ -1302,7 +1375,7 @@ fn scene_lane(d: &mut crate::daw::DawState, ui: &mut Ui, rect: Rect, view_beat: 
     let beat_of = |x: f32| view_beat + ((x - rect.left()) / ppb) as f64;
     let snap = if d.snap > 0.0 { d.snap } else { 1.0 };
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 0.0, pal::dk(24, 25, 32));
+    p.rect_filled(rect, 0.0, pal::auto_lane());
     let v = &d.project.video;
     let name = |id: u64| v.scene(id).map(|s| s.name.clone()).unwrap_or("?".into());
     let idx = |id: u64| v.scenes.iter().position(|s| s.id == id).unwrap_or(0);
@@ -1322,9 +1395,9 @@ fn scene_lane(d: &mut crate::daw::DawState, ui: &mut Ui, rect: Rect, view_beat: 
         let r = Rect::from_min_max(pos2(x0, rect.top() + 2.0), pos2(x1, rect.bottom() - 2.0));
         let col = colour(idx(scene));
         let sel = d.video.scene == Some(scene);
-        p.rect_filled(r, 3.0, col.gamma_multiply(if cue.is_some() { 0.35 } else { 0.15 }));
+        p.rect_filled(r, cr(3.0), col.gamma_multiply(if cue.is_some() { 0.35 } else { 0.15 }));
         if sel {
-            p.rect_stroke(r, 3.0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
+            p.rect_stroke(r, cr(3.0), Stroke::new(lw(1.0), col), egui::StrokeKind::Inside);
         }
         // the transition: a ramp over its length
         if cue.is_some() && tr != Transition::Cut && len > 0.0 {
@@ -1332,10 +1405,10 @@ fn scene_lane(d: &mut crate::daw::DawState, ui: &mut Ui, rect: Rect, view_beat: 
             p.rect_filled(Rect::from_min_max(pos2(x_of(a), rect.bottom() - 5.0), pos2(xe, rect.bottom() - 2.0)), 0.0, col);
         }
         if cue.is_some() {
-            p.line_segment([pos2(x_of(a), rect.top()), pos2(x_of(a), rect.bottom())], Stroke::new(2.0, col));
+            p.line_segment([pos2(x_of(a), rect.top()), pos2(x_of(a), rect.bottom())], Stroke::new(lw(2.0), col));
         }
         let label = if cue.is_some() { name(scene) } else { format!("({})", name(scene)) };
-        p.text(pos2(x0 + 5.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(11.0), if cue.is_some() { pal::text() } else { pal::text_dim() });
+        p.text(pos2(x0 + 5.0, rect.center().y), Align2::LEFT_CENTER, label, fid(11.0), if cue.is_some() { pal::text() } else { pal::text_dim() });
     }
     // interaction: hit-test at the press position
     let resp = ui.interact(rect, ui.scope_id().with("scene_lane"), Sense::click_and_drag());
@@ -1438,12 +1511,12 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
     p.rect_filled(headers, 0.0, pal::bg());
     let corner = Rect::from_min_max(pos2(headers.left(), top), pos2(headers.right(), top + RULER_H));
     ui.painter().rect_filled(Rect::from_min_max(corner.min, pos2(corner.right(), headers.top())), 0.0, pal::bg());
-    ui.painter().text(corner.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "TRACKS", FontId::proportional(11.0), pal::accent());
+    ui.painter().text(corner.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "TRACKS", fid(11.0), pal::accent());
     if tempo_h > 0.0 {
-        ui.painter().text(pos2(corner.left() + 8.0, corner.bottom() + tempo_h * 0.5), Align2::LEFT_CENTER, "TEMPO", FontId::proportional(10.0), pal::wave());
+        ui.painter().text(pos2(corner.left() + 8.0, corner.bottom() + tempo_h * 0.5), Align2::LEFT_CENTER, "TEMPO", fid(10.0), pal::wave());
     }
     if scene_h > 0.0 {
-        ui.painter().text(pos2(corner.left() + 8.0, corner.bottom() + tempo_h + scene_h * 0.5), Align2::LEFT_CENTER, "SCENES", FontId::proportional(10.0), pal::target());
+        ui.painter().text(pos2(corner.left() + 8.0, corner.bottom() + tempo_h + scene_h * 0.5), Align2::LEFT_CENTER, "SCENES", fid(10.0), pal::target());
     }
     let mut remove: Option<u64> = None;
     // drag a header (or Move up / down) to reorder the tracks
@@ -1485,8 +1558,8 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
         let col = track_color(t.color);
         let indent = depth as f32 * INDENT;
         let r = Rect::from_min_max(pos2(r.left() + indent, r.top()), r.max);
-        p.rect_filled(r.shrink(1.0), 3.0, if selected { pal::bg_raised() } else if t.kind == TrackKind::Group { pal::dk(32, 33, 43) } else { pal::dk(28, 29, 37) });
-        p.rect_filled(Rect::from_min_size(r.min + vec2(1.0, 1.0), vec2(4.0, r.height() - 2.0)), 2.0, col);
+        p.rect_filled(r.shrink(1.0), cr(3.0), if selected { pal::header_selected() } else if t.kind == TrackKind::Group { pal::header_group() } else { pal::header() });
+        p.rect_filled(Rect::from_min_size(r.min + vec2(1.0, 1.0), vec2(4.0, r.height() - 2.0)), cr(2.0), col);
         let resp = child.interact(r, child.scope_id().with(("track_hdr", *id)), Sense::click_and_drag());
         if resp.clicked() || resp.drag_started() {
             d.selected_track = Some(*id);
@@ -1780,8 +1853,9 @@ pub fn open_clip_in_editor(app: &mut App, cid: u64) {
     let ClipData::Audio(a) = &c.data else { return };
     let buf = (*a.buf).clone();
     let name = c.name.clone();
-    let video = a.video.clone();
+    let (video, map) = (a.video.clone(), a.video_map());
     app.editor_open_buffer(buf, &name, crate::app::EditorLink::Clip(cid), video);
+    app.video_map = map;
 }
 
 /// Zoom a time axis by `factor`, keeping the beat under `px_from_left` in place.
@@ -1876,7 +1950,7 @@ mod tests {
     /// drawing it must not panic (it used to clamp with min > max).
     #[test]
     fn narrow_audio_clip_fades_draw() {
-        let a = crate::daw::project::AudioClip { buf: Default::default(), offset: 0, gain: 1.0, path: None, video: None, fade_in: Default::default(), fade_out: Default::default() };
+        let a = crate::daw::project::AudioClip { buf: Default::default(), offset: 0, gain: 1.0, path: None, video: None, video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() };
         let ctx = egui::Context::default();
         let _ = ctx.run_ui(RawInput::default(), |ui| {
             let p = ui.painter().clone();
@@ -1937,8 +2011,8 @@ mod tests {
 /// Shade the faded parts of an audio clip and draw the fade curves and their handles.
 #[allow(clippy::too_many_arguments)]
 fn draw_fades(p: &egui::Painter, r: Rect, inner: Rect, start: f64, len: f64, a: &crate::daw::project::AudioClip, x_of: &impl Fn(f64) -> f32, col: Color32) {
-    let shade = Color32::from_rgba_unmultiplied(0, 0, 0, 110);
-    let line = Color32::from_rgba_unmultiplied(255, 255, 255, 170);
+    let shade = pal::fade_shade();
+    let line = pal::fade_line();
     for (fade, is_in) in [(a.fade_in, true), (a.fade_out, false)] {
         let fl = fade.len.min(len);
         let (b0, b1) = if is_in { (start, start + fl) } else { (start + len - fl, start + len) };
@@ -1956,7 +2030,7 @@ fn draw_fades(p: &egui::Painter, r: Rect, inner: Rect, start: f64, len: f64, a: 
                 let poly = vec![pos2(w[0].x, inner.top()), pos2(w[1].x, inner.top()), w[1], w[0]];
                 p.add(egui::Shape::convex_polygon(poly, shade, Stroke::NONE));
             }
-            p.add(egui::Shape::line(curve, Stroke::new(1.2, line)));
+            p.add(egui::Shape::line(curve, Stroke::new(lw(1.2), line)));
         }
         // the handle
         let hx = if is_in { x_of(start + fl) } else { x_of(start + len - fl) };
@@ -1964,8 +2038,8 @@ fn draw_fades(p: &egui::Painter, r: Rect, inner: Rect, start: f64, len: f64, a: 
         let (lo, hi) = (r.left() + 4.0, r.right() - 4.0);
         let hx = if lo <= hi { hx.clamp(lo, hi) } else { r.center().x };
         let h = Rect::from_center_size(pos2(hx, r.top() + 7.0), vec2(7.0, 7.0));
-        p.rect_filled(h, 1.5, if fl > 0.0 { Color32::WHITE } else { col.gamma_multiply(0.9) });
-        p.rect_stroke(h, 1.5, Stroke::new(1.0, Color32::BLACK), egui::StrokeKind::Inside);
+        p.rect_filled(h, cr(1.5), if fl > 0.0 { Color32::WHITE } else { col.gamma_multiply(0.9) });
+        p.rect_stroke(h, cr(1.5), Stroke::new(lw(1.0), Color32::BLACK), egui::StrokeKind::Inside);
     }
 }
 
