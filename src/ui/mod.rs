@@ -15,6 +15,7 @@ pub mod rawimport;
 pub mod sandbox;
 pub mod finder;
 pub mod film;
+pub mod icons;
 pub mod space;
 pub mod settings;
 pub mod shortcuts;

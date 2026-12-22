@@ -351,6 +351,12 @@ pub struct Node {
     pub id: u64,
     pub name: String,
     pub visible: bool,
+    /// While any object is solo, only the solo ones (and what belongs to them, and the lights) show.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub solo: bool,
+    /// Left alone by the mouse in the picture.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
     /// The object it belongs to (it moves, and is copied, with it).
     pub parent: Option<u64>,
     pub what: What,
@@ -371,7 +377,7 @@ pub struct Node {
 
 impl Default for Node {
     fn default() -> Self {
-        Self { id: 0, name: String::new(), visible: true, parent: None, what: What::Group, color: [255; 3], skin: None, shine: 0.0, edge: [90, 160, 220], edge_width: 0.02, edge_hue: 0.0, copies: Default::default(), place: Default::default() }
+        Self { id: 0, name: String::new(), visible: true, solo: false, locked: false, parent: None, what: What::Group, color: [255; 3], skin: None, shine: 0.0, edge: [90, 160, 220], edge_width: 0.02, edge_hue: 0.0, copies: Default::default(), place: Default::default() }
     }
 }
 
@@ -521,6 +527,8 @@ impl Space {
             for w in [Some(&n.what), n.skin.as_ref()].into_iter().flatten() {
                 match w {
                     What::Mesh { points, faces, .. } if points.len() > 100_000 || faces.len() > 100_000 || points.iter().flatten().any(|v| !v.is_finite()) || faces.iter().any(|f| f.len() < 3 || f.len() > 1000 || f.iter().any(|i| *i as usize >= points.len())) => bail!("{}: faces need 3 or more of the shape's points (numbered from 0)", n.name),
+                    What::Mesh { faces, .. } if faces.iter().map(|f| f.len()).sum::<usize>() > 500_000 => bail!("{}: too many corners", n.name),
+                    What::Text(t) if !t.sane() => bail!("{}: outline_w goes from 0 to 1", n.name),
                     What::Lathe { points: p, .. } | What::Extrude { points: p } if p.len() < 2 || p.len() > 1000 || p.iter().flatten().any(|v| !v.is_finite()) => bail!("{}: a shape needs 2 to 1000 points", n.name),
                     What::Screens { tracks, dim, .. } if tracks.is_empty() || !dim.is_finite() => bail!("{}: screens need tracks", n.name),
                     What::Cylinder { top, .. } if !top.is_finite() => bail!("{}: not a number", n.name),
@@ -541,6 +549,19 @@ impl Space {
             }
         }
         Ok(())
+    }
+
+    /// The object or something it belongs to is solo.
+    pub fn in_solo(&self, n: &Node) -> bool {
+        let mut at = Some(n);
+        for _ in 0..33 {
+            match at {
+                Some(x) if x.solo => return true,
+                Some(x) => at = x.parent.and_then(|p| self.node(p)),
+                None => return false,
+            }
+        }
+        false
     }
 
     /// Change the song's tracks it names; `None` drops them.
@@ -759,7 +780,11 @@ pub struct Item {
 pub fn items(s: &Space, now: &Now) -> Vec<Item> {
     let mut out = Vec::new();
     let mut left = MAX_COPIES;
-    fn under(s: &Space, parent: Option<u64>, base: &[(M34, f32)], now: &Now, depth: usize, left: &mut usize, out: &mut Vec<Item>) {
+    let any = s.nodes.iter().any(|n| n.solo);
+    // (one that isn't solo still places what belongs to it)
+    let shown: Vec<bool> = s.nodes.iter().map(|n| !any || n.what == What::Light || s.in_solo(n)).collect();
+    #[allow(clippy::too_many_arguments)]
+    fn under(s: &Space, shown: &[bool], parent: Option<u64>, base: &[(M34, f32)], now: &Now, depth: usize, left: &mut usize, out: &mut Vec<Item>) {
         for (ni, n) in s.nodes.iter().enumerate().filter(|(_, n)| n.parent == parent && n.visible) {
             let v = |p| now.at(&n.place, p, 0.0, None);
             let place = M34::at(v(P3::X), v(P3::Y), v(P3::Z)).mul(&M34::turn(v(P3::Yaw), v(P3::Pitch), v(P3::Roll)));
@@ -783,18 +808,18 @@ pub fn items(s: &Space, now: &Now) -> Vec<Item> {
                     }
                     *left -= 1;
                     let m = b.mul(&local);
-                    if n.what != What::Group && opacity * o > 0.003 && size > 1e-4 {
+                    if shown[ni] && n.what != What::Group && opacity * o > 0.003 && size > 1e-4 {
                         out.push(Item { node: ni, m, track, opacity: opacity * o, glow, edge });
                     }
                     mine.push((m, opacity * o));
                 }
             }
             if depth < 32 && s.nodes.iter().any(|x| x.parent == Some(n.id)) {
-                under(s, Some(n.id), &mine, now, depth + 1, left, out);
+                under(s, shown, Some(n.id), &mine, now, depth + 1, left, out);
             }
         }
     }
-    under(s, None, &[(M34::ID, 1.0)], now, 0, &mut left, &mut out);
+    under(s, &shown, None, &[(M34::ID, 1.0)], now, 0, &mut left, &mut out);
     out
 }
 
@@ -891,6 +916,19 @@ pub fn view(s: &Space, now: &Now) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solo_shows_what_belongs_to_it() {
+        let n = |id, parent, what| Node { id, parent, ..Node::new("", what, Moves::of(&[(P3::X, 1.0)])) };
+        let mut s = Space { nodes: vec![n(1, None, What::Cube), n(2, Some(1), What::Cube), n(3, Some(2), What::Cube), n(4, None, What::Light), n(5, None, What::Cube)], ..Default::default() };
+        let on = HashMap::new();
+        let ids = |s: &Space| items(s, &Now { t: 0.0, beat: 0.0, spb: 0.5, onsets: &on }).iter().map(|i| (s.nodes[i.node].id, i.m.pos()[0])).collect::<Vec<_>>();
+        assert_eq!(ids(&s).len(), 5);
+        s.nodes[1].solo = true;
+        assert_eq!(ids(&s), [(2, 2.0), (3, 3.0), (4, 1.0)], "where they were, without what holds them");
+        s.nodes[1].visible = false;
+        assert_eq!(ids(&s), [(4, 1.0)]);
+    }
 
     #[test]
     fn places_and_cameras() {

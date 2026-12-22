@@ -26,6 +26,9 @@ pub fn sub(a: V3, b: V3) -> V3 {
 pub fn cross(a: V3, b: V3) -> V3 {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
+pub fn len(a: V3) -> f32 {
+    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
 pub fn norm(a: V3) -> V3 {
     let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
     if l > 1e-12 { a.map(|x| x / l) } else { [0.0, 1.0, 0.0] }
@@ -358,6 +361,9 @@ fn obj(path: &Path) -> Result<Mesh> {
                     let uv = at(s.next(), vt.len()).map(|n| vt[n]).unwrap_or_default();
                     f.push((v[p], at(s.next(), vn.len()).map(|n| vn[n]), uv));
                 }
+                if m.len() / 3 + f.len() > MAX_TRIS {
+                    bail!("more than {MAX_TRIS} triangles");
+                }
                 for i in 1..f.len().saturating_sub(1) {
                     let t = [f[0], f[i], f[i + 1]];
                     let start = m.len();
@@ -366,9 +372,6 @@ fn obj(path: &Path) -> Result<Mesh> {
                         x.normal = k.1.map(norm).unwrap_or(x.normal);
                         x.uv = k.2;
                     }
-                }
-                if m.len() > MAX_TRIS * 3 {
-                    bail!("more than {MAX_TRIS} triangles");
                 }
             }
             _ => {}

@@ -109,6 +109,14 @@ commands! {
     FilmNextFrame, "film_next_frame", "Forward one frame", Film, ["Right"];
     FilmPrevCut, "film_prev_cut", "To the cut before", Film, ["Up"];
     FilmNextCut, "film_next_cut", "To the next cut", Film, ["Down"];
+    FilmHide, "film_hide", "Hide / show the selected clips or object", Film, ["H"];
+    FilmSolo, "film_solo", "Solo the selected tracks or object", Film, ["S"];
+    FilmShowAll, "film_show_all", "Show everything, end solo", Film, ["Alt+H"];
+    SpaceMove, "space_move", "3D: move", Film, ["E"];
+    SpaceTurn, "space_turn", "3D: turn", Film, ["R"];
+    SpaceScale, "space_scale", "3D: size", Film, ["T"];
+    SpaceFocus, "space_focus", "3D: look at the selected object", Film, ["F"];
+    SpaceFree, "space_free", "3D: look around freely / through the camera", Film, ["O"];
     FilmHome, "film_home", "To the start", Film, ["Home"];
 }
 

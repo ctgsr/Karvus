@@ -832,7 +832,7 @@ mod tests {
             let item = |pic: Pic, opacity: f32, scale: f32, rotate: f32| {
                 let c = FilmClip { opacity, scale, rotate, ..Default::default() };
                 let fit = if let Pic::Own(l) = &pic { l.fit } else { Fit::Cover };
-                FilmItem { start: 0.0, end: 10.0, pic, fit, flip: (false, false), roam: Default::default(), motion: Motion::of(&c, &mut |_| None), fade: (0.0, 0.0) }
+                FilmItem { clip: 0, start: 0.0, end: 10.0, pic, fit, flip: (false, false), roam: Default::default(), motion: Motion::of(&c, &mut |_| None), fade: (0.0, 0.0) }
             };
             let mut over = layers[1].clone();
             over.fx.push(fx(VideoFxType::Blend, &[(0, 2.0)]));

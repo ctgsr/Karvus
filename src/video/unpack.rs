@@ -59,7 +59,7 @@ pub fn unpack(film: &mut Film, id: u64, p: &Project, song_end: f64, new_id: &mut
             parts.push((beat, scene));
         }
     }
-    let covered = film.tracks[..ti].iter().any(|t| t.visible && !t.clips.is_empty());
+    let covered = film.tracks[..ti].iter().any(|t| film.shows(t) && !t.clips.is_empty());
     let mut lanes: Vec<FilmTrack> = Vec::new();
     for (i, (start, scene)) in parts.iter().enumerate() {
         let stop = parts.get(i + 1).map(|n| n.0).unwrap_or(end);

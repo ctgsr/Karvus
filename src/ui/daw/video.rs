@@ -22,7 +22,11 @@ pub const STATUS_H: f32 = 22.0;
 pub fn preview(app: &mut App, ui: &mut Ui) -> egui::Rect {
     let d = &mut app.daw;
     let p = crate::prof::scope("preview: snap");
-    let snap = d.video_snap();
+    let mut snap = d.video_snap();
+    if app.mode == crate::app::Mode::Video {
+        snap = crate::ui::space::look(&app.daw, snap);
+    }
+    let d = &mut app.daw;
     drop(p);
     let t = d.project.beats_to_secs(d.position_beats());
     // the window's size decides the picture's, never the other way round: the picture and

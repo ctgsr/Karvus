@@ -468,6 +468,12 @@ impl App {
                             };
                             app.daw.film_ui.sel = [id].into_iter().collect();
                             app.daw.seek_beat(start + 1.0);
+                            // ... KARVUS_FREE: seen from the free view, the tracks' keyframes unfolded
+                            if std::env::var_os("KARVUS_FREE").is_some() {
+                                ui::space::toggle_free(&mut app.daw, id);
+                                app.daw.film_ui.open = app.daw.project.video.film.tracks.iter().filter(|t| t.clips.iter().any(|c| c.id == id)).map(|t| t.id).collect();
+                                app.daw.view_beat = start;
+                            }
                         }
                     }
                     // ... with "SongTracks" or "PianoRoll", the song's tracks or notes over the timeline

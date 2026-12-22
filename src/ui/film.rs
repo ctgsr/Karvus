@@ -7,23 +7,27 @@ use crate::app::{App, Pending};
 use crate::daw::{DawState, Win};
 use crate::ui::daw::{arrange, drag_snap, snap_beat, track_color};
 use crate::ui::shortcuts::{self, on, with_key, Cmd};
+use super::space::SceneKey;
 use crate::ui::theme::*;
+use crate::ui::icons::{self, Icon};
 use crate::ui::HintExt as _;
 use crate::video::motion::{Hit, Prop, KEY_EPS};
 use crate::video::film::{Edge, Film, FilmClip, FilmKind, MoveTo, Op, Patch, MAX_SPEED, MIN_SPEED};
-use crate::video::fx::BlendMode;
+use crate::video::fx::{BlendMode, VideoFx, VideoFxType};
 use crate::video::media::Image;
 use crate::video::model::{Ease, Fit, TrackVideo};
 use crate::video::text::{source_text, text_source};
 use egui::{pos2, vec2, Align2, Color32, CursorIcon, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 
-const HEAD_W: f32 = 132.0;
+const HEAD_W: f32 = 186.0;
 const RULER_H: f32 = 22.0;
 const SONG_H: f32 = 30.0;
-const ROW_H: f32 = 46.0;
+const ROW_H: f32 = 40.0;
+/// A row of keyframes under an unfolded track.
+const KEY_H: f32 = 18.0;
 /// How near an edge the pointer grabs it, and how near a drag sticks to something.
 const EDGE: f32 = 7.0;
 const STICK: f32 = 8.0;
@@ -41,6 +45,16 @@ pub enum Tool {
 
 impl Tool {
     pub const ALL: [Tool; 6] = [Tool::Select, Tool::Ripple, Tool::Roll, Tool::Slip, Tool::Slide, Tool::Cut];
+    fn icon(self) -> Icon {
+        match self {
+            Tool::Select => Icon::Arrow,
+            Tool::Ripple => Icon::Ripple,
+            Tool::Roll => Icon::Roll,
+            Tool::Slip => Icon::Slip,
+            Tool::Slide => Icon::Slide,
+            Tool::Cut => Icon::Razor,
+        }
+    }
     fn info(self) -> (&'static str, &'static str, Cmd) {
         match self {
             Tool::Select => ("Select", "Move clips; drag their edges to trim, their top corners to fade", Cmd::FilmSelect),
@@ -99,6 +113,45 @@ struct PicDrag {
     beat: f64,
 }
 
+/// The left panel's pages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Left {
+    #[default]
+    Media,
+    Effects,
+    /// The objects of the selected 3D scene.
+    Scene,
+}
+
+/// The settings panel's pages for a clip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PropTab {
+    Scene,
+    #[default]
+    Clip,
+    Effects,
+}
+
+/// An effect, or a chain of them, dragged onto a clip.
+#[derive(Clone, Debug)]
+enum FxDrag {
+    One(VideoFxType),
+    Chain(Vec<VideoFx>),
+}
+
+/// A row of keyframes: which value, its name, and the keyframes in beats of the song.
+struct KeyLane {
+    of: KeyOf,
+    label: String,
+    keys: Vec<(f64, Option<Ease>)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum KeyOf {
+    Clip(Prop),
+    Scene(SceneKey),
+}
+
 pub struct FilmUi {
     pub sel: Vec<u64>,
     pub tool: Tool,
@@ -115,11 +168,23 @@ pub struct FilmUi {
     pic_drag: Option<PicDrag>,
     /// The 3D scene being edited.
     pub space: super::space::SpaceUi,
+    pub left: Left,
+    pub props: PropTab,
+    /// Tracks whose keyframes are unfolded.
+    pub open: HashSet<u64>,
+    /// A keyframe dragged in its row: the clip, which, from where.
+    key_drag: Option<(u64, KeyOf, f64)>,
+    /// A track dragged by its header.
+    head_drag: Option<u64>,
+    /// The 3D clip selected last frame (its pages open by themselves).
+    was_space: Option<u64>,
+    fx_find: String,
+    chains: Option<Vec<crate::presets::VideoChain>>,
 }
 
 impl Default for FilmUi {
     fn default() -> Self {
-        Self { sel: Vec::new(), tool: Tool::Select, drag: None, clipboard: Vec::new(), thumbs: HashMap::new(), thumb_job: None, rename: None, scroll: 0.0, song: None, song_keys: false, pic_drag: None, space: Default::default() }
+        Self { sel: Vec::new(), tool: Tool::Select, drag: None, clipboard: Vec::new(), thumbs: HashMap::new(), thumb_job: None, rename: None, scroll: 0.0, song: None, song_keys: false, pic_drag: None, space: Default::default(), left: Left::Media, props: PropTab::Clip, open: HashSet::new(), key_drag: None, head_drag: None, was_space: None, fx_find: String::new(), chains: None }
     }
 }
 
@@ -132,7 +197,12 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     egui::Panel::bottom("film_status").frame(bar(pal::bg_deep(), 4)).show(ui, |ui| super::daw::status(app, ui));
     let side = egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::same(6));
     let h = ui.available_height();
-    egui::Panel::bottom("film_timeline").resizable(true).default_size((h * 0.42).max(220.0)).size_range(150.0..=(h * 0.75).max(160.0)).frame(side).show(ui, |ui| timeline(&mut app.daw, ui));
+    follow_selection(&mut app.daw);
+    // (the settings have the whole height: there are many of them)
+    if app.daw.inspector.open {
+        egui::Panel::right("film_props").resizable(true).default_size(300.0).size_range(240.0..=460.0).frame(side).show(ui, |ui| properties(&mut app.daw, ui));
+    }
+    egui::Panel::bottom("film_timeline").resizable(true).default_size((h * 0.38).max(220.0)).size_range(150.0..=(h * 0.75).max(160.0)).frame(side).show(ui, |ui| timeline(&mut app.daw, ui));
     let song = app.daw.film_ui.song.map(|tab| {
         let p = egui::Panel::bottom("film_song").resizable(true).default_size((h * 0.36).max(200.0)).size_range(120.0..=(h * 0.6).max(140.0)).frame(side);
         p.show(ui, |ui| song_panel(app, ui, tab)).response.rect
@@ -141,10 +211,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         app.daw.film_ui.song_keys = song.is_some_and(|r| r.contains(p));
     }
     if app.daw.inspector.browser {
-        egui::Panel::left("film_browser").resizable(true).default_size(250.0).size_range(170.0..=480.0).frame(side).show(ui, |ui| super::daw::side_browser(app, ui));
-    }
-    if app.daw.inspector.open {
-        egui::Panel::right("film_props").resizable(true).default_size(300.0).size_range(240.0..=460.0).frame(side).show(ui, |ui| properties(&mut app.daw, ui));
+        egui::Panel::left("film_browser").resizable(true).default_size(250.0).size_range(170.0..=480.0).frame(side).show(ui, |ui| left(app, ui));
     }
     egui::CentralPanel::default().frame(egui::Frame::new().fill(pal::bg_deep()).inner_margin(egui::Margin::same(6))).show(ui, |ui| {
         let r = super::daw::video::preview(app, ui);
@@ -161,6 +228,204 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         let at = app.daw.position_beats();
         add_files(&mut app.daw, &files, None, at, false);
     }
+}
+
+/// The 3D clip that is selected, if one is.
+fn sel_space(d: &DawState) -> Option<u64> {
+    d.film_ui.sel.last().copied().filter(|id| d.project.video.film.clip(*id).is_some_and(|c| c.space().is_some()))
+}
+
+/// Selecting a 3D scene opens its pages; leaving it closes them.
+fn follow_selection(d: &mut DawState) {
+    let now = sel_space(d);
+    if now != d.film_ui.was_space {
+        let u = &mut d.film_ui;
+        match now {
+            Some(_) => (u.left, u.props) = (Left::Scene, PropTab::Scene),
+            None => {
+                if u.left == Left::Scene {
+                    u.left = Left::Media;
+                }
+                u.space.free = None;
+            }
+        }
+        u.was_space = now;
+    }
+    if now.is_none() && d.film_ui.props == PropTab::Scene {
+        d.film_ui.props = PropTab::Clip;
+    }
+}
+
+fn tabs<T: Copy + PartialEq>(ui: &mut Ui, now: &mut T, list: &[(T, Icon, String, &str)]) {
+    let w = (ui.available_width() / list.len().max(1) as f32).floor();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (t, icon, name, help) in list {
+            let (r, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+            let on = *now == *t;
+            let col = if on || resp.hovered() { pal::text() } else { pal::text_dim() };
+            let p = ui.painter();
+            if on {
+                p.rect_filled(r, cr(3.0), pal::bg_raised());
+                p.hline(r.x_range(), r.bottom() - 1.0, Stroke::new(lw(2.0), pal::accent()));
+            }
+            let g = p.layout_no_wrap(name.clone(), fid(12.0), col);
+            let x = r.center().x - (g.size().x + 18.0) * 0.5;
+            icon.paint(p, Rect::from_min_size(pos2(x, r.top()), vec2(14.0, r.height())), 13.0, if on { pal::accent() } else { col });
+            p.with_clip_rect(r).galley(pos2(x + 18.0, r.center().y - g.size().y * 0.5), g, col);
+            if resp.hint(*help).clicked() {
+                *now = *t;
+            }
+        }
+    });
+    ui.add_space(4.0);
+}
+
+fn left(app: &mut App, ui: &mut Ui) {
+    let space = sel_space(&app.daw);
+    let mut l = vec![(Left::Media, Icon::Group, "Media".to_string(), "Files, the project's media and plugins"), (Left::Effects, Icon::Effects, "Effects".to_string(), "Video effects and ready-made chains: click to put one on the selected clips, or drag it onto a clip")];
+    if space.is_some() {
+        l.push((Left::Scene, Icon::Cube, "Scene".to_string(), "The objects of the 3D scene"));
+    }
+    let was = app.daw.film_ui.left;
+    let mut now = was;
+    tabs(ui, &mut now, &l);
+    if now != was {
+        app.daw.film_ui.left = now;
+        app.daw.film_ui.chains = None;
+    }
+    match (now, space) {
+        (Left::Scene, Some(id)) => super::space::outliner(&mut app.daw, ui, id),
+        (Left::Effects, _) => effects_browser(&mut app.daw, ui),
+        _ => super::daw::side_browser(app, ui),
+    }
+}
+
+/// Every video effect and chain, to click or drag onto clips.
+fn effects_browser(d: &mut DawState, ui: &mut Ui) {
+    ui.add(egui::TextEdit::singleline(&mut d.film_ui.fx_find).hint_text("Find an effect…").desired_width(f32::INFINITY));
+    let find = d.film_ui.fx_find.to_lowercase();
+    let chains = d.film_ui.chains.get_or_insert_with(crate::presets::chains).clone();
+    let mut use_it = None;
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let mut row = |ui: &mut Ui, name: &str, help: &str, icon: Icon, what: FxDrag| {
+            if !find.is_empty() && !name.to_lowercase().contains(&find) && !help.to_lowercase().contains(&find) {
+                return;
+            }
+            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click_and_drag());
+            let p = ui.painter();
+            if resp.hovered() || resp.dragged() {
+                p.rect_filled(r, cr(3.0), pal::bg_raised());
+            }
+            icon.paint(p, Rect::from_min_size(r.min, vec2(22.0, r.height())), 13.0, pal::accent());
+            p.with_clip_rect(r).text(pos2(r.left() + 26.0, r.center().y), Align2::LEFT_CENTER, name, fid(12.0), pal::text());
+            if resp.dragged() {
+                if let Some(q) = ui.ctx().pointer_latest_pos() {
+                    let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::NULL.with("fx_drag")));
+                    p.text(q + vec2(14.0, 4.0), Align2::LEFT_TOP, name, fid(12.0), pal::accent());
+                }
+            }
+            resp.dnd_set_drag_payload(what.clone());
+            if resp.hint(help).clicked() {
+                use_it = Some(what);
+            }
+        };
+        icons::section(ui, "fx_all", Icon::Effects, "Effects", true, |ui| {
+            for k in VideoFxType::ALL {
+                row(ui, k.name(), k.help(), Icon::Effects, FxDrag::One(k));
+            }
+        });
+        icons::section(ui, "fx_chains", Icon::Group, "Ready-made chains", true, |ui| {
+            for c in &chains {
+                let help = c.fx.iter().map(|f| f.kind.name()).collect::<Vec<_>>().join(", ");
+                row(ui, &c.name, &help, Icon::Group, FxDrag::Chain(c.fx.clone()));
+            }
+        });
+    });
+    if let Some(f) = use_it {
+        let sel = d.film_ui.sel.clone();
+        if sel.is_empty() {
+            d.status = Some("Select a clip first, or drag the effect onto one".into());
+        }
+        add_effect(d, &sel, &f);
+    }
+}
+
+fn add_effect(d: &mut DawState, clips: &[u64], f: &FxDrag) {
+    for id in clips {
+        let locked = d.project.video.film.find(*id).is_some_and(|(t, _)| d.project.video.film.tracks[t].locked);
+        if locked {
+            d.status = Some("The track is locked".into());
+            continue;
+        }
+        let v = &mut d.project.video;
+        let mut next = v.next_id.max(v.film.max_id() + 1);
+        let Some(c) = v.film.clip_mut(*id).filter(|c| c.kind != FilmKind::Song) else { continue };
+        let list = match f {
+            FxDrag::One(k) => vec![VideoFx::new(*k)],
+            FxDrag::Chain(v) => v.clone(),
+        };
+        for mut x in list {
+            x.id = next;
+            next += 1;
+            c.fx.push(x);
+        }
+        v.next_id = next;
+        d.film_ui.sel = clips.to_vec();
+        d.film_ui.props = PropTab::Effects;
+        d.invalidate_video();
+    }
+}
+
+/// Hide or show, or solo, what is worked on: the object of the open 3D scene, else the
+/// selected clips (solo: their tracks).
+fn switch(d: &mut DawState, solo: bool) {
+    if let (Some(clip), Some(id), Left::Scene) = (sel_space(d), d.film_ui.space.sel, d.film_ui.left) {
+        super::space::switch(d, clip, id, solo);
+        return;
+    }
+    let film = &d.project.video.film;
+    let sel = &d.film_ui.sel;
+    let ops: Vec<Op> = if solo {
+        let of: Vec<_> = film.tracks.iter().filter(|t| t.clips.iter().any(|c| sel.contains(&c.id))).collect();
+        let on = !of.iter().all(|t| t.solo);
+        of.iter().map(|t| set_track(t.id, |s| s.solo = Some(on))).collect()
+    } else {
+        let of: Vec<_> = film.clips().filter(|c| sel.contains(&c.id)).collect();
+        let on = !of.iter().any(|c| c.enabled);
+        of.iter().map(|c| Op::Set { clip: c.id, set: Patch { enabled: Some(on), ..Default::default() } }).collect()
+    };
+    if !ops.is_empty() {
+        d.film_do(&ops);
+    }
+}
+
+fn show_all(d: &mut DawState) {
+    if let (Some(clip), Left::Scene) = (sel_space(d), d.film_ui.left) {
+        super::space::show_all(d, clip);
+        return;
+    }
+    let film = &d.project.video.film;
+    let mut ops: Vec<Op> = film.tracks.iter().filter(|t| t.solo || !t.visible).map(|t| set_track(t.id, |s| (s.solo, s.visible) = (Some(false), Some(true)))).collect();
+    ops.extend(film.clips().filter(|c| !c.enabled).map(|c| Op::Set { clip: c.id, set: Patch { enabled: Some(true), ..Default::default() } }));
+    if !ops.is_empty() {
+        d.film_do(&ops);
+    }
+}
+
+#[derive(Default)]
+struct TrackSet {
+    name: Option<String>,
+    visible: Option<bool>,
+    solo: Option<bool>,
+    locked: Option<bool>,
+    index: Option<usize>,
+}
+
+fn set_track(track: u64, f: impl FnOnce(&mut TrackSet)) -> Op {
+    let mut s = TrackSet::default();
+    f(&mut s);
+    Op::SetTrack { track, name: s.name, visible: s.visible, solo: s.solo, locked: s.locked, index: s.index }
 }
 
 /// The arrangement, or the piano roll, of the song under the video: the same ones as in the DAW.
@@ -316,6 +581,19 @@ fn edit_keys(d: &mut DawState, ui: &mut Ui) {
             d.film_ui.tool = t;
         }
     }
+    for (cmd, solo) in [(Cmd::FilmHide, false), (Cmd::FilmSolo, true)] {
+        if on(ui, cmd) {
+            switch(d, solo);
+        }
+    }
+    if on(ui, Cmd::FilmShowAll) {
+        show_all(d);
+    }
+    if let Some(clip) = sel_space(d) {
+        if super::space::keys(d, ui, clip) {
+            return;
+        }
+    }
     let at = d.position_beats();
     let sel = d.film_ui.sel.clone();
     if on(ui, Cmd::Split) {
@@ -412,64 +690,35 @@ fn duplicate(d: &mut DawState) {
 
 fn toolbar(d: &mut DawState, ui: &mut Ui) {
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
         for t in Tool::ALL {
             let (name, help, cmd) = t.info();
-            if ui.add(egui::Button::new(name).selected(d.film_ui.tool == t)).hint(with_key(help, cmd)).clicked() {
+            if icons::button(ui, t.icon(), d.film_ui.tool == t, with_key(&format!("{name}: {help}"), cmd)).clicked() {
                 d.film_ui.tool = t;
             }
         }
         ui.separator();
         let at = d.position_beats();
-        if ui.button("Split").hint(with_key("Cut the selected clips (none: every track) at the playhead", Cmd::Split)).clicked() {
+        if icons::button(ui, Icon::Split, false, with_key("Split the selected clips (none: every track) at the playhead", Cmd::Split)).clicked() {
             split(d, at);
         }
         let any = !d.film_ui.sel.is_empty();
-        if ui.add_enabled(any, egui::Button::new("Delete")).hint(with_key("Take the selected clips out and leave a gap", Cmd::Delete)).clicked() {
-            d.film_do(&[Op::Delete { clips: d.film_ui.sel.clone(), ripple: false }]);
-        }
-        if ui.add_enabled(any, egui::Button::new("Ripple delete")).hint(with_key("Take the selected clips out and close the gap", Cmd::FilmRippleDelete)).clicked() {
-            d.film_do(&[Op::Delete { clips: d.film_ui.sel.clone(), ripple: true }]);
-        }
+        ui.add_enabled_ui(any, |ui| {
+            if icons::button(ui, Icon::Copy, false, with_key("Duplicate the selected clips", Cmd::Duplicate)).clicked() {
+                duplicate(d);
+            }
+            if icons::button(ui, Icon::Bin, false, with_key("Take the selected clips out and leave a gap (Shift: close it)", Cmd::Delete)).clicked() {
+                d.film_do(&[Op::Delete { clips: d.film_ui.sel.clone(), ripple: ui.input(|i| i.modifiers.shift) }]);
+            }
+            if icons::button(ui, Icon::EyeOff, false, with_key("Hide or show the selected clips", Cmd::FilmHide)).clicked() {
+                switch(d, false);
+            }
+            if icons::button(ui, Icon::Solo, false, with_key("Solo the selected clips' tracks: only they show", Cmd::FilmSolo)).clicked() {
+                switch(d, true);
+            }
+        });
         ui.separator();
-        if ui.button("+ Footage").hint("Add videos or pictures at the playhead (or drag them here from the browser)").clicked() {
-            if let Some(f) = rfd::FileDialog::new().add_filter("Video or picture", &crate::video::picture_ext()).pick_files() {
-                add_files(d, &f, None, at, false);
-            }
-        }
-        if ui.button("+ Text").hint("A title or caption at the playhead").clicked() {
-            add_op(d, serde_json::json!({ "op": "add", "text": "Text", "start": at, "len": 8.0 }));
-        }
-        if ui.button("+ Colour").hint("A plain colour at the playhead: a background, or with blending, a tint").clicked() {
-            add_op(d, serde_json::json!({ "op": "add", "color": [40, 40, 60], "start": at, "len": 8.0 }));
-        }
-        let has_song = d.project.video.film.clips().any(|c| c.kind == FilmKind::Song);
-        if ui.add_enabled(!has_song, egui::Button::new("+ Song picture")).hint("The song's own video (its scenes and note-driven cells), live, as a clip: put footage under or over it").clicked() {
-            add_op(d, serde_json::json!({ "op": "add", "song": true, "start": 0.0 }));
-        }
-        ui.menu_button("+ Notes", |ui| {
-            let v = d.picture_tracks();
-            if v.is_empty() {
-                ui.label("No track of the song has video yet: load a video into a sampler");
-            }
-            for (id, name) in v {
-                if ui.button(name).clicked() {
-                    add_op(d, serde_json::json!({ "op": "add", "notes": id, "start": 0.0 }));
-                    ui.close();
-                }
-            }
-        })
-        .response
-        .hint("One track's note-driven video as a layer of its own, playing its notes live: move, animate and put effects on it");
-        ui.menu_button("+ 3D scene", |ui| {
-            if let Some(name) = super::space::menu(ui) {
-                add_op(d, serde_json::json!({ "op": "add", "space": name, "start": at }));
-            }
-        })
-        .response
-        .hint("A 3D world with its own objects, lights and cameras, moving with the song's notes");
-        if ui.button("+ Track").clicked() {
-            d.film_do(&[Op::AddTrack { name: None, index: None }]);
-        }
+        ui.menu_button("+ Add", |ui| add_menu(d, ui, at)).response.hint("Footage, text, colours, the song's picture and notes, 3D scenes, tracks: at the playhead");
         ui.separator();
         for (t, name) in [(SongTab::Tracks, "Song tracks"), (SongTab::Notes, "Notes")] {
             let open = d.film_ui.song == Some(t);
@@ -486,18 +735,73 @@ fn toolbar(d: &mut DawState, ui: &mut Ui) {
         if ui.checkbox(&mut all, "Ripple all tracks").hint("Ripple edits and inserts move the later clips of every unlocked track, so they stay in line").changed() {
             d.film_do(&[Op::SetFilm { bg: None, ripple_all: Some(all) }]);
         }
+        let film = &d.project.video.film;
+        if film.tracks.iter().any(|t| t.solo) && ui.button(RichText::new("Solo is on").color(pal::warn())).hint("Only solo tracks show, in renders too. Click to end it").clicked() {
+            let ops: Vec<Op> = film.tracks.iter().filter(|t| t.solo).map(|t| set_track(t.id, |s| s.solo = Some(false))).collect();
+            d.film_do(&ops);
+        }
     });
 }
 
+fn add_menu(d: &mut DawState, ui: &mut Ui, at: f64) {
+    if ui.button("Footage…").hint("Videos or pictures at the playhead (or drag them here from the browser)").clicked() {
+        ui.close();
+        if let Some(f) = rfd::FileDialog::new().add_filter("Video or picture", &crate::video::picture_ext()).pick_files() {
+            add_files(d, &f, None, at, false);
+        }
+    }
+    if ui.button("Text").hint("A title or caption").clicked() {
+        add_op(d, serde_json::json!({ "op": "add", "text": "Text", "start": at, "len": 8.0 }));
+        ui.close();
+    }
+    if ui.button("Colour").hint("A plain colour: a background, or with blending, a tint").clicked() {
+        add_op(d, serde_json::json!({ "op": "add", "color": [40, 40, 60], "start": at, "len": 8.0 }));
+        ui.close();
+    }
+    ui.menu_button("3D scene", |ui| {
+        if let Some(name) = super::space::menu(ui) {
+            add_op(d, serde_json::json!({ "op": "add", "space": name, "start": at }));
+        }
+    })
+    .response
+    .hint("A 3D world with its own objects, lights and cameras, moving with the song's notes");
+    ui.separator();
+    ui.menu_button("Notes of a track", |ui| {
+        let v = d.picture_tracks();
+        if v.is_empty() {
+            ui.label("No track of the song has video yet: load a video into a sampler");
+        }
+        for (id, name) in v {
+            if ui.button(name).clicked() {
+                add_op(d, serde_json::json!({ "op": "add", "notes": id, "start": 0.0 }));
+                ui.close();
+            }
+        }
+    })
+    .response
+    .hint("One track's note-driven video as a layer of its own, playing its notes live: move, animate and put effects on it");
+    let has_song = d.project.video.film.clips().any(|c| c.kind == FilmKind::Song);
+    if ui.add_enabled(!has_song, egui::Button::new("Song picture")).hint("The song's own video (its scenes and note-driven cells), live, as a clip: put footage under or over it").clicked() {
+        add_op(d, serde_json::json!({ "op": "add", "song": true, "start": 0.0 }));
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Track").clicked() {
+        d.film_do(&[Op::AddTrack { name: None, index: None }]);
+        ui.close();
+    }
+}
+
 /// The timeline's places on screen.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct View {
     lanes: Rect,
     x0: f32,
     beat0: f64,
     px: f32,
-    top: f32,
     rows: usize,
+    /// Top and height (its keyframe rows too) of each film track.
+    at: Vec<(f32, f32)>,
 }
 
 impl View {
@@ -507,18 +811,34 @@ impl View {
     fn beat(&self, x: f32) -> f64 {
         self.beat0 + ((x - self.x0) / self.px) as f64
     }
-    /// Film track index of a row (the top row is the last track).
+    /// Film track at a height (the top row is the last track).
     fn track(&self, y: f32) -> Option<usize> {
-        let r = ((y - self.top) / ROW_H).floor();
-        (r >= 0.0 && (r as usize) < self.rows).then(|| self.rows - 1 - r as usize)
+        self.at.iter().position(|(top, h)| y >= *top && y < top + h)
     }
     fn row(&self, track: usize) -> f32 {
-        self.top + (self.rows - 1 - track) as f32 * ROW_H
+        self.at[track].0
     }
     fn rect(&self, track: usize, c: &FilmClip, end: f64) -> Rect {
         let y = self.row(track);
         Rect::from_min_max(pos2(self.x(c.start), y + 2.0), pos2(self.x(end), y + ROW_H - 2.0))
     }
+}
+
+/// The clip whose keyframes an unfolded track shows: the selected one, the one at the
+/// playhead, or the first.
+fn open_clip<'a>(d: &'a DawState, t: &'a crate::video::film::FilmTrack) -> Option<&'a FilmClip> {
+    let at = d.position_beats();
+    let sel = d.film_ui.sel.iter().rev().find_map(|id| t.clips.iter().find(|c| c.id == *id));
+    sel.or_else(|| t.clips.iter().find(|c| c.start <= at && (at < c.end() || c.until_end))).or(t.clips.first())
+}
+
+fn key_lanes(c: &FilmClip) -> Vec<KeyLane> {
+    let mut v: Vec<KeyLane> = c.keys.iter().map(|(p, k)| KeyLane { of: KeyOf::Clip(*p), label: p.label().into(), keys: k.iter().map(|k| (c.start + k.at, Some(k.ease))).collect() }).collect();
+    if let Some(s) = c.space() {
+        let on = c.start - s.from;
+        v.extend(super::space::lanes(s).into_iter().map(|(of, label, keys)| KeyLane { of: KeyOf::Scene(of), label, keys: keys.into_iter().map(|(b, e)| (b + on, e)).collect() }));
+    }
+    v
 }
 
 /// Where a clip ends on the timeline ("until the end": where the project or the next one does).
@@ -543,8 +863,19 @@ pub fn timeline(d: &mut DawState, ui: &mut Ui) {
     let lanes = Rect::from_min_max(pos2(full.left() + HEAD_W, full.top()), full.max);
     let rows_area = Rect::from_min_max(pos2(full.left(), full.top() + RULER_H + SONG_H), full.max);
     let n = d.project.video.film.tracks.len();
-    navigate(d, ui, lanes, rows_area, n);
-    let v = View { lanes, x0: lanes.left(), beat0: d.view_beat, px: d.px_per_beat, top: rows_area.top() - d.film_ui.scroll, rows: n };
+    let keys: Vec<Option<(FilmClip, Vec<KeyLane>)>> = d.project.video.film.tracks.iter().map(|t| {
+        let c = d.film_ui.open.contains(&t.id).then(|| open_clip(d, t)).flatten()?;
+        Some((c.clone(), key_lanes(c)))
+    }).collect();
+    let heights: Vec<f32> = keys.iter().zip(&d.project.video.film.tracks).map(|(k, t)| ROW_H + if d.film_ui.open.contains(&t.id) { k.as_ref().map_or(1, |k| k.1.len().max(1)) as f32 * KEY_H } else { 0.0 }).collect();
+    navigate(d, ui, lanes, rows_area, heights.iter().sum());
+    let mut y = rows_area.top() - d.film_ui.scroll;
+    let mut at = vec![(0.0, 0.0); n];
+    for t in (0..n).rev() {
+        at[t] = (y, heights[t]);
+        y += heights[t];
+    }
+    let v = View { lanes, x0: lanes.left(), beat0: d.view_beat, px: d.px_per_beat, rows: n, at };
     d.film_ui.sel.retain(|id| d.project.video.film.clip(*id).is_some());
 
     // what a drag would do
@@ -567,7 +898,7 @@ pub fn timeline(d: &mut DawState, ui: &mut Ui) {
     let last = v.beat(lanes.right());
     let lp = ui.painter_at(lanes);
     for t in 0..n {
-        let r = Rect::from_min_size(pos2(lanes.left(), v.row(t)), vec2(lanes.width(), ROW_H));
+        let r = Rect::from_min_size(pos2(lanes.left(), v.row(t)), vec2(lanes.width(), v.at[t].1));
         ui.painter_at(rows_area.intersect(lanes)).rect_filled(r, 0.0, if t % 2 == 0 { pal::lane_a() } else { pal::lane_b() });
     }
     let bars: Vec<(i64, f64)> = tempo.bar_lines(first, last).collect();
@@ -596,7 +927,7 @@ pub fn timeline(d: &mut DawState, ui: &mut Ui) {
         for i in 0..t.clips.len() {
             let r = v.rect(ti, &t.clips[i], shown_end(&film, ti, i, song_end));
             if r.right() >= lanes.left() && r.left() <= lanes.right() && r.bottom() >= rows_area.top() && r.top() <= rows_area.bottom() {
-                clip(d, ui, &cp, &v, &t.clips[i], r, t.visible);
+                clip(d, ui, &cp, &v, &t.clips[i], r, film.shows(t));
             }
         }
         if t.locked {
@@ -605,7 +936,7 @@ pub fn timeline(d: &mut DawState, ui: &mut Ui) {
         }
     }
     if n == 0 {
-        cp.text(rows_area.center(), Align2::CENTER_CENTER, "Drag videos or pictures here from the browser, or use the + buttons above", fid(13.0), pal::text_dim());
+        cp.text(rows_area.center(), Align2::CENTER_CENTER, "Drag videos or pictures here from the browser, or use + Add above", fid(13.0), pal::text_dim());
     }
     if let (Some(Drag { kind: DragKind::Box, pos, .. }), Some(p)) = (&d.film_ui.drag, pointer) {
         cp.rect(Rect::from_two_pos(*pos, p), 0.0, pal::sel().gamma_multiply(0.3), Stroke::new(lw(1.0), pal::accent()), StrokeKind::Inside);
@@ -613,17 +944,19 @@ pub fn timeline(d: &mut DawState, ui: &mut Ui) {
     if d.project.loop_on {
         lp.rect_filled(Rect::from_x_y_ranges(v.x(d.project.loop_start)..=v.x(d.project.loop_end), lanes.top()..=lanes.top() + 4.0), 0.0, pal::accent());
     }
+    key_rows(d, ui, &v, &keys, rows_area);
     lp.vline(v.x(d.position_beats()), lanes.y_range(), Stroke::new(lw(1.5), pal::playhead()));
+    lp.add(egui::Shape::convex_polygon(vec![pos2(v.x(d.position_beats()) - 5.0, lanes.top()), pos2(v.x(d.position_beats()) + 5.0, lanes.top()), pos2(v.x(d.position_beats()), lanes.top() + 8.0)], pal::playhead(), Stroke::NONE));
     drop_media(d, ui, &resp, &v, &cp);
-    heads(d, ui, &v, rows_area);
+    heads(d, ui, &v, &keys, rows_area);
     thumb_work(d, ui);
 }
 
 /// Wheel: up / down over the tracks, Shift or sideways through time, Ctrl zooms. Follows the
 /// playhead while playing.
-fn navigate(d: &mut DawState, ui: &Ui, lanes: Rect, rows: Rect, n: usize) {
+fn navigate(d: &mut DawState, ui: &Ui, lanes: Rect, rows: Rect, tall: f32) {
     let hover = ui.input(|i| i.pointer.hover_pos()).filter(|p| rows.union(lanes).contains(*p));
-    let max = (n as f32 * ROW_H - rows.height() + 12.0).max(0.0);
+    let max = (tall - rows.height() + 12.0).max(0.0);
     if let Some(p) = hover {
         let (zoom, scroll) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta()));
         if zoom != 1.0 {
@@ -711,7 +1044,7 @@ fn clip(d: &mut DawState, ui: &Ui, p: &egui::Painter, v: &View, c: &FilmClip, r:
     if (c.speed - 1.0).abs() > 1e-6 || c.reverse {
         name += &format!("  {}{:.0}%", if c.reverse { "-" } else { "" }, c.speed * 100.0);
     }
-    inner.text(pos2(x, r.top() + 3.0), Align2::LEFT_TOP, name, fid(11.0), look.ink);
+    inner.text(pos2(x, r.top() + 3.0), Align2::LEFT_TOP, name, fid(11.0), super::color::polarity_text(look.body));
     let mut tags = Vec::new();
     if c.sound.is_some() {
         tags.push("sound".to_string());
@@ -725,7 +1058,7 @@ fn clip(d: &mut DawState, ui: &Ui, p: &egui::Painter, v: &View, c: &FilmClip, r:
     if c.until_end {
         tags.push("until the end".into());
     }
-    inner.text(pos2(x, r.bottom() - 4.0), Align2::LEFT_BOTTOM, tags.join(" · "), fid(9.0), look.ink.gamma_multiply(0.75));
+    inner.text(pos2(x, r.bottom() - 4.0), Align2::LEFT_BOTTOM, tags.join(" · "), fid(9.0), super::color::polarity_text(look.body).gamma_multiply(0.65));
     for (len, from, to) in [(c.fade_in, r.left(), 1.0f32), (c.fade_out, r.right(), -1.0)] {
         if len > 0.0 {
             let w = (len as f32 * v.px).min(r.width()) * to;
@@ -778,6 +1111,9 @@ fn hit(d: &DawState, v: &View, p: egui::Pos2) -> Option<(u64, usize, DragKind)> 
     }
     let song_end = d.project.song_end();
     let clips = &film.tracks[t].clips;
+    if p.y > v.row(t) + ROW_H {
+        return None;
+    }
     // inside a clip first, then just outside an edge
     let i = (0..clips.len()).find(|&i| v.rect(t, &clips[i], shown_end(film, t, i, song_end)).contains(p)).or_else(|| (0..clips.len()).find(|&i| v.rect(t, &clips[i], shown_end(film, t, i, song_end)).expand2(vec2(3.0, 0.0)).contains(p)))?;
     let r = v.rect(t, &clips[i], shown_end(film, t, i, song_end));
@@ -932,6 +1268,19 @@ fn pointer(d: &mut DawState, ui: &mut Ui, resp: &egui::Response, v: &View) {
 const UNPACK_HELP: &str = "Every cell of the song's picture becomes a clip of its own, in the same place and still playing its notes, to move, animate and change by itself";
 
 fn clip_menu(d: &mut DawState, ui: &mut Ui, c: &FilmClip, beat: f64) {
+    if ui.button(with_key(if c.enabled { "Hide" } else { "Show" }, Cmd::FilmHide)).clicked() {
+        switch(d, false);
+        ui.close();
+    }
+    if ui.button(with_key("Solo its track", Cmd::FilmSolo)).clicked() {
+        switch(d, true);
+        ui.close();
+    }
+    if ui.button(with_key("Show everything", Cmd::FilmShowAll)).clicked() {
+        show_all(d);
+        ui.close();
+    }
+    ui.separator();
     let sel = d.film_ui.sel.clone();
     if let Some(t) = c.notes_track() {
         if ui.button("Edit its notes").clicked() {
@@ -1084,6 +1433,120 @@ fn drag_ops(d: &mut DawState, ui: &Ui, v: &View, g: &Drag, p: egui::Pos2) -> Vec
     }
 }
 
+/// The keyframes of the unfolded tracks: drag one in time, click it to go there, right-click it
+/// for how it goes on.
+fn key_rows(d: &mut DawState, ui: &mut Ui, v: &View, keys: &[Option<(FilmClip, Vec<KeyLane>)>], rows: Rect) {
+    let area = rows.intersect(v.lanes);
+    let p = ui.painter_at(area);
+    let pointer = ui.input(|i| i.pointer.latest_pos());
+    let mut done = None;
+    for (t, k) in keys.iter().enumerate() {
+        let Some((c, lanes)) = k else { continue };
+        let locked = d.project.video.film.tracks[t].locked;
+        for (i, l) in lanes.iter().enumerate() {
+            let r = Rect::from_min_size(pos2(v.lanes.left(), v.row(t) + ROW_H + i as f32 * KEY_H), vec2(v.lanes.width(), KEY_H));
+            if !r.intersects(area) {
+                continue;
+            }
+            p.rect_filled(r.shrink2(vec2(0.0, 0.5)), 0.0, pal::bg().gamma_multiply(0.75));
+            // (the clip's own stretch)
+            let end = if c.until_end { r.right() } else { v.x(c.end()) };
+            p.rect_filled(Rect::from_x_y_ranges(v.x(c.start)..=end, r.y_range()).shrink2(vec2(0.0, 0.5)), 0.0, pal::bg_raised().gamma_multiply(0.5));
+            let y = r.center().y;
+            for w in l.keys.windows(2).filter(|w| w[0].1.is_some()) {
+                p.hline(v.x(w[0].0)..=v.x(w[1].0), y, Stroke::new(lw(1.0), pal::text_dim().gamma_multiply(0.6)));
+            }
+            for (n, (at, ease)) in l.keys.iter().enumerate() {
+                let mut x = v.x(*at);
+                if x < area.left() - 8.0 || x > area.right() + 8.0 {
+                    continue;
+                }
+                let id = ui.scope_id().with(("film_key", c.id, i, n));
+                let kr = Rect::from_center_size(pos2(x, y), vec2(12.0, KEY_H));
+                let resp = ui.interact(kr.intersect(area), id, if locked { Sense::hover() } else { Sense::click_and_drag() });
+                let mine = d.film_ui.key_drag == Some((c.id, l.of, *at));
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    d.film_ui.key_drag = Some((c.id, l.of, *at));
+                }
+                if let (true, Some(q)) = (mine, pointer) {
+                    let raw = v.beat(q.x);
+                    let to = stick(d, v, snap_beat(raw, drag_snap(ui, d.snap)), raw, &[], ui).max(0.0);
+                    x = v.x(to);
+                    if ui.input(|i| i.pointer.any_released()) {
+                        done = Some((c.id, l.of, *at, to));
+                    }
+                }
+                if resp.clicked() {
+                    d.seek_beat(at.max(0.0));
+                }
+                let col = if mine || resp.hovered() { pal::text() } else { pal::accent() };
+                let k = 4.5;
+                let m = pos2(x, y);
+                // round: eased; square: straight; a diamond for the rest
+                match ease {
+                    None => p.rect_filled(Rect::from_center_size(m, vec2(3.0, KEY_H - 4.0)), 0.0, col),
+                    Some(Ease::Linear) => p.add(egui::Shape::convex_polygon(vec![m - vec2(0.0, k), m + vec2(k, 0.0), m + vec2(0.0, k), m - vec2(k, 0.0)], col, Stroke::NONE)),
+                    Some(Ease::Steps) => p.rect_filled(Rect::from_center_size(m, vec2(7.0, 7.0)), 0.0, col),
+                    Some(_) => p.circle_filled(m, 4.0, col),
+                };
+                resp.hint(&format!("{} at beat {:.2}{}", l.label, at + 1.0, ease.map(|e| format!(", then {}", e.label())).unwrap_or_default())).context_menu(|ui| {
+                    if let Some(now) = ease {
+                        for e in Ease::ALL {
+                            if ui.add(egui::Button::new(e.label()).selected(e == *now)).clicked() {
+                                change_key(d, c, l.of, *at, KeyChange::Ease(e));
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                    }
+                    if ui.button("Delete keyframe").clicked() {
+                        change_key(d, c, l.of, *at, KeyChange::Delete);
+                        ui.close();
+                    }
+                });
+            }
+        }
+    }
+    if ui.input(|i| i.pointer.any_released()) {
+        d.film_ui.key_drag = None;
+    }
+    if let Some((id, of, from, to)) = done.filter(|x| (x.2 - x.3).abs() > 1e-9) {
+        if let Some(c) = d.project.video.film.clip(id).cloned() {
+            change_key(d, &c, of, from, KeyChange::Move(to));
+        }
+    }
+}
+
+enum KeyChange {
+    Move(f64),
+    Ease(Ease),
+    Delete,
+}
+
+fn change_key(d: &mut DawState, c: &FilmClip, of: KeyOf, at: f64, what: KeyChange) {
+    match of {
+        KeyOf::Clip(prop) => {
+            let clip = c.id;
+            d.film_do(&[match what {
+                KeyChange::Move(to) => Op::MoveKeys { clip, from: at, to, prop: Some(prop) },
+                KeyChange::Ease(e) => Op::SetKey { clip, prop, at, value: None, ease: Some(e) },
+                KeyChange::Delete => Op::RemoveKey { clip, prop, at: Some(at) },
+            }]);
+        }
+        KeyOf::Scene(k) => {
+            let Some(s) = c.space() else { return };
+            let on = c.start - s.from;
+            let mut s = s.clone();
+            match what {
+                KeyChange::Move(to) => super::space::move_key(&mut s, k, at - on, to - on),
+                KeyChange::Ease(e) => super::space::ease_key(&mut s, k, at - on, e),
+                KeyChange::Delete => super::space::delete_key(&mut s, k, at - on),
+            }
+            super::space::put(d, c.id, s);
+        }
+    }
+}
+
 /// Files dragged from the browser: on a track where they fall, or above all of them on a new
 /// one. Ctrl makes room instead of covering.
 fn drop_media(d: &mut DawState, ui: &Ui, resp: &egui::Response, v: &View, p: &egui::Painter) {
@@ -1094,70 +1557,121 @@ fn drop_media(d: &mut DawState, ui: &Ui, resp: &egui::Response, v: &View, p: &eg
     if resp.dnd_hover_payload::<PathBuf>().is_some() {
         p.vline(v.x(beat), v.lanes.y_range(), Stroke::new(lw(2.0), pal::accent()));
     }
+    if resp.dnd_hover_payload::<FxDrag>().is_some() {
+        if let Some((id, t, _)) = hit(d, v, at) {
+            let film = &d.project.video.film;
+            if let Some(i) = film.tracks[t].clips.iter().position(|c| c.id == id) {
+                p.rect_stroke(v.rect(t, &film.tracks[t].clips[i], shown_end(film, t, i, d.project.song_end())), cr(3.0), Stroke::new(lw(2.5), pal::accent()), StrokeKind::Inside);
+            }
+        }
+    }
+    if let Some(f) = resp.dnd_release_payload::<FxDrag>() {
+        match hit(d, v, at) {
+            Some((id, _, _)) => add_effect(d, &[id], &f),
+            None => d.status = Some("Drop the effect on a clip".into()),
+        }
+    }
     if let Some(f) = resp.dnd_release_payload::<PathBuf>() {
         let insert = ui.input(|i| i.modifiers.command);
         add_files(d, &[f.to_path_buf()], track, beat, insert);
     }
 }
 
-fn heads(d: &mut DawState, ui: &mut Ui, v: &View, rows: Rect) {
+/// The tracks' names and switches. Drag one up or down to change what is in front.
+fn heads(d: &mut DawState, ui: &mut Ui, v: &View, keys: &[Option<(FilmClip, Vec<KeyLane>)>], rows: Rect) {
     let col = Rect::from_min_max(pos2(v.lanes.left() - HEAD_W, v.lanes.top()), pos2(v.lanes.left(), v.lanes.bottom()));
     ui.painter().rect_filled(col, 0.0, pal::bg());
     ui.painter().text(pos2(col.left() + 6.0, col.top() + RULER_H + SONG_H / 2.0), Align2::LEFT_CENTER, "Song", fid(10.0), pal::text_dim());
+    let clip = rows.intersect(ui.clip_rect());
     let mut ops = Vec::new();
-    for t in 0..v.rows {
-        let r = Rect::from_min_size(pos2(col.left(), v.row(t)), vec2(HEAD_W, ROW_H)).shrink2(vec2(1.0, 1.0));
-        if r.bottom() < rows.top() || r.top() > rows.bottom() {
+    let film = d.project.video.film.clone();
+    let mods = ui.input(|i| i.modifiers);
+    let pointer = ui.input(|i| i.pointer.latest_pos());
+    for (t, tr) in film.tracks.iter().enumerate() {
+        let (top, tall) = v.at[t];
+        let r = Rect::from_min_size(pos2(col.left(), top), vec2(HEAD_W, ROW_H)).shrink2(vec2(1.0, 1.0));
+        if top + tall < rows.top() || top > rows.bottom() {
             continue;
         }
-        let tr = d.project.video.film.tracks[t].clone();
-        let clip = rows.intersect(ui.clip_rect());
-        let b = egui::UiBuilder::new().max_rect(r).id_salt(("film_head", tr.id)).sense(Sense::click());
-        let inner = ui.scope_builder(b, |ui| {
-            ui.set_clip_rect(clip);
-            ui.painter().rect_filled(r, cr(3.0), pal::header());
-            ui.set_min_size(r.size());
-            ui.add_space(3.0);
-            ui.horizontal(|ui| {
-                ui.add_space(5.0);
-                match d.film_ui.rename.clone().filter(|x| x.0 == tr.id) {
-                    Some((id, mut name)) => {
-                        let e = ui.add(egui::TextEdit::singleline(&mut name).desired_width(HEAD_W - 20.0));
-                        if e.lost_focus() {
-                            d.film_ui.rename = None;
-                            ops.push(Op::SetTrack { track: id, name: Some(name), visible: None, locked: None, index: None });
-                        } else {
-                            e.request_focus();
-                            d.film_ui.rename = Some((id, name));
-                        }
-                    }
-                    None => {
-                        ui.add(egui::Label::new(RichText::new(&tr.name).size(ts(12.0))).selectable(false).truncate());
-                    }
+        let base = ui.scope_id().with(("film_head", tr.id));
+        let p = ui.painter_at(clip);
+        let hr = ui.interact(r.intersect(clip), base, Sense::click_and_drag());
+        let shows = film.shows(tr);
+        let has_sel = tr.clips.iter().any(|c| d.film_ui.sel.contains(&c.id));
+        p.rect_filled(r, cr(3.0), if hr.hovered() || has_sel { pal::bg_raised() } else { pal::header() });
+        let tint = tr.clips.first().map(|c| kind_color(d, c)).unwrap_or(pal::text_dim());
+        p.rect_filled(Rect::from_min_size(r.min, vec2(3.0, r.height())), 0.0, if shows { tint } else { tint.gamma_multiply(0.3) });
+        // fold
+        let open = d.film_ui.open.contains(&tr.id);
+        let fr = Rect::from_min_size(r.min + vec2(4.0, 0.0), vec2(18.0, r.height()));
+        let f = ui.interact(fr.intersect(clip), base.with("fold"), Sense::click()).hint("Show the keyframes of its clip");
+        icons::fold(&p, fr, open, if f.hovered() { pal::accent() } else { pal::text_dim() });
+        if f.clicked() && !d.film_ui.open.remove(&tr.id) {
+            d.film_ui.open.insert(tr.id);
+        }
+        // switches, from the right
+        let sq = |i: usize| Rect::from_min_size(pos2(r.right() - 22.0 * (i + 1) as f32, r.center().y - 11.0), vec2(22.0, 22.0)).intersect(clip);
+        let name = Rect::from_min_max(pos2(fr.right() + 2.0, r.top()), pos2(sq(2).left() - 2.0, r.bottom()));
+        let eye = icons::toggle(ui, sq(2), base.with("eye"), if tr.visible { Icon::Eye } else { Icon::EyeOff }, tr.visible && shows, pal::text(), "Show this track's clips (their sound plays either way). Ctrl-click: only this one, and back");
+        if eye.clicked() {
+            if mods.command {
+                let only = film.tracks.iter().all(|x| x.visible == (x.id == tr.id));
+                ops.extend(film.tracks.iter().map(|x| set_track(x.id, |s| s.visible = Some(only || x.id == tr.id))));
+            } else {
+                ops.push(set_track(tr.id, |s| s.visible = Some(!tr.visible)));
+            }
+        }
+        let solo = icons::toggle(ui, sq(1), base.with("solo"), Icon::Solo, tr.solo, pal::warn(), "Solo: while any track is solo, only those show. Ctrl-click: this one alone");
+        if solo.clicked() {
+            if mods.command {
+                ops.extend(film.tracks.iter().filter(|x| x.solo && x.id != tr.id).map(|x| set_track(x.id, |s| s.solo = Some(false))));
+            }
+            ops.push(set_track(tr.id, |s| s.solo = Some(!tr.solo || mods.command)));
+        }
+        if icons::toggle(ui, sq(0), base.with("lock"), if tr.locked { Icon::Lock } else { Icon::Unlock }, tr.locked, pal::accent(), "Lock: keep edits (ripples too) off this track").clicked() {
+            ops.push(set_track(tr.id, |s| s.locked = Some(!tr.locked)));
+        }
+        match d.film_ui.rename.clone().filter(|x| x.0 == tr.id) {
+            Some((id, mut n)) => {
+                let e = ui.put(name.shrink2(vec2(0.0, 8.0)), egui::TextEdit::singleline(&mut n));
+                if e.lost_focus() {
+                    d.film_ui.rename = None;
+                    ops.push(set_track(id, |s| s.name = Some(n)));
+                } else {
+                    e.request_focus();
+                    d.film_ui.rename = Some((id, n));
                 }
-            });
-            ui.horizontal(|ui| {
-                ui.add_space(5.0);
-                if ui.add(egui::Button::new(RichText::new("Show").small()).selected(tr.visible)).hint("Show this track's clips (their sound plays either way)").clicked() {
-                    ops.push(Op::SetTrack { track: tr.id, name: None, visible: Some(!tr.visible), locked: None, index: None });
-                }
-                if ui.add(egui::Button::new(RichText::new("Lock").small()).selected(tr.locked)).hint("Keep edits (ripples too) off this track").clicked() {
-                    ops.push(Op::SetTrack { track: tr.id, name: None, visible: None, locked: Some(!tr.locked), index: None });
-                }
-            });
-        });
-        let hr = inner.response;
+            }
+            None => {
+                p.with_clip_rect(name.intersect(clip)).text(pos2(name.left(), name.center().y), Align2::LEFT_CENTER, &tr.name, fid(12.0), if shows { pal::text() } else { pal::text_dim() });
+            }
+        }
         if hr.double_clicked() {
             d.film_ui.rename = Some((tr.id, tr.name.clone()));
+        } else if hr.clicked() {
+            d.film_ui.sel = tr.clips.iter().map(|c| c.id).collect();
         }
-        hr.context_menu(|ui| {
+        if hr.drag_started_by(egui::PointerButton::Primary) {
+            d.film_ui.head_drag = Some(tr.id);
+        }
+        if let (true, Some(q)) = (d.film_ui.head_drag == Some(tr.id), pointer) {
+            let to = v.track(q.y).unwrap_or(if q.y < v.at.last().map_or(0.0, |a| a.0) { v.rows - 1 } else { 0 });
+            if to != t {
+                let y = if to > t { v.at[to].0 } else { v.at[to].0 + v.at[to].1 };
+                p.hline(r.x_range(), y, Stroke::new(lw(2.5), pal::accent()));
+                if ui.input(|i| i.pointer.any_released()) {
+                    ops.push(set_track(tr.id, |s| s.index = Some(to)));
+                }
+            }
+        }
+        hr.hint("Click: select its clips. Double-click: rename. Drag: in front or behind. Right-click: more").context_menu(|ui| {
             let mut item = |ui: &mut Ui, on: bool, label: &str, op: Op| {
                 if ui.add_enabled(on, egui::Button::new(label)).clicked() {
                     ops.push(op);
                     ui.close();
                 }
             };
-            let to = |i: usize| Op::SetTrack { track: tr.id, name: None, visible: None, locked: None, index: Some(i) };
+            let to = |i: usize| set_track(tr.id, |s| s.index = Some(i));
             item(ui, t + 1 < v.rows, "Move up (in front)", to(t + 1));
             item(ui, t > 0, "Move down (behind)", to(t.saturating_sub(1)));
             item(ui, true, "New track above", Op::AddTrack { name: None, index: Some(t + 1) });
@@ -1167,8 +1681,21 @@ fn heads(d: &mut DawState, ui: &mut Ui, v: &View, rows: Rect) {
                 ui.close();
             }
         });
+        // the names of its keyframe rows
+        if open {
+            let lanes = keys.get(t).and_then(|k| k.as_ref()).map(|k| k.1.as_slice()).unwrap_or_default();
+            let line = |i: usize| Rect::from_min_size(pos2(col.left() + 1.0, top + ROW_H + i as f32 * KEY_H), vec2(HEAD_W - 2.0, KEY_H));
+            if lanes.is_empty() {
+                p.text(line(0).left_center() + vec2(24.0, 0.0), Align2::LEFT_CENTER, "No keyframes yet", fid(10.0), pal::text_dim());
+            }
+            for (i, l) in lanes.iter().enumerate() {
+                p.with_clip_rect(line(i).intersect(clip)).text(line(i).left_center() + vec2(24.0, 0.0), Align2::LEFT_CENTER, &l.label, fid(10.0), pal::text_dim());
+            }
+        }
     }
-    // (the part over the ruler stays covered when the rows are scrolled)
+    if ui.input(|i| i.pointer.any_released()) {
+        d.film_ui.head_drag = None;
+    }
     for op in ops {
         d.film_do(&[op]);
     }
@@ -1276,11 +1803,38 @@ fn clip_props_body(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
             p.name = Some(name);
         }
     });
+    if c.kind != FilmKind::Song {
+        let mut l = Vec::new();
+        if c.space().is_some() {
+            l.push((PropTab::Scene, Icon::Cube, "Scene".to_string(), "The selected object, the camera or the world"));
+        }
+        l.push((PropTab::Clip, Icon::Picture, "Clip".to_string(), "Its place, size, time and blending"));
+        l.push((PropTab::Effects, Icon::Effects, if c.fx.is_empty() { "Effects".to_string() } else { format!("Effects ({})", c.fx.len()) }, "The effects on it, in order"));
+        tabs(ui, &mut d.film_ui.props, &l);
+        match d.film_ui.props {
+            PropTab::Scene if c.space().is_some() => {
+                super::space::props(d, ui, c.id);
+                if p != Patch::default() {
+                    d.film_do(&[Op::Set { clip: c.id, set: p }]);
+                }
+                return;
+            }
+            PropTab::Effects => {
+                clip_effects(d, ui, c);
+                if p != Patch::default() {
+                    d.film_do(&[Op::Set { clip: c.id, set: p }]);
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
     if let Some(mut s) = c.path().and_then(source_text) {
-        head(ui, "Text");
         let was = s.clone();
-        ui.add(egui::TextEdit::multiline(&mut s.text).desired_rows(2).desired_width(f32::INFINITY));
-        crate::ui::daw::video::text_style(ui, c.id as usize, &mut s);
+        icons::section(ui, "text", Icon::Text, "Text", true, |ui| {
+            ui.add(egui::TextEdit::multiline(&mut s.text).desired_rows(2).desired_width(f32::INFINITY));
+            crate::ui::daw::video::text_style(ui, c.id as usize, &mut s);
+        });
         if s != was {
             let path = text_source(&s);
             let named = c.name == crate::video::source_label(c.path().unwrap_or(&path));
@@ -1344,9 +1898,6 @@ fn clip_props_body(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
             }
         });
     }
-    if c.space().is_some() {
-        super::space::props(d, ui, c.id);
-    }
     if c.media_len.is_some() {
         head(ui, "Time");
         ui.horizontal(|ui| {
@@ -1375,8 +1926,11 @@ fn clip_props_body(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
             }
         }
     }
-    head(ui, "Picture");
-    egui::Grid::new("film_pic").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+    icons::section(ui, "place", Icon::Move, "Place and size", true, |ui| {
+        egui::Grid::new("film_place").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+        for q in [Prop::X, Prop::Y, Prop::Scale, Prop::Rotate, Prop::W, Prop::H] {
+            prop_row(d, ui, c, q, &mut ops);
+        }
         ui.label("Fit");
         ui.horizontal(|ui| {
             for (f, n, h) in [(Fit::Contain, "Whole", "All of it, with room around"), (Fit::Cover, "Fill", "Fill the frame, cutting what's over"), (Fit::Stretch, "Stretch", "Fill the frame, changing its shape")] {
@@ -1386,24 +1940,11 @@ fn clip_props_body(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
             }
         });
         ui.end_row();
-        for q in [Prop::X, Prop::Y, Prop::Scale, Prop::Rotate, Prop::Opacity, Prop::W, Prop::H] {
-            prop_row(d, ui, c, q, &mut ops);
-        }
         ui.label("Mirror");
         ui.horizontal(|ui| {
             for (on, name, out) in [(c.flip_h, "Across", &mut p.flip_h), (c.flip_v, "Down", &mut p.flip_v)] {
                 if ui.add(egui::Button::new(RichText::new(name).small()).selected(on)).clicked() {
                     *out = Some(!on);
-                }
-            }
-        });
-        ui.end_row();
-        ui.label("Blend");
-        let mut b = (c.blend as usize).min(BlendMode::LABELS.len() - 1);
-        egui::ComboBox::from_id_salt("film_blend").width(110.0).selected_text(BlendMode::LABELS[b]).show_ui(ui, |ui| {
-            for (i, l) in BlendMode::LABELS.iter().enumerate() {
-                if ui.selectable_value(&mut b, i, *l).changed() {
-                    p.blend = Some(l.to_string());
                 }
             }
         });
@@ -1428,6 +1969,22 @@ fn clip_props_body(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
             }
         });
         ui.end_row();
+        });
+        key_row(d, ui, c, &mut ops);
+    });
+    icons::section(ui, "blend", Icon::Eye, "Opacity, blending and fades", true, |ui| {
+        egui::Grid::new("film_blend_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+        prop_row(d, ui, c, Prop::Opacity, &mut ops);
+        ui.label("Blend");
+        let mut b = (c.blend as usize).min(BlendMode::LABELS.len() - 1);
+        egui::ComboBox::from_id_salt("film_blend").width(110.0).selected_text(BlendMode::LABELS[b]).show_ui(ui, |ui| {
+            for (i, l) in BlendMode::LABELS.iter().enumerate() {
+                if ui.selectable_value(&mut b, i, *l).changed() {
+                    p.blend = Some(l.to_string());
+                }
+            }
+        });
+        ui.end_row();
         for (label, v, out) in [("Fade in", c.fade_in, &mut p.fade_in), ("Fade out", c.fade_out, &mut p.fade_out)] {
             ui.label(label);
             let mut x = v;
@@ -1436,9 +1993,9 @@ fn clip_props_body(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
             }
             ui.end_row();
         }
+        });
     });
-    key_row(d, ui, c, &mut ops);
-    ui.collapsing("Inside its box", |ui| {
+    icons::section(ui, "inner", Icon::Focus, "Inside its box", false, |ui| {
         egui::Grid::new("film_inner").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
             for q in [Prop::Zoom, Prop::InnerX, Prop::InnerY, Prop::InnerRotate] {
                 prop_row(d, ui, c, q, &mut ops);
@@ -1457,10 +2014,21 @@ fn clip_props_body(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
             ui.end_row();
         });
     });
-    if let Some(h) = hits(d, ui, c) {
-        p.hits = Some(h);
+    icons::section(ui, "hits", Icon::Effects, "Moves with notes", !c.hits.is_empty(), |ui| {
+        if let Some(h) = hits(d, ui, c) {
+            p.hits = Some(h);
+        }
+    });
+    if p != Patch::default() {
+        ops.push(Op::Set { clip: c.id, set: p });
     }
-    ui.add_space(6.0);
+    if !ops.is_empty() {
+        d.film_do(&ops);
+    }
+}
+
+/// The effects on a clip.
+fn clip_effects(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
     let mut tv = TrackVideo { fx: c.fx.clone(), ..Default::default() };
     crate::ui::daw::video::effects(ui, &mut tv);
     if tv.fx != c.fx {
@@ -1470,12 +2038,6 @@ fn clip_props_body(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
         }
         v.next_id = v.next_id.max(v.film.max_id() + 1);
         d.invalidate_video();
-    }
-    if p != Patch::default() {
-        ops.push(Op::Set { clip: c.id, set: p });
-    }
-    if !ops.is_empty() {
-        d.film_do(&ops);
     }
 }
 
@@ -1493,35 +2055,80 @@ fn has_key(c: &FilmClip, p: Prop, beat: f64) -> bool {
     c.keys.get(&p).is_some_and(|k| k.iter().any(|k| (c.start + k.at - beat).abs() <= KEY_EPS))
 }
 
-/// One value of a clip, with its keyframe button.
-fn prop_row(d: &DawState, ui: &mut Ui, c: &FilmClip, q: Prop, ops: &mut Vec<Op>) {
+/// One value of a clip, with its keyframe buttons and a reset.
+fn prop_row(d: &mut DawState, ui: &mut Ui, c: &FilmClip, q: Prop, ops: &mut Vec<Op>) {
     let at = key_beat(d, c);
-    let l = ui.add(egui::Label::new(q.label()).sense(Sense::click())).hint("Double-click: back to normal");
+    ui.label(q.label());
     ui.horizontal(|ui| {
         let mul = if q.is_angle() { 1.0 } else { 100.0 };
         let mut x = c.value(q, at) * mul;
         let (lo, hi) = q.range();
-        if ui.add(egui::DragValue::new(&mut x).range(lo * mul..=hi * mul).suffix(if q.is_angle() { "°" } else { " %" }).speed(0.5).max_decimals(1)).changed() {
+        if ui.add_sized(vec2(72.0, 20.0), egui::DragValue::new(&mut x).range(lo * mul..=hi * mul).suffix(if q.is_angle() { "°" } else { " %" }).speed(0.5).max_decimals(1)).changed() {
             ops.push(c.set_value(q, at, x / mul));
         }
-        let (any, here) = (c.keys.contains_key(&q), has_key(c, q, at));
-        let (r, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
-        let col = if resp.hovered() || any { pal::accent() } else { pal::text_dim() };
-        let (m, k) = (r.center(), 5.0);
-        let fill = if here { col } else { Color32::TRANSPARENT };
-        ui.painter().add(egui::Shape::convex_polygon(vec![m - vec2(0.0, k), m + vec2(k, 0.0), m + vec2(0.0, k), m - vec2(k, 0.0)], fill, Stroke::new(lw(1.3), col)));
-        let resp = resp.hint(if here { "Take away the keyframe at the playhead (right-click: all of them)" } else { "Keyframe at the playhead: from then on, changing the value at another place moves it between them" });
-        if resp.clicked() {
-            ops.push(if here { Op::RemoveKey { clip: c.id, prop: q, at: Some(at) } } else { Op::SetKey { clip: c.id, prop: q, at, value: None, ease: None } });
+        let keys: Vec<f64> = c.keys.get(&q).map(|k| k.iter().map(|k| c.start + k.at).collect()).unwrap_or_default();
+        match key_nav(ui, &keys, at) {
+            KeyClick::Toggle => ops.push(if has_key(c, q, at) { Op::RemoveKey { clip: c.id, prop: q, at: Some(at) } } else { Op::SetKey { clip: c.id, prop: q, at, value: None, ease: None } }),
+            KeyClick::Clear => ops.push(Op::RemoveKey { clip: c.id, prop: q, at: None }),
+            KeyClick::Go(b) => d.seek_beat(b.max(0.0)),
+            KeyClick::None => {}
         }
-        if resp.secondary_clicked() && any {
-            ops.push(Op::RemoveKey { clip: c.id, prop: q, at: None });
+        if !keys.is_empty() || (c.value(q, at) - q.home()).abs() > 1e-6 {
+            let (r, resp) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::click());
+            Icon::Reset.paint(ui.painter(), r, 12.0, if resp.hovered() { pal::accent() } else { pal::text_dim() });
+            if resp.hint("Back to normal").clicked() {
+                if !keys.is_empty() {
+                    ops.push(Op::RemoveKey { clip: c.id, prop: q, at: None });
+                }
+                let mut bare = c.clone();
+                bare.keys.remove(&q);
+                ops.push(bare.set_value(q, at, q.home()));
+            }
         }
     });
-    if l.double_clicked() {
-        ops.push(c.set_value(q, at, q.home()));
-    }
     ui.end_row();
+}
+
+pub enum KeyClick {
+    None,
+    /// Set or take away the one at the playhead.
+    Toggle,
+    /// Take all away.
+    Clear,
+    Go(f64),
+}
+
+/// Before, here, next: the keyframes of one value, with the playhead at `at`.
+pub fn key_nav(ui: &mut Ui, keys: &[f64], at: f64) -> KeyClick {
+    let mut out = KeyClick::None;
+    let here = keys.iter().any(|k| (k - at).abs() <= KEY_EPS);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let step = |ui: &mut Ui, icon: Icon, to: Option<f64>, help: &str| {
+            let (r, resp) = ui.allocate_exact_size(vec2(12.0, 18.0), Sense::click());
+            if !keys.is_empty() {
+                icon.paint(ui.painter(), r, 11.0, if to.is_none() { pal::text_dim().gamma_multiply(0.35) } else if resp.hovered() { pal::accent() } else { pal::text() });
+            }
+            to.filter(|_| resp.hint(help).clicked())
+        };
+        if let Some(b) = step(ui, Icon::Prev, keys.iter().copied().filter(|k| *k < at - KEY_EPS).reduce(f64::max), "To the keyframe before") {
+            out = KeyClick::Go(b);
+        }
+        let (r, resp) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::click());
+        let col = if resp.hovered() || !keys.is_empty() { pal::accent() } else { pal::text_dim() };
+        let (m, k) = (r.center(), 5.0);
+        ui.painter().add(egui::Shape::convex_polygon(vec![m - vec2(0.0, k), m + vec2(k, 0.0), m + vec2(0.0, k), m - vec2(k, 0.0)], if here { col } else { Color32::TRANSPARENT }, Stroke::new(lw(1.3), col)));
+        let resp = resp.hint(if here { "Take away the keyframe at the playhead (right-click: all of them)" } else { "Keyframe at the playhead: from then on, changing the value at another place moves it between them" });
+        if resp.clicked() {
+            out = KeyClick::Toggle;
+        } else if resp.secondary_clicked() && !keys.is_empty() {
+            out = KeyClick::Clear;
+        }
+        if let Some(b) = step(ui, Icon::Next, keys.iter().copied().filter(|k| *k > at + KEY_EPS).reduce(f64::min), "To the next keyframe") {
+            out = KeyClick::Go(b);
+        }
+    });
+    out
 }
 
 /// Steps between the clip's keyframes, and how the ones at the playhead go on.
@@ -1560,7 +2167,7 @@ fn key_row(d: &mut DawState, ui: &mut Ui, c: &FilmClip, ops: &mut Vec<Op>) {
 fn hits(d: &DawState, ui: &mut Ui, c: &FilmClip) -> Option<Vec<Hit>> {
     let mut v = c.hits.clone();
     let tracks: Vec<(u64, String)> = d.project.tracks.iter().filter(|t| !t.clips.is_empty()).map(|t| (t.id, t.name.clone())).collect();
-    egui::CollapsingHeader::new("Moves with notes").default_open(!v.is_empty()).show(ui, |ui| {
+    ui.vertical(|ui| {
         let mut gone = None;
         for (i, h) in v.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
@@ -1636,7 +2243,7 @@ fn on_picture(d: &mut DawState, ui: &mut Ui, pic: Rect) {
     let song_end = d.project.song_end();
     // what shows now, top first
     let mut shown: Vec<&FilmClip> = Vec::new();
-    for (ti, t) in film.tracks.iter().enumerate().rev().filter(|(_, t)| t.visible && !t.locked) {
+    for (ti, t) in film.tracks.iter().enumerate().rev().filter(|(_, t)| film.shows(t) && !t.locked) {
         shown.extend(t.clips.iter().enumerate().filter(|(i, c)| c.enabled && c.start <= beat && beat < shown_end(film, ti, *i, song_end)).map(|(_, c)| c));
     }
     let sel = d.film_ui.sel.last().and_then(|id| shown.iter().find(|c| c.id == *id && c.kind != FilmKind::Song)).map(|c| (*c).clone());
@@ -1648,7 +2255,7 @@ fn on_picture(d: &mut DawState, ui: &mut Ui, pic: Rect) {
     }
     let film = &d.project.video.film;
     let mut shown: Vec<&FilmClip> = Vec::new();
-    for (ti, t) in film.tracks.iter().enumerate().rev().filter(|(_, t)| t.visible && !t.locked) {
+    for (ti, t) in film.tracks.iter().enumerate().rev().filter(|(_, t)| film.shows(t) && !t.locked) {
         shown.extend(t.clips.iter().enumerate().filter(|(i, c)| c.enabled && c.start <= beat && beat < shown_end(film, ti, *i, song_end)).map(|(_, c)| c));
     }
     let near = |p: egui::Pos2| sel.as_ref().is_some_and(|c| corners(c, beat, pic).iter().any(|k| k.distance(p) <= 8.0));
@@ -1758,7 +2365,7 @@ mod tests {
         fn at(&mut self, beat: f64, up: f32) -> egui::Pos2 {
             // the header's name is at the top of its row
             let y = self.frame(vec![]).iter().find(|l| l.0 == "V1").expect("the track's header").1.y;
-            pos2(HEAD_W + 8.0 + beat as f32 * 20.0 - 8.0 + self.left(), y + 14.0 - up)
+            pos2(HEAD_W + 8.0 + beat as f32 * 20.0 - 8.0 + self.left(), y + 3.0 - up)
         }
         fn left(&mut self) -> f32 {
             // bar 1's number is 3 px right of beat 0
@@ -1840,8 +2447,18 @@ mod tests {
         assert_eq!(u.clips(), vec![(0.0, 4.0), (5.0, 3.0)]);
         // the header's buttons work, and a locked track keeps its clips
         let l = u.frame(vec![]);
-        let lock = l.iter().find(|l| l.0 == "Lock").unwrap().1;
-        u.click(lock);
+        let v1 = l.iter().find(|l| l.0 == "V1").unwrap().1;
+        let x = u.left() + HEAD_W;
+        // (eye, solo, lock: the eye and the solo switch hide it or the others)
+        u.click(pos2(x - 56.0, v1.y));
+        assert!(!u.d.project.video.film.tracks[0].visible);
+        u.click(pos2(x - 56.0, v1.y));
+        u.click(pos2(x - 34.0, v1.y));
+        let f = &u.d.project.video.film;
+        assert!(f.tracks[0].solo && f.tracks[0].visible && f.shows(&f.tracks[0]));
+        u.key(egui::Key::H, Modifiers::ALT);
+        assert!(!u.d.project.video.film.tracks[0].solo);
+        u.click(pos2(x - 12.0, v1.y));
         assert!(u.d.project.video.film.tracks[0].locked);
         let (a, b) = (u.at(2.0, 0.0), u.at(12.0, 0.0));
         u.drag(a, b);
@@ -1891,7 +2508,7 @@ mod tests {
         assert!((c(&u).scale - 1.5).abs() < 0.02, "{}", c(&u).scale);
         // a keyframe dragged on the timeline
         u.d.film_ui.sel = vec![id];
-        let (a, b) = (u.at(14.0, -14.0), u.at(12.0, -14.0));
+        let (a, b) = (u.at(14.0, -9.0), u.at(12.0, -9.0));
         u.drag(a, b);
         assert!((c(&u).keys[&Prop::X][1].at - 4.0).abs() < 1e-3, "{:?}", c(&u).keys);
         assert_eq!(c(&u).start, 8.0);

@@ -65,6 +65,9 @@ pub struct FilmTrack {
     pub id: u64,
     pub name: String,
     pub visible: bool,
+    /// While any track is solo, only the solo ones show.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub solo: bool,
     pub locked: bool,
     /// Sorted by start; never overlapping.
     pub clips: Vec<FilmClip>,
@@ -72,7 +75,7 @@ pub struct FilmTrack {
 
 impl Default for FilmTrack {
     fn default() -> Self {
-        Self { id: 0, name: String::new(), visible: true, locked: false, clips: Vec::new() }
+        Self { id: 0, name: String::new(), visible: true, solo: false, locked: false, clips: Vec::new() }
     }
 }
 
@@ -389,6 +392,8 @@ pub enum Op {
         #[serde(default)]
         visible: Option<bool>,
         #[serde(default)]
+        solo: Option<bool>,
+        #[serde(default)]
         locked: Option<bool>,
         #[serde(default)]
         index: Option<usize>,
@@ -540,6 +545,10 @@ impl Film {
     /// Never touched (project files leave it out).
     pub fn is_unused(&self) -> bool {
         *self == Self::default()
+    }
+    /// Whether a track's clips are seen.
+    pub fn shows(&self, t: &FilmTrack) -> bool {
+        t.visible && (t.solo || !self.tracks.iter().any(|t| t.solo))
     }
     /// No clips.
     pub fn is_empty(&self) -> bool {
@@ -807,13 +816,14 @@ impl Film {
                 self.tracks.remove(i);
                 vec![*track]
             }
-            Op::SetTrack { track, name, visible, locked, index } => {
+            Op::SetTrack { track, name, visible, solo, locked, index } => {
                 let i = self.track_index(*track)?;
                 let t = &mut self.tracks[i];
                 if let Some(n) = name {
                     t.name = n.clone();
                 }
                 t.visible = visible.unwrap_or(t.visible);
+                t.solo = solo.unwrap_or(t.solo);
                 t.locked = locked.unwrap_or(t.locked);
                 if let Some(to) = index {
                     let t = self.tracks.remove(i);
@@ -1392,6 +1402,12 @@ fn patch(c: &mut FilmClip, p: &Patch) -> Result<()> {
                 *j.get_mut(k).filter(|_| k != "text").ok_or_else(|| anyhow!("text has no style {k}"))? = v.clone();
             }
             spec = serde_json::from_value(j).map_err(|e| anyhow!("style: {e}"))?;
+            if !spec.sane() {
+                bail!("style: outline_w goes from 0 to 1");
+            }
+            if let Some(f) = spec.font.as_ref().filter(|f| !f.is_file()) {
+                bail!("style: {} is not a font file", f.display());
+            }
         }
         spec.text = p.text.clone().unwrap_or(spec.text);
         let path = super::text::text_source(&spec);
@@ -1441,6 +1457,7 @@ pub enum Pic {
 
 #[derive(Clone, Debug)]
 pub struct FilmItem {
+    pub clip: u64,
     /// Seconds.
     pub start: f64,
     pub end: f64,
@@ -1483,7 +1500,7 @@ impl FilmSnap {
             }
             onsets.get(&id).cloned()
         };
-        for tr in f.tracks.iter().filter(|t| t.visible) {
+        for tr in f.tracks.iter().filter(|t| f.shows(t)) {
             for (i, c) in tr.clips.iter().enumerate().filter(|(_, c)| c.enabled) {
                 let start = t.secs(c.start);
                 let next = tr.clips.get(i + 1).map(|n| t.secs(n.start)).unwrap_or(f64::INFINITY);
@@ -1521,7 +1538,7 @@ impl FilmSnap {
                         Pic::Notes { track: *track, voice: *voice, delay: *delay, fx }
                     }
                 };
-                items.push(FilmItem { start, end, pic, fit: c.fit, flip: (c.flip_h, c.flip_v), roam, motion, fade });
+                items.push(FilmItem { clip: c.id, start, end, pic, fit: c.fit, flip: (c.flip_h, c.flip_v), roam, motion, fade });
             }
         }
         Some(Arc::new(Self { bg: f.bg, items }))
@@ -1701,7 +1718,7 @@ mod tests {
         assert_eq!(t.film.tracks[0].clips[1].src_in, 1.0);
         let _ = d;
         // a locked track is left alone
-        t.go(Op::SetTrack { track: v1, name: None, visible: None, locked: Some(true), index: None }).unwrap();
+        t.go(Op::SetTrack { track: v1, name: None, visible: None, solo: None, locked: Some(true), index: None }).unwrap();
         assert!(t.go(Op::Delete { clips: vec![c], ripple: false }).is_err());
     }
 

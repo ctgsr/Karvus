@@ -48,8 +48,19 @@ pub fn is_text(p: &Path) -> bool {
     p.to_str().is_some_and(|s| s.starts_with(PREFIX))
 }
 
+const MAX_FONT: u64 = 64 << 20;
+
+impl TextSpec {
+    /// Its sizes are numbers that can be drawn.
+    pub fn sane(&self) -> bool {
+        self.size.is_finite() && self.outline_w.is_finite() && (0.0..=1.0).contains(&self.outline_w)
+    }
+}
+
 fn font(spec: &TextSpec) -> FontArc {
-    if let Some(f) = spec.font.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| FontArc::try_from_vec(b).ok()) {
+    // (projects come from other people: only a plain file, not a pipe or a device, and no giant)
+    let read = |p: &PathBuf| std::fs::metadata(p).ok().filter(|m| m.is_file() && m.len() <= MAX_FONT).and_then(|_| std::fs::read(p).ok());
+    if let Some(f) = spec.font.as_ref().and_then(read).and_then(|b| FontArc::try_from_vec(b).ok()) {
         return f;
     }
     FontArc::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT).expect("built-in font")
@@ -61,7 +72,7 @@ pub fn render(spec: &TextSpec, h: u32) -> Image {
     let h = h.clamp(16, 2160);
     let w = (h as f32 * 16.0 / 9.0).round() as u32;
     let f = font(spec);
-    let px = (spec.size.clamp(0.01, 2.0) * h as f32).max(4.0);
+    let px = (if spec.size.is_finite() { spec.size.clamp(0.01, 2.0) } else { 0.18 } * h as f32).max(4.0);
     let sf = f.as_scaled(PxScale::from(px));
     let lines: Vec<&str> = spec.text.split('\n').collect();
     let line_h = sf.height() + sf.line_gap();
@@ -109,7 +120,7 @@ pub fn render(spec: &TextSpec, h: u32) -> Image {
         }
     }
     // outline: the letters grown by a disc (max filter)
-    let r = (spec.outline_w.max(0.0) * px).round() as i32;
+    let r = ((if spec.outline_w.is_finite() { spec.outline_w.clamp(0.0, 1.0) } else { 0.0 } * px).round() as i32).min(h as i32 / 2);
     let edge = if r > 0 {
         let e = grown(&fill, wu, r as usize);
         Some(e)
@@ -239,6 +250,12 @@ mod tests {
                 });
                 assert!((got - want).abs() < 1e-6, "radius {r} at {px}, {py}: {got}, not {want}");
             }
+        }
+        // nonsense from a project file draws something, quickly
+        for (size, outline_w) in [(f32::NAN, 1e30), (f32::INFINITY, f32::NAN), (-1.0, -1.0)] {
+            let s = TextSpec { size, outline_w, font: Some("/dev/zero".into()), ..Default::default() };
+            assert!(!s.sane());
+            render(&s, 64);
         }
         // a big one at a render's size
         let t = std::time::Instant::now();
