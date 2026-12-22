@@ -337,6 +337,8 @@ pub struct Input<A> {
     pub audio: A,
     /// The picture, for video renders, and where it starts in the song (seconds).
     pub video: Option<(VideoSnap, Arc<VideoCache>, f64)>,
+    /// Renders the sound that video effects draw (None: none do).
+    pub sound: Option<Box<dyn FnOnce() -> crate::video::sound::SongSound + Send>>,
     /// Length of the video when the picture runs past the audio (whole-song renders).
     pub min_secs: f64,
 }
@@ -362,7 +364,11 @@ pub fn start<A: FnOnce(&dyn Fn(f32)) -> AudioBuf + Send + 'static>(s: &RenderSet
             Err(anyhow!("cancelled"))
         } else {
             match input.video {
-                Some((snap, cache, t0)) => {
+                Some((mut snap, cache, t0)) => {
+                    if let Some(f) = input.sound {
+                        *st.lock() = "Listening for the effects".into();
+                        snap.sound = Some(Arc::new(f()));
+                    }
                     let secs = buf.duration_secs().max(input.min_secs).max(0.1);
                     let report = |f: f32, stg: &str| {
                         p.store(250 + (f * 750.0) as u32, Ordering::Relaxed);

@@ -9,9 +9,10 @@ use crate::ui::daw::{arrange, drag_snap, snap_beat, track_color};
 use crate::ui::shortcuts::{self, on, with_key, Cmd};
 use super::space::SceneKey;
 use crate::ui::theme::*;
+use crate::ui::fxpanel::{self, FxCx};
 use crate::ui::icons::{self, Icon};
 use crate::ui::HintExt as _;
-use crate::video::motion::{Hit, Prop, KEY_EPS};
+use crate::video::motion::{Hit, Key, Prop, KEY_EPS};
 use crate::video::film::{Edge, Film, FilmClip, FilmKind, MoveTo, Op, Patch, MAX_SPEED, MIN_SPEED};
 use crate::video::fx::{BlendMode, VideoFx, VideoFxType};
 use crate::video::media::Image;
@@ -140,16 +141,20 @@ enum FxDrag {
 }
 
 /// A row of keyframes: which value, its name, and the keyframes in beats of the song.
-struct KeyLane {
-    of: KeyOf,
-    label: String,
-    keys: Vec<(f64, Option<Ease>)>,
+pub struct KeyLane {
+    pub of: KeyOf,
+    pub label: String,
+    pub keys: Vec<(f64, Option<Ease>)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum KeyOf {
+pub enum KeyOf {
     Clip(Prop),
     Scene(SceneKey),
+    /// An effect's parameter.
+    Fx(u64, u16),
+    /// The outline of a mask.
+    Mask(usize),
 }
 
 pub struct FilmUi {
@@ -180,17 +185,33 @@ pub struct FilmUi {
     was_space: Option<u64>,
     fx_find: String,
     chains: Option<Vec<crate::presets::VideoChain>>,
+    pub layers: super::filmlayers::LayerUi,
+    pub graph: super::graph::GraphUi,
+    /// The group worked in, and where the playhead was before.
+    pub comp: Option<u64>,
+    pub comp_back: Option<f64>,
 }
 
 impl Default for FilmUi {
     fn default() -> Self {
-        Self { sel: Vec::new(), tool: Tool::Select, drag: None, clipboard: Vec::new(), thumbs: HashMap::new(), thumb_job: None, rename: None, scroll: 0.0, song: None, song_keys: false, pic_drag: None, space: Default::default(), left: Left::Media, props: PropTab::Clip, open: HashSet::new(), key_drag: None, head_drag: None, was_space: None, fx_find: String::new(), chains: None }
+        Self { sel: Vec::new(), tool: Tool::Select, drag: None, clipboard: Vec::new(), thumbs: HashMap::new(), thumb_job: None, rename: None, scroll: 0.0, song: None, song_keys: false, pic_drag: None, space: Default::default(), left: Left::Media, props: PropTab::Clip, open: HashSet::new(), key_drag: None, head_drag: None, was_space: None, fx_find: String::new(), chains: None, layers: Default::default(), graph: Default::default(), comp: None, comp_back: None }
     }
 }
 
 // ---------------------------------------------------------------- page
 
 pub fn draw(app: &mut App, ui: &mut Ui) {
+    // inside a group, the page works on its tracks
+    let comp = app.daw.film_ui.comp.filter(|c| app.daw.project.video.film.comp(*c).is_some());
+    if comp.is_none() && app.daw.film_ui.comp.is_some() {
+        super::filmlayers::leave(&mut app.daw);
+    }
+    app.daw.project.video.film.enter(comp);
+    page(app, ui);
+    app.daw.project.video.film.enter(None);
+}
+
+fn page(app: &mut App, ui: &mut Ui) {
     keys(app, ui);
     let bar = |c: Color32, y: i8| egui::Frame::new().fill(c).inner_margin(egui::Margin::symmetric(10, y));
     egui::Panel::top("film_transport").frame(bar(pal::bg(), 6)).show(ui, |ui| super::daw::transport(app, ui));
@@ -203,6 +224,9 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         egui::Panel::right("film_props").resizable(true).default_size(300.0).size_range(240.0..=460.0).frame(side).show(ui, |ui| properties(&mut app.daw, ui));
     }
     egui::Panel::bottom("film_timeline").resizable(true).default_size((h * 0.38).max(220.0)).size_range(150.0..=(h * 0.75).max(160.0)).frame(side).show(ui, |ui| timeline(&mut app.daw, ui));
+    if app.daw.film_ui.graph.open {
+        egui::Panel::bottom("film_graph").resizable(true).default_size((h * 0.3).max(180.0)).size_range(110.0..=(h * 0.6).max(140.0)).frame(side).show(ui, |ui| super::graph::view(&mut app.daw, ui, HEAD_W));
+    }
     let song = app.daw.film_ui.song.map(|tab| {
         let p = egui::Panel::bottom("film_song").resizable(true).default_size((h * 0.36).max(200.0)).size_range(120.0..=(h * 0.6).max(140.0)).frame(side);
         p.show(ui, |ui| song_panel(app, ui, tab)).response.rect
@@ -217,6 +241,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         let r = super::daw::video::preview(app, ui);
         on_picture(&mut app.daw, ui, r);
     });
+    app.daw.project.video.film.enter(None);
     super::daw::windows(app, ui);
     super::daw::share::window(app, ui);
     super::daw::cleanup_window(app, ui);
@@ -309,9 +334,6 @@ fn effects_browser(d: &mut DawState, ui: &mut Ui) {
     let mut use_it = None;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         let mut row = |ui: &mut Ui, name: &str, help: &str, icon: Icon, what: FxDrag| {
-            if !find.is_empty() && !name.to_lowercase().contains(&find) && !help.to_lowercase().contains(&find) {
-                return;
-            }
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click_and_drag());
             let p = ui.painter();
             if resp.hovered() || resp.dragged() {
@@ -330,13 +352,22 @@ fn effects_browser(d: &mut DawState, ui: &mut Ui) {
                 use_it = Some(what);
             }
         };
-        icons::section(ui, "fx_all", Icon::Effects, "Effects", true, |ui| {
-            for k in VideoFxType::ALL {
-                row(ui, k.name(), k.help(), Icon::Effects, FxDrag::One(k));
+        for (g, list) in fxpanel::catalog() {
+            let found: Vec<_> = list.iter().filter(|k| find.is_empty() || fxpanel::matches(**k, &find)).collect();
+            if found.is_empty() {
+                continue;
             }
-        });
+            // (searching opens every group that has some)
+            ui.push_id(!find.is_empty(), |ui| {
+                icons::section(ui, g, Icon::Effects, &format!("{g} ({})", found.len()), !find.is_empty(), |ui| {
+                    for k in found {
+                        row(ui, k.name(), k.help(), Icon::Effects, FxDrag::One(*k));
+                    }
+                });
+            });
+        }
         icons::section(ui, "fx_chains", Icon::Group, "Ready-made chains", true, |ui| {
-            for c in &chains {
+            for c in chains.iter().filter(|c| find.is_empty() || c.name.to_lowercase().contains(&find)) {
                 let help = c.fx.iter().map(|f| f.kind.name()).collect::<Vec<_>>().join(", ");
                 row(ui, &c.name, &help, Icon::Group, FxDrag::Chain(c.fx.clone()));
             }
@@ -513,7 +544,7 @@ fn add_files(d: &mut DawState, files: &[PathBuf], track: Option<u64>, at: f64, i
             }
             continue;
         }
-        let op = Op::Add { path: Some(f.clone()), text: None, color: None, song: false, notes: None, space: None, track, start: at, len: None, src_in: 0.0, insert, set: None };
+        let op = Op::Add { path: Some(f.clone()), text: None, color: None, song: false, notes: None, space: None, adjust: false, comp: None, track, start: at, len: None, src_in: 0.0, insert, set: None };
         let Some(id) = d.film_do(&[op]).and_then(|r| r.first()?.first().copied()) else { continue };
         let film = &d.project.video.film;
         if let Some((t, c)) = film.find(id) {
@@ -730,6 +761,11 @@ fn toolbar(d: &mut DawState, ui: &mut Ui) {
                 }
             }
         }
+        let mut on = d.film_ui.graph.open;
+        if ui.add(egui::Button::new("Graph").selected(on)).hint("The selected clip's keyframes as curves over time: drag points and bend the way between them").clicked() {
+            on = !on;
+            d.film_ui.graph.open = on;
+        }
         ui.separator();
         let mut all = d.project.video.film.ripple_all;
         if ui.checkbox(&mut all, "Ripple all tracks").hint("Ripple edits and inserts move the later clips of every unlocked track, so they stay in line").changed() {
@@ -754,9 +790,37 @@ fn add_menu(d: &mut DawState, ui: &mut Ui, at: f64) {
         add_op(d, serde_json::json!({ "op": "add", "text": "Text", "start": at, "len": 8.0 }));
         ui.close();
     }
+    if ui.button("Subtitles…").hint("A .srt or .vtt file as text clips on a track of their own, from the playhead").clicked() {
+        ui.close();
+        if let Some(f) = rfd::FileDialog::new().add_filter("Subtitles", &["srt", "vtt"]).pick_file() {
+            d.status = Some(match d.add_captions(&f, at) {
+                Ok(v) => format!("Added {} subtitles", v.len()),
+                Err(e) => format!("{e:#}"),
+            });
+        }
+    }
     if ui.button("Colour").hint("A plain colour: a background, or with blending, a tint").clicked() {
         add_op(d, serde_json::json!({ "op": "add", "color": [40, 40, 60], "start": at, "len": 8.0 }));
         ui.close();
+    }
+    if ui.button("Adjustment layer").hint("No picture of its own: its effects, masks and blending work on everything under it").clicked() {
+        add_op(d, serde_json::json!({ "op": "add", "adjust": true, "start": at, "len": 8.0 }));
+        ui.close();
+    }
+    let inside = d.project.video.film.inside;
+    let film = &d.project.video.film;
+    let comps: Vec<(u64, String)> = film.comps.iter().filter(|c| inside.is_none_or(|i| c.id != i && !film.holds_comp(c.id, i))).map(|c| (c.id, c.name.clone())).collect();
+    if !comps.is_empty() {
+        ui.menu_button("Group again", |ui| {
+            for (id, name) in comps {
+                if ui.button(name).clicked() {
+                    add_op(d, serde_json::json!({ "op": "add", "comp": id, "start": at }));
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .hint("Another clip that shows a group you made; changing the group changes both");
     }
     ui.menu_button("3D scene", |ui| {
         if let Some(name) = super::space::menu(ui) {
@@ -832,13 +896,49 @@ fn open_clip<'a>(d: &'a DawState, t: &'a crate::video::film::FilmTrack) -> Optio
     sel.or_else(|| t.clips.iter().find(|c| c.start <= at && (at < c.end() || c.until_end))).or(t.clips.first())
 }
 
-fn key_lanes(c: &FilmClip) -> Vec<KeyLane> {
+pub fn key_lanes(c: &FilmClip) -> Vec<KeyLane> {
     let mut v: Vec<KeyLane> = c.keys.iter().map(|(p, k)| KeyLane { of: KeyOf::Clip(*p), label: p.label().into(), keys: k.iter().map(|k| (c.start + k.at, Some(k.ease))).collect() }).collect();
+    for f in &c.fx {
+        let names = f.kind.params();
+        v.extend(f.keys.iter().filter_map(|(i, k)| Some(KeyLane { of: KeyOf::Fx(f.id, *i), label: format!("{}: {}", f.kind.name(), names.get(*i as usize)?.name), keys: k.iter().map(|k| (c.start + k.at, Some(k.ease))).collect() })));
+    }
+    v.extend(c.masks.iter().enumerate().filter(|(_, m)| !m.keys.is_empty()).map(|(i, m)| KeyLane { of: KeyOf::Mask(i), label: format!("{} (shape)", m.name), keys: m.keys.iter().map(|k| (c.start + k.at, Some(k.ease))).collect() }));
     if let Some(s) = c.space() {
         let on = c.start - s.from;
         v.extend(super::space::lanes(s).into_iter().map(|(of, label, keys)| KeyLane { of: KeyOf::Scene(of), label, keys: keys.into_iter().map(|(b, e)| (b + on, e)).collect() }));
     }
     v
+}
+
+/// The keyframes of one number (None: it isn't one).
+pub fn raw_keys(c: &FilmClip, of: KeyOf) -> Option<&[Key]> {
+    match of {
+        KeyOf::Clip(p) => c.keys.get(&p).map(|v| v.as_slice()),
+        KeyOf::Fx(id, i) => c.fx.iter().find(|f| f.id == id)?.keys.get(&i).map(|v| v.as_slice()),
+        KeyOf::Scene(_) | KeyOf::Mask(_) => None,
+    }
+}
+
+fn param_name(c: &FilmClip, id: u64, i: u16) -> String {
+    c.fx.iter().find(|f| f.id == id).and_then(|f| f.kind.params().get(i as usize)).map(|p| p.name.to_string()).unwrap_or_default()
+}
+
+/// Set a keyframe of a number (`raw_keys`) at a beat of the song.
+pub fn set_key_op(c: &FilmClip, of: KeyOf, at: f64, value: Option<f32>, ease: Option<Ease>) -> Op {
+    match of {
+        KeyOf::Fx(fx, i) => Op::SetFxKey { clip: c.id, fx, param: param_name(c, fx, i), at, value, ease },
+        KeyOf::Clip(prop) => Op::SetKey { clip: c.id, prop, at, value, ease },
+        KeyOf::Scene(_) | KeyOf::Mask(_) => Op::Set { clip: c.id, set: Patch::default() },
+    }
+}
+
+pub fn drop_key_op(c: &FilmClip, of: KeyOf, at: f64) -> Option<Op> {
+    Some(match of {
+        KeyOf::Fx(fx, i) => Op::RemoveFxKey { clip: c.id, fx, param: param_name(c, fx, i), at: Some(at) },
+        KeyOf::Clip(prop) => Op::RemoveKey { clip: c.id, prop, at: Some(at) },
+        KeyOf::Mask(mask) => Op::MoveMaskKey { clip: c.id, mask, at, to: None, ease: None },
+        KeyOf::Scene(_) => return None,
+    })
 }
 
 /// Where a clip ends on the timeline ("until the end": where the project or the next one does).
@@ -853,6 +953,7 @@ fn shown_end(film: &Film, t: usize, i: usize, song_end: f64) -> f64 {
 
 pub fn timeline(d: &mut DawState, ui: &mut Ui) {
     toolbar(d, ui);
+    super::filmlayers::crumbs(d, ui);
     ui.add_space(4.0);
     let full = ui.available_rect_before_wrap();
     if full.width() < HEAD_W + 40.0 || full.height() < RULER_H + SONG_H {
@@ -1077,7 +1178,8 @@ fn clip(d: &mut DawState, ui: &Ui, p: &egui::Painter, v: &View, c: &FilmClip, r:
 
 /// Beats (of the song) with keyframes, each once.
 fn key_beats(c: &FilmClip) -> Vec<f64> {
-    let mut v: Vec<f64> = c.keys.values().flatten().map(|k| c.start + k.at).collect();
+    let fx = c.fx.iter().flat_map(|f| f.keys.values()).flatten();
+    let mut v: Vec<f64> = c.keys.values().flatten().chain(fx).map(|k| k.at).chain(c.masks.iter().flat_map(|m| m.keys.iter().map(|k| k.at))).map(|at| c.start + at).collect();
     v.sort_by(f64::total_cmp);
     v.dedup_by(|b, a| (*b - *a).abs() <= KEY_EPS);
     v
@@ -1224,7 +1326,10 @@ fn pointer(d: &mut DawState, ui: &mut Ui, resp: &egui::Response, v: &View) {
     }
     if resp.double_clicked() && tool != Tool::Cut {
         if let Some(p) = resp.interact_pointer_pos() {
-            let c = hit(d, v, p).and_then(|h| d.project.video.film.clip(h.0));
+            let c = hit(d, v, p).and_then(|h| d.project.video.film.clip(h.0)).cloned();
+            if let Some(c) = c.as_ref().filter(|c| matches!(c.kind, FilmKind::Comp { .. })) {
+                super::filmlayers::enter(d, c);
+            }
             match c.map(|c| (c.kind.clone(), c.notes_track())) {
                 Some((_, Some(t))) => open_notes(d, t, v.beat(p.x)),
                 Some((FilmKind::Song, _)) => show_song(d, SongTab::Tracks),
@@ -1296,6 +1401,24 @@ fn clip_menu(d: &mut DawState, ui: &mut Ui, c: &FilmClip, beat: f64) {
         }
         ui.separator();
     }
+    if ui.button("Group").hint("Make the selected clips one, to move, mask and put effects on as one").clicked() {
+        let clips = if sel.contains(&c.id) { sel.clone() } else { vec![c.id] };
+        if let Some(r) = d.film_do(&[Op::Group { clips, name: None }]) {
+            d.film_ui.sel = vec![r[0][0]];
+        }
+        ui.close();
+    }
+    if matches!(c.kind, FilmKind::Comp { .. }) {
+        if ui.button("Open the group").clicked() {
+            super::filmlayers::enter(d, c);
+            ui.close();
+        }
+        if ui.button("Take the group apart").clicked() {
+            d.film_do(&[Op::Ungroup { clip: c.id }]);
+            ui.close();
+        }
+    }
+    ui.separator();
     let mut act = |ui: &mut Ui, label: &str, ops: Vec<Op>| {
         if ui.button(label).clicked() {
             d.film_do(&ops);
@@ -1517,13 +1640,13 @@ fn key_rows(d: &mut DawState, ui: &mut Ui, v: &View, keys: &[Option<(FilmClip, V
     }
 }
 
-enum KeyChange {
+pub enum KeyChange {
     Move(f64),
     Ease(Ease),
     Delete,
 }
 
-fn change_key(d: &mut DawState, c: &FilmClip, of: KeyOf, at: f64, what: KeyChange) {
+pub fn change_key(d: &mut DawState, c: &FilmClip, of: KeyOf, at: f64, what: KeyChange) {
     match of {
         KeyOf::Clip(prop) => {
             let clip = c.id;
@@ -1532,6 +1655,23 @@ fn change_key(d: &mut DawState, c: &FilmClip, of: KeyOf, at: f64, what: KeyChang
                 KeyChange::Ease(e) => Op::SetKey { clip, prop, at, value: None, ease: Some(e) },
                 KeyChange::Delete => Op::RemoveKey { clip, prop, at: Some(at) },
             }]);
+        }
+        KeyOf::Fx(..) => {
+            let Some(k) = raw_keys(c, of).and_then(|v| v.iter().find(|k| (c.start + k.at - at).abs() <= KEY_EPS)) else { return };
+            let ops: Vec<Op> = match what {
+                KeyChange::Move(to) => std::iter::once(set_key_op(c, of, to, Some(k.v), Some(k.ease))).chain(drop_key_op(c, of, at).filter(|_| (to - at).abs() > KEY_EPS)).collect(),
+                KeyChange::Ease(e) => vec![set_key_op(c, of, at, None, Some(e))],
+                KeyChange::Delete => drop_key_op(c, of, at).into_iter().collect(),
+            };
+            d.film_do(&ops);
+        }
+        KeyOf::Mask(mask) => {
+            let (to, ease) = match what {
+                KeyChange::Move(to) => (Some(to), None),
+                KeyChange::Ease(e) => (Some(at), Some(e)),
+                KeyChange::Delete => (None, None),
+            };
+            d.film_do(&[Op::MoveMaskKey { clip: c.id, mask, at, to, ease }]);
         }
         KeyOf::Scene(k) => {
             let Some(s) = c.space() else { return };
@@ -1835,6 +1975,7 @@ fn clip_props_body(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
             ui.add(egui::TextEdit::multiline(&mut s.text).desired_rows(2).desired_width(f32::INFINITY));
             crate::ui::daw::video::text_style(ui, c.id as usize, &mut s);
         });
+        icons::section(ui, "text_moves", Icon::Move, "Text movement", !c.animate.is_empty(), |ui| super::filmlayers::text_moves(d, ui, c));
         if s != was {
             let path = text_source(&s);
             let named = c.name == crate::video::source_label(c.path().unwrap_or(&path));
@@ -1898,8 +2039,15 @@ fn clip_props_body(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
             }
         });
     }
+    if matches!(c.kind, FilmKind::Comp { .. }) {
+        super::filmlayers::comp_props(d, ui, c);
+    }
+    if c.kind == FilmKind::Adjust {
+        fxpanel::note(ui, "An adjustment layer: its effects work on everything under it. Its place, size and masks say where, its opacity how much.");
+    }
     if c.media_len.is_some() {
         head(ui, "Time");
+        egui::Grid::new("film_time").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| prop_row(d, ui, c, Prop::Time, &mut ops));
         ui.horizontal(|ui| {
             // taken when the drag ends or a typed number is confirmed: the sound is rendered again
             let id = ui.scope_id().with("film_speed");
@@ -2014,6 +2162,7 @@ fn clip_props_body(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
             ui.end_row();
         });
     });
+    super::filmlayers::sections(d, ui, c);
     icons::section(ui, "hits", Icon::Effects, "Moves with notes", !c.hits.is_empty(), |ui| {
         if let Some(h) = hits(d, ui, c) {
             p.hits = Some(h);
@@ -2027,22 +2176,61 @@ fn clip_props_body(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
     }
 }
 
+/// Whether the song was listened to for effects that draw its sound, and a button for it.
+fn song_sound(d: &mut DawState, ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        let busy = d.listening();
+        let has = d.song_sound.is_some();
+        if ui.add_enabled(!busy, egui::Button::new(if has { "Listen again" } else { "Listen to the song" })).hint("Plays the song through silently so these effects can draw its sound (playback stops). Renders always listen by themselves. Do it again after changing the music").clicked() {
+            d.listen();
+        }
+        fxpanel::note(ui, if busy { "Listening…" } else if has { "Heard" } else { "Not heard yet: the effect draws silence" });
+    });
+}
+
 /// The effects on a clip.
 fn clip_effects(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
-    let mut tv = TrackVideo { fx: c.fx.clone(), ..Default::default() };
-    crate::ui::daw::video::effects(ui, &mut tv);
-    if tv.fx != c.fx {
-        let v = &mut d.project.video;
-        if let Some(x) = v.film.clip_mut(c.id) {
-            x.fx = tv.fx;
+    let mut fx = c.fx.clone();
+    let film = &d.project.video.film;
+    let own = film.find(c.id).map(|(t, _)| film.tracks[t].id);
+    let cx = FxCx {
+        tracks: film.tracks.iter().filter(|t| Some(t.id) != own).map(|t| (t.id, t.name.clone())).collect(),
+        song: d.project.tracks.iter().map(|t| (t.id, t.name.clone())).collect(),
+        masks: c.masks.iter().map(|m| m.name.clone()).collect(),
+        at: Some(key_beat(d, c) - c.start),
+    };
+    ui.horizontal(|ui| {
+        if let Some(k) = fxpanel::add_button(ui, "+ Add effect") {
+            add_effect(d, &[c.id], &FxDrag::One(k));
+            if let Some(f) = d.project.video.film.clip(c.id).and_then(|c| c.fx.last()) {
+                fxpanel::show_new(ui, f.id);
+            }
+            fx = d.project.video.film.clip(c.id).map(|c| c.fx.clone()).unwrap_or_default();
         }
+        let mut tv = TrackVideo { fx: std::mem::take(&mut fx), ..Default::default() };
+        ui.menu_button("Presets", |ui| crate::ui::daw::video::chain_presets(ui, &mut tv)).response.hint("Ready-made effect chains, and your own");
+        fx = tv.fx;
+    });
+    if fx.is_empty() {
+        fxpanel::note(ui, "None yet. They run in order, the top one first.");
+    }
+    let did = fxpanel::chain(ui, &mut fx, &cx, &mut Vec::new());
+    if fx.iter().any(|f| !f.refs(crate::video::fxlib::Show::Sound).is_empty()) {
+        song_sound(d, ui);
+    }
+    if let Some(b) = did.go {
+        d.seek_beat((c.start + b).max(0.0));
+    }
+    let v = &mut d.project.video;
+    if let Some(x) = v.film.clip_mut(c.id).filter(|x| x.fx != fx) {
+        x.fx = fx;
         v.next_id = v.next_id.max(v.film.max_id() + 1);
         d.invalidate_video();
     }
 }
 
 /// Where in the clip its keyframes are set: the playhead, kept inside it.
-fn key_beat(d: &DawState, c: &FilmClip) -> f64 {
+pub fn key_beat(d: &DawState, c: &FilmClip) -> f64 {
     key_beat_at(c, d.position_beats())
 }
 
@@ -2058,12 +2246,16 @@ fn has_key(c: &FilmClip, p: Prop, beat: f64) -> bool {
 /// One value of a clip, with its keyframe buttons and a reset.
 fn prop_row(d: &mut DawState, ui: &mut Ui, c: &FilmClip, q: Prop, ops: &mut Vec<Op>) {
     let at = key_beat(d, c);
-    ui.label(q.label());
+    let l = ui.label(q.label());
+    if q == Prop::Time {
+        l.hint("The moment of the file that shows here. With keyframes it is bent: speed ramps, freezes, back and forth (the sound isn't)");
+    }
     ui.horizontal(|ui| {
-        let mul = if q.is_angle() { 1.0 } else { 100.0 };
+        let (mul, unit) = super::graph::unit(KeyOf::Clip(q));
+        let time = q == Prop::Time;
         let mut x = c.value(q, at) * mul;
         let (lo, hi) = q.range();
-        if ui.add_sized(vec2(72.0, 20.0), egui::DragValue::new(&mut x).range(lo * mul..=hi * mul).suffix(if q.is_angle() { "°" } else { " %" }).speed(0.5).max_decimals(1)).changed() {
+        if ui.add_sized(vec2(72.0, 20.0), egui::DragValue::new(&mut x).range(lo * mul..=hi * mul).suffix(unit).speed(if time { 0.02 } else { 0.5 }).max_decimals(if time { 3 } else { 1 })).changed() {
             ops.push(c.set_value(q, at, x / mul));
         }
         let keys: Vec<f64> = c.keys.get(&q).map(|k| k.iter().map(|k| c.start + k.at).collect()).unwrap_or_default();
@@ -2073,16 +2265,18 @@ fn prop_row(d: &mut DawState, ui: &mut Ui, c: &FilmClip, q: Prop, ops: &mut Vec<
             KeyClick::Go(b) => d.seek_beat(b.max(0.0)),
             KeyClick::None => {}
         }
-        if !keys.is_empty() || (c.value(q, at) - q.home()).abs() > 1e-6 {
+        if !keys.is_empty() || (!time && (c.value(q, at) - q.home()).abs() > 1e-6) {
             let (r, resp) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::click());
             Icon::Reset.paint(ui.painter(), r, 12.0, if resp.hovered() { pal::accent() } else { pal::text_dim() });
             if resp.hint("Back to normal").clicked() {
                 if !keys.is_empty() {
                     ops.push(Op::RemoveKey { clip: c.id, prop: q, at: None });
                 }
-                let mut bare = c.clone();
-                bare.keys.remove(&q);
-                ops.push(bare.set_value(q, at, q.home()));
+                if !time {
+                    let mut bare = c.clone();
+                    bare.keys.remove(&q);
+                    ops.push(bare.set_value(q, at, q.home()));
+                }
             }
         }
     });
@@ -2250,6 +2444,11 @@ fn on_picture(d: &mut DawState, ui: &mut Ui, pic: Rect) {
     if let Some(c) = sel.as_ref().filter(|c| c.space().is_some()) {
         let q = Rect::from_points(&corners(c, beat, pic));
         if super::space::on_picture(d, ui, c.id, q, &resp) {
+            return;
+        }
+    }
+    if let Some(c) = sel.as_ref() {
+        if super::filmlayers::on_picture(d, ui, c, corners(c, beat, pic), &resp) {
             return;
         }
     }
@@ -2424,6 +2623,145 @@ mod tests {
         let (a, b) = (u.at(4.9, 0.0), u.at(2.0, 0.0));
         u.drag(a, b);
         assert_eq!(u.clips(), vec![(0.0, 2.0), (2.0, 2.0), (4.0, 4.0)]);
+    }
+
+    /// The graph editor: points dragged in time and value, handles, new points and none.
+    #[test]
+    fn graph_points_and_handles() {
+        let mut u = Ui1::new();
+        let id = u.d.project.video.film.tracks[0].clips[0].id;
+        let set = |at: f64, v: f64| serde_json::from_value::<Op>(serde_json::json!({ "op": "set_key", "clip": id, "prop": "opacity", "at": at, "value": v, "ease": "Linear" })).unwrap();
+        u.d.film_edit(&[set(0.0, 0.0), set(2.0, 1.0)]).unwrap();
+        u.d.film_ui.sel = vec![id];
+        u.d.film_ui.graph.open = true;
+        let mut t = 0.0;
+        // returns the points drawn, by size (points of the curve, then handles)
+        let mut frame = |u: &mut Ui1, events: Vec<Event>| {
+            t += 1.0 / 60.0;
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 300.0))), time: Some(t), events, ..Default::default() };
+            let d = &mut u.d;
+            let out = u.ctx.run_ui(input, |ui| super::super::graph::view(d, ui, HEAD_W));
+            let c: Vec<(egui::Pos2, f32)> = out.shapes.iter().filter_map(|s| if let egui::Shape::Circle(c) = &s.shape { Some((c.center, c.radius)) } else { None }).collect();
+            c
+        };
+        let mut drag = |u: &mut Ui1, a: egui::Pos2, b: egui::Pos2| {
+            let ev = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            frame(u, vec![Event::PointerMoved(a)]);
+            frame(u, vec![ev(a, true)]);
+            for i in 1..=4 {
+                frame(u, vec![Event::PointerMoved(a + (b - a) * (i as f32 / 4.0))]);
+            }
+            frame(u, vec![ev(b, false)]);
+            frame(u, vec![]);
+            frame(u, vec![])
+        };
+        let keys = |u: &Ui1| u.d.project.video.film.clip(id).unwrap().keys.get(&Prop::Opacity).cloned().unwrap_or_default();
+        let c = drag(&mut u, pos2(5.0, 5.0), pos2(5.0, 5.0));
+        let pts: Vec<_> = c.iter().filter(|c| c.1 >= 4.5).map(|c| c.0).collect();
+        assert_eq!(pts.len(), 2, "{c:?}");
+        assert!((pts[1].x - pts[0].x - 40.0).abs() < 0.5 && pts[1].y < pts[0].y);
+        // one beat later (it snaps), half as high
+        let c = drag(&mut u, pts[1], pos2(pts[1].x + 22.0, (pts[0].y + pts[1].y) / 2.0));
+        let k = keys(&u);
+        assert!(k.len() == 2 && k[1].at == 3.0 && (k[1].v - 0.5).abs() < 0.02, "{k:?}");
+        // it stays chosen: its handle bends the way in
+        let h = c.iter().find(|c| c.1 == 4.0).expect("a handle").0;
+        drag(&mut u, h, h + vec2(-10.0, -30.0));
+        assert!(matches!(keys(&u)[0].ease, Ease::Curve(c) if c[2] < 667 && c[3] > 700), "{:?}", keys(&u));
+    }
+
+    /// A mask drawn and changed in the picture: pen, a point, a new one on the line, a round
+    /// one and one taken away.
+    #[test]
+    fn masks_in_the_picture() {
+        let mut u = Ui1::new();
+        let id = u.d.project.video.film.tracks[0].clips[0].id;
+        u.d.film_edit(&[Op::AddMask { clip: id, mask: crate::video::film::MaskFrom::Own(Box::new(crate::video::mask::PathMask { closed: false, ..Default::default() })) }]).unwrap();
+        u.d.film_ui.sel = vec![id];
+        u.d.film_ui.layers.mask = Some((id, 0));
+        u.d.film_ui.layers.pen = true;
+        let pic = Rect::from_min_size(pos2(100.0, 50.0), vec2(400.0, 200.0));
+        let mut t = 0.0;
+        let mut frame = |u: &mut Ui1, events: Vec<Event>| {
+            t += 1.0 / 60.0;
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 340.0))), time: Some(t), events, ..Default::default() };
+            let d = &mut u.d;
+            let _ = u.ctx.run_ui(input, |ui| on_picture(d, ui, pic));
+        };
+        let at = |x: f32, y: f32| pic.min + vec2(x * 400.0, y * 200.0);
+        let mut press = |u: &mut Ui1, a: egui::Pos2, b: egui::Pos2, button: PointerButton| {
+            let ev = |pos, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+            frame(u, vec![Event::PointerMoved(a)]);
+            frame(u, vec![ev(a, true)]);
+            if a != b {
+                frame(u, vec![Event::PointerMoved(a + (b - a) * 0.5)]);
+                frame(u, vec![Event::PointerMoved(b)]);
+            }
+            frame(u, vec![ev(b, false)]);
+            // (so the next click isn't a double one)
+            for _ in 0..40 {
+                frame(u, vec![]);
+            }
+        };
+        let mask = |u: &Ui1| u.d.project.video.film.clip(id).unwrap().masks[0].clone();
+        for (x, y) in [(0.2, 0.2), (0.8, 0.2), (0.8, 0.8)] {
+            press(&mut u, at(x, y), at(x, y), PointerButton::Primary);
+        }
+        press(&mut u, at(0.2, 0.8), at(0.2, 0.6), PointerButton::Primary);
+        assert!(mask(&u).points.len() == 4 && mask(&u).points[3].oy < -0.15 && !mask(&u).closed, "{:?}", mask(&u));
+        press(&mut u, at(0.2, 0.2), at(0.2, 0.2), PointerButton::Primary);
+        assert!(mask(&u).closed && !u.d.film_ui.layers.pen && mask(&u).points.len() == 4);
+        // a point moves alone, the clip doesn't
+        press(&mut u, at(0.8, 0.2), at(0.9, 0.1), PointerButton::Primary);
+        let p = mask(&u).points;
+        assert!((p[1].x - 0.9).abs() < 0.01 && (p[1].y - 0.1).abs() < 0.01 && p[0].x == 0.2, "{p:?}");
+        assert_eq!(u.d.project.video.film.clip(id).unwrap().x, 0.0);
+        // on the line, then inside (all of it), then one away
+        press(&mut u, at(0.85, 0.45), at(0.95, 0.45), PointerButton::Primary);
+        assert_eq!(mask(&u).points.len(), 5);
+        press(&mut u, at(0.5, 0.5), at(0.55, 0.5), PointerButton::Primary);
+        assert!((mask(&u).points[0].x - 0.25).abs() < 0.01 && mask(&u).points.len() == 5);
+        press(&mut u, at(0.25, 0.2), at(0.25, 0.2), PointerButton::Secondary);
+        assert_eq!(mask(&u).points.len(), 4);
+        // outside of it the clip is picked and moved as ever
+        press(&mut u, at(0.05, 0.05), at(0.15, 0.05), PointerButton::Primary);
+        assert!((u.d.project.video.film.clip(id).unwrap().x - 0.1).abs() < 0.02);
+    }
+
+    /// Working inside a group: edits, undo and saving all know where they are.
+    #[test]
+    fn inside_a_group() {
+        let mut u = Ui1::new();
+        let ids: Vec<u64> = u.d.project.video.film.clips().map(|c| c.id).collect();
+        u.d.checkpoint();
+        let r = u.d.film_do(&[Op::Group { clips: ids.clone(), name: None }]).unwrap().remove(0);
+        u.d.checkpoint();
+        let saved = crate::daw::file::fingerprint(&u.d);
+        let c = u.d.project.video.film.clip(r[0]).unwrap().clone();
+        super::super::filmlayers::enter(&mut u.d, &c);
+        let comp = u.d.film_ui.comp;
+        assert_eq!(comp, Some(r[1]));
+        u.d.project.video.film.enter(comp);
+        assert_eq!(u.clips(), vec![(0.0, 4.0), (4.0, 4.0)]);
+        assert_eq!(crate::daw::file::fingerprint(&u.d), saved, "looking inside changes nothing");
+        let p = u.at(2.0, 0.0);
+        u.click(p);
+        u.key(egui::Key::Delete, Modifiers::NONE);
+        assert_eq!(u.clips(), vec![(4.0, 4.0)]);
+        u.d.film_do(&[serde_json::from_value(serde_json::json!({ "op": "add", "color": [1, 1, 1], "start": 0, "len": 1 })).unwrap()]).unwrap();
+        assert_eq!(u.clips().len(), 2, "a new clip goes where one works");
+        assert!(u.d.film_do(&[serde_json::from_value(serde_json::json!({ "op": "add", "comp": r[1], "start": 0 })).unwrap()]).is_none());
+        u.d.project.video.film.enter(None);
+        assert_eq!(u.clips(), vec![(0.0, 8.0)]);
+        assert_eq!(u.d.project.video.film.comp(r[1]).unwrap().tracks.iter().map(|t| t.clips.len()).sum::<usize>(), 2);
+        u.d.checkpoint();
+        // an undo while inside stays inside
+        u.d.project.video.film.enter(comp);
+        u.d.undo();
+        assert_eq!((u.d.project.video.film.inside, u.clips()), (comp, vec![(0.0, 4.0), (4.0, 4.0)]));
+        u.d.project.video.film.enter(None);
+        super::super::filmlayers::leave(&mut u.d);
+        assert_eq!(u.clips(), vec![(0.0, 8.0)]);
     }
 
     #[test]

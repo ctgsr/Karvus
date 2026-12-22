@@ -55,9 +55,64 @@ impl TextSpec {
     pub fn sane(&self) -> bool {
         self.size.is_finite() && self.outline_w.is_finite() && (0.0..=1.0).contains(&self.outline_w)
     }
+
+    /// The letters' height in a picture `h` pixels high.
+    pub(super) fn px(&self, h: u32) -> f32 {
+        (if self.size.is_finite() { self.size.clamp(0.01, 2.0) } else { 0.18 } * h as f32).max(4.0)
+    }
 }
 
-fn font(spec: &TextSpec) -> FontArc {
+/// A letter in its place: where its baseline starts, its width, and the line and word it is in.
+pub(super) struct Letter {
+    pub id: ab_glyph::GlyphId,
+    pub ch: char,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub line: usize,
+    pub word: usize,
+}
+
+/// Where the letters of `spec` go in a 16:9 picture `h` pixels high.
+pub(super) fn layout(spec: &TextSpec, f: &FontArc, h: u32) -> Vec<Letter> {
+    let w = (h as f32 * 16.0 / 9.0).round();
+    let px = spec.px(h);
+    let sf = f.as_scaled(PxScale::from(px));
+    let lines: Vec<&str> = spec.text.split('\n').collect();
+    let line_h = sf.height() + sf.line_gap();
+    let top = (h as f32 - line_h * lines.len() as f32) * 0.5;
+    let mut out: Vec<Letter> = Vec::new();
+    let mut word = 0;
+    for (li, line) in lines.iter().enumerate() {
+        let first = out.len();
+        let mut x = 0.0;
+        let mut prev = None;
+        for ch in line.chars() {
+            let id = f.glyph_id(ch);
+            if let Some(p) = prev {
+                x += sf.kern(p, id);
+            }
+            if ch.is_whitespace() {
+                word += 1;
+            }
+            let adv = sf.h_advance(id);
+            out.push(Letter { id, ch, x, y: top + li as f32 * line_h + sf.ascent(), w: adv, line: li, word });
+            x += adv;
+            prev = Some(id);
+        }
+        word += 1;
+        // the whole line's width is known now
+        let by = match spec.align {
+            0 => px * 0.3,
+            2 => w - px * 0.3 - x,
+            _ => (w - x) * 0.5,
+        };
+        out[first..].iter_mut().for_each(|l| l.x += by);
+    }
+    out
+}
+
+pub(super) fn font(spec: &TextSpec) -> FontArc {
     // (projects come from other people: only a plain file, not a pipe or a device, and no giant)
     let read = |p: &PathBuf| std::fs::metadata(p).ok().filter(|m| m.is_file() && m.len() <= MAX_FONT).and_then(|_| std::fs::read(p).ok());
     if let Some(f) = spec.font.as_ref().and_then(read).and_then(|b| FontArc::try_from_vec(b).ok()) {
@@ -72,51 +127,20 @@ pub fn render(spec: &TextSpec, h: u32) -> Image {
     let h = h.clamp(16, 2160);
     let w = (h as f32 * 16.0 / 9.0).round() as u32;
     let f = font(spec);
-    let px = (if spec.size.is_finite() { spec.size.clamp(0.01, 2.0) } else { 0.18 } * h as f32).max(4.0);
-    let sf = f.as_scaled(PxScale::from(px));
-    let lines: Vec<&str> = spec.text.split('\n').collect();
-    let line_h = sf.height() + sf.line_gap();
-    let top = (h as f32 - line_h * lines.len() as f32) * 0.5;
+    let px = spec.px(h);
     let (wu, hu) = (w as usize, h as usize);
     let mut fill = vec![0f32; wu * hu];
-    for (li, line) in lines.iter().enumerate() {
-        // width first, for the alignment
-        let mut width = 0.0;
-        let mut prev = None;
-        for ch in line.chars() {
-            let id = f.glyph_id(ch);
-            if let Some(p) = prev {
-                width += sf.kern(p, id);
-            }
-            width += sf.h_advance(id);
-            prev = Some(id);
-        }
-        let margin = px * 0.3;
-        let mut x = match spec.align {
-            0 => margin,
-            2 => w as f32 - margin - width,
-            _ => (w as f32 - width) * 0.5,
-        };
-        let base = top + li as f32 * line_h + sf.ascent();
-        let mut prev = None;
-        for ch in line.chars() {
-            let id = f.glyph_id(ch);
-            if let Some(p) = prev {
-                x += sf.kern(p, id);
-            }
-            let g = id.with_scale_and_position(PxScale::from(px), ab_glyph::point(x, base));
-            if let Some(o) = f.outline_glyph(g) {
-                let b = o.px_bounds();
-                o.draw(|gx, gy, c| {
-                    let (xx, yy) = (b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32);
-                    if xx >= 0 && yy >= 0 && (xx as usize) < wu && (yy as usize) < hu {
-                        let i = yy as usize * wu + xx as usize;
-                        fill[i] = (fill[i] + c).min(1.0);
-                    }
-                });
-            }
-            x += sf.h_advance(id);
-            prev = Some(id);
+    for l in layout(spec, &f, h) {
+        let g = l.id.with_scale_and_position(PxScale::from(px), ab_glyph::point(l.x, l.y));
+        if let Some(o) = f.outline_glyph(g) {
+            let b = o.px_bounds();
+            o.draw(|gx, gy, c| {
+                let (xx, yy) = (b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32);
+                if xx >= 0 && yy >= 0 && (xx as usize) < wu && (yy as usize) < hu {
+                    let i = yy as usize * wu + xx as usize;
+                    fill[i] = (fill[i] + c).min(1.0);
+                }
+            });
         }
     }
     // outline: the letters grown by a disc (max filter)
@@ -151,7 +175,7 @@ pub fn render(spec: &TextSpec, h: u32) -> Image {
 /// `fill` (rows of `w`) with every pixel spread over a disc of radius `r` with a soft rim one
 /// pixel wide: the most of what reaches each pixel. The full part of each of the disc's rows
 /// is a running maximum, so big outlines on big pictures stay quick.
-fn grown(fill: &[f32], w: usize, r: usize) -> Vec<f32> {
+pub(super) fn grown(fill: &[f32], w: usize, r: usize) -> Vec<f32> {
     let mut e = vec![0f32; fill.len()];
     let h = fill.len() / w.max(1);
     // the part of each row with something in it

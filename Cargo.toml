@@ -54,6 +54,13 @@ ab_glyph = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 epaint_default_fonts = "0.38"
 pollster = "1"
+rayon = "1"
+# the effect library of the video editor (MIT OR Apache-2.0), pinned
+effectcraft-effects = { git = "https://github.com/storytold/effectcraft", rev = "209f24eb7d8f9c735269ba8c1992654211c19e49" }
+effectcraft-keyframe = { git = "https://github.com/storytold/effectcraft", rev = "209f24eb7d8f9c735269ba8c1992654211c19e49" }
+effectcraft-project = { git = "https://github.com/storytold/effectcraft", rev = "209f24eb7d8f9c735269ba8c1992654211c19e49" }
+effectcraft-raster = { git = "https://github.com/storytold/effectcraft", rev = "209f24eb7d8f9c735269ba8c1992654211c19e49" }
+effectcraft-track = { git = "https://github.com/storytold/effectcraft", rev = "209f24eb7d8f9c735269ba8c1992654211c19e49" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

@@ -403,6 +403,15 @@ impl Roam {
         [cx - w * s, cy - h * s, cx + w * s, cy + h * s]
     }
 
+    /// How far the drift has it from its place at `t`, in widths and heights of its box.
+    pub fn wander(&self, t: f64, spb: f64) -> (f32, f32) {
+        if self.drift <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let ph = (t / (self.drift_beats.max(0.25) as f64 * spb).max(1e-3) * std::f64::consts::TAU) as f32;
+        (self.drift * ph.sin(), self.drift * (ph * 0.73 + 1.3).sin())
+    }
+
     /// Source rectangle left after the crop, as fractions (u0, v0, u1, v1).
     pub fn crop_rect(&self) -> [f32; 4] {
         let c = self.crop.map(|v| v.clamp(0.0, 0.95));
@@ -684,10 +693,14 @@ pub enum Ease {
     Elastic,
     /// Four jumps, no in-between.
     Steps,
+    /// Stays until the next one.
+    Hold,
+    /// A curve pulled by two handles, x and y of each in thousandths (as `cubic-bezier`).
+    Curve([i16; 4]),
 }
 
 impl Ease {
-    pub const ALL: [Ease; 9] = [Self::Auto, Self::Linear, Self::In, Self::Out, Self::InOut, Self::Back, Self::Bounce, Self::Elastic, Self::Steps];
+    pub const ALL: [Ease; 10] = [Self::Auto, Self::Linear, Self::In, Self::Out, Self::InOut, Self::Back, Self::Bounce, Self::Elastic, Self::Steps, Self::Hold];
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto",
@@ -699,6 +712,8 @@ impl Ease {
             Self::Bounce => "Bounce",
             Self::Elastic => "Elastic",
             Self::Steps => "Steps",
+            Self::Hold => "Hold",
+            Self::Curve(_) => "Own curve",
         }
     }
     /// Progress `p` (0..1) through the curve. Back and Elastic go past 1 on the way.
@@ -745,6 +760,19 @@ impl Ease {
                 }
             }
             Self::Steps => (p * 4.0).floor().min(4.0) / 4.0,
+            Self::Hold => (p >= 1.0) as u8 as f64,
+            Self::Curve(c) => {
+                let [x1, y1, x2, y2] = c.map(|v| v as f64 / 1000.0);
+                let (x1, x2) = (x1.clamp(0.0, 1.0), x2.clamp(0.0, 1.0));
+                let at = |a: f64, b: f64, u: f64| 3.0 * a * u * (1.0 - u) * (1.0 - u) + 3.0 * b * u * u * (1.0 - u) + u * u * u;
+                // x only ever goes up, so halving finds it
+                let (mut lo, mut hi) = (0.0, 1.0);
+                for _ in 0..40 {
+                    let m = (lo + hi) * 0.5;
+                    if at(x1, x2, m) < p { lo = m } else { hi = m }
+                }
+                if p >= 1.0 { 1.0 } else { at(y1, y2, (lo + hi) * 0.5) }
+            }
         }
     }
 }

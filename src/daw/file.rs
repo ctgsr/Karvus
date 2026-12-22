@@ -518,6 +518,7 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
     }
     let master_fx = p.master_fx.iter().map(|s| w.plugin(s)).collect::<Result<Vec<_>>>()?;
     let mut video = p.video.clone();
+    video.film.enter(None);
     video.map_tracks(|id| p.tracks.iter().position(|t| t.id == id).map(|i| i as u64));
     video.film.map_sounds(|id| p.tracks.iter().enumerate().find_map(|(ti, t)| t.clips.iter().position(|c| c.id == id).map(|ci| ti as u64 * SOUND_POS + ci as u64)));
     let mut automation = p.automation.clone();

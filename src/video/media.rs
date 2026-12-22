@@ -167,6 +167,7 @@ pub fn grab_frame(path: &Path, secs: f64, w: u32, h: u32) -> Result<Image> {
 }
 
 /// An RGBA image.
+#[derive(Clone)]
 pub struct Image {
     pub w: u32,
     pub h: u32,

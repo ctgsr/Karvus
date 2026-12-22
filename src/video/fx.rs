@@ -5,7 +5,9 @@
 //! and Chroma key, Opacity and Note fade change the cell's transparency.
 
 use crate::dsp::effects::{choice, int, lin, ParamDesc};
+use super::motion::Key;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VideoFxType {
@@ -54,6 +56,8 @@ pub enum VideoFxType {
     Pattern,
     Rhythm,
     Flip,
+    /// One of the library (`fxlib`).
+    Lib(super::fxlib::LibId),
 }
 
 /// The Rhythm effect's looks: each steps along on every note (or pitch change / repeat).
@@ -88,6 +92,25 @@ pub const RHYTHM: &[&str] = &[
 ];
 
 impl VideoFxType {
+    /// Karvus's own and the library's.
+    pub fn every() -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().chain(super::fxlib::all().map(Self::Lib))
+    }
+
+    /// The menu it is under.
+    pub fn category(self) -> &'static str {
+        use VideoFxType::*;
+        match self {
+            Pulse | Hit | Spin | Shake | NoteFade | Rhythm | Swirl | Wave => "With the notes",
+            Transform | Mirror | Flip | Tile | Kaleidoscope | Bulge | Ripple | Polar => "Move and bend",
+            Color | Tint | Invert | Posterize | Grade | Lut | GradientMap => "Colour",
+            Blur | Glow | Sharpen | ZoomBlur | MotionBlur => "Blur and glow",
+            ChromaKey | Mask | Opacity | Blend | Outline | Shadow | Echo => "Keys and edges",
+            Pixelate | Scanlines | Tv | RgbSplit | Vignette | Grain | Glitch | Edges | Halftone | Pattern => "Looks",
+            Lib(l) => l.category(),
+        }
+    }
+
     pub const ALL: [VideoFxType; 45] = [
         Self::Transform,
         Self::Pulse,
@@ -184,6 +207,7 @@ impl VideoFxType {
             Pattern => "Pattern",
             Rhythm => "Rhythm (per note)",
             Flip => "Flip",
+            Lib(l) => l.name(),
         }
     }
 
@@ -235,12 +259,14 @@ impl VideoFxType {
             GradientMap => "Recolour from a dark colour to a light one by brightness (duotone)",
             Rhythm => "A look that steps along on every note, as in PVs: flips and turns, mirrors, negative, hue steps, grey, ping-pong, stretches and squashes, puyo, pendulum, blurs that clear",
             Pattern => "Draw a moving pattern (plasma, rings, stripes, checker, tunnel, spiral, gradient) over or instead of the picture: with a colour source it makes backgrounds",
+            Lib(l) => l.help(),
         }
     }
 
     pub fn params(self) -> &'static [ParamDesc] {
         use VideoFxType::*;
         match self {
+            Lib(l) => l.descs(),
             Transform => {
                 const P: &[ParamDesc] = &[lin("Zoom", 0.1, 4.0, 1.0, "×"), lin("Pan X", -1.0, 1.0, 0.0, ""), lin("Pan Y", -1.0, 1.0, 0.0, ""), lin("Rotate", -180.0, 180.0, 0.0, "°")];
                 P
@@ -561,11 +587,17 @@ pub struct VideoFx {
     /// A file the effect reads (the LUT's .cube).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<std::path::PathBuf>,
+    /// Parameters over time (by index), in beats from the clip's start.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keys: BTreeMap<u16, Vec<Key>>,
+    /// Text and curves of a library effect, by parameter id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub texts: BTreeMap<String, String>,
 }
 
 impl VideoFx {
     pub fn new(kind: VideoFxType) -> Self {
-        Self { id: 0, kind, enabled: true, params: kind.defaults(), file: None }
+        Self { id: 0, kind, enabled: true, params: kind.defaults(), file: None, keys: BTreeMap::new(), texts: BTreeMap::new() }
     }
     /// Set parameters by name: numbers, booleans for switches, or a choice's label.
     pub fn set_named(&mut self, ps: &serde_json::Map<String, serde_json::Value>) -> anyhow::Result<()> {
@@ -574,6 +606,14 @@ impl VideoFx {
         use serde_json::Value;
         let kind = self.kind;
         for (name, val) in ps {
+            if let Some(t) = self.text_param(name) {
+                let v = val.as_str().ok_or_else(|| anyhow!("{name} is text"))?;
+                if v.len() > 20_000 {
+                    return Err(anyhow!("{name} is too long"));
+                }
+                self.texts.insert(t.into(), v.into());
+                continue;
+            }
             let i = kind.params().iter().position(|p| p.name.eq_ignore_ascii_case(name)).ok_or_else(|| anyhow!("{} has no parameter {name}", kind.name()))?;
             let d = &kind.params()[i];
             let x = match (val, d.kind) {
@@ -584,9 +624,88 @@ impl VideoFx {
             if self.params.len() <= i {
                 self.params = (0..=i).map(|k| self.p(k)).collect();
             }
-            self.params[i] = x.clamp(d.min.min(d.max), d.max.max(d.min));
+            if self.keys.contains_key(&(i as u16)) {
+                return Err(anyhow!("{name} has keyframes: set one with set_fx_key"));
+            }
+            self.params[i] = self.limit(i, x);
         }
         Ok(())
+    }
+
+    /// Parameter `i` within what the effect takes.
+    pub fn limit(&self, i: usize, x: f32) -> f32 {
+        let (lo, hi) = match self.kind {
+            VideoFxType::Lib(l) => l.limits(i),
+            _ => None,
+        }
+        .unwrap_or_else(|| self.kind.params().get(i).map_or((f32::MIN, f32::MAX), |d| (d.min.min(d.max), d.max.max(d.min))));
+        if x.is_finite() { x.clamp(lo, hi) } else { lo }
+    }
+
+    /// A parameter's place by its name.
+    pub fn index(&self, name: &str) -> anyhow::Result<usize> {
+        let ds = self.kind.params();
+        ds.iter().position(|d| d.name.eq_ignore_ascii_case(name.trim())).ok_or_else(|| anyhow::anyhow!("{} has no parameter {name}: {}", self.kind.name(), ds.iter().map(|d| d.name).collect::<Vec<_>>().join(", ")))
+    }
+
+    /// Where parameters of one sort are (none for Karvus's own effects).
+    pub fn refs(&self, of: super::fxlib::Show) -> Vec<usize> {
+        let VideoFxType::Lib(l) = self.kind else { return vec![] };
+        l.get().into_iter().flat_map(|l| &l.params).filter(|p| p.show == of).map(|p| p.at).collect()
+    }
+
+    /// Change the song's tracks it listens to; `None` drops them.
+    pub fn map_tracks(&mut self, f: &impl Fn(u64) -> Option<u64>) {
+        for i in self.refs(super::fxlib::Show::Sound) {
+            // (-1 is the whole song, -2 the track with id 1)
+            let v = self.p(i).round();
+            if v <= -2.0 {
+                self.set(i, f((-v) as u64 - 1).map_or(-1.0, |t| -(t as f32 + 1.0)));
+            }
+        }
+    }
+
+    /// Values from a file someone else made.
+    pub fn sanitize(&mut self) {
+        let n = self.kind.params().len();
+        self.keys.retain(|i, v| {
+            v.retain(|k| k.at.is_finite() && k.v.is_finite());
+            v.sort_by(|a, b| a.at.total_cmp(&b.at));
+            (*i as usize) < n && !v.is_empty()
+        });
+        self.texts.retain(|_, v| v.len() <= 20_000);
+        for i in 0..self.params.len().min(n) {
+            if !self.params[i].is_finite() {
+                self.params[i] = self.kind.params()[i].default;
+            }
+        }
+    }
+
+    /// The id of a text parameter by its name.
+    fn text_param(&self, name: &str) -> Option<&'static str> {
+        use super::fxlib::Show;
+        let VideoFxType::Lib(l) = self.kind else { return None };
+        l.get()?.params.iter().find(|p| matches!(p.show, Show::Text | Show::Curve) && p.name.eq_ignore_ascii_case(name)).map(|p| p.id)
+    }
+
+    /// Set parameter `i` (all of them are there afterwards).
+    pub fn set(&mut self, i: usize, v: f32) {
+        if self.params.len() <= i {
+            self.params = (0..=i).map(|k| self.p(k)).collect();
+        }
+        self.params[i] = v;
+    }
+
+    /// As it is `beat` beats into its clip: the keyframes worked out.
+    pub fn at(&self, beat: f64) -> Self {
+        let mut f = self.clone();
+        for (i, k) in &self.keys {
+            if let Some(v) = super::motion::value(k, beat) {
+                f.set(*i as usize, self.limit(*i as usize, v));
+            }
+        }
+        f.keys.clear();
+        f
     }
 
     /// Parameter `i`, falling back to the default (older files may have fewer values).

@@ -512,6 +512,11 @@ pub struct DawState {
     pub snap_dirty: bool,
     /// The video preview's snapshot, reused while nothing changes (see `video_snap`).
     video_snap: Option<(Arc<crate::video::snap::VideoSnap>, std::time::Instant)>,
+    /// The song's sound as last listened to, for effects that draw it.
+    pub song_sound: Option<Arc<crate::video::sound::SongSound>>,
+    listen_job: Option<Receiver<crate::video::sound::SongSound>>,
+    /// What is followed in a video now.
+    pub tracking: Option<filmedit::TrackJob>,
     pub selected_track: Option<u64>,
     pub selected_clip: Option<u64>,
     pub windows: Windows,
@@ -732,6 +737,9 @@ impl DawState {
             audio_applied: crate::settings::get().audio,
             snap_dirty: true,
             video_snap: None,
+            song_sound: None,
+            listen_job: None,
+            tracking: None,
             selected_track: None,
             selected_clip: None,
             windows: Windows::new(),
@@ -935,7 +943,7 @@ impl DawState {
         match &self.video_snap {
             Some((s, at)) if at.elapsed() < std::time::Duration::from_millis(250) => s.clone(),
             _ => {
-                let s = Arc::new(crate::video::snap::VideoSnap::build(&self.project));
+                let s = Arc::new(crate::video::snap::VideoSnap { sound: self.song_sound.clone(), ..crate::video::snap::VideoSnap::build(&self.project) });
                 self.video_snap = Some((s.clone(), std::time::Instant::now()));
                 s
             }
@@ -1206,6 +1214,9 @@ impl DawState {
         self.commit_pending = false;
         // copied film clips name sounds of the project they came from
         self.film_ui = Default::default();
+        self.song_sound = None;
+        self.listen_job = None;
+        self.stop_tracking();
     }
 
     fn restore(&mut self, s: UndoState) {
@@ -1213,6 +1224,7 @@ impl DawState {
         // keep what isn't part of the edit history
         p.path = self.project.path.clone();
         p.name = self.project.name.clone();
+        p.video.film.enter(self.project.video.film.inside);
         // samplers: reuse a current render made for the same settings, never wait for a
         // rebuild that belonged to the old state
         let mut renders: HashMap<(u64, usize), Arc<SamplerRt>> = HashMap::new();
@@ -2602,6 +2614,8 @@ impl DawState {
     }
 
     fn poll_freeze(&mut self) {
+        self.poll_listen();
+        self.poll_tracking();
         let Some(job) = &self.freeze else { return };
         if let Ok(audio) = job.rx.try_recv() {
             let (id, key) = (job.track, job.key);
@@ -2742,6 +2756,7 @@ impl DawState {
 
     /// Render the song as the Render window says, in the background.
     pub fn start_render(&mut self) {
+        self.project.video.film.enter(None);
         if self.render.is_some() || self.export.is_some() {
             return;
         }
@@ -2778,9 +2793,10 @@ impl DawState {
             (Some((v, _, _)), true) => v.end_secs,
             _ => 0.0,
         };
+        let sound = video.as_ref().and_then(|_| self.sound_job()).map(|f| Box::new(f) as Box<dyn FnOnce() -> _ + Send>);
         let audio = self.mixdown_range(a, b, whole);
         self.last_render = None;
-        self.render = Some(render::start(&s, render::Input { audio, video, min_secs }, out));
+        self.render = Some(render::start(&s, render::Input { audio, video, sound, min_secs }, out));
     }
 
     /// Give `target` the video `src` as edited by `map` (sample positions at `sr`). An

@@ -122,7 +122,8 @@ fn body(app: &mut App, ui: &mut Ui) {
              trademark of Alexandros Theodotou, and Karvus is not affiliated with it). \
              The FL Studio project reader is ported from DawVert (GPL-3.0-or-later). MuScriptor models, \
              downloaded separately, are CC BY-NC 4.0 (Kyutai and Mirelo). The vocoder uses WORLD \
-             (Masanori Morise, modified BSD licence) through rsworld-sys (MIT).",
+             (Masanori Morise, modified BSD licence) through rsworld-sys (MIT). Many video effects and the \
+             motion tracking come from EffectCraft (MIT or Apache-2.0).",
         )
         .color(pal::text_dim()),
     );

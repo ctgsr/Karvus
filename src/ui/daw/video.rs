@@ -7,8 +7,8 @@ use crate::app::App;
 use crate::daw::project::{ClipData, TrackKind};
 use crate::daw::DawState;
 use crate::ui::theme::*;
-use crate::ui::widgets;
-use crate::video::fx::{VideoFx, VideoFxType};
+use crate::ui::fxpanel;
+use crate::video::fx::VideoFx;
 use crate::video::media::Image;
 use crate::video::model::*;
 use egui::{pos2, vec2, Align2, Color32, Rect, RichText, Sense, Stroke, Ui};
@@ -373,6 +373,7 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
             ui.checkbox(&mut t.video.enabled, "Show").hint("Show this track's video");
         }
     });
+    let song: Vec<(u64, String)> = d.project.tracks.iter().map(|t| (t.id, t.name.clone())).collect();
     let Some(t) = d.project.track_mut(tid) else { return };
     let mut open_inst = false;
     let mut sources_changed = false;
@@ -453,6 +454,7 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
     let wide = ui.available_width() > 600.0;
     let v = &mut t.video;
     let kind = t.kind;
+    let fx_cx = fxpanel::FxCx { song, ..Default::default() };
     let options = |ui: &mut Ui, v: &mut TrackVideo| {
         egui::Grid::new("vid_track_opts").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
             if kind == TrackKind::Instrument {
@@ -515,12 +517,12 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
                 options(ui, v);
             });
             ui.separator();
-            ui.vertical(|ui| removed = effects(ui, v));
+            ui.vertical(|ui| removed = effects(ui, v, &fx_cx));
         });
     } else {
         options(ui, v);
         ui.add_space(6.0);
-        removed = effects(ui, v);
+        removed = effects(ui, v, &fx_cx);
     }
     ui.add_space(4.0);
     ui.menu_button("Gradient across tracks…", |ui| {
@@ -552,60 +554,20 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
 
 /// The track's video effect chain: compact rows that fold open to show their settings.
 /// Returns the id of an effect the user removed.
-pub fn effects(ui: &mut Ui, v: &mut TrackVideo) -> Vec<u64> {
+pub fn effects(ui: &mut Ui, v: &mut TrackVideo, cx: &fxpanel::FxCx) -> Vec<u64> {
     let mut removed = Vec::new();
     ui.horizontal(|ui| {
         ui.label(RichText::new("Effects").strong().color(pal::accent()));
-        ui.menu_button("+ Add", |ui| {
-            for k in VideoFxType::ALL {
-                if ui.button(k.name()).hint(k.help()).clicked() {
-                    v.add_fx(VideoFx::new(k));
-                    ui.close();
-                }
-            }
-        });
+        if let Some(k) = fxpanel::add_button(ui, "+ Add") {
+            let id = v.add_fx(VideoFx::new(k));
+            fxpanel::show_new(ui, id);
+        }
         ui.menu_button("Presets", |ui| removed = chain_presets(ui, v)).response.hint("Ready-made effect chains, and your own");
     });
     if v.fx.is_empty() {
         ui.label(dim("None. Effects run in order, top first.").small());
     }
-    let mut action: Option<(usize, i32)> = None; // (index, -1 up / +1 down / 0 remove)
-    let n = v.fx.len();
-    for (i, fx) in v.fx.iter_mut().enumerate() {
-        let id = ui.scope_id().with(("vfx", i, fx.kind as usize));
-        egui::Frame::new().fill(pal::bg_raised()).corner_radius(cr(4.0)).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
-                .show_header(ui, |ui| {
-                    ui.checkbox(&mut fx.enabled, "");
-                    ui.label(RichText::new(fx.kind.name()).color(if fx.enabled { pal::text() } else { pal::text_dim() })).hint(fx.kind.help());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("×").hint("Remove").clicked() {
-                            action = Some((i, 0));
-                        }
-                        if i + 1 < n && ui.small_button("v").hint("Move down").clicked() {
-                            action = Some((i, 1));
-                        }
-                        if i > 0 && ui.small_button("^").hint("Move up").clicked() {
-                            action = Some((i, -1));
-                        }
-                    });
-                })
-                .body(|ui| {
-                    fx.params.resize(fx.kind.params().len(), 0.0);
-                    fx_file(ui, fx);
-                    for (j, pd) in fx.kind.params().iter().enumerate() {
-                        widgets::param(ui, ("vp", i, j), pd, &mut fx.params[j]);
-                    }
-                });
-        });
-        ui.add_space(2.0);
-    }
-    match action {
-        Some((i, 0)) => removed.push(v.fx.remove(i).id),
-        Some((i, dir)) => v.fx.swap(i, (i as i32 + dir) as usize),
-        None => {}
-    }
+    fxpanel::chain(ui, &mut v.fx, cx, &mut removed);
     removed
 }
 
@@ -655,7 +617,7 @@ pub fn ease_combo(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, eas
 /// The chain preset menu: click a chain to use it in place of the track's effects
 /// (Shift+click adds it after them); save the current chain under a name. Returns the ids
 /// of effects that were replaced.
-fn chain_presets(ui: &mut Ui, v: &mut TrackVideo) -> Vec<u64> {
+pub fn chain_presets(ui: &mut Ui, v: &mut TrackVideo) -> Vec<u64> {
     let mut removed = Vec::new();
     let name_id = egui::Id::NULL.with("vfx_chain_name");
     let mut name: String = ui.data(|d| d.get_temp(name_id)).unwrap_or_default();

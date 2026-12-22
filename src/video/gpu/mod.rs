@@ -517,7 +517,7 @@ impl Gpu {
     }
 
     fn scene(&mut self, enc: &mut wgpu::CommandEncoder, snap: &VideoSnap, sc: usize, t: f64, w: u32, h: u32, k: f32, frames: Frames) -> wgpu::Texture {
-        let (bg, list) = compose::scene_list(snap, sc, t, w as f32, h as f32);
+        let (bg, list) = compose::scene_list(snap, sc, t, w as f32, h as f32, k, frames);
         let cells = compose::prepare_list(&list, t, k, frames);
         let target = self.target(w, h);
         self.draw(enc, &target, Some(bg), &cells);
@@ -560,7 +560,7 @@ impl Gpu {
         let snap = &*snap.at(t);
         let k = h as f32 / snap.height.max(1) as f32;
         let target = self.draw_plan(enc, snap, t, w, h, k, frames);
-        let over = compose::over_scene(snap, t, w as f32, h as f32);
+        let over = compose::over_scene(snap, t, w as f32, h as f32, k, frames);
         if !over.is_empty() {
             let cells = compose::prepare_list(&over, t, k, frames);
             self.draw(enc, &target, None, &cells);
@@ -569,7 +569,7 @@ impl Gpu {
     }
 
     fn draw_plan(&mut self, enc: &mut wgpu::CommandEncoder, snap: &VideoSnap, t: f64, w: u32, h: u32, k: f32, frames: Frames) -> wgpu::Texture {
-        match compose::plan(snap, t, w as f32, h as f32) {
+        match compose::plan(snap, t, w as f32, h as f32, k, frames) {
             Plan::Scene(sc) => self.scene(enc, snap, sc, t, w, h, k, frames),
             Plan::Flash(sc, a) => {
                 let s = self.scene(enc, snap, sc, t, w, h, k, frames);
@@ -734,7 +734,7 @@ mod tests {
     }
 
     fn snap(scenes: Vec<Scene>, layers: Vec<Layer>, cues: Vec<CueSnap>) -> VideoSnap {
-        VideoSnap { width: 320, height: 180, fps: 30, scenes, cues, layers, end_secs: 10.0, spb: 0.5, tempo: Arc::new(crate::daw::tempo::Tempo::new(120.0, 4, &Default::default())), auto: None, blur: (0, 0.0), film: None }
+        VideoSnap { width: 320, height: 180, fps: 30, scenes, cues, layers, end_secs: 10.0, spb: 0.5, tempo: Arc::new(crate::daw::tempo::Tempo::new(120.0, 4, &Default::default())), auto: None, blur: (0, 0.0), film: None, sound: None }
     }
 
     /// Every effect on some cell, a turned and cropped cell, a lens, a sub-scene over it all.
@@ -832,7 +832,7 @@ mod tests {
             let item = |pic: Pic, opacity: f32, scale: f32, rotate: f32| {
                 let c = FilmClip { opacity, scale, rotate, ..Default::default() };
                 let fit = if let Pic::Own(l) = &pic { l.fit } else { Fit::Cover };
-                FilmItem { clip: 0, start: 0.0, end: 10.0, pic, fit, flip: (false, false), roam: Default::default(), motion: Motion::of(&c, &mut |_| None), fade: (0.0, 0.0) }
+                FilmItem { clip: 0, start: 0.0, end: 10.0, pic, fit, flip: (false, false), roam: Default::default(), motion: Motion::of(&c, &mut |_| None), fade: (0.0, 0.0), track: 0, shown: true, fx: vec![], masks: vec![], matte: None }
             };
             let mut over = layers[1].clone();
             over.fx.push(fx(VideoFxType::Blend, &[(0, 2.0)]));
@@ -842,7 +842,7 @@ mod tests {
             }
             items.push(item(Pic::Own(over), 0.7, 0.6, 20.0));
             // a note layer with an effect of its own
-            items.push(item(Pic::Notes { track: layers[1].track, voice: 0, delay: 0.5, fx: vec![fx(VideoFxType::Vignette, &[])] }, 0.9, 0.4, -10.0));
+            items.push(FilmItem { fx: vec![fx(VideoFxType::Vignette, &[])], ..item(Pic::Notes { track: layers[1].track, voice: 0, delay: 0.5 }, 0.9, 0.4, -10.0) });
             let cues = vec![CueSnap { start: 0.0, len: 0.0, scene: 0, transition: Transition::Cut, ease: Default::default() }, CueSnap { start: 1.0, len: 2.0, scene: 1, transition: tr, ease: Ease::Auto }];
             let mut s = snap(scenes.clone(), layers.clone(), cues);
             let (plain, _) = both(&s, 1.7).unwrap();
@@ -852,6 +852,41 @@ mod tests {
             eprintln!("{name}: mean {mean:.3}, far {:.3}%", far * 100.0);
             assert!(mean < 1.5 && far < 0.01, "{name}: mean {mean:.3}, far {:.2}%", far * 100.0);
             assert!(diff(&plain, &cpu).0 > 2.0, "{name}: the film shows");
+        }
+        // what needs whole pictures: library effects, masks, a matte, an adjustment layer over
+        // all of it, and a film inside the film
+        for song in [true, false] {
+            use crate::video::film::{FilmClip, FilmItem, FilmSnap, Matte, Pic};
+            use crate::video::fxlib::LibId;
+            use crate::video::mask::PathMask;
+            use crate::video::motion::Motion;
+            let lib = |id: &str| VideoFx::new(VideoFxType::Lib(LibId::find(id).unwrap()));
+            let item = |track: u64, pic: Pic, scale: f32, rotate: f32| {
+                let c = FilmClip { scale, rotate, ..Default::default() };
+                FilmItem { clip: 0, start: 0.0, end: 10.0, pic, fit: Fit::Cover, flip: (false, false), roam: Default::default(), motion: Motion::of(&c, &mut |_| None), fade: (0.0, 0.0), track, shown: true, fx: vec![], masks: vec![], matte: None }
+            };
+            let bare = |i: usize| Pic::Own(crate::video::snap::Layer { fx: vec![], ..layers[i].clone() });
+            let inner = FilmSnap { bg: [0; 3], items: vec![FilmItem { masks: vec![PathMask::ellipse(1.7)], ..item(9, bare(2), 0.8, 0.0) }] };
+            let mut items = vec![item(1, bare(0), 1.0, 0.0)];
+            if song {
+                items.push(item(2, Pic::Song, 1.0, 0.0));
+            }
+            items.push(FilmItem { fx: vec![lib("ec.blur.gaussian"), fx(VideoFxType::Tint, &[(0, 30.0), (1, 0.5)]), fx(VideoFxType::Blend, &[(0, 2.0)])], ..item(3, bare(1), 0.6, 25.0) });
+            items.push(FilmItem { shown: false, ..item(4, bare(3), 0.5, 0.0) });
+            items.push(FilmItem { matte: Some(Matte { track: 4, luma: false, invert: false, show: false }), ..item(5, bare(2), 1.0, 0.0) });
+            items.push(item(6, Pic::Comp(layers[0].clone(), Arc::new(inner), 0.0), 0.5, -15.0));
+            items.push(FilmItem { fx: vec![lib("ec.blur.gaussian")], masks: vec![PathMask::rect()], ..item(7, Pic::Adjust(layers[0].clone()), 1.0, 0.0) });
+            let mut s = snap(scenes.clone(), layers.clone(), vec![CueSnap { start: 0.0, len: 0.0, scene: 0, transition: Transition::Cut, ease: Default::default() }]);
+            for l in s.layers.iter_mut() {
+                l.fx.clear();
+            }
+            s.film = Some(Arc::new(FilmSnap { bg: [10, 20, 30], items }));
+            let (cpu, gpu) = both(&s, 1.7).unwrap();
+            let (mean, far) = diff(&cpu, &gpu);
+            eprintln!("whole pictures, song {song}: mean {mean:.3}, far {:.3}%", far * 100.0);
+            let seen: std::collections::HashSet<&[u8]> = cpu.px.chunks_exact(4).collect();
+            assert!(seen.len() > 200, "only {} colours", seen.len());
+            assert!(mean < 1.5 && far < 0.01, "whole pictures: mean {mean:.3}, far {:.2}%", far * 100.0);
         }
         // the look effects, on a cell each, turned and zoomed too
         let look: [&[VideoFx]; 4] = [

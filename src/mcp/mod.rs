@@ -641,7 +641,9 @@ mod tests {
         assert!(!err);
         assert_eq!(daw.project.track(bass).unwrap().video.flip, FlipMode::ByBeat);
         let (_, list) = tool(&mut daw, &mut db, "list_video_fx", json!({}));
-        assert!(list["result"].as_array().unwrap().iter().any(|k| k["kind"] == "Hit"), "{list}");
+        assert!(list["With the notes"].as_array().unwrap().iter().any(|k| k == "Hit zoom") && list.as_object().unwrap().len() > 10, "{list}");
+        let (_, list) = tool(&mut daw, &mut db, "list_video_fx", json!({ "find": "lens flare" }));
+        assert!(list["result"].as_array().unwrap().iter().any(|k| k["name"] == "Lens Flare" && k["params"].as_array().is_some_and(|p| !p.is_empty())), "{list}");
         let (err, v) = tool(&mut daw, &mut db, "add_video_fx", json!({ "track": kick, "kind": "Hit", "params": { "curve": "Swell", "Amount": 0.6 } }));
         assert!(!err, "{v}");
         let fx = &daw.project.track(kick).unwrap().video.fx[0];

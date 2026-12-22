@@ -530,7 +530,7 @@ impl Space {
                     What::Mesh { faces, .. } if faces.iter().map(|f| f.len()).sum::<usize>() > 500_000 => bail!("{}: too many corners", n.name),
                     What::Text(t) if !t.sane() => bail!("{}: outline_w goes from 0 to 1", n.name),
                     What::Lathe { points: p, .. } | What::Extrude { points: p } if p.len() < 2 || p.len() > 1000 || p.iter().flatten().any(|v| !v.is_finite()) => bail!("{}: a shape needs 2 to 1000 points", n.name),
-                    What::Screens { tracks, dim, .. } if tracks.is_empty() || !dim.is_finite() => bail!("{}: screens need tracks", n.name),
+                    What::Screens { dim, .. } if !dim.is_finite() => bail!("{}: not a number", n.name),
                     What::Cylinder { top, .. } if !top.is_finite() => bail!("{}: not a number", n.name),
                     What::Ring { thick } if !thick.is_finite() => bail!("{}: not a number", n.name),
                     What::Picture { from, .. } if !from.is_finite() => bail!("{}: not a number", n.name),
@@ -566,16 +566,22 @@ impl Space {
 
     /// Change the song's tracks it names; `None` drops them.
     pub fn map_tracks(&mut self, f: &dyn Fn(u64) -> Option<u64>) {
-        for n in self.nodes.iter_mut() {
-            for w in std::iter::once(&mut n.what).chain(n.skin.as_mut()) {
-                if let What::Screens { tracks, .. } = w {
-                    *tracks = tracks.iter().filter_map(|t| f(*t)).collect();
-                }
+        // screens that lose all of their tracks go; those that never had any stay
+        let lost = |w: &mut What| match w {
+            What::Screens { tracks, .. } if !tracks.is_empty() => {
+                *tracks = tracks.iter().filter_map(|t| f(*t)).collect();
+                tracks.is_empty()
             }
-            n.skin.take_if(|w| matches!(w, What::Screens { tracks, .. } if tracks.is_empty()));
+            _ => false,
+        };
+        let mut gone = Vec::new();
+        for n in self.nodes.iter_mut() {
+            if lost(&mut n.what) {
+                gone.push(n.id);
+            }
+            n.skin.take_if(lost);
         }
-        let empty = |n: &Node| matches!(&n.what, What::Screens { tracks, .. } if tracks.is_empty());
-        for id in self.nodes.iter().filter(|n| empty(n)).map(|n| n.id).collect::<Vec<_>>() {
+        for id in gone {
             self.remove(id);
         }
         for m in self.nodes.iter_mut().map(|n| &mut n.place).chain(self.shots.iter_mut().map(|s| &mut s.place)) {

@@ -206,12 +206,14 @@ pub fn track_targets(ui: &mut Ui, t: &crate::daw::project::Track, filter: &mut S
         ui.menu_button("Video effects", |ui| {
             for f in &t.video.fx {
                 ui.menu_button(f.kind.name(), |ui| {
-                    for (i, d) in f.kind.params().iter().enumerate() {
-                        if ui.button(d.name).clicked() {
-                            out = Some(Target::VideoFx { track: t.id, fx: f.id, param: i as u32 });
-                            ui.close();
+                    egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() * 0.6).min(420.0)).show(ui, |ui| {
+                        for (i, d) in f.kind.params().iter().enumerate() {
+                            if ui.button(d.name).clicked() {
+                                out = Some(Target::VideoFx { track: t.id, fx: f.id, param: i as u32 });
+                                ui.close();
+                            }
                         }
-                    }
+                    });
                 });
             }
         });

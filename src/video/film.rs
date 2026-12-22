@@ -33,6 +33,9 @@ use super::snap::{Event, Layer};
 use crate::daw::project::Project;
 use crate::daw::tempo::Tempo;
 use anyhow::{anyhow, bail, Result};
+use super::fxlib::Show;
+use super::mask::{PathMask, Pt};
+use super::textfx::{TextAnim, TextSnap};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -51,11 +54,43 @@ pub struct Film {
     pub bg: [u8; 3],
     /// Ripple edits and inserts move the later clips of every unlocked track, not only their own.
     pub ripple_all: bool,
+    /// Films to use as clips (`FilmKind::Comp`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub comps: Vec<Comp>,
+    /// The comp worked in (`enter`): its tracks are in `tracks`, the film's in its place.
+    #[serde(skip)]
+    pub inside: Option<u64>,
+}
+
+/// A film inside the film: some clips worked on, and shown, as one. Its beats are its own; a
+/// clip made of others starts at the beat they were at, so what follows the song still does.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Comp {
+    pub id: u64,
+    pub name: String,
+    pub tracks: Vec<FilmTrack>,
+}
+
+/// Another track cuts out a clip: it shows where that one is (or is bright).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Matte {
+    /// The film track.
+    pub track: u64,
+    /// By brightness instead of opacity.
+    #[serde(default)]
+    pub luma: bool,
+    #[serde(default)]
+    pub invert: bool,
+    /// The matte's track is still seen itself.
+    #[serde(default)]
+    pub show: bool,
 }
 
 impl Default for Film {
     fn default() -> Self {
-        Self { tracks: Vec::new(), bg: [0; 3], ripple_all: false }
+        Self { tracks: Vec::new(), bg: [0; 3], ripple_all: false, comps: Vec::new(), inside: None }
     }
 }
 
@@ -99,6 +134,14 @@ pub enum FilmKind {
     },
     /// A 3D scene.
     Space(Box<Space>),
+    /// Nothing of its own: its effects work on everything under it.
+    Adjust,
+    /// One of `Film::comps`, from this beat of it on.
+    Comp {
+        comp: u64,
+        #[serde(default)]
+        from: f64,
+    },
 }
 
 /// The sound of a clip: an audio clip of the arrangement that follows it.
@@ -159,6 +202,13 @@ pub struct FilmClip {
     pub keys: Keys,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hits: Vec<Hit>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub masks: Vec<PathMask>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matte: Option<Matte>,
+    /// How the letters of a text move.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub animate: Vec<TextAnim>,
     /// Play the media's own sound.
     pub sound_on: bool,
     pub sound: Option<Sound>,
@@ -195,6 +245,9 @@ impl Default for FilmClip {
             place: Place::default(),
             keys: Keys::new(),
             hits: Vec::new(),
+            masks: Vec::new(),
+            matte: None,
+            animate: Vec::new(),
             sound_on: true,
             sound: None,
         }
@@ -208,7 +261,7 @@ impl FilmClip {
     pub fn path(&self) -> Option<&Path> {
         match &self.kind {
             FilmKind::Media(p) => Some(p),
-            FilmKind::Song | FilmKind::Notes { .. } | FilmKind::Space(_) => None,
+            FilmKind::Song | FilmKind::Notes { .. } | FilmKind::Space(_) | FilmKind::Adjust | FilmKind::Comp { .. } => None,
         }
     }
     /// The track whose notes it shows.
@@ -230,10 +283,25 @@ impl FilmClip {
             Op::Set { clip: self.id, set: Patch::of(p, v) }
         }
     }
+    /// Where each keyframe is: of the clip, its effects and masks.
+    fn each_key(&mut self, mut f: impl FnMut(&mut f64)) {
+        self.keys.values_mut().flatten().for_each(|k| f(&mut k.at));
+        self.fx.iter_mut().flat_map(|x| x.keys.values_mut()).flatten().for_each(|k| f(&mut k.at));
+        self.masks.iter_mut().flat_map(|m| m.keys.iter_mut()).for_each(|k| f(&mut k.at));
+    }
+    /// The film tracks it looks at.
+    fn looks_at(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self.matte.iter().map(|m| m.track).collect();
+        for x in &self.fx {
+            v.extend(x.refs(Show::Track).into_iter().map(|i| x.p(i) as u64));
+        }
+        v
+    }
     /// The keyframes later by `by` beats from the clip's start.
     fn shift_keys(&mut self, by: f64) {
-        for k in self.keys.values_mut().flatten() {
-            k.at += by;
+        self.each_key(|at| *at += by);
+        if let FilmKind::Comp { from, .. } = &mut self.kind {
+            *from -= by;
         }
         // a scene goes on where it was, too
         if let FilmKind::Space(s) = &mut self.kind {
@@ -320,6 +388,10 @@ pub struct Patch {
     pub inner_rotate: Option<f32>,
     pub drift: Option<f32>,
     pub drift_beats: Option<f32>,
+    /// Media seconds at the clip's start (keyframes on it bend time).
+    pub time: Option<f32>,
+    /// Replaces how the letters of a text move.
+    pub animate: Option<Vec<TextAnim>>,
     /// Replaces the clip's hits.
     pub hits: Option<Vec<Hit>>,
     /// Of a note layer.
@@ -354,6 +426,7 @@ impl Patch {
             Prop::InnerX => &mut self.inner_x,
             Prop::InnerY => &mut self.inner_y,
             Prop::InnerRotate => &mut self.inner_rotate,
+            Prop::Time => &mut self.time,
         }
     }
     pub fn of(p: Prop, v: f32) -> Self {
@@ -404,7 +477,7 @@ pub enum Op {
         #[serde(default)]
         ripple_all: Option<bool>,
     },
-    /// One of path, text, color, song, notes or space.
+    /// One of path, text, color, song, notes, space, adjust or comp.
     Add {
         #[serde(default)]
         path: Option<PathBuf>,
@@ -420,6 +493,12 @@ pub enum Op {
         /// A 3D scene: a ready-made one's name, or a whole one.
         #[serde(default)]
         space: Option<SpaceFrom>,
+        /// An adjustment layer.
+        #[serde(default)]
+        adjust: bool,
+        /// A comp of the film once more.
+        #[serde(default)]
+        comp: Option<u64>,
         /// Default: the top track that is free there, or a new one.
         #[serde(default)]
         track: Option<u64>,
@@ -506,6 +585,70 @@ pub enum Op {
         file: Option<PathBuf>,
     },
     RemoveFx { clip: u64, fx: u64 },
+    /// Put an effect at place `to` of the clip's chain (0: first).
+    MoveFx { clip: u64, fx: u64, to: usize },
+    /// A keyframe of an effect's parameter, as `SetKey`.
+    SetFxKey {
+        clip: u64,
+        fx: u64,
+        param: String,
+        at: f64,
+        #[serde(default)]
+        value: Option<f32>,
+        #[serde(default)]
+        ease: Option<Ease>,
+    },
+    /// Without `at`, all of the parameter's.
+    RemoveFxKey {
+        clip: u64,
+        fx: u64,
+        param: String,
+        #[serde(default)]
+        at: Option<f64>,
+    },
+    /// A mask: "rectangle", "ellipse" or "star", or a whole one.
+    AddMask { clip: u64, mask: MaskFrom },
+    /// Change a mask (by its place, from 0): fields, and / or its outline at a beat of the song.
+    SetMask {
+        clip: u64,
+        mask: usize,
+        #[serde(default)]
+        set: serde_json::Value,
+        /// The outline there: a keyframe when it has some, or with `key`.
+        #[serde(default)]
+        points: Option<Vec<Pt>>,
+        #[serde(default)]
+        at: Option<f64>,
+        #[serde(default)]
+        key: bool,
+    },
+    RemoveMask { clip: u64, mask: usize },
+    /// Move a keyframe of a mask's outline, or take it away (no `to`).
+    MoveMaskKey {
+        clip: u64,
+        mask: usize,
+        at: f64,
+        #[serde(default)]
+        to: Option<f64>,
+        #[serde(default)]
+        ease: Option<Ease>,
+    },
+    /// Without a matte: none.
+    SetMatte {
+        clip: u64,
+        #[serde(default)]
+        matte: Option<Matte>,
+    },
+    /// Make these clips one: they go into a comp of their own, on tracks as they were.
+    Group {
+        clips: Vec<u64>,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// The clips of a comp back in its place.
+    Ungroup { clip: u64 },
+    /// An edit inside a comp. (Edits that name a clip or track of one find it without.)
+    In { comp: u64, edit: Box<Op> },
     /// Change a 3D scene: only what is given (`world`, `shots`, `repeat`, `nodes`…).
     SetSpace { clip: u64, set: serde_json::Value },
     AddNode { clip: u64, node: Box<Node> },
@@ -554,6 +697,43 @@ impl Film {
     pub fn is_empty(&self) -> bool {
         self.tracks.iter().all(|t| t.clips.is_empty())
     }
+    /// The clips of the film and of its comps.
+    pub fn all_tracks(&self) -> impl Iterator<Item = &FilmTrack> {
+        self.tracks.iter().chain(self.comps.iter().flat_map(|c| c.tracks.iter()))
+    }
+    pub fn all_tracks_mut(&mut self) -> impl Iterator<Item = &mut FilmTrack> {
+        self.tracks.iter_mut().chain(self.comps.iter_mut().flat_map(|c| c.tracks.iter_mut()))
+    }
+    pub fn all_clips(&self) -> impl Iterator<Item = &FilmClip> {
+        self.all_tracks().flat_map(|t| t.clips.iter())
+    }
+    pub fn comp(&self, id: u64) -> Option<&Comp> {
+        self.comps.iter().find(|c| c.id == id)
+    }
+    /// Work inside a comp: its tracks and the film's change places. (Call it again to go back.)
+    pub fn swap_comp(&mut self, id: u64) -> bool {
+        let Some(c) = self.comps.iter_mut().find(|c| c.id == id) else { return false };
+        std::mem::swap(&mut self.tracks, &mut c.tracks);
+        true
+    }
+    /// Work inside a comp, or in the film itself (None), for as long as the page is drawn.
+    /// Everything that saves, renders or compares the film goes back first.
+    pub fn enter(&mut self, want: Option<u64>) {
+        if self.inside == want {
+            return;
+        }
+        if let Some(x) = self.inside.take() {
+            self.swap_comp(x);
+        }
+        self.inside = want.filter(|w| self.swap_comp(*w));
+    }
+    /// Whether comp `a` shows comp `b` (or is it).
+    pub fn holds_comp(&self, a: u64, b: u64) -> bool {
+        self.holds(a, b, 0)
+    }
+    fn holds(&self, a: u64, b: u64, depth: usize) -> bool {
+        a == b || depth > 16 || self.comp(a).is_some_and(|c| c.tracks.iter().flat_map(|t| &t.clips).any(|c| matches!(c.kind, FilmKind::Comp { comp, .. } if self.holds(comp, b, depth + 1))))
+    }
     /// Where the last clip ends (clips that last until the end don't count).
     pub fn end(&self) -> f64 {
         self.clips().filter(|c| !c.until_end).map(|c| c.end()).fold(0.0, f64::max)
@@ -576,7 +756,7 @@ impl Film {
     }
     /// Change each sound link's clip (saving: id -> position, loading: back).
     pub fn map_sounds(&mut self, f: impl Fn(u64) -> Option<u64>) {
-        for c in self.clips_mut() {
+        for c in self.all_tracks_mut().flat_map(|t| t.clips.iter_mut()) {
             if let Some(s) = c.sound {
                 c.sound = f(s.clip).map(|clip| Sound { clip, ..s });
                 // (its audio is missing: it doesn't come back by itself)
@@ -587,9 +767,17 @@ impl Film {
 
     /// Change the song tracks that note layers and hits name; `None` drops them.
     pub fn map_tracks(&mut self, f: impl Fn(u64) -> Option<u64>) {
-        for t in self.tracks.iter_mut() {
+        for t in self.all_tracks_mut() {
             t.clips.retain_mut(|c| {
                 c.hits.retain_mut(|h| f(h.track).map(|t| h.track = t).is_some());
+                c.animate.retain_mut(|a| match a.track {
+                    Some(t) => {
+                        a.track = f(t);
+                        a.track.is_some()
+                    }
+                    None => true,
+                });
+                c.fx.iter_mut().for_each(|x| x.map_tracks(&f));
                 match &mut c.kind {
                     FilmKind::Notes { track, .. } => f(*track).map(|t| *track = t).is_some(),
                     FilmKind::Space(s) => {
@@ -604,19 +792,32 @@ impl Film {
 
     /// The highest id in use.
     pub fn max_id(&self) -> u64 {
-        self.tracks.iter().flat_map(|t| std::iter::once(t.id).chain(t.clips.iter().flat_map(|c| std::iter::once(c.id).chain(c.fx.iter().map(|f| f.id)).chain(c.space().into_iter().flat_map(|s| s.nodes.iter().map(|n| n.id)))))).max().unwrap_or(0).min(1 << 60)
+        self.comps.iter().map(|c| c.id).chain(self.all_tracks().flat_map(|t| std::iter::once(t.id).chain(t.clips.iter().flat_map(|c| std::iter::once(c.id).chain(c.fx.iter().map(|f| f.id)).chain(c.space().into_iter().flat_map(|s| s.nodes.iter().map(|n| n.id))))))).max().unwrap_or(0).min(1 << 60)
     }
 
     /// Values from a file someone else made: sane numbers, sorted clips.
     pub fn sanitize(&mut self) {
-        for t in self.tracks.iter_mut() {
+        // (a comp can't show itself)
+        for id in self.comps.iter().map(|c| c.id).collect::<Vec<_>>() {
+            let bad: Vec<u64> = self.comp(id).into_iter().flat_map(|c| c.tracks.iter()).flat_map(|t| &t.clips).filter(|c| matches!(c.kind, FilmKind::Comp { comp, .. } if self.holds(comp, id, 0))).map(|c| c.id).collect();
+            for t in self.comps.iter_mut().filter(|c| c.id == id).flat_map(|c| c.tracks.iter_mut()) {
+                t.clips.retain(|c| !bad.contains(&c.id));
+            }
+        }
+        let ids: Vec<u64> = self.comps.iter().map(|c| c.id).collect();
+        for t in self.all_tracks_mut() {
+            t.clips.retain(|c| !matches!(c.kind, FilmKind::Comp { comp, from } if !from.is_finite() || !ids.contains(&comp)));
             t.clips.retain(|c| c.start.is_finite() && c.len.is_finite() && c.len > 0.0 && c.src_in.is_finite() && c.speed.is_finite() && c.space().is_none_or(|s| s.check().is_ok()));
             for c in t.clips.iter_mut() {
                 c.start = c.start.max(0.0);
                 c.src_in = c.src_in.max(0.0);
                 c.speed = c.speed.clamp(MIN_SPEED, MAX_SPEED);
                 c.media_len = c.media_len.filter(|m| m.is_finite() && *m > 0.0);
-                for p in Prop::ALL {
+                c.masks.retain(|m| m.check().is_ok());
+                c.masks.iter_mut().for_each(|m| m.keys.sort_by(|a, b| a.at.total_cmp(&b.at)));
+                c.animate.retain(|a| a.check().is_ok());
+                c.fx.iter_mut().for_each(VideoFx::sanitize);
+                for p in Prop::ALL.into_iter().filter(|p| *p != Prop::Time) {
                     let v = p.of(c);
                     p.set(c, if v.is_finite() { v } else { p.home() });
                 }
@@ -639,6 +840,7 @@ impl Film {
             }
             t.clips.sort_by(|a, b| a.start.total_cmp(&b.start));
         }
+        self.comps.iter_mut().for_each(|c| c.name.truncate(c.name.char_indices().nth(200).map_or(c.name.len(), |x| x.0)));
     }
 
     fn at(&self, id: u64) -> Result<(usize, usize)> {
@@ -686,6 +888,9 @@ impl Film {
         right.start = at;
         right.shift_keys(left.start - at);
         right.id = (cx.new_id)();
+        // (what it does as it comes in and goes out)
+        right.animate.retain(|a| a.when != super::textfx::When::In);
+        left.animate.retain(|a| a.when != super::textfx::When::Out);
         let cut = left.src_len(cx.tempo);
         if left.media_len.is_some() {
             if left.reverse {
@@ -802,6 +1007,31 @@ impl Film {
     /// Do one edit. Returns the ids it made or acted on. After an error the film may be half
     /// edited: work on a copy.
     pub fn apply(&mut self, op: &Op, cx: &mut Cx) -> Result<Vec<u64>> {
+        if let Some(x) = self.inside {
+            // an edit that names nothing is meant for where one works
+            let here = op.names().is_none() && !matches!(op, Op::In { .. } | Op::SetFilm { .. });
+            self.enter(None);
+            let r = if here { self.apply(&Op::In { comp: x, edit: Box::new(op.clone()) }, cx) } else { self.apply(op, cx) };
+            self.enter(Some(x));
+            return r;
+        }
+        // clips and tracks of a comp are edited there
+        let inside = match op {
+            Op::In { comp, .. } => Some(self.comp(*comp).ok_or_else(|| anyhow!("no comp {comp}"))?.id),
+            _ => op.names().filter(|id| !self.tracks.iter().any(|t| t.id == *id || t.clips.iter().any(|c| c.id == *id))).and_then(|id| self.comps.iter().find(|c| c.tracks.iter().any(|t| t.id == id || t.clips.iter().any(|c| c.id == id))).map(|c| c.id)),
+        };
+        let op = if let Op::In { edit, .. } = op { &**edit } else { op };
+        let Some(id) = inside else { return self.apply_here(op, cx) };
+        self.swap_comp(id);
+        let r = self.apply_here(op, cx);
+        self.swap_comp(id);
+        if self.comp(id).is_some_and(|c| c.tracks.iter().flat_map(|t| &t.clips).any(|c| matches!(c.kind, FilmKind::Comp { comp, .. } if self.holds(comp, id, 0)))) {
+            bail!("a comp can't show itself");
+        }
+        r
+    }
+
+    fn apply_here(&mut self, op: &Op, cx: &mut Cx) -> Result<Vec<u64>> {
         let ok = |b: f64| if b.is_finite() { Ok(b.max(0.0)) } else { Err(anyhow!("not a beat: {b}")) };
         Ok(match op {
             Op::AddTrack { name, index } => {
@@ -836,7 +1066,7 @@ impl Film {
                 self.ripple_all = ripple_all.unwrap_or(self.ripple_all);
                 vec![]
             }
-            Op::Add { path, text, color, song, notes, space, track, start, len, src_in, insert, set } => {
+            Op::Add { path, text, color, song, notes, space, adjust, comp, track, start, len, src_in, insert, set } => {
                 let start = ok(*start)?;
                 let mut c = FilmClip { id: (cx.new_id)(), start, ..Default::default() };
                 match (path, text, color, song, notes) {
@@ -890,12 +1120,27 @@ impl Film {
                         c.until_end = len.is_none();
                         c.len = (cx.song_end - start).max(4.0);
                     }
+                    (None, None, None, false, None) if *adjust => {
+                        c.name = "Adjustment".into();
+                        c.kind = FilmKind::Adjust;
+                        c.fit = Fit::Stretch;
+                        c.len = 16.0;
+                    }
+                    (None, None, None, false, None) if comp.is_some() => {
+                        let x = self.comp(comp.unwrap_or(0)).ok_or_else(|| anyhow!("no such comp"))?;
+                        c.name = x.name.clone();
+                        let v = || x.tracks.iter().flat_map(|t| &t.clips);
+                        let from = v().map(|c| c.start).fold(f64::INFINITY, f64::min);
+                        let from = if from.is_finite() { from } else { 0.0 };
+                        c.kind = FilmKind::Comp { comp: x.id, from };
+                        c.len = (v().map(|c| c.end()).fold(0.0, f64::max) - from).max(1.0);
+                    }
                     (None, None, None, true, None) => {
                         c.name = "Song picture".into();
                         c.until_end = len.is_none();
                         c.len = (cx.song_end - start).max(4.0);
                     }
-                    _ => bail!("add takes one of path, text, color, notes (a track of the song), space (a 3D scene) or song: true"),
+                    _ => bail!("add takes one of path, text, color, notes (a track of the song), space (a 3D scene), adjust: true, comp (one of the film's) or song: true"),
                 }
                 if let Some(l) = len {
                     if !l.is_finite() || *l <= 0.0 {
@@ -1102,7 +1347,7 @@ impl Film {
                 let c = &mut self.tracks[ti].clips[i];
                 // the keyframes stay on the pictures they were put on
                 let old = c.speed;
-                c.keys.values_mut().flatten().for_each(|k| k.at *= old / v);
+                c.each_key(|at| *at *= old / v);
                 c.speed = v;
                 c.reverse = reverse.unwrap_or(c.reverse);
                 c.len = new_end - start;
@@ -1176,7 +1421,7 @@ impl Film {
             }
             Op::SetFx { clip, fx, params, enabled, file } => {
                 let (ti, i) = self.at(*clip)?;
-                let f = self.tracks[ti].clips[i].fx.iter_mut().find(|f| f.id == *fx).ok_or_else(|| anyhow!("the clip has no effect {fx}"))?;
+                let f = fx_of(&mut self.tracks[ti].clips[i], *fx)?;
                 f.set_named(params)?;
                 f.enabled = enabled.unwrap_or(f.enabled);
                 if file.is_some() {
@@ -1194,6 +1439,226 @@ impl Film {
                 }
                 vec![*fx]
             }
+            Op::MoveFx { clip, fx, to } => {
+                let (ti, i) = self.at(*clip)?;
+                let v = &mut self.tracks[ti].clips[i].fx;
+                let from = v.iter().position(|f| f.id == *fx).ok_or_else(|| anyhow!("the clip has no effect {fx}"))?;
+                let f = v.remove(from);
+                v.insert((*to).min(v.len()), f);
+                vec![*fx]
+            }
+            Op::SetFxKey { clip, fx, param, at, value, ease } => {
+                let (ti, i) = self.at(*clip)?;
+                let c = &mut self.tracks[ti].clips[i];
+                let at = ok(*at)? - c.start;
+                let f = fx_of(c, *fx)?;
+                let p = f.index(param)?;
+                let v = value.unwrap_or_else(|| f.at(at).p(p));
+                let v = f.limit(p, if v.is_finite() { v } else { bail!("not a number") });
+                let list = f.keys.entry(p as u16).or_default();
+                let was = list.iter().rev().find(|k| k.at <= at + KEY_EPS).map(|k| k.ease);
+                super::motion::put_key(list, Key { at, v, ease: ease.or(was).unwrap_or_default() });
+                vec![*fx]
+            }
+            Op::RemoveFxKey { clip, fx, param, at } => {
+                let (ti, i) = self.at(*clip)?;
+                let c = &mut self.tracks[ti].clips[i];
+                let start = c.start;
+                let f = fx_of(c, *fx)?;
+                let p = f.index(param)?;
+                let v = f.keys.get_mut(&(p as u16)).ok_or_else(|| anyhow!("{param} has no keyframes"))?;
+                let (n, first) = (v.len(), v.first().map(|k| k.v));
+                v.retain(|k| at.is_some_and(|b| (k.at + start - b).abs() > KEY_EPS));
+                if v.len() == n {
+                    bail!("no keyframe there");
+                }
+                if v.is_empty() {
+                    f.keys.remove(&(p as u16));
+                    first.into_iter().for_each(|v| f.set(p, v));
+                }
+                vec![*fx]
+            }
+            Op::AddMask { clip, mask } => {
+                let (ti, i) = self.at(*clip)?;
+                let c = &mut self.tracks[ti].clips[i];
+                if c.kind == FilmKind::Song {
+                    bail!("the song's picture has no box of its own: unpack it, or group it");
+                }
+                let aspect = c.place.w / c.place.h.max(1e-3) * cx.project.map_or(16.0 / 9.0, |p| p.video.width as f32 / p.video.height.max(1) as f32);
+                let mut m = match mask {
+                    MaskFrom::Own(m) => (**m).clone(),
+                    MaskFrom::Shape(s) => match s.trim().to_lowercase().as_str() {
+                        "rectangle" => PathMask::rect(),
+                        "ellipse" => PathMask::ellipse(aspect),
+                        "star" => PathMask::star(aspect, 5),
+                        _ => bail!("a mask is a rectangle, an ellipse, a star, or one with points"),
+                    },
+                };
+                if m.name.is_empty() {
+                    m.name = format!("Mask {}", c.masks.len() + 1);
+                }
+                if c.masks.len() >= 64 {
+                    bail!("at most 64 masks");
+                }
+                m.check().map_err(|e| anyhow!(e))?;
+                c.masks.push(m);
+                vec![*clip]
+            }
+            Op::SetMask { clip, mask, set, points, at, key } => {
+                let (ti, i) = self.at(*clip)?;
+                let c = &mut self.tracks[ti].clips[i];
+                let start = c.start;
+                let m = c.masks.get_mut(*mask).ok_or_else(|| anyhow!("the clip has no mask {mask}"))?;
+                if !set.is_null() {
+                    *m = merged(m, set)?;
+                    m.keys.sort_by(|a, b| a.at.total_cmp(&b.at));
+                }
+                let here = at.map(ok).transpose()?.map(|b| b - start);
+                match (points, here) {
+                    (Some(p), Some(b)) if *key || !m.keys.is_empty() => m.key(b, p.clone()),
+                    (Some(_), None) if *key || !m.keys.is_empty() => bail!("its outline moves: say at which beat"),
+                    (Some(p), _) => m.set_shape(0.0, p.clone()),
+                    (None, Some(b)) if *key => {
+                        let p = m.shape(b);
+                        m.key(b, p);
+                    }
+                    _ => {}
+                }
+                m.check().map_err(|e| anyhow!(e))?;
+                vec![*clip]
+            }
+            Op::MoveMaskKey { clip, mask, at, to, ease } => {
+                let (ti, i) = self.at(*clip)?;
+                let c = &mut self.tracks[ti].clips[i];
+                let start = c.start;
+                let m = c.masks.get_mut(*mask).ok_or_else(|| anyhow!("the clip has no mask {mask}"))?;
+                let n = m.keys.iter().position(|k| (k.at + start - at).abs() <= KEY_EPS).ok_or_else(|| anyhow!("no keyframe there"))?;
+                let mut k = m.keys.remove(n);
+                match to {
+                    Some(to) => {
+                        k.at = ok(*to)? - start;
+                        k.ease = ease.unwrap_or(k.ease);
+                        m.keys.retain(|x| (x.at - k.at).abs() > KEY_EPS);
+                        let n = m.keys.partition_point(|x| x.at < k.at);
+                        m.keys.insert(n, k);
+                    }
+                    // (the last one leaves its shape)
+                    None if m.keys.is_empty() => m.points = k.points,
+                    None => {}
+                }
+                vec![*clip]
+            }
+            Op::RemoveMask { clip, mask } => {
+                let (ti, i) = self.at(*clip)?;
+                let v = &mut self.tracks[ti].clips[i].masks;
+                if *mask >= v.len() {
+                    bail!("the clip has no mask {mask}");
+                }
+                v.remove(*mask);
+                vec![*clip]
+            }
+            Op::SetMatte { clip, matte } => {
+                let (ti, i) = self.at(*clip)?;
+                if let Some(m) = matte {
+                    if self.track_index(m.track)? == ti {
+                        bail!("a matte is another track");
+                    }
+                    if self.tracks[ti].clips[i].kind == FilmKind::Song {
+                        bail!("the song's picture takes no matte: group it first");
+                    }
+                }
+                self.tracks[ti].clips[i].matte = *matte;
+                vec![*clip]
+            }
+            Op::Group { clips, name } => {
+                if clips.is_empty() {
+                    bail!("no clips");
+                }
+                for id in clips {
+                    self.at(*id)?;
+                    self.settle(*id, cx.song_end);
+                }
+                let id = (cx.new_id)();
+                let mut comp = Comp { id, name: name.clone().unwrap_or_else(|| format!("Comp {}", self.comps.len() + 1)), tracks: Vec::new() };
+                let mut top = 0;
+                let mut moved: Vec<(u64, u64)> = Vec::new();
+                for (ti, t) in self.tracks.iter_mut().enumerate() {
+                    let (gone, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut t.clips).into_iter().partition(|c| clips.contains(&c.id));
+                    t.clips = stay;
+                    if gone.is_empty() {
+                        continue;
+                    }
+                    top = ti;
+                    let new = (cx.new_id)();
+                    moved.push((t.id, new));
+                    comp.tracks.push(FilmTrack { id: new, name: t.name.clone(), visible: t.visible, clips: gone, ..Default::default() });
+                }
+                // what they look at comes with them, or can't be seen from there
+                let lost: Vec<String> = comp.tracks.iter().flat_map(|t| &t.clips).filter(|c| c.looks_at().iter().any(|t| *t > 0 && !moved.iter().any(|m| m.0 == *t))).map(|c| c.name.clone()).collect();
+                if !lost.is_empty() {
+                    bail!("{} uses a track (a matte, or for an effect) that isn't in the group: take its clips too", lost.join(", "));
+                }
+                for c in comp.tracks.iter_mut().flat_map(|t| t.clips.iter_mut()) {
+                    let to = |id: u64| moved.iter().find(|m| m.0 == id).map_or(id, |m| m.1);
+                    c.matte.iter_mut().for_each(|m| m.track = to(m.track));
+                    for f in c.fx.iter_mut() {
+                        for i in f.refs(Show::Track) {
+                            f.set(i, to(f.p(i) as u64) as f32);
+                        }
+                    }
+                }
+                let v = || comp.tracks.iter().flat_map(|t| &t.clips);
+                let start = v().map(|c| c.start).fold(f64::INFINITY, f64::min);
+                let end = v().map(|c| c.end()).fold(0.0, f64::max);
+                let c = FilmClip { id: (cx.new_id)(), name: comp.name.clone(), kind: FilmKind::Comp { comp: id, from: start }, start, len: end - start, ..Default::default() };
+                self.comps.push(comp);
+                let free = !self.tracks[top].clips.iter().any(|x| x.start < end - EPS && (x.end() > start + EPS || x.until_end));
+                if !free {
+                    top += 1;
+                    let t = FilmTrack { id: (cx.new_id)(), name: format!("V{}", self.tracks.len() + 1), ..Default::default() };
+                    self.tracks.insert(top, t);
+                }
+                let new = c.id;
+                self.put(top, c, cx);
+                vec![new, id]
+            }
+            Op::Ungroup { clip } => {
+                let (ti, i) = self.at(*clip)?;
+                let c = self.tracks[ti].clips[i].clone();
+                let FilmKind::Comp { comp, from } = c.kind else { bail!("{} isn't a comp", c.name) };
+                let by = c.start - from;
+                let x = self.comp(comp).cloned().ok_or_else(|| anyhow!("no comp {comp}"))?;
+                self.tracks[ti].clips.remove(i);
+                let used = self.all_clips().any(|c| matches!(c.kind, FilmKind::Comp { comp: k, .. } if k == comp));
+                let mut out = Vec::new();
+                let ids: Vec<(u64, u64)> = x.tracks.iter().map(|t| (t.id, (cx.new_id)())).collect();
+                for (k, mut t) in x.tracks.into_iter().enumerate() {
+                    t.id = ids[k].1;
+                    for c in t.clips.iter_mut() {
+                        if used {
+                            c.id = (cx.new_id)();
+                        }
+                        c.start = (c.start + by).max(0.0);
+                        let to = |id: u64| ids.iter().find(|m| m.0 == id).map_or(id, |m| m.1);
+                        c.matte.iter_mut().for_each(|m| m.track = to(m.track));
+                        for f in c.fx.iter_mut() {
+                            for i in f.refs(Show::Track) {
+                                f.set(i, to(f.p(i) as u64) as f32);
+                            }
+                        }
+                        out.push(c.id);
+                    }
+                    self.tracks.insert((ti + 1 + k).min(self.tracks.len()), t);
+                }
+                if !used {
+                    self.comps.retain(|c| c.id != comp);
+                }
+                if self.tracks[ti].clips.is_empty() {
+                    self.tracks.remove(ti);
+                }
+                out
+            }
+            Op::In { .. } => bail!("an edit in a comp holds one plain edit"),
             Op::SetSpace { clip, set } => {
                 let (ti, i) = self.at(*clip)?;
                 let c = &mut self.tracks[ti].clips[i];
@@ -1253,6 +1718,13 @@ impl Film {
                     bail!("the song's picture has no place of its own: unpack it to move its parts");
                 }
                 let at = ok(*at)?;
+                if *prop == Prop::Time && !c.keys.contains_key(prop) {
+                    let Some(m) = c.media_len else { bail!("{} has no time to bend (it isn't a video)", c.name) };
+                    // as it plays now, from its start to its end
+                    let k = |at: f64, v: f64| Key { at, v: v.clamp(0.0, m) as f32, ease: Ease::Linear };
+                    let (a, b) = (c.src_first(cx.tempo), if c.reverse { c.src_in } else { c.src_out(cx.tempo) });
+                    c.keys.insert(*prop, vec![k(0.0, a), k(c.len, b)]);
+                }
                 let v = value.unwrap_or_else(|| c.value(*prop, at));
                 if !v.is_finite() {
                     bail!("not a number");
@@ -1296,6 +1768,22 @@ impl Film {
                         moved = true;
                     }
                 }
+                if prop.is_none() {
+                    for v in c.fx.iter_mut().flat_map(|f| f.keys.values_mut()) {
+                        if let Some(i) = v.iter().position(|k| (k.at - from).abs() <= KEY_EPS) {
+                            let k = v.remove(i);
+                            super::motion::put_key(v, Key { at: to, ..k });
+                            moved = true;
+                        }
+                    }
+                    for m in c.masks.iter_mut() {
+                        if let Some(i) = m.keys.iter().position(|k| (k.at - from).abs() <= KEY_EPS) {
+                            let k = m.keys.remove(i);
+                            m.key(to, k.points);
+                            moved = true;
+                        }
+                    }
+                }
                 if !moved {
                     bail!("no keyframe there");
                 }
@@ -1311,6 +1799,38 @@ impl Film {
 pub enum SpaceFrom {
     Preset(String),
     Own(Box<Space>),
+}
+
+/// What `Op::AddMask` takes.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum MaskFrom {
+    Shape(String),
+    Own(Box<PathMask>),
+}
+
+impl Op {
+    /// A clip or track it is about (all of them are in the same film).
+    fn names(&self) -> Option<u64> {
+        use Op::*;
+        match self {
+            AddTrack { .. } | SetFilm { .. } | Paste { .. } | In { .. } => None,
+            RemoveTrack { track } | SetTrack { track, .. } | CloseGap { track, .. } => Some(*track),
+            Add { track, .. } => *track,
+            Move { moves, .. } => moves.first().map(|m| m.clip),
+            Duplicate { clips, .. } | Split { clips, .. } | Delete { clips, .. } | Group { clips, .. } => clips.first().copied(),
+            DeleteRange { tracks, .. } => tracks.first().copied(),
+            Trim { clip, .. } | Roll { clip, .. } | Slip { clip, .. } | Slide { clip, .. } | Speed { clip, .. } | Set { clip, .. } => Some(*clip),
+            AddFx { clip, .. } | SetFx { clip, .. } | RemoveFx { clip, .. } | MoveFx { clip, .. } | SetFxKey { clip, .. } | RemoveFxKey { clip, .. } => Some(*clip),
+            AddMask { clip, .. } | SetMask { clip, .. } | RemoveMask { clip, .. } | MoveMaskKey { clip, .. } | SetMatte { clip, .. } | Ungroup { clip } => Some(*clip),
+            SetSpace { clip, .. } | AddNode { clip, .. } | SetNode { clip, .. } | RemoveNode { clip, .. } | Unpack { clip } => Some(*clip),
+            SetKey { clip, .. } | RemoveKey { clip, .. } | MoveKeys { clip, .. } => Some(*clip),
+        }
+    }
+}
+
+fn fx_of(c: &mut FilmClip, id: u64) -> Result<&mut VideoFx> {
+    c.fx.iter_mut().find(|f| f.id == id).ok_or_else(|| anyhow!("the clip has no effect {id}"))
 }
 
 fn space_of(c: &mut FilmClip) -> Result<&mut Space> {
@@ -1363,11 +1883,21 @@ fn patch(c: &mut FilmClip, p: &Patch) -> Result<()> {
     take!(name, enabled, fit, crop, flip_h, flip_v, fade_in, fade_out, hits);
     for (prop, v) in moves {
         if let Some(v) = v {
+            if prop == Prop::Time && c.media_len.is_none_or(|m| v < 0.0 || v as f64 >= m) {
+                bail!("time is where in its file a video starts, in seconds");
+            }
             if c.keys.contains_key(&prop) {
                 bail!("{} has keyframes: set one with set_key, or take them away with remove_key", prop.label());
             }
             prop.set(c, v);
         }
+    }
+    if let Some(v) = &p.animate {
+        if c.path().is_none_or(|p| !super::text::is_text(p)) {
+            bail!("{} isn't a text clip", c.name);
+        }
+        v.iter().try_for_each(|a| a.check()).map_err(|e| anyhow!(e))?;
+        c.animate = v.clone();
     }
     c.place.drift = p.drift.unwrap_or(c.place.drift).clamp(0.0, 10.0);
     c.place.drift_beats = p.drift_beats.unwrap_or(c.place.drift_beats).clamp(0.25, 1024.0);
@@ -1450,9 +1980,15 @@ pub enum Pic {
     /// Media of its own.
     Own(Layer),
     /// A track's layer in the snapshot (none while it has no notes, or is muted).
-    Notes { track: u64, voice: u32, delay: f64, fx: Vec<VideoFx> },
-    /// A 3D scene; the layer has its one event, effects and files.
+    Notes { track: u64, voice: u32, delay: f64 },
+    /// A 3D scene; the layer has its one event and files.
     Space(Layer, Arc<SpaceSnap>),
+    /// Text that moves.
+    Text(Layer, Arc<TextSnap>),
+    /// A film inside this one, and what to add to the song's beat for its own.
+    Comp(Layer, Arc<FilmSnap>, f64),
+    /// What is under it.
+    Adjust(Layer),
 }
 
 #[derive(Clone, Debug)]
@@ -1469,9 +2005,23 @@ pub struct FilmItem {
     pub motion: Motion,
     /// Seconds it fades in and out over (own media fades by itself).
     pub fade: (f64, f64),
+    /// Its film track, and whether it is seen by itself (else it is only there for others).
+    pub track: u64,
+    pub shown: bool,
+    /// Its effects, after those of its layer.
+    pub fx: Vec<VideoFx>,
+    pub masks: Vec<PathMask>,
+    pub matte: Option<Matte>,
 }
 
 impl FilmItem {
+    /// Its effects at a beat of the song.
+    pub fn effects(&self, beat: f64) -> std::borrow::Cow<'_, [VideoFx]> {
+        if self.fx.iter().all(|f| f.keys.is_empty()) {
+            return (&self.fx[..]).into();
+        }
+        self.fx.iter().map(|f| f.at(beat - self.motion.beat)).collect::<Vec<_>>().into()
+    }
     /// How much of it the fades leave at `t`.
     pub fn faded(&self, t: f64) -> f32 {
         let part = |x: f64, len: f64| if len > 0.0 { (x / len).clamp(0.0, 1.0) } else { 1.0 };
@@ -1492,62 +2042,24 @@ impl FilmSnap {
         if f.is_empty() {
             return None;
         }
-        let mut items = Vec::new();
-        let mut onsets: std::collections::HashMap<u64, Onsets> = Default::default();
-        let mut onsets = |id: u64| -> Option<Onsets> {
-            if !onsets.contains_key(&id) {
-                onsets.insert(id, note_starts(p, id, t)?);
-            }
-            onsets.get(&id).cloned()
-        };
-        for tr in f.tracks.iter().filter(|t| f.shows(t)) {
-            for (i, c) in tr.clips.iter().enumerate().filter(|(_, c)| c.enabled) {
-                let start = t.secs(c.start);
-                let next = tr.clips.get(i + 1).map(|n| t.secs(n.start)).unwrap_or(f64::INFINITY);
-                let end = if c.until_end { next } else { t.secs(c.end()) };
-                let roam = Roam { crop: c.crop, drift: c.place.drift, drift_beats: c.place.drift_beats, ..Default::default() };
-                let motion = Motion::of(c, &mut onsets);
-                let mut fx = c.fx.clone();
-                if c.blend > 0 {
-                    let mut b = VideoFx::new(VideoFxType::Blend);
-                    b.params[0] = c.blend as f32;
-                    fx.push(b);
-                }
-                let mut fade = (0.0, 0.0);
-                let own = |p: &Path, mut fx: Vec<VideoFx>| {
-                    if c.fade_in > 0.0 || c.fade_out > 0.0 {
-                        let mut n = VideoFx::new(VideoFxType::NoteFade);
-                        n.params = vec![(t.dur(c.start, c.start + c.fade_in) * 1000.0) as f32, (t.dur(c.end() - c.fade_out, c.end()) * 1000.0) as f32];
-                        fx.push(n);
-                    }
-                    let hi = c.media_len.unwrap_or(f64::MAX);
-                    // backwards, the first frame shown is the one that ends where the part ends
-                    let ev = Event { start, end, index: 0, steps: [0, 0], key: 60, vel: 100, source: 0, src_start: c.src_first(t), rate: c.rate(), src_lo: 0.0, src_hi: hi, flip: (false, false), voice: 1, mods: None, fx: None };
-                    Layer { track: 0, fit: c.fit, end: NoteEnd::Hide, fx, sources: vec![stream_path(p)], events: Arc::new(vec![ev]), voices: Arc::new(vec![vec![0]]), hold_gap: 0.0 }
-                };
-                let pic = match &c.kind {
-                    FilmKind::Song => Pic::Song,
-                    FilmKind::Media(p) => Pic::Own(own(p, fx)),
-                    FilmKind::Space(s) => {
-                        let on = s.tracks().into_iter().filter_map(|id| Some((id, onsets(id)?))).collect();
-                        let l = Layer { sources: s.sources(), ..own(Path::new(""), fx) };
-                        Pic::Space(l, Arc::new(SpaceSnap { space: (**s).clone(), onsets: on, beat: c.start - s.from }))
-                    }
-                    FilmKind::Notes { track, voice, delay } => {
-                        fade = (t.dur(c.start, c.start + c.fade_in), t.dur(c.end() - c.fade_out, c.end()));
-                        Pic::Notes { track: *track, voice: *voice, delay: *delay, fx }
-                    }
-                };
-                items.push(FilmItem { clip: c.id, start, end, pic, fit: c.fit, flip: (c.flip_h, c.flip_v), roam, motion, fade });
+        let mut b = Builder { f, t, p, onsets: Default::default(), comps: Default::default(), open: Vec::new() };
+        Some(b.film(&f.tracks, f.bg))
+    }
+
+    /// Its clips and those of the films in it; `inside`: of one of those.
+    pub fn each(&self, inside: bool, f: &mut dyn FnMut(&FilmItem, bool)) {
+        for i in &self.items {
+            f(i, inside);
+            if let Pic::Comp(_, c, _) = &i.pic {
+                c.each(true, f);
             }
         }
-        Some(Arc::new(Self { bg: f.bg, items }))
     }
 
     /// The clips showing at `t`: below the song's picture, whether it shows, above it.
     pub fn at(&self, t: f64) -> (Vec<&FilmItem>, bool, Vec<&FilmItem>) {
         let (mut under, mut song, mut over) = (Vec::new(), false, Vec::new());
-        for i in self.items.iter().filter(|i| i.start <= t + 1e-9 && t + 1e-9 < i.end) {
+        for i in self.items.iter().filter(|i| i.shown && i.start <= t + 1e-9 && t + 1e-9 < i.end) {
             match (&i.pic, song) {
                 (Pic::Song, _) => song = true,
                 (_, false) => under.push(i),
@@ -1555,6 +2067,96 @@ impl FilmSnap {
             }
         }
         (under, song, over)
+    }
+}
+
+struct Builder<'a> {
+    f: &'a Film,
+    t: &'a Tempo,
+    p: &'a Project,
+    onsets: std::collections::HashMap<u64, Option<Onsets>>,
+    comps: std::collections::HashMap<u64, Arc<FilmSnap>>,
+    /// The comps being made (none can hold itself).
+    open: Vec<u64>,
+}
+
+impl Builder<'_> {
+    fn onsets(&mut self, id: u64) -> Option<Onsets> {
+        self.onsets.entry(id).or_insert_with(|| note_starts(self.p, id, self.t)).clone()
+    }
+
+    fn comp(&mut self, id: u64) -> Option<Arc<FilmSnap>> {
+        if let Some(c) = self.comps.get(&id) {
+            return Some(c.clone());
+        }
+        let c = self.f.comp(id).filter(|_| !self.open.contains(&id) && self.open.len() < 16)?;
+        self.open.push(id);
+        let s = self.film(&c.tracks, [0; 3]);
+        self.open.pop();
+        self.comps.insert(id, s.clone());
+        Some(s)
+    }
+
+    fn film(&mut self, tracks: &[FilmTrack], bg: [u8; 3]) -> Arc<FilmSnap> {
+        let t = self.t;
+        let mut items = Vec::new();
+        let solo = tracks.iter().any(|t| t.solo);
+        // tracks that are only there to be looked at
+        let on = || tracks.iter().flat_map(|t| t.clips.iter()).filter(|c| c.enabled);
+        let asked: std::collections::HashSet<u64> = on().flat_map(|c| c.looks_at()).collect();
+        let hidden: std::collections::HashSet<u64> = on().filter_map(|c| c.matte.filter(|m| !m.show).map(|m| m.track)).collect();
+        for tr in tracks {
+            let shown = tr.visible && (tr.solo || !solo) && !hidden.contains(&tr.id);
+            if !shown && !asked.contains(&tr.id) {
+                continue;
+            }
+            for (i, c) in tr.clips.iter().enumerate().filter(|(_, c)| c.enabled) {
+                let start = t.secs(c.start);
+                let next = tr.clips.get(i + 1).map(|n| t.secs(n.start)).unwrap_or(f64::INFINITY);
+                let end = if c.until_end { next } else { t.secs(c.end()) };
+                let roam = Roam { crop: c.crop, drift: c.place.drift, drift_beats: c.place.drift_beats, ..Default::default() };
+                let motion = Motion::of(c, &mut |id| self.onsets(id));
+                let mut fx = c.fx.clone();
+                if c.blend > 0 {
+                    let mut b = VideoFx::new(VideoFxType::Blend);
+                    b.params[0] = c.blend as f32;
+                    fx.push(b);
+                }
+                let mut fade = (t.dur(c.start, c.start + c.fade_in), t.dur(c.end() - c.fade_out, c.end()));
+                let own = |sources: Vec<PathBuf>| {
+                    let hi = c.media_len.unwrap_or(f64::MAX);
+                    // backwards, the first frame shown is the one that ends where the part ends
+                    let ev = Event { start, end, index: 0, steps: [0, 0], key: 60, vel: 100, source: 0, src_start: c.src_first(t), rate: c.rate(), src_lo: 0.0, src_hi: hi, flip: (false, false), voice: 1, mods: None, fx: None };
+                    Layer { track: 0, fit: c.fit, end: NoteEnd::Hide, fx: Vec::new(), sources, events: Arc::new(vec![ev]), voices: Arc::new(vec![vec![0]]), hold_gap: 0.0 }
+                };
+                let pic = match &c.kind {
+                    FilmKind::Song => Pic::Song,
+                    FilmKind::Media(p) => match super::text::source_text(p).filter(|_| !c.animate.is_empty()) {
+                        Some(spec) => {
+                            let onsets = c.animate.iter().filter_map(|a| Some((a.track?, self.onsets(a.track?)?))).collect();
+                            let end = if c.until_end { f64::INFINITY } else { c.end() };
+                            Pic::Text(own(vec![]), Arc::new(TextSnap { spec, anims: c.animate.clone(), start: c.start, end, from: start, onsets }))
+                        }
+                        None => Pic::Own(own(vec![stream_path(p)])),
+                    },
+                    FilmKind::Space(s) => {
+                        let on = s.tracks().into_iter().filter_map(|id| Some((id, self.onsets(id)?))).collect();
+                        Pic::Space(own(s.sources()), Arc::new(SpaceSnap { space: (**s).clone(), onsets: on, beat: c.start - s.from }))
+                    }
+                    FilmKind::Notes { track, voice, delay } => Pic::Notes { track: *track, voice: *voice, delay: *delay },
+                    FilmKind::Adjust => Pic::Adjust(own(vec![])),
+                    FilmKind::Comp { comp, from } => match self.comp(*comp) {
+                        Some(s) => Pic::Comp(own(vec![]), s, from - c.start),
+                        None => continue,
+                    },
+                };
+                if c.until_end {
+                    fade.1 = 0.0;
+                }
+                items.push(FilmItem { clip: c.id, start, end, pic, fit: c.fit, flip: (c.flip_h, c.flip_v), roam, motion, fade, track: tr.id, shown, fx, masks: c.masks.clone(), matte: c.matte });
+            }
+        }
+        Arc::new(FilmSnap { bg, items })
     }
 }
 
@@ -1623,7 +2225,7 @@ mod tests {
             self.go(op)
         }
         fn add(&mut self, track: Option<u64>, start: f64, len: f64, src_in: f64) -> u64 {
-            self.go(Op::Add { path: Some("a.mp4".into()), text: None, color: None, song: false, notes: None, space: None, track, start, len: Some(len), src_in, insert: false, set: None }).unwrap()[0]
+            self.go(Op::Add { path: Some("a.mp4".into()), text: None, color: None, song: false, notes: None, space: None, adjust: false, comp: None, track, start, len: Some(len), src_in, insert: false, set: None }).unwrap()[0]
         }
         fn c(&self, id: u64) -> &FilmClip {
             self.film.clip(id).unwrap()
@@ -1636,6 +2238,75 @@ mod tests {
         fn track(&self) -> u64 {
             self.film.tracks[0].id
         }
+    }
+
+    /// Groups, edits inside them, effect keyframes, masks and mattes.
+    #[test]
+    fn groups_masks_and_effect_keys() {
+        use serde_json::json;
+        let mut t = T::new();
+        let a = t.add(None, 4.0, 4.0, 0.0);
+        let b = t.add(None, 6.0, 4.0, 0.0);
+        let (v1, v2) = (t.film.tracks[0].id, t.film.tracks[1].id);
+        t.json(json!({ "op": "set_matte", "clip": b, "matte": { "track": v1 } })).unwrap();
+        assert!(t.json(json!({ "op": "set_matte", "clip": b, "matte": { "track": v2 } })).is_err(), "not itself");
+        let f = t.json(json!({ "op": "add_fx", "clip": b, "kind": "Blur" })).unwrap()[0];
+        let key = |at: f64, v: f64| json!({ "op": "set_fx_key", "clip": b, "fx": f, "param": "radius", "at": at, "value": v, "ease": { "Curve": [330, 0, 670, 1000] } });
+        let name = VideoFxType::Blur.params()[0].name;
+        for mut k in [key(6.0, 1.0), key(10.0, 5.0)] {
+            k["param"] = json!(name);
+            t.json(k).unwrap();
+        }
+        let at = |t: &T, beat: f64| t.film.all_clips().find(|c| c.fx.iter().any(|x| x.id == f) && c.start <= beat && beat <= c.end()).map(|c| c.fx[0].at(beat - c.start).p(0)).unwrap();
+        assert!((at(&t, 8.0) - 3.0).abs() < 0.01, "half way: {}", at(&t, 8.0));
+        t.json(json!({ "op": "add_mask", "clip": b, "mask": "ellipse" })).unwrap();
+        t.json(json!({ "op": "set_mask", "clip": b, "mask": 0, "set": { "feather": 0.1 }, "at": 7.0, "key": true })).unwrap();
+        assert!(t.json(json!({ "op": "set_mask", "clip": b, "mask": 0, "set": { "feather": 9 } })).is_err());
+        assert!(t.json(json!({ "op": "set_mask", "clip": b, "mask": 0, "points": [] })).is_err(), "it moves: at which beat?");
+        // keyframes stay on their beats through a trim and a split
+        t.go(Op::Trim { clip: b, edge: Edge::Start, to: 7.0, ripple: false }).unwrap();
+        assert!((at(&t, 8.0) - 3.0).abs() < 0.01 && t.c(b).masks[0].keys[0].at.abs() < 1e-6);
+        // the matte's track has to come along
+        assert!(t.json(json!({ "op": "group", "clips": [b] })).is_err());
+        let r = t.json(json!({ "op": "group", "clips": [a, b], "name": "Two" })).unwrap();
+        let (clip, comp) = (r[0], r[1]);
+        assert_eq!((t.film.clips().count(), t.at(clip)), (1, (4.0, 6.0, 0.0)));
+        let inner = &t.film.comp(comp).unwrap().tracks;
+        assert_eq!((inner.len(), inner[1].clips[0].matte.unwrap().track), (2, inner[0].id));
+        // an edit by a clip's id finds it in there; one without says where
+        t.json(json!({ "op": "set", "clip": a, "set": { "opacity": 0.5 } })).unwrap();
+        t.json(json!({ "op": "in", "comp": comp, "edit": { "op": "add", "color": [1, 2, 3], "start": 4.0, "len": 1.0 } })).unwrap();
+        assert_eq!(t.film.comp(comp).unwrap().tracks.iter().map(|t| t.clips.len()).sum::<usize>(), 3);
+        assert!(t.json(json!({ "op": "in", "comp": comp, "edit": { "op": "add", "comp": comp, "start": 0.0 } })).is_err(), "never in itself");
+        // moved and cut, it shows the same beats of what is in it
+        t.json(json!({ "op": "move", "moves": [{ "clip": clip, "start": 20.0 }] })).unwrap();
+        let half = t.go(Op::Split { at: 22.0, clips: vec![] }).unwrap()[0];
+        assert!(matches!(t.c(half).kind, FilmKind::Comp { from, .. } if (from - 6.0).abs() < 1e-9));
+        let s = FilmSnap::build(&t.film, &t.tempo, &Project::default()).unwrap();
+        let mut n = (0, 0);
+        s.each(false, &mut |i, inside| if inside { n.1 += 1 } else { n.0 += (i.shown) as i32 });
+        assert_eq!(n, (2, 6));
+        // saved, loaded, and taken apart
+        let j = serde_json::to_string(&t.film).unwrap();
+        let mut back: Film = serde_json::from_str(&j).unwrap();
+        back.sanitize();
+        assert_eq!(back, t.film);
+        t.go(Op::Delete { clips: vec![half], ripple: false }).unwrap();
+        t.json(json!({ "op": "ungroup", "clip": clip })).unwrap();
+        assert!(t.film.comps.is_empty() && t.c(a).start == 20.0);
+    }
+
+    /// Time keyframes: it plays as before until one is changed.
+    #[test]
+    fn time_bends() {
+        let mut t = T::new();
+        let a = t.add(None, 2.0, 8.0, 1.0);
+        t.json(serde_json::json!({ "op": "set_key", "clip": a, "prop": "time", "at": 6.0 })).unwrap();
+        assert!((t.c(a).value(Prop::Time, 4.0) - 2.0).abs() < 1e-3);
+        t.json(serde_json::json!({ "op": "set_key", "clip": a, "prop": "time", "at": 6.0, "value": 1.0 })).unwrap();
+        assert!((t.c(a).value(Prop::Time, 4.0) - 1.0).abs() < 1e-3, "it stands still");
+        t.json(serde_json::json!({ "op": "remove_key", "clip": a, "prop": "time" })).unwrap();
+        assert_eq!(t.at(a), (2.0, 8.0, 1.0));
     }
 
     #[test]

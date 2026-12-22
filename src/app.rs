@@ -476,6 +476,26 @@ impl App {
                             }
                         }
                     }
+                    // ... KARVUS_CLIP=NAME: that clip, a beat after its start; with "Graph", "ClipEffects"
+                    // or "Masks" its curves, its effects or its first mask open ("FxPicker": the list)
+                    let shown = |n: &str| std::env::var("KARVUS_WINDOWS").is_ok_and(|w| w.split(',').any(|x| x.trim().eq_ignore_ascii_case(n)));
+                    if let Ok(n) = std::env::var("KARVUS_CLIP") {
+                        let found = app.daw.project.video.film.clips().find(|c| c.name.eq_ignore_ascii_case(&n)).map(|c| (c.id, c.start));
+                        if let Some((id, start)) = found {
+                            app.daw.film_ui.sel = vec![id];
+                            app.daw.seek_beat(start + 1.0);
+                        }
+                    }
+                    app.daw.film_ui.graph.open = shown("Graph");
+                    if shown("ClipEffects") || shown("FxPicker") {
+                        app.daw.film_ui.props = ui::film::PropTab::Effects;
+                    }
+                    if shown("FxPicker") {
+                        cc.egui_ctx.data_mut(|d| d.insert_temp(ui::fxpanel::open_id(), true));
+                    }
+                    if shown("Masks") {
+                        app.daw.film_ui.layers.mask = app.daw.film_ui.sel.first().map(|id| (*id, 0));
+                    }
                     // ... with "SongTracks" or "PianoRoll", the song's tracks or notes over the timeline
                     let named = |n: &str| std::env::var("KARVUS_WINDOWS").is_ok_and(|w| w.split(',').any(|x| x.trim().eq_ignore_ascii_case(n)));
                     app.daw.film_ui.song = if named("PianoRoll") { Some(ui::film::SongTab::Notes) } else { named("SongTracks").then_some(ui::film::SongTab::Tracks) };

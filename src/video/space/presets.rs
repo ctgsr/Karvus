@@ -27,11 +27,11 @@ fn tree() -> What {
     What::Lathe { points: vec![[0.0, 0.12], [0.26, 0.14], [0.12, 0.42], [0.2, 0.42], [0.08, 0.7], [0.13, 0.7], [0.0, 1.0]], sides: 9, smooth: false }
 }
 
-/// The scene called `name` for these tracks of the song (its ids still to be given).
+/// The scene called `name`, with room for these tracks of the song (its ids still to be given,
+/// its screens still empty).
 pub fn make(name: &str, tracks: &[u64]) -> Option<Space> {
     let name = NAMES.iter().find(|n| n.eq_ignore_ascii_case(name.trim()))?;
     let n = tracks.len().max(1) as u32;
-    let own = |v: Vec<Node>| -> Vec<Node> { v.into_iter().filter(|n| !matches!(&n.what, What::Screens { tracks, .. } if tracks.is_empty())).collect() };
     use P3::*;
     let mut s = match *name {
         "Wall of screens" => {
@@ -40,7 +40,7 @@ pub fn make(name: &str, tracks: &[u64]) -> Option<Space> {
             let wall = Copies { n: cols * rows, layout: Layout::Wall, cols, gap: [1.95, 1.14, 0.0], radius: 9.0, ..Default::default() };
             Space {
                 world: World { top: [10, 6, 14], bottom: [150, 62, 22], sun: 0.7, sun_color: [255, 130, 50], light_yaw: 180.0, light_pitch: 6.0, stars: 0.3, floor_color: [8, 6, 8], mirror: 0.55, grid: 0.0, fog: 0.012, ambient: 0.6, ..Default::default() },
-                nodes: own(vec![screens(tracks, "Wall", wall, Moves::of(&[(Y, 0.75 + rows as f32 * 0.57)]))]),
+                nodes: vec![screens(tracks, "Wall", wall, Moves::of(&[(Y, 0.75 + rows as f32 * 0.57)]))],
                 shots: vec![
                     shot(0.0, &[(Y, 2.3), (Dist, 7.5), (Yaw, -24.0), (Pitch, 3.0)], &[(Yaw, 2.0)]),
                     shot(4.0, &[(Y, 2.4), (Dist, 6.6), (Pitch, 0.0)], &[(Dist, -0.12)]),
@@ -64,7 +64,7 @@ pub fn make(name: &str, tracks: &[u64]) -> Option<Space> {
             };
             Space {
                 world: World { top: [2, 8, 6], bottom: [2, 16, 10], stars: 0.0, floor: false, fog: 0.045, ambient: 0.5, ..Default::default() },
-                nodes: own(vec![screens(tracks, "Tube", tube, Moves::of(&[(Z, 4.0)])), rib]),
+                nodes: vec![screens(tracks, "Tube", tube, Moves::of(&[(Z, 4.0)])), rib],
                 shots: vec![fly(0.0, &[(Dist, 3.0)], 2.0), fly(8.0, &[(Dist, 3.0), (X, 0.8), (Yaw, 24.0)], -3.0), fly(16.0, &[(Dist, 3.0), (Y, -0.8), (Pitch, -20.0)], 3.0), fly(24.0, &[(Dist, 3.0), (Fov, 85.0)], 6.0)],
                 repeat: 32.0,
                 from: 0.0,
@@ -81,7 +81,7 @@ pub fn make(name: &str, tracks: &[u64]) -> Option<Space> {
             let main = screens(&tracks[..tracks.len().min(1)], "Altar", Copies::default(), Moves::of(&[(Y, 2.9), (Z, -8.5), (Size, 3.2)]));
             Space {
                 world: World { top: [28, 60, 130], bottom: [240, 190, 130], sun: 0.8, sun_color: [255, 220, 150], light_yaw: 38.0, light_pitch: 32.0, stars: 0.0, floor_color: [170, 130, 80], mirror: 0.15, grid: 1.5, grid_color: [120, 86, 50], fog: 0.012, ambient: 0.42, ..Default::default() },
-                nodes: own(vec![slab("Step", 0.1, 11.0, 0.2, 23.0), slab("Floor", 0.3, 9.6, 0.2, 21.5), row(-4.0), row(4.0), slab("Beam", 5.6, 9.6, 0.4, 21.5), roof, side(-3.3, 90.0, half(0)), side(3.3, -90.0, if tracks.len() > 1 { half(1) } else { half(0) }), main]),
+                nodes: vec![slab("Step", 0.1, 11.0, 0.2, 23.0), slab("Floor", 0.3, 9.6, 0.2, 21.5), row(-4.0), row(4.0), slab("Beam", 5.6, 9.6, 0.4, 21.5), roof, side(-3.3, 90.0, half(0)), side(3.3, -90.0, if tracks.len() > 1 { half(1) } else { half(0) }), main],
                 shots: vec![
                     shot(0.0, &[(Y, 2.6), (Z, 6.0), (Dist, 13.0), (Pitch, 6.0), (Yaw, 24.0)], &[(Yaw, -2.0)]),
                     shot(8.0, &[(Y, 2.4), (Z, 4.0), (Dist, 4.0), (Fov, 65.0)], &[(Z, -0.6)]),
@@ -107,7 +107,7 @@ pub fn make(name: &str, tracks: &[u64]) -> Option<Space> {
             };
             Space {
                 world: World { top: [24, 22, 58], bottom: [214, 104, 84], sun: 0.6, sun_color: [255, 150, 90], light_yaw: 172.0, light_pitch: 7.0, stars: 0.5, floor_color: [24, 28, 34], mirror: 0.0, grid: 0.0, fog: 0.024, ambient: 0.55, ..Default::default() },
-                nodes: own(vec![pines, trunks, path(-2.3, 38.0, 0), path(2.3, -38.0, n as usize / 2)]),
+                nodes: vec![pines, trunks, path(-2.3, 38.0, 0), path(2.3, -38.0, n as usize / 2)],
                 shots: vec![
                     shot(0.0, &[(Y, 1.9), (Z, 2.0), (Dist, 4.0)], &[(Z, -0.8)]),
                     shot(8.0, &[(Y, 1.7), (Z, -5.0), (Dist, 4.0), (Yaw, 22.0), (Pitch, -5.0)], &[(Z, -0.8)]),
@@ -124,7 +124,7 @@ pub fn make(name: &str, tracks: &[u64]) -> Option<Space> {
             ball.place.hits.push(Push { track: tracks.first().copied(), prop: Size, amount: 0.05, secs: 0.25, alternate: false });
             Space {
                 world: World { top: [4, 4, 16], bottom: [18, 10, 40], stars: 1.2, sun: 0.5, sun_color: [170, 150, 255], light_yaw: 50.0, light_pitch: 25.0, floor: false, fog: 0.0, ambient: 0.2, ..Default::default() },
-                nodes: own(vec![ball, round(0.0, 4.4, 5.0, n.max(12)), round(1.7, 3.8, -6.0, n.max(10)), round(-1.7, 3.8, -6.0, n.max(10))]),
+                nodes: vec![ball, round(0.0, 4.4, 5.0, n.max(12)), round(1.7, 3.8, -6.0, n.max(10)), round(-1.7, 3.8, -6.0, n.max(10))],
                 shots: vec![shot(0.0, &[(Dist, 11.0), (Pitch, 14.0)], &[(Yaw, 3.0)]), shot(8.0, &[(Dist, 8.5), (Pitch, -10.0), (Roll, 12.0)], &[(Yaw, -4.0)])],
                 repeat: 16.0,
                 from: 0.0,
@@ -135,6 +135,10 @@ pub fn make(name: &str, tracks: &[u64]) -> Option<Space> {
     };
     for (i, n) in s.nodes.iter_mut().enumerate() {
         n.id = i as u64 + 1;
+        // what its screens play is picked by hand
+        if let What::Screens { tracks, .. } = &mut n.what {
+            tracks.clear();
+        }
     }
     Some(s)
 }
@@ -150,9 +154,8 @@ mod tests {
                 let s = make(name, t).unwrap();
                 s.check().unwrap();
                 assert!(s.nodes.iter().all(|n| mesh::build(&n.what).is_ok()), "{name}");
-                let on = HashMap::new();
-                let now = Now { t: 1.0, beat: 2.0, spb: 0.5, onsets: &on };
-                assert!(name == "Empty" || t.is_empty() || items(&s, &now).iter().any(|i| i.track.is_some()), "{name}");
+                // nothing plays on its screens until tracks are picked for them
+                assert!(s.nodes.iter().all(|n| !matches!(&n.what, What::Screens { tracks, .. } if !tracks.is_empty())), "{name}");
             }
         }
         assert!(make("tunnel", &[1]).is_some() && make("nothing", &[1]).is_none());

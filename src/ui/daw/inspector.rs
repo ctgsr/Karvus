@@ -7,8 +7,9 @@ use super::strip::{balance, chips, db_text, fader, peak_box, vmeter_peak, Chip, 
 use super::track_color;
 use crate::app::App;
 use crate::daw::project::{ClipData, TrackKind, TrackSend};
+use crate::ui::fxpanel;
 use crate::ui::theme::*;
-use crate::video::fx::{VideoFx, VideoFxType};
+use crate::video::fx::VideoFx;
 use egui::{vec2, CollapsingHeader, RichText, Ui};
 
 pub fn view(app: &mut App, ui: &mut Ui) {
@@ -359,58 +360,16 @@ fn clip(app: &mut App, ui: &mut Ui, cid: u64) {
     }
 
     // video effects on the clip's picture
+    let fx_cx = fxpanel::FxCx { song: d.project.tracks.iter().map(|t| (t.id, t.name.clone())).collect(), ..Default::default() };
     heading("CLIP VIDEO EFFECTS").show(ui, |ui| {
         let Some((t, i)) = d.project.find_clip_mut(cid) else { return };
         let fx = &mut t.clips[i].video_fx;
         ui.label(RichText::new("On top of the track's video effects, for this clip's notes / picture only.").small().color(pal::text_dim()));
-        let mut act: Option<(usize, i32)> = None;
-        let n = fx.len();
-        for (i, f) in fx.iter_mut().enumerate() {
-            let id = ui.scope_id().with(("cvfx", cid, i));
-            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
-                .show_header(ui, |ui| {
-                    dirty |= ui.checkbox(&mut f.enabled, "").changed();
-                    ui.label(RichText::new(f.kind.name()).small()).hint(f.kind.help());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("×").clicked() {
-                            act = Some((i, 0));
-                        }
-                        if i + 1 < n && ui.small_button("v").clicked() {
-                            act = Some((i, 1));
-                        }
-                        if i > 0 && ui.small_button("^").clicked() {
-                            act = Some((i, -1));
-                        }
-                    });
-                })
-                .body(|ui| {
-                    f.params.resize(f.kind.params().len(), 0.0);
-                    dirty |= super::video::fx_file(ui, f);
-                    for (j, pd) in f.kind.params().iter().enumerate() {
-                        dirty |= crate::ui::widgets::param(ui, ("cvp", cid, i, j), pd, &mut f.params[j]);
-                    }
-                });
+        ui.push_id(("cvfx", cid), |ui| dirty |= fxpanel::chain(ui, fx, &fx_cx, &mut Vec::new()).changed);
+        if let Some(k) = fxpanel::add_button(ui, "+ Video effect") {
+            fx.push(VideoFx::new(k));
+            dirty = true;
         }
-        match act {
-            Some((i, 0)) => {
-                fx.remove(i);
-                dirty = true;
-            }
-            Some((i, dir)) => {
-                fx.swap(i, (i as i32 + dir) as usize);
-                dirty = true;
-            }
-            None => {}
-        }
-        ui.menu_button("+ Video effect", |ui| {
-            for k in VideoFxType::ALL {
-                if ui.button(k.name()).hint(k.help()).clicked() {
-                    fx.push(VideoFx::new(k));
-                    dirty = true;
-                    ui.close();
-                }
-            }
-        });
     });
     if dirty {
         d.snap_dirty = true;

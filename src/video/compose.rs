@@ -8,13 +8,34 @@ use super::fx::{BlendMode, VideoFx, VideoFxType};
 use super::media::{Image, Source};
 use super::model::{Cell, Fit, Lens, Roam, Scene, Transition};
 use super::snap::{Event, Layer, VideoSnap};
+use super::film::{FilmItem, FilmSnap, Pic};
+use effectcraft_effects::{Buf, EffectHost, Image as Fine, LayerPixels, MaskShape, Params};
+use rayon::prelude::*;
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 
 /// Where frames come from (preview and export decode at different sizes).
 pub type Frames<'a> = &'a (dyn Fn(&Path) -> Option<Arc<Source>> + Sync);
 
-#[derive(Clone, Copy)]
+/// Where a placement's picture comes from.
+#[derive(Clone)]
+pub(super) enum Pix<'a> {
+    /// The frame of the layer's file its note is at.
+    File,
+    /// A 3D scene, drawn for it.
+    Space(&'a super::space::SpaceSnap),
+    /// Films inside a film, and what is added to the beat inside.
+    Comp(&'a FilmSnap, f64),
+    /// Letters that move.
+    Text(&'a super::textfx::TextSnap),
+    /// A picture made already (see-through where it is).
+    Still(Arc<Image>),
+    /// All that is under it (an adjustment layer: `on_top_of` fills it in).
+    Below,
+}
+
+#[derive(Clone)]
 pub(super) struct Placement<'a> {
     /// The track's video, or None for a colour fill.
     layer: Option<&'a Layer>,
@@ -31,18 +52,86 @@ pub(super) struct Placement<'a> {
     spb: f64,
     /// Instead of the layer's fit, and after its effects (a note layer of the film).
     fit: Option<Fit>,
-    fx: &'a [VideoFx],
-    /// A 3D scene, drawn for this instead of a frame of a file.
-    space: Option<(&'a VideoSnap, &'a super::space::SpaceSnap)>,
+    fx: Cow<'a, [VideoFx]>,
+    /// Every effect, instead of the layer's, the note's and `fx`.
+    chain: Option<Vec<VideoFx>>,
+    pix: Pix<'a>,
+    snap: &'a VideoSnap,
+    /// The film clip it is, and the film that is in.
+    item: Option<&'a FilmItem>,
+    film: Option<&'a FilmSnap>,
+    /// The frame it is placed in.
+    frame: (f32, f32),
+    /// The clip's box, when `rect` has room around it for what effects drew there.
+    unit: Option<(f32, f32)>,
+    /// The picture is turned round already.
+    flipped: bool,
+    /// How many pictures inside pictures it is.
+    depth: u8,
 }
 
+/// Pictures that need other pictures stop here.
+const DEEPEST: u8 = 5;
+
 impl<'a> Placement<'a> {
-    fn of(snap: &'a VideoSnap, c: &Cell, alpha: f32) -> Option<Self> {
-        match c.slot {
-            Some(s) => Some(Self { layer: Some(snap.layer(s.track)?), fill: [0; 3], rect: c.rect, alpha: c.alpha * alpha, voice: s.voice, delay: s.delay.max(0.0) * snap.spb, lens: s.lens, roam: s.roam, spb: snap.spb, fit: None, fx: &[], space: None }),
-            None => Some(Self { layer: None, fill: c.fill, rect: c.rect, alpha: c.alpha * alpha, voice: 0, delay: 0.0, lens: Lens::default(), roam: Roam::default(), spb: snap.spb, fit: None, fx: &[], space: None }),
+    fn new(snap: &'a VideoSnap, layer: Option<&'a Layer>, rect: [f32; 4], frame: (f32, f32)) -> Self {
+        Self {
+            layer,
+            fill: [0; 3],
+            rect,
+            alpha: 1.0,
+            voice: 0,
+            delay: 0.0,
+            lens: Lens::default(),
+            roam: Roam::default(),
+            spb: snap.spb,
+            fit: None,
+            fx: Cow::Borrowed(&[]),
+            chain: None,
+            pix: Pix::File,
+            snap,
+            item: None,
+            film: None,
+            frame,
+            unit: None,
+            flipped: false,
+            depth: 0,
         }
     }
+
+    fn of(snap: &'a VideoSnap, c: &Cell, alpha: f32, frame: (f32, f32)) -> Option<Self> {
+        let p = Self::new(snap, None, c.rect, frame);
+        let alpha = c.alpha * alpha;
+        match c.slot {
+            Some(s) => Some(Self { layer: Some(snap.layer(s.track)?), alpha, voice: s.voice, delay: s.delay.max(0.0) * snap.spb, lens: s.lens, roam: s.roam, ..p }),
+            None => Some(Self { fill: c.fill, alpha, ..p }),
+        }
+    }
+
+    /// A finished picture in its place.
+    fn still(snap: &'a VideoSnap, img: Arc<Image>, rect: [f32; 4], frame: (f32, f32)) -> Self {
+        Self { pix: Pix::Still(img), fit: Some(Fit::Stretch), flipped: true, chain: Some(Vec::new()), ..Self::new(snap, Some(still_layer()), rect, frame) }
+    }
+
+    /// The effects that are on, in order, and how many of them come before the clip's own.
+    fn effects(&self, layer: &Layer, ev: &Event) -> (Vec<VideoFx>, usize) {
+        if let Some(c) = &self.chain {
+            return (c.clone(), 0);
+        }
+        let mut v: Vec<VideoFx> = layer.fx.iter().chain(ev.fx.iter().flat_map(|v| v.iter())).filter(|f| f.enabled).cloned().collect();
+        let n = v.len();
+        v.extend(self.fx.iter().filter(|f| f.enabled).cloned());
+        (v, n)
+    }
+}
+
+/// One event that never ends, for pictures without a track.
+fn still_layer() -> &'static Layer {
+    static L: std::sync::OnceLock<Layer> = std::sync::OnceLock::new();
+    L.get_or_init(|| {
+        let ev = Event { start: -1e9, end: 1e9, index: 0, steps: [0, 0], key: 60, vel: 127, source: 0, src_start: 0.0, rate: 0.0, src_lo: 0.0, src_hi: 0.0, flip: (false, false), voice: 1, mods: None, fx: None };
+        Layer { track: 0, fit: Fit::Stretch, end: super::model::NoteEnd::Hide, fx: vec![], sources: vec![], events: Arc::new(vec![ev]), voices: Arc::new(vec![vec![0]]), hold_gap: 0.0 }
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -358,7 +447,7 @@ fn noise(a: u32, b: u32) -> f32 {
 
 /// Placements of a scene (base grid and sub-scenes), bottom to top.
 fn scene_placements<'a>(snap: &'a VideoSnap, sc: &Scene, w: f32, h: f32, alpha: f32, out: &mut Vec<Placement<'a>>) {
-    out.extend(sc.cells(w, h).iter().filter_map(|c| Placement::of(snap, c, alpha)));
+    out.extend(sc.cells(w, h).iter().filter_map(|c| Placement::of(snap, c, alpha, (w, h))));
 }
 
 const RH_PINGPONG: usize = 15;
@@ -376,6 +465,341 @@ fn rhythm_step(fx: &VideoFx, ev: &Event, n: u32) -> u32 {
 }
 
 pub(super) fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
+    let pr = match stacked(p, t - p.delay, k, frames) {
+        Some(q) => prepare_one(&q?, t, k, frames)?,
+        None => prepare_one(p, t, k, frames)?,
+    };
+    match p.item.and_then(|i| i.matte) {
+        Some(m) if p.depth < DEEPEST => matted(p, &pr, &m, t, k, frames),
+        _ => Some(pr),
+    }
+}
+
+/// `pr` with the matte's track cutting it, as a picture of the whole frame.
+fn matted(p: &Placement, pr: &Prepared, m: &super::film::Matte, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
+    let (w, h) = (p.frame.0.round().max(1.0) as u32, p.frame.1.round().max(1.0) as u32);
+    let mut img = to_fine(pr, w, h);
+    let by = p.film.and_then(|f| track_image(p.snap, f, m.track, t, k, p.frame, p.depth + 1, frames)).unwrap_or_else(|| Fine::new(w, h));
+    img.data.par_iter_mut().zip(&by.data).for_each(|(a, b)| {
+        let c = if m.luma { 0.2126 * b[0] + 0.7152 * b[1] + 0.0722 * b[2] } else { b[3] }.clamp(0.0, 1.0);
+        let c = if m.invert { 1.0 - c } else { c };
+        a.iter_mut().for_each(|v| *v *= c);
+    });
+    let q = Placement::still(p.snap, Arc::new(to_plain(&img)), [0.0, 0.0, w as f32, h as f32], p.frame);
+    Some(Prepared { blend: pr.blend, ..prepare_one(&q, 0.0, k, frames)? })
+}
+
+/// What a film track shows at `t` by itself, in a frame of its own.
+#[allow(clippy::too_many_arguments)]
+fn track_image(snap: &VideoSnap, film: &FilmSnap, track: u64, t: f64, k: f32, frame: (f32, f32), depth: u8, frames: Frames) -> Option<Fine> {
+    let items: Vec<&FilmItem> = film.items.iter().filter(|i| i.track == track && i.start <= t + 1e-9 && t + 1e-9 < i.end).collect();
+    if items.is_empty() || depth > DEEPEST {
+        return None;
+    }
+    Some(film_image(snap, film, &items, t, k, frame, depth, frames))
+}
+
+/// These clips drawn over nothing.
+#[allow(clippy::too_many_arguments)]
+fn film_image(snap: &VideoSnap, film: &FilmSnap, items: &[&FilmItem], t: f64, k: f32, frame: (f32, f32), depth: u8, frames: Frames) -> Fine {
+    let (w, h) = (frame.0.round().max(1.0) as u32, frame.1.round().max(1.0) as u32);
+    let mut out = Fine::new(w, h);
+    // (everything between adjustment layers and the song's picture at once)
+    let mut run: Vec<&FilmItem> = Vec::new();
+    let flush = |run: &mut Vec<&FilmItem>, out: &mut Fine| {
+        let list = film_placements(snap, film, std::mem::take(run), t, frame.0, frame.1, depth);
+        blend_into(out, &prepare_list(&list, t, k, frames));
+    };
+    for i in items {
+        match &i.pic {
+            Pic::Song => {
+                flush(&mut run, &mut out);
+                let mut img = Image::new(w, h);
+                let alone = VideoSnap { film: None, ..snap.clone() };
+                if depth < DEEPEST {
+                    draw_plan(&alone, t, &mut img, k, frames);
+                    out.data.par_iter_mut().zip(img.px.par_chunks_exact(4)).for_each(|(o, p)| *o = [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0, 1.0]);
+                }
+            }
+            Pic::Adjust(_) => {
+                flush(&mut run, &mut out);
+                let below = Arc::new(to_plain(&out));
+                for mut p in film_placements(snap, film, vec![i], t, frame.0, frame.1, depth) {
+                    p.pix = Pix::Still(below.clone());
+                    let whole = p.alpha >= 1.0 && i.masks.is_empty() && i.matte.is_none();
+                    let v = prepare_list(&[p], t, k, frames);
+                    if whole && v.iter().all(|p| p.blend == BlendMode::Normal) {
+                        out.data.fill([0.0; 4]);
+                    }
+                    blend_into(&mut out, &v);
+                }
+            }
+            _ => run.push(i),
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// Prepared cells over a see-through picture.
+fn blend_into(out: &mut Fine, list: &[Prepared]) {
+    let w = out.width as usize;
+    if list.is_empty() || w == 0 {
+        return;
+    }
+    out.data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for p in list.iter().filter(|p| (p.clip[1]..p.clip[3]).contains(&(y as i32))) {
+            for x in p.clip[0].max(0)..p.clip[2].min(w as i32) {
+                let o = pixel(p, x, y as i32);
+                if o[3] <= 0.0 {
+                    continue;
+                }
+                let d = &mut row[x as usize];
+                let b = d[3];
+                if b <= 0.0 {
+                    *d = o;
+                    continue;
+                }
+                for c in 0..3 {
+                    d[c] = b * p.blend.apply(d[c] / b, o[c], o[3]).clamp(0.0, 1.0) + (1.0 - b) * o[c];
+                }
+                d[3] = o[3] + b * (1.0 - o[3]);
+            }
+        }
+    });
+}
+
+/// A prepared cell alone, on nothing.
+fn to_fine(p: &Prepared, w: u32, h: u32) -> Fine {
+    let mut out = Fine::new(w, h);
+    out.data.par_chunks_mut(w.max(1) as usize).enumerate().for_each(|(y, row)| {
+        let y = y as i32;
+        if (p.clip[1]..p.clip[3]).contains(&y) {
+            for x in p.clip[0].max(0)..p.clip[2].min(w as i32) {
+                row[x as usize] = pixel(p, x, y);
+            }
+        }
+    });
+    out
+}
+
+/// 8 bits, with plain colours beside their opacity; the colour of the edge goes on into what is
+/// see-through, so scaling leaves no dark rim.
+fn to_plain(f: &Fine) -> Image {
+    let mut img = Image::new(f.width, f.height);
+    let w = f.width as usize;
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    img.px.par_chunks_mut(w.max(1) * 4).enumerate().for_each(|(y, row)| {
+        for (x, o) in row.chunks_exact_mut(4).enumerate() {
+            let p = f.data[y * w + x];
+            // (NaN too)
+            if p[3] > 0.0 {
+                let a = p[3].min(1.0);
+                o.copy_from_slice(&[byte(p[0] / a), byte(p[1] / a), byte(p[2] / a), byte(a)]);
+            } else {
+                let near = [(-1i32, 0i32), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)].iter().find_map(|(dx, dy)| {
+                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                    let inside = nx >= 0 && ny >= 0 && nx < w as i32 && ny < f.height as i32;
+                    inside.then(|| f.data[ny as usize * w + nx as usize]).filter(|p| p[3] > 0.0)
+                });
+                if let Some(p) = near {
+                    o.copy_from_slice(&[byte(p[0] / p[3]), byte(p[1] / p[3]), byte(p[2] / p[3]), 0]);
+                }
+            }
+        }
+    });
+    img
+}
+
+/// `b` with as much room on each side of the picture's middle, so it turns around that.
+fn centred(b: Buf, size: [f64; 2]) -> Buf {
+    let (w, h) = (b.img.width as f64, b.img.height as f64);
+    let (cx, cy) = b.to_px([size[0] * 0.5, size[1] * 0.5]);
+    let half = |c: f64, n: f64| c.max(n - c).ceil().clamp(1.0, 4096.0);
+    let (hw, hh) = (half(cx, w), half(cy, h));
+    if (cx - w * 0.5).abs() < 0.01 && (cy - h * 0.5).abs() < 0.01 && w <= 8192.0 && h <= 8192.0 {
+        return b;
+    }
+    let (dx, dy) = ((hw - cx).round() as i64, (hh - cy).round() as i64);
+    let mut img = Fine::new(hw as u32 * 2, hh as u32 * 2);
+    let (nw, ow) = (img.width as i64, b.img.width as i64);
+    for y in 0..b.img.height as i64 {
+        let to = y + dy;
+        if to < 0 || to >= img.height as i64 {
+            continue;
+        }
+        let (from, till) = ((-dx).max(0), ow.min(nw - dx));
+        if from < till {
+            img.data[(to * nw + from + dx) as usize..(to * nw + till + dx) as usize].copy_from_slice(&b.img.data[(y * ow + from) as usize..(y * ow + till) as usize]);
+        }
+    }
+    Buf { img, offset: [b.offset[0] + dx as f64, b.offset[1] + dy as f64], scale: b.scale }
+}
+
+/// A clip with effects that need its whole picture (or masks): those done, as a picture in its
+/// place with the effects that are left. None: it has none. Some(None): nothing shows.
+fn stacked<'a>(p: &Placement<'a>, t: f64, k: f32, frames: Frames) -> Option<Option<Placement<'a>>> {
+    let layer = p.layer.filter(|_| p.chain.is_none())?;
+    let (ev, _) = layer.active_voice(t, p.voice)?;
+    let lib = |f: &VideoFx| f.enabled && matches!(f.kind, VideoFxType::Lib(_));
+    let any = layer.fx.iter().chain(ev.fx.iter().flat_map(|v| v.iter())).chain(p.fx.iter()).any(lib);
+    let masked = p.item.is_some_and(|i| i.masks.iter().any(|m| m.enabled && m.mode != super::mask::MaskMode::Path));
+    if !any && !masked {
+        return None;
+    }
+    let (w, h) = (p.rect[2] - p.rect[0], p.rect[3] - p.rect[1]);
+    if w < 1.0 || h < 1.0 || p.alpha <= 0.001 {
+        return Some(None);
+    }
+    Some(stack(p, t, k, frames, None).map(|(b, rest)| {
+        let size = [(w / k) as f64, (h / k) as f64];
+        let b = centred(b, size);
+        // back to the size it has in the frame
+        let s = k as f64 / b.scale;
+        let (hw, hh) = ((b.img.width as f64 * s * 0.5) as f32, (b.img.height as f64 * s * 0.5) as f32);
+        let (mut cx, mut cy) = ((p.rect[0] + p.rect[2]) * 0.5, (p.rect[1] + p.rect[3]) * 0.5);
+        let d = p.roam.wander(t, p.spb);
+        (cx, cy) = (cx + d.0 * w, cy + d.1 * h);
+        Placement {
+            rect: [cx - hw, cy - hh, cx + hw, cy + hh],
+            pix: Pix::Still(Arc::new(to_plain(&b.img))),
+            fit: Some(Fit::Stretch),
+            lens: Lens::default(),
+            roam: Roam { rotate: p.roam.rotate, ..Default::default() },
+            chain: Some(rest),
+            unit: Some((w, h)),
+            flipped: true,
+            ..p.clone()
+        }
+    }))
+}
+
+/// The clip's picture through its effects: up to the last one that needs all of it (the rest
+/// comes back), or only the first `upto` after its masks.
+fn stack(p: &Placement, t: f64, k: f32, frames: Frames, upto: Option<usize>) -> Option<(Buf, Vec<VideoFx>)> {
+    let layer = p.layer?;
+    let (ev, _) = layer.active_voice(t, p.voice)?;
+    let (chain, base) = p.effects(layer, ev);
+    let lib = |f: &VideoFx| matches!(f.kind, VideoFxType::Lib(_));
+    let first = chain.iter().position(lib).unwrap_or(chain.len());
+    let masks = p.item.map(|i| &i.masks[..]).unwrap_or(&[]);
+    let start = if masks.is_empty() { first } else { base.min(first) };
+    let end = upto.map_or(chain.len(), |n| (start + n).min(chain.len()));
+    let (w, h) = (p.rect[2] - p.rect[0], p.rect[3] - p.rect[1]);
+    let (iw, ih) = (w.round().clamp(1.0, 4096.0), h.round().clamp(1.0, 4096.0));
+    let plain = Placement { rect: [0.0, 0.0, iw, ih], alpha: 1.0, delay: 0.0, item: None, ..p.clone() };
+    let q = Placement { roam: Roam { crop: p.roam.crop, ..Default::default() }, chain: Some(chain[..start].to_vec()), ..plain.clone() };
+    let mut img = to_fine(&prepare_one(&q, t, k, frames)?, iw as u32, ih as u32);
+    let clip_beat = p.item.map_or(0.0, |i| p.snap.tempo.beat(t) - i.motion.beat);
+    if let Some(c) = super::mask::cover(masks, clip_beat, iw as usize, ih as usize) {
+        img.data.par_iter_mut().zip(&c).for_each(|(p, c)| p.iter_mut().for_each(|v| *v *= c));
+    }
+    let size = [(w / k) as f64, (h / k) as f64];
+    let shapes: Vec<MaskShape> = masks
+        .iter()
+        .filter(|m| m.enabled)
+        .map(|m| MaskShape { name: m.name.clone(), points: m.line(clip_beat, size[0] as f32, size[1] as f32).into_iter().map(|p| [p[0] as f64, p[1] as f64]).collect(), closed: m.closed, inverted: m.invert })
+        .collect();
+    let mut b = Buf { img, offset: [0.0; 2], scale: (iw / (w / k)) as f64 };
+    let mut i = start;
+    while i < end {
+        if let VideoFxType::Lib(id) = chain[i].kind {
+            let host = Host { p, t, k, frames, start: ev.start, index: i - start, fx: &chain[i], id };
+            b = super::fxlib::run(&chain[i], id, b, &super::fxlib::At { time: t - ev.start, song: t, size, fps: p.snap.fps.max(1) as f64, masks: &shapes, host: &host, index: i - start });
+            i += 1;
+            continue;
+        }
+        let j = chain[i..end].iter().position(lib).map(|n| i + n);
+        if j.is_none() && upto.is_none() {
+            break;
+        }
+        let j = j.unwrap_or(end);
+        b = centred(b, size);
+        let (bw, bh) = (b.img.width, b.img.height);
+        let q = Placement {
+            rect: [0.0, 0.0, bw as f32, bh as f32],
+            pix: Pix::Still(Arc::new(to_plain(&b.img))),
+            fit: Some(Fit::Stretch),
+            lens: Lens::default(),
+            roam: Roam::default(),
+            chain: Some(chain[i..j].to_vec()),
+            unit: Some((iw, ih)),
+            flipped: true,
+            ..plain.clone()
+        };
+        b.img = prepare_one(&q, t, k, frames).map_or_else(|| Fine::new(bw, bh), |p| to_fine(&p, bw, bh));
+        i = j;
+    }
+    // how it mixes with what is under it is for the end
+    let mut rest: Vec<VideoFx> = chain[..i].iter().filter(|f| f.kind == VideoFxType::Blend).cloned().collect();
+    rest.extend_from_slice(&chain[i..]);
+    Some((b, rest))
+}
+
+/// What library effects can ask for.
+struct Host<'b, 'a> {
+    p: &'b Placement<'a>,
+    t: f64,
+    k: f32,
+    frames: Frames<'b>,
+    start: f64,
+    index: usize,
+    fx: &'b VideoFx,
+    id: super::fxlib::LibId,
+}
+
+impl Host<'_, '_> {
+    fn track(&self, id: u64, t: f64) -> Option<LayerPixels> {
+        if id & super::fxlib::SONG != 0 {
+            return None;
+        }
+        let img = track_image(self.p.snap, self.p.film?, id, t, self.k, self.p.frame, self.p.depth + 1, self.frames)?;
+        let size = [(self.p.frame.0 / self.k) as f64, (self.p.frame.1 / self.k) as f64];
+        Some(LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: self.k as f64 }, size })
+    }
+    fn beat(&self, t: f64) -> f64 {
+        self.p.snap.tempo.beat(t) - self.p.item.map_or(0.0, |i| i.motion.beat)
+    }
+}
+
+impl EffectHost for Host<'_, '_> {
+    fn layer(&self, id: u64, _: bool) -> Option<LayerPixels> {
+        self.track(id, self.t)
+    }
+    fn layer_at(&self, id: u64, t: f64, _: bool) -> Option<LayerPixels> {
+        self.track(id, t)
+    }
+    fn layer_source_at(&self, id: u64, t: f64) -> Option<LayerPixels> {
+        self.track(id, t)
+    }
+    fn audio(&self, id: u64, start: f64, frames: usize, rate: u32) -> Option<Vec<f32>> {
+        self.p.snap.sound.as_ref()?.part(id, start, frames, rate)
+    }
+    fn self_at(&self, t: f64, n: usize) -> Option<Buf> {
+        if self.p.depth >= DEEPEST || matches!(self.p.pix, Pix::Still(_)) {
+            return None;
+        }
+        let t = self.start + t;
+        let mut p = Placement { depth: self.p.depth + 1, ..self.p.clone() };
+        if let Some(i) = p.item {
+            p.fx = i.effects(self.p.snap.tempo.beat(t));
+        }
+        stack(&p, t, self.k, self.frames, Some(n.min(self.index))).map(|b| b.0)
+    }
+    fn comp_time_at_layer(&self, t: f64) -> Option<f64> {
+        Some(self.start + t)
+    }
+    fn layer_time_at_comp(&self, t: f64) -> Option<f64> {
+        Some(t - self.start)
+    }
+    fn params_at(&self, t: f64) -> Option<Params> {
+        let own = self.p.item?.fx.iter().find(|f| f.id == self.fx.id)?.at(self.beat(self.start + t));
+        let r = self.p.rect;
+        Some(super::fxlib::params(&own, self.id, [((r[2] - r[0]) / self.k) as f64, ((r[3] - r[1]) / self.k) as f64]))
+    }
+}
+
+fn prepare_one(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
     let [x0, y0, x1, y1] = p.rect;
     let (w, h) = (x1 - x0, y1 - y0);
     if w < 1.0 || h < 1.0 || p.alpha <= 0.001 {
@@ -418,19 +842,35 @@ pub(super) fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<P
     let t = t - p.delay;
     let (ev, at) = layer.active_voice(t, p.voice)?;
     // a Rhythm ping-pong / whirl plays its notes backwards on every other step
-    let fxs = || layer.fx.iter().chain(ev.fx.iter().flat_map(|v| v.iter())).chain(p.fx.iter()).filter(|f| f.enabled);
+    let chain: Vec<&VideoFx> = match &p.chain {
+        Some(c) => c.iter().filter(|f| f.enabled).collect(),
+        None => layer.fx.iter().chain(ev.fx.iter().flat_map(|v| v.iter())).chain(p.fx.iter()).filter(|f| f.enabled).collect(),
+    };
+    let fxs = || chain.iter().copied();
     let backwards = fxs().filter(|f| f.kind == VideoFxType::Rhythm).any(|f| matches!(f.p(0).round() as usize, RH_PINGPONG | RH_WHIRL) && rhythm_step(f, ev, 2) == 1);
     let at = if backwards { (ev.start + ev.end - at).clamp(ev.start, ev.end) } else { at };
     // (a hair early when going backwards: the frame ending there, not the one starting)
-    let (img, src_alpha) = match p.space {
+    let fine = || p.lens.zoom.max(1.0).min(4096.0 / w.max(h)).max(0.05);
+    let (img, src_alpha) = match &p.pix {
         // as fine as it is seen (within reason, when it is zoomed far in)
-        Some((snap, s)) => {
-            let f = p.lens.zoom.max(1.0).min(4096.0 / w.max(h)).max(0.05);
-            (super::space::draw::render(snap, s, t, (w * f).round() as u32, (h * f).round() as u32, frames)?, !s.space.world.sky)
+        Pix::Space(s) => (super::space::draw::render(p.snap, s, t, (w * fine()).round() as u32, (h * fine()).round() as u32, frames)?, !s.space.world.sky),
+        Pix::Comp(f, by) => {
+            if p.depth >= DEEPEST {
+                return None;
+            }
+            // (its frame has the video's shape, whatever box shows it)
+            let (fw, fh) = ((p.frame.0 * fine()).round().max(1.0), (p.frame.1 * fine()).round().max(1.0));
+            let t = p.snap.tempo.secs((p.snap.tempo.beat(t) + by).max(0.0));
+            let items: Vec<&FilmItem> = f.items.iter().filter(|i| i.shown && i.start <= t + 1e-9 && t + 1e-9 < i.end).collect();
+            (Arc::new(to_plain(&film_image(p.snap, f, &items, t, k * fw / p.frame.0, (fw, fh), p.depth + 1, frames))), true)
         }
-        None => {
+        Pix::Text(x) => (Arc::new(x.draw(t, p.snap.tempo.beat(t), (h * fine()).round().max(1.0) as u32)), true),
+        Pix::Still(i) => (i.clone(), true),
+        Pix::Below => return None,
+        Pix::File => {
             let path = layer.sources.get(ev.source)?;
-            (frames(path)?.frame_at(ev.src_time(at) - if ev.rate < 0.0 { 1e-4 } else { 0.0 })?, super::text::is_text(path))
+            let secs = p.item.and_then(|i| i.motion.time(p.snap.tempo.beat(t))).unwrap_or_else(|| ev.src_time(at) - if ev.rate < 0.0 { 1e-4 } else { 0.0 });
+            (frames(path)?.frame_at(secs)?, super::text::is_text(path))
         }
     };
     let cr = p.roam.crop_rect();
@@ -451,9 +891,9 @@ pub(super) fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<P
     // the cell: its centre wanders with the drift, and it may be turned
     let (mut ccx, mut ccy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
     if p.roam.drift > 0.0 {
-        let ph = (t / (p.roam.drift_beats.max(0.25) as f64 * p.spb).max(1e-3) * std::f64::consts::TAU) as f32;
-        ccx += p.roam.drift * w * ph.sin();
-        ccy += p.roam.drift * h * (ph * 0.73 + 1.3).sin();
+        let d = p.roam.wander(t, p.spb);
+        ccx += d.0 * w;
+        ccy += d.1 * h;
     }
     let (cell, clip) = if p.roam.rotate != 0.0 || p.roam.drift > 0.0 {
         let (s, c) = p.roam.rotate.to_radians().sin_cos();
@@ -465,6 +905,8 @@ pub(super) fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<P
     } else {
         (None, clip)
     };
+    // what effects measure by
+    let (w, h) = p.unit.unwrap_or((w, h));
     let (mut cx, mut cy) = (ccx + p.lens.x * w, ccy + p.lens.y * h);
     let mut zoom = p.lens.zoom.max(0.01);
     let mut rot = p.lens.rotate + p.roam.rotate;
@@ -492,6 +934,8 @@ pub(super) fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<P
                 cy += v(2) * h;
                 rot += v(3);
             }
+            // (done before, on the whole picture: `stacked`)
+            VideoFxType::Lib(_) => {}
             VideoFxType::Pulse => zoom *= 1.0 + v(0) * (-dt * 1000.0 / v(1).max(1.0)).exp(),
             VideoFxType::Hit => zoom *= hit_zoom(v(0).round() as usize, v(1), v(2) / 1000.0, dt, (ev.end - ev.start).max(1e-3) as f32),
             VideoFxType::Spin => rot += v(0) * ev.index as f32,
@@ -769,8 +1213,8 @@ pub(super) fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<P
         sin,
         inv_sx: 1.0 / sx,
         inv_sy: 1.0 / sy,
-        flip_h: (ev.flip.0 ^ rflip.0) != p.lens.flip_h,
-        flip_v: (ev.flip.1 ^ rflip.1) != p.lens.flip_v,
+        flip_h: rflip.0 ^ (!p.flipped && ev.flip.0 != p.lens.flip_h),
+        flip_v: rflip.1 ^ (!p.flipped && ev.flip.1 != p.lens.flip_v),
         mirror,
         pix,
         ops,
@@ -1353,6 +1797,31 @@ fn put(d: &mut [u8], o: [f32; 4], mode: BlendMode) {
     d[3] = 255;
 }
 
+/// What a cell (its shadow and outline too) puts on a pixel: colour times coverage, coverage.
+fn pixel(p: &Prepared, x: i32, y: i32) -> [f32; 4] {
+    let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+    let mut o = [0.0f32; 4];
+    if let Some(m) = &p.mask {
+        if let Some((col, dx, dy, op)) = m.shadow {
+            let a = m.at(&m.soft, fx - dx, fy - dy, 0.0) * op * p.alpha;
+            if a > 0.002 {
+                over(&mut o, col, a);
+            }
+        }
+        if let Some((col, th, soft, op)) = m.outline {
+            let dist = m.at(&m.dist, fx, fy, 1e6);
+            let a = (1.0 - smoothstep(th * (1.0 - soft), th + 0.5, dist)) * op * p.alpha;
+            if a > 0.002 {
+                over(&mut o, col, a);
+            }
+        }
+    }
+    if let Some((c, a)) = shade(p, x, y, fx, fy) {
+        over(&mut o, c, a);
+    }
+    o
+}
+
 fn raster(p: &Prepared, band: &mut [u8], y_start: i32, width: i32) {
     let rows = (band.len() / (width as usize * 4)) as i32;
     let ya = p.clip[1].max(y_start);
@@ -1362,27 +1831,8 @@ fn raster(p: &Prepared, band: &mut [u8], y_start: i32, width: i32) {
     for y in ya..yb {
         let row = ((y - y_start) * width) as usize * 4;
         for x in xa..xb {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
             let i = row + x as usize * 4;
-            let mut o = [0.0f32; 4];
-            if let Some(m) = &p.mask {
-                if let Some((col, dx, dy, op)) = m.shadow {
-                    let a = m.at(&m.soft, fx - dx, fy - dy, 0.0) * op * p.alpha;
-                    if a > 0.002 {
-                        over(&mut o, col, a);
-                    }
-                }
-                if let Some((col, th, soft, op)) = m.outline {
-                    let dist = m.at(&m.dist, fx, fy, 1e6);
-                    let a = (1.0 - smoothstep(th * (1.0 - soft), th + 0.5, dist)) * op * p.alpha;
-                    if a > 0.002 {
-                        over(&mut o, col, a);
-                    }
-                }
-            }
-            if let Some((c, a)) = shade(p, x, y, fx, fy) {
-                over(&mut o, c, a);
-            }
+            let o = pixel(p, x, y);
             if o[3] > 0.0 {
                 put(&mut band[i..i + 4], o, p.blend);
             }
@@ -1418,17 +1868,17 @@ fn fill(out: &mut Image, bg: [u8; 3]) {
 fn with_echoes<'a>(list: &[Placement<'a>]) -> Vec<Placement<'a>> {
     let mut out = Vec::with_capacity(list.len());
     for p in list {
-        if let Some(fx) = p.layer.and_then(|l| l.fx.iter().chain(p.fx).find(|f| f.enabled && f.kind == VideoFxType::Echo)) {
+        if let Some(fx) = p.layer.filter(|_| p.chain.is_none()).and_then(|l| l.fx.iter().chain(p.fx.iter()).find(|f| f.enabled && f.kind == VideoFxType::Echo)) {
             let n = (fx.p(0).round() as usize).clamp(1, 8);
             for i in (1..=n).rev() {
-                let mut e = *p;
+                let mut e = p.clone();
                 e.delay += i as f64 * fx.p(1).max(0.01) as f64 * p.spb;
                 e.alpha *= fx.p(2).clamp(0.0, 1.0).powi(i as i32);
                 e.lens.zoom *= fx.p(3).max(0.05).powi(i as i32);
                 out.push(e);
             }
         }
-        out.push(*p);
+        out.push(p.clone());
     }
     out
 }
@@ -1471,7 +1921,7 @@ fn draw(out: &mut Image, list: &[Placement], t: f64, k: f32, frames: Frames) {
 }
 
 fn render_scene(snap: &VideoSnap, sc: usize, t: f64, out: &mut Image, k: f32, frames: Frames) {
-    let (bg, list) = scene_list(snap, sc, t, out.w as f32, out.h as f32);
+    let (bg, list) = scene_list(snap, sc, t, out.w as f32, out.h as f32, k, frames);
     fill(out, bg);
     draw(out, &list, t, k, frames);
 }
@@ -1510,11 +1960,11 @@ pub(super) enum Plan<'a> {
 }
 
 /// The plan of the frame at time `t`, `w` × `h` pixels (`snap` is already `at(t)`).
-pub(super) fn plan<'a>(snap: &'a VideoSnap, t: f64, w: f32, h: f32) -> Plan<'a> {
+pub(super) fn plan<'a>(snap: &'a VideoSnap, t: f64, w: f32, h: f32, k: f32, frames: Frames) -> Plan<'a> {
     if let Some(f) = &snap.film {
         let (clips, song, _) = f.at(t);
         if !song {
-            return Plan::Cells(f.bg, film_placements(snap, clips, t, w, h));
+            return Plan::Cells(f.bg, on_top_of(film_placements(snap, f, clips, t, w, h, 0), t, w, h, k, frames, || plain(f.bg, w, h)));
         }
     }
     let (prev, cur, tr, p, curve) = snap.transition_at(t);
@@ -1536,7 +1986,7 @@ pub(super) fn plan<'a>(snap: &'a VideoSnap, t: f64, w: f32, h: f32) -> Plan<'a> 
             let (ca, cb) = (a.cells(w, h), b.cells(w, h));
             // the same track and voice on the same layer is the same cell
             let same = |x: &Cell, y: &Cell| x.layer == y.layer && x.slot.zip(y.slot).is_some_and(|(s, t)| s.track == t.track && s.voice == t.voice);
-            let (bg, mut list) = under_scene(snap, bg, t, w, h);
+            let (bg, mut list) = under_scene(snap, bg, t, w, h, k, frames);
             // cells only in the old scene leave (fade, or fly out), below the rest
             let dot = |r: [f32; 4]| {
                 let (x, y) = ((r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5);
@@ -1544,21 +1994,21 @@ pub(super) fn plan<'a>(snap: &'a VideoSnap, t: f64, w: f32, h: f32) -> Plan<'a> 
             };
             for c in ca.iter().filter(|c| !cb.iter().any(|x| same(c, x))) {
                 if tr == Transition::Grow && c.slot.is_some() {
-                    list.extend(Placement::of(snap, &Cell { rect: lerp_rect(c.rect, dot(c.rect), e), ..*c }, 1.0));
+                    list.extend(Placement::of(snap, &Cell { rect: lerp_rect(c.rect, dot(c.rect), e), ..*c }, 1.0, (w, h)));
                 } else if tr == Transition::Land && c.slot.is_some() {
                     let rect = lerp_rect(c.rect, off_screen(c.rect, w, h), e);
-                    list.extend(Placement::of(snap, &Cell { rect, ..*c }, 1.0));
+                    list.extend(Placement::of(snap, &Cell { rect, ..*c }, 1.0, (w, h)));
                 } else {
-                    list.extend(Placement::of(snap, c, 1.0 - eb));
+                    list.extend(Placement::of(snap, c, 1.0 - eb, (w, h)));
                 }
             }
             for c in &cb {
                 match ca.iter().find(|x| same(x, c)) {
-                    Some(o) => list.extend(Placement::of(snap, &Cell { rect: lerp_rect(o.rect, c.rect, e), alpha: o.alpha + (c.alpha - o.alpha) * eb, ..*c }, 1.0)),
+                    Some(o) => list.extend(Placement::of(snap, &Cell { rect: lerp_rect(o.rect, c.rect, e), alpha: o.alpha + (c.alpha - o.alpha) * eb, ..*c }, 1.0, (w, h))),
                     // new cells fade in, or land from the nearest edge
-                    None if tr == Transition::Grow && c.slot.is_some() => list.extend(Placement::of(snap, &Cell { rect: lerp_rect(dot(c.rect), c.rect, e), ..*c }, 1.0)),
-                    None if tr == Transition::Land && c.slot.is_some() => list.extend(Placement::of(snap, &Cell { rect: lerp_rect(off_screen(c.rect, w, h), c.rect, e), ..*c }, 1.0)),
-                    None => list.extend(Placement::of(snap, c, eb)),
+                    None if tr == Transition::Grow && c.slot.is_some() => list.extend(Placement::of(snap, &Cell { rect: lerp_rect(dot(c.rect), c.rect, e), ..*c }, 1.0, (w, h))),
+                    None if tr == Transition::Land && c.slot.is_some() => list.extend(Placement::of(snap, &Cell { rect: lerp_rect(off_screen(c.rect, w, h), c.rect, e), ..*c }, 1.0, (w, h))),
+                    None => list.extend(Placement::of(snap, c, eb, (w, h))),
                 }
             }
             Plan::Cells(bg, list)
@@ -1611,38 +2061,70 @@ pub(super) fn pick(tr: Transition, e: f32, x: i32, y: i32, w: i32, h: i32) -> (b
 }
 
 /// A scene on its own: its background and placements, on top of the film clips under it.
-pub(super) fn scene_list<'a>(snap: &'a VideoSnap, sc: usize, t: f64, w: f32, h: f32) -> ([u8; 3], Vec<Placement<'a>>) {
-    let (bg, mut list) = under_scene(snap, snap.scenes[sc].bg, t, w, h);
+pub(super) fn scene_list<'a>(snap: &'a VideoSnap, sc: usize, t: f64, w: f32, h: f32, k: f32, frames: Frames) -> ([u8; 3], Vec<Placement<'a>>) {
+    let (bg, mut list) = under_scene(snap, snap.scenes[sc].bg, t, w, h, k, frames);
     scene_placements(snap, &snap.scenes[sc], w, h, 1.0, &mut list);
     (bg, list)
 }
 
 /// What is under the song's picture: with film clips there, its background is see-through.
-fn under_scene<'a>(snap: &'a VideoSnap, bg: [u8; 3], t: f64, w: f32, h: f32) -> ([u8; 3], Vec<Placement<'a>>) {
+fn under_scene<'a>(snap: &'a VideoSnap, bg: [u8; 3], t: f64, w: f32, h: f32, k: f32, frames: Frames) -> ([u8; 3], Vec<Placement<'a>>) {
     let Some(f) = &snap.film else { return (bg, Vec::new()) };
     let (under, _, _) = f.at(t);
-    if under.is_empty() { (bg, Vec::new()) } else { (f.bg, film_placements(snap, under, t, w, h)) }
+    if under.is_empty() { (bg, Vec::new()) } else { (f.bg, on_top_of(film_placements(snap, f, under, t, w, h, 0), t, w, h, k, frames, || plain(f.bg, w, h))) }
 }
 
-fn film_placements<'a>(snap: &'a VideoSnap, items: Vec<&'a super::film::FilmItem>, t: f64, w: f32, h: f32) -> Vec<Placement<'a>> {
-    use super::film::Pic;
+fn plain(bg: [u8; 3], w: f32, h: f32) -> Image {
+    let mut i = Image::new(w as u32, h as u32);
+    fill(&mut i, bg);
+    i
+}
+
+/// `list` with its adjustment layers given what is under them: up to the last one, everything
+/// becomes one picture. `base` is what is under the list.
+fn on_top_of<'a>(mut list: Vec<Placement<'a>>, t: f64, w: f32, h: f32, k: f32, frames: Frames, base: impl FnOnce() -> Image) -> Vec<Placement<'a>> {
+    let Some(last) = list.iter().rposition(|p| matches!(p.pix, Pix::Below)) else { return list };
+    let snap = list[last].snap;
+    let mut img = base();
+    let rest = list.split_off(last + 1);
+    let mut top = list.pop();
+    let mut run: Vec<Placement> = Vec::new();
+    for mut p in list {
+        if matches!(p.pix, Pix::Below) {
+            draw(&mut img, &run, t, k, frames);
+            run.clear();
+            p.pix = Pix::Still(Arc::new(img.clone()));
+        }
+        run.push(p);
+    }
+    draw(&mut img, &run, t, k, frames);
+    let img = Arc::new(img);
+    if let Some(p) = &mut top {
+        p.pix = Pix::Still(img.clone());
+    }
+    let mut out = vec![Placement::still(snap, img, [0.0, 0.0, w, h], (w, h))];
+    out.extend(top);
+    out.extend(rest);
+    out
+}
+
+fn film_placements<'a>(snap: &'a VideoSnap, film: &'a FilmSnap, items: Vec<&'a FilmItem>, t: f64, w: f32, h: f32, depth: u8) -> Vec<Placement<'a>> {
     let beat = snap.tempo.beat(t);
     items
         .into_iter()
         .filter_map(|i| {
-            let mut space = None;
-            let (layer, voice, delay, fx): (_, _, _, &[VideoFx]) = match &i.pic {
+            let (layer, voice, delay, pix) = match &i.pic {
                 Pic::Song => return None,
-                Pic::Space(l, s) => {
-                    space = Some((snap, &**s));
-                    (l, 0, 0.0, &[])
-                }
-                Pic::Own(l) => (l, 0, 0.0, &[]),
-                Pic::Notes { track, voice, delay, fx } => (snap.layer(*track)?, *voice, delay * snap.spb, fx),
+                Pic::Space(l, s) => (l, 0, 0.0, Pix::Space(s)),
+                Pic::Own(l) => (l, 0, 0.0, Pix::File),
+                Pic::Text(l, x) => (l, 0, 0.0, Pix::Text(x)),
+                Pic::Comp(l, f, by) => (l, 0, 0.0, Pix::Comp(f, *by)),
+                Pic::Adjust(l) => (l, 0, 0.0, Pix::Below),
+                Pic::Notes { track, voice, delay } => (snap.layer(*track)?, *voice, delay * snap.spb, Pix::File),
             };
             let (rect, alpha, lens, rotate) = i.motion.place(t, beat, w, h);
             let lens = Lens { flip_h: i.flip.0, flip_v: i.flip.1, ..lens };
-            Some(Placement { layer: Some(layer), fill: [0; 3], rect, alpha: alpha * i.faded(t), voice, delay, lens, roam: Roam { rotate, ..i.roam }, spb: snap.spb, fit: Some(i.fit), fx, space })
+            Some(Placement { alpha: alpha * i.faded(t), voice, delay, lens, roam: Roam { rotate, ..i.roam }, fit: Some(i.fit), fx: i.effects(beat), pix, item: Some(i), film: Some(film), depth, ..Placement::new(snap, Some(layer), rect, (w, h)) })
         })
         .collect()
 }
@@ -1665,7 +2147,7 @@ pub(super) fn cell_image(snap: &VideoSnap, layer: &Layer, voice: u32, t: f64, (w
     };
     let mut out = Image::new(w, h);
     fill(&mut out, [0; 3]);
-    let p = Placement { layer: Some(layer), fill: [0; 3], rect: [0.0, 0.0, w as f32, h as f32], alpha: 1.0, voice, delay: 0.0, lens: Lens::default(), roam: Roam::default(), spb: snap.spb, fit: None, fx: &[], space: None };
+    let p = Placement { voice, ..Placement::new(snap, Some(layer), [0.0, 0.0, w as f32, h as f32], (w as f32, h as f32)) };
     let k = h as f32 / snap.height.max(1) as f32;
     // (the screens of a scene are drawn side by side already: no threads for each)
     let list: Vec<Prepared> = with_echoes(&[p]).iter().filter_map(|p| prepare(p, t, k, frames)).collect();
@@ -1676,10 +2158,14 @@ pub(super) fn cell_image(snap: &VideoSnap, layer: &Layer, voice: u32, t: f64, (w
 }
 
 /// The film clips over the song's picture, drawn last (its transitions don't move them).
-pub(super) fn over_scene(snap: &VideoSnap, t: f64, w: f32, h: f32) -> Vec<Placement<'_>> {
+pub(super) fn over_scene<'a>(snap: &'a VideoSnap, t: f64, w: f32, h: f32, k: f32, frames: Frames) -> Vec<Placement<'a>> {
     match &snap.film {
         Some(f) => match f.at(t) {
-            (_, true, over) => film_placements(snap, over, t, w, h),
+            (_, true, over) => on_top_of(film_placements(snap, f, over, t, w, h, 0), t, w, h, k, frames, || {
+                let mut img = Image::new(w as u32, h as u32);
+                draw_plan(snap, t, &mut img, k, frames);
+                img
+            }),
             _ => Vec::new(),
         },
         None => Vec::new(),
@@ -1691,7 +2177,7 @@ fn render_at(snap: &VideoSnap, t: f64, out: &mut Image, frames: Frames) {
     let k = out.h as f32 / snap.height.max(1) as f32;
     let (w, h) = (out.w as f32, out.h as f32);
     draw_plan(snap, t, out, k, frames);
-    let over = over_scene(snap, t, w, h);
+    let over = over_scene(snap, t, w, h, k, frames);
     if !over.is_empty() {
         draw(out, &over, t, k, frames);
     }
@@ -1699,7 +2185,7 @@ fn render_at(snap: &VideoSnap, t: f64, out: &mut Image, frames: Frames) {
 
 fn draw_plan(snap: &VideoSnap, t: f64, out: &mut Image, k: f32, frames: Frames) {
     let (w, h) = (out.w as f32, out.h as f32);
-    match plan(snap, t, w, h) {
+    match plan(snap, t, w, h, k, frames) {
         Plan::Scene(sc) => render_scene(snap, sc, t, out, k, frames),
         Plan::Flash(sc, a) => {
             render_scene(snap, sc, t, out, k, frames);
@@ -1798,7 +2284,7 @@ mod tests {
     }
 
     fn snap(scene: Scene, layers: Vec<Layer>) -> VideoSnap {
-        VideoSnap { width: 120, height: 120, fps: 30, scenes: vec![scene], cues: vec![], layers, end_secs: 10.0, spb: 0.5, tempo: Arc::new(crate::daw::tempo::Tempo::new(120.0, 4, &Default::default())), auto: None, blur: (0, 0.0), film: None }
+        VideoSnap { width: 120, height: 120, fps: 30, scenes: vec![scene], cues: vec![], layers, end_secs: 10.0, spb: 0.5, tempo: Arc::new(crate::daw::tempo::Tempo::new(120.0, 4, &Default::default())), auto: None, blur: (0, 0.0), film: None, sound: None }
     }
 
     fn colours() -> impl Fn(&Path) -> Option<Arc<Source>> + Sync {

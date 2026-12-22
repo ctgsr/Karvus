@@ -5,6 +5,8 @@
 //! - `media`: ffmpeg / ffprobe I/O and the frame cache (frames are held as JPEG).
 //! - `model`: per-track video settings, scenes, cues (saved with the project).
 //! - `fx`: the video effect table (the UI is generated from it).
+//! - `fxlib`: the big effect library (a crate), as effects like the others.
+//! - `mask`: outlines drawn on a clip.
 //! - `snap`: a plain-data snapshot of everything the compositor needs (Send, cheap).
 //! - `compose`: the CPU compositor (the reference), and the plan both compositors draw from.
 //! - `gpu`: the GPU compositor (wgpu), used when Settings allow it and an adapter works.
@@ -18,8 +20,10 @@ pub mod compose;
 pub mod export;
 pub mod film;
 pub mod fx;
+pub mod fxlib;
 pub mod gpu;
 pub mod hwenc;
+pub mod mask;
 pub mod media;
 pub mod lut;
 pub mod model;
@@ -28,7 +32,11 @@ pub mod scopes;
 pub mod snap;
 pub mod space;
 pub mod stream;
+pub mod sound;
 pub mod text;
+pub mod textfx;
+pub mod track;
+pub mod captions;
 pub mod timemap;
 pub mod unpack;
 

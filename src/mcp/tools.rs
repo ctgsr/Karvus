@@ -135,8 +135,8 @@ pub fn all() -> &'static [Tool] {
         },
         Tool {
             name: "list_video_fx",
-            description: "Video effects a track can have (kind, name, parameters with range and default, choices).",
-            schema: || obj(json!({}), &[]),
+            description: "Every video effect, for tracks (add_video_fx) and film clips (edit_film add_fx). Alone: all names by group. find: those with these words, kind: one of them; both show parameters with range, default and choices.",
+            schema: || obj(json!({ "find": { "type": "string" }, "kind": { "type": "string" } }), &[]),
             run: list_video_fx,
             edits: false,
         },
@@ -156,8 +156,8 @@ pub fn all() -> &'static [Tool] {
         },
         Tool {
             name: "edit_film",
-            description: "Edit the Video mode's film. edits is a list done in order as one undo step (one bad edit cancels all). Beats are quarter notes from the song start; clip and track ids come from get_film or from the answer, which lists the ids each edit made or changed. Tracks can be given by name, also ones made earlier in the list. If the song already has a picture, the first edit also puts it in as an until-the-end clip on a track called Song: footage on tracks below it shows behind the cells, on tracks above it covers them. Each edit is an object with an op:\n- add {start (beat), and one of path (video / picture file) | text | color [r,g,b] | song: true (the song's own scenes and note-driven cells, as one clip) | notes: a track of the song, by id or name (that track's note-driven video as a layer of its own: it keeps playing the track's notes in time, wherever the clip is; change the notes with the note tools) | space: a 3D scene, by name (Wall of screens, Tunnel, Temple, Forest, Planet, Empty; they use every track with a picture) or a whole one as get_film shows it, see below; len (beats), src_in (seconds into the file), track (default: on top of everything), insert (push later clips along instead of covering them), set {...as in set}}\n- move {moves: [{clip, start, track?}], insert?} · duplicate {clips, start}\n- split {at, clips? (default: every track)}\n- trim {clip, edge: start | end, to (beat), ripple?} · roll {clip, to}: move the cut between it and the next clip · slip {clip, secs}: show another part of the file · slide {clip, to}: move it between its neighbours\n- speed {clip, speed? (0.1-10), reverse?, ripple?}\n- delete {clips, ripple? (close the gap)} · delete_range {from, to, tracks?, ripple?} · close_gap {track, at}\n- set {clip, set: {name, enabled, fit: Contain | Cover | Stretch, x, y (offset from the middle in frame widths / heights), scale (1 = fits the frame), rotate (degrees), w, h (its box, in frame widths / heights; the picture is fitted into it), zoom, inner_x, inner_y, inner_rotate (the picture inside the box), drift, drift_beats (wander), hits: [{track (of the song), prop, amount, secs?, alternate?}] (each note of that track pushes prop by amount, a share for sizes, and it settles back within secs; works on any clip), voice (0 = all, 1 = lowest note of chords…), delay (beats; both for notes clips), crop [left, top, right, bottom] (fractions), flip_h, flip_v, opacity (0-1), blend: Normal | Add | Screen | Multiply | Subtract | Lighten | Darken, fade_in, fade_out (beats), sound (use the file's own sound), text, style {size (letter height / frame height), color, outline_w, outline, align (0 left, 1 middle, 2 right), font (a .ttf / .otf file), bg (a box behind it, or null)}, color, until_end (song and notes clips)}}\n- unpack {clip}: replace the song clip by one notes clip for each cell of its scenes, looking the same (scene transitions become cuts), to move, animate and change each one by itself\n- set_key {clip, prop: x | y | w | h | scale | rotate | opacity | zoom | inner_x | inner_y | inner_rotate, at (beat of the song), value? (default: what it is there), ease? (to the next keyframe: Auto | Linear | In | Out | InOut | Back | Bounce | Elastic | Steps)} · remove_key {clip, prop, at? (default: all)} · move_keys {clip, from, to, prop?}. A property with keyframes is changed with set_key, not set\n- add_fx {clip, kind, params? {name: value}, file? (a LUT)} · set_fx {clip, fx, params?, enabled?, file?} · remove_fx {clip, fx}: kinds and parameters from list_video_fx\n- 3D scenes: set_space {clip, set: {world?, worlds?: [{at (beat), ease?, world}] (it changes from each to the next: day to night), shots?, repeat?, nodes?}} (world merges, lists are replaced) · add_node {clip, node} · set_node {clip, node (id or name), set (merges, null takes a field out)} · remove_node {clip, node}. y is up, a camera at yaw 0 looks along -z, 1 unit is a screen's height. world: {sky (false: see-through), top, bottom (sky colours), stars, sun, sun_color, light_yaw, light_pitch, ambient, fog, floor, floor_y, floor_color, mirror (0-1), grid (square size, 0 none), grid_color}. A node: {name, visible, solo (while any is, only those, what belongs to them and the lights show), locked (left alone in the picture), parent (id or name; it moves and is copied with it), what, color, edge (a screen's frame), edge_width, edge_hue (each track's frame colour turned by this many degrees), copies: {n, layout: row | grid | wall | ring | tunnel | scatter, cols, gap [x,y,z], radius, seed, late (beats each copy lags)}, move}. what: {screens: {tracks: [song tracks, shared out over the copies], voice?, dim (brightness between notes)}} | {picture: {path, from?}} | {text: {text, size, color…}} | cube | {ball: {sides}} | {cylinder: {top (0 = cone), sides}} | {ring: {thick}} | {lathe: {points [[radius, height]…], sides, smooth}} | {extrude: {points [[x, y]…]}} | {mesh: {points [[x,y,z]…], faces [[point numbers from 0, counter-clockwise]…], smooth}} (any shape you like) | {model: {path (.obj)}} | light (glow: strength, size: reach, color) | group. Solids also take skin (screens, picture or text as in what: a picture on their surface) and shine (0-1). move (of nodes and shots): {at: {prop: value}, per_beat: {prop: change}, keys: {prop: [{at (beat of the scene; of the shot in shots), v, ease?}]}, hits: [{track? (none: the screen's own), prop, amount, secs?, alternate?}]}. Props of nodes: x y z yaw pitch roll size w h d spin tilt (each copy about itself) spread show (share of the copies) opacity glow edge; of cameras: x y z (what it looks at) dist yaw pitch (above) roll fov. shots: [{at (beat), glide (beats to get there, 0 = cut), move}], starting over every repeat beats\n- add_track {name?, index? (0 = bottom)} · set_track {track, name?, visible?, solo? (while any track is solo only those show), locked?, index?} · remove_track {track} · set_film {bg?, ripple_all? (ripples move every unlocked track)}\nTrims, slips and slides stop at the end of the media and at neighbouring clips. Look at the result with video_frame.",
-            schema: || obj(json!({ "edits": { "type": "array", "items": { "type": "object", "properties": { "op": { "type": "string", "enum": ["add", "move", "duplicate", "split", "trim", "roll", "slip", "slide", "speed", "delete", "delete_range", "close_gap", "set", "add_fx", "set_fx", "remove_fx", "set_space", "add_node", "set_node", "remove_node", "unpack", "set_key", "remove_key", "move_keys", "add_track", "set_track", "remove_track", "set_film"] } }, "required": ["op"] } } }), &["edits"]),
+            description: "Edit the Video mode's film. edits is a list done in order as one undo step (one bad edit cancels all). Beats are quarter notes from the song start; clip and track ids come from get_film or from the answer, which lists the ids each edit made or changed. Tracks can be given by name, also ones made earlier in the list. If the song already has a picture, the first edit also puts it in as an until-the-end clip on a track called Song: footage on tracks below it shows behind the cells, on tracks above it covers them. Each edit is an object with an op:\n- add {start (beat), and one of path (video / picture file) | text | color [r,g,b] | song: true (the song's own scenes and note-driven cells, as one clip) | notes: a track of the song, by id or name (that track's note-driven video as a layer of its own: it keeps playing the track's notes in time, wherever the clip is; change the notes with the note tools) | space: a 3D scene, by name (Wall of screens, Tunnel, Temple, Forest, Planet, Empty; their screens start empty: give each screens object its tracks with set_node {set: {what: {screens: {tracks: [...]}}}}) or a whole one as get_film shows it, see below | adjust: true (an adjustment layer: its effects work on everything under it) | comp: a group made before, by id or name, once more; len (beats), src_in (seconds into the file), track (default: on top of everything), insert (push later clips along instead of covering them), set {...as in set}}\n- move {moves: [{clip, start, track?}], insert?} · duplicate {clips, start}\n- split {at, clips? (default: every track)}\n- trim {clip, edge: start | end, to (beat), ripple?} · roll {clip, to}: move the cut between it and the next clip · slip {clip, secs}: show another part of the file · slide {clip, to}: move it between its neighbours\n- speed {clip, speed? (0.1-10), reverse?, ripple?}\n- delete {clips, ripple? (close the gap)} · delete_range {from, to, tracks?, ripple?} · close_gap {track, at}\n- set {clip, set: {name, enabled, fit: Contain | Cover | Stretch, x, y (offset from the middle in frame widths / heights), scale (1 = fits the frame), rotate (degrees), w, h (its box, in frame widths / heights; the picture is fitted into it), zoom, inner_x, inner_y, inner_rotate (the picture inside the box), drift, drift_beats (wander), hits: [{track (of the song), prop, amount, secs?, alternate?}] (each note of that track pushes prop by amount, a share for sizes, and it settles back within secs; works on any clip), voice (0 = all, 1 = lowest note of chords…), delay (beats; both for notes clips), crop [left, top, right, bottom] (fractions), flip_h, flip_v, opacity (0-1), blend: Normal | Add | Screen | Multiply | Subtract | Lighten | Darken, fade_in, fade_out (beats), sound (use the file's own sound), text, style {size (letter height / frame height), color, outline_w, outline, align (0 left, 1 middle, 2 right), font (a .ttf / .otf file), bg (a box behind it, or null)}, animate: a list of text animations, each a name (Typewriter, Fade up, Pop, Drop in, Spin in, Words slide in, Wave, Shiver, One letter a note, Bounce on notes, Fade out), {preset: name, …what to change} or a whole one {part: letters | words | lines | all, when: in | out | loop | notes (each note of track brings the next part in) | hits (each note pushes the next part), track? (of the song), order: forward | backward | middle | random, beats, stagger, delay, x, y (letter heights), scale, turn, opacity, color?, ease}: where parts come from or go to; several add up, color, until_end (song and notes clips)}}\n- unpack {clip}: replace the song clip by one notes clip for each cell of its scenes, looking the same (scene transitions become cuts), to move, animate and change each one by itself\n- set_key {clip, prop: x | y | w | h | scale | rotate | opacity | zoom | inner_x | inner_y | inner_rotate | time (seconds of the file shown: speed ramps, freezes, back and forth; the sound isn't bent), at (beat of the song), value? (default: what it is there), ease? (to the next keyframe: Auto | Linear | In | Out | InOut | Back | Bounce | Elastic | Steps | Hold | {Curve: [x1, y1, x2, y2]} (a cubic-bezier in thousandths))} · remove_key {clip, prop, at? (default: all)} · move_keys {clip, from, to, prop?}. A property with keyframes is changed with set_key, not set\n- add_fx {clip, kind, params? {name: value}, file? (a LUT)} · set_fx {clip, fx, params?, enabled?, file?} · remove_fx {clip, fx} · move_fx {clip, fx, to (place, from 0)}: kinds and parameters from list_video_fx. Every number of an effect can have keyframes: set_fx_key {clip, fx, param (name), at, value?, ease?} · remove_fx_key {clip, fx, param, at?}\n- masks cut the clip before its effects: add_mask {clip, mask: rectangle | ellipse | star, or {name, mode: add | subtract | intersect | difference | path (hides nothing, for effects that follow a path), invert, closed, feather (box heights), opacity, points: [{x, y (fractions of the clip's box), ix, iy, ox, oy (curve handles, from the point)}]}} · set_mask {clip, mask (from 0), set?: fields, points?, at?, key? (the outline at beat at becomes a keyframe: it changes shape between them)} · remove_mask {clip, mask} · move_mask_key {clip, mask, at, to? (without: taken away), ease?}\n- set_matte {clip, matte?: {track (film track), luma?, invert?, show?}}: the clip only shows where that track does (or is bright)\n- group {clips, name?}: make them one clip (a comp), to move, mask and put effects on as one; answers [clip, comp] · ungroup {clip} · in {comp, edit: {…}}: an edit inside a comp that names no clip of it (add, add_track, split…); others find their clip by its id. A comp's beats are its own (those of the song where it was made)\n- 3D scenes: set_space {clip, set: {world?, worlds?: [{at (beat), ease?, world}] (it changes from each to the next: day to night), shots?, repeat?, nodes?}} (world merges, lists are replaced) · add_node {clip, node} · set_node {clip, node (id or name), set (merges, null takes a field out)} · remove_node {clip, node}. y is up, a camera at yaw 0 looks along -z, 1 unit is a screen's height. world: {sky (false: see-through), top, bottom (sky colours), stars, sun, sun_color, light_yaw, light_pitch, ambient, fog, floor, floor_y, floor_color, mirror (0-1), grid (square size, 0 none), grid_color}. A node: {name, visible, solo (while any is, only those, what belongs to them and the lights show), locked (left alone in the picture), parent (id or name; it moves and is copied with it), what, color, edge (a screen's frame), edge_width, edge_hue (each track's frame colour turned by this many degrees), copies: {n, layout: row | grid | wall | ring | tunnel | scatter, cols, gap [x,y,z], radius, seed, late (beats each copy lags)}, move}. what: {screens: {tracks: [song tracks, shared out over the copies], voice?, dim (brightness between notes)}} | {picture: {path, from?}} | {text: {text, size, color…}} | cube | {ball: {sides}} | {cylinder: {top (0 = cone), sides}} | {ring: {thick}} | {lathe: {points [[radius, height]…], sides, smooth}} | {extrude: {points [[x, y]…]}} | {mesh: {points [[x,y,z]…], faces [[point numbers from 0, counter-clockwise]…], smooth}} (any shape you like) | {model: {path (.obj)}} | light (glow: strength, size: reach, color) | group. Solids also take skin (screens, picture or text as in what: a picture on their surface) and shine (0-1). move (of nodes and shots): {at: {prop: value}, per_beat: {prop: change}, keys: {prop: [{at (beat of the scene; of the shot in shots), v, ease?}]}, hits: [{track? (none: the screen's own), prop, amount, secs?, alternate?}]}. Props of nodes: x y z yaw pitch roll size w h d spin tilt (each copy about itself) spread show (share of the copies) opacity glow edge; of cameras: x y z (what it looks at) dist yaw pitch (above) roll fov. shots: [{at (beat), glide (beats to get there, 0 = cut), move}], starting over every repeat beats\n- add_track {name?, index? (0 = bottom)} · set_track {track, name?, visible?, solo? (while any track is solo only those show), locked?, index?} · remove_track {track} · set_film {bg?, ripple_all? (ripples move every unlocked track)}\nTrims, slips and slides stop at the end of the media and at neighbouring clips. Look at the result with video_frame.",
+            schema: || obj(json!({ "edits": { "type": "array", "items": { "type": "object", "properties": { "op": { "type": "string", "enum": ["add", "move", "duplicate", "split", "trim", "roll", "slip", "slide", "speed", "delete", "delete_range", "close_gap", "set", "add_fx", "set_fx", "remove_fx", "set_space", "add_node", "set_node", "remove_node", "move_fx", "set_fx_key", "remove_fx_key", "add_mask", "set_mask", "remove_mask", "move_mask_key", "set_matte", "group", "ungroup", "in", "unpack", "set_key", "remove_key", "move_keys", "add_track", "set_track", "remove_track", "set_film"] } }, "required": ["op"] } } }), &["edits"]),
             run: edit_film,
             edits: true,
         },
@@ -167,6 +167,20 @@ pub fn all() -> &'static [Tool] {
             schema: || obj(json!({ "beat": { "type": "number" }, "seconds": { "type": "number" }, "width": { "type": "integer", "description": "Pixels, 64-1920 (default 640)" } }), &[]),
             run: video_frame,
             edits: false,
+        },
+        Tool {
+            name: "track_motion",
+            description: "Follow what is inside a mask of a film clip (a video) through its frames, from beat at (default: the clip's start) to its end, or back to its start. use: mask (the mask moves with it), stabilize (the picture moves against it, so it stands still), follow (clip to moves, turns and grows with it) or pin (the corners of clip to go on a mask of four points: screens, signs). how: move | turn (move, turn, grow; default) | flat (tilts too: use it with pin). Makes keyframes. In a running Karvus it works in the background: call again without clip for how far it is.",
+            schema: || obj(json!({ "clip": { "type": "integer" }, "mask": { "type": "integer", "description": "From 0" }, "at": { "type": "number" }, "back": { "type": "boolean" }, "use": { "type": "string", "enum": ["mask", "stabilize", "follow", "pin"] }, "to": { "type": "integer" }, "how": { "type": "string", "enum": ["move", "turn", "flat"] } }), &[]),
+            run: track_motion,
+            edits: true,
+        },
+        Tool {
+            name: "import_captions",
+            description: "Subtitles (.srt, .vtt) as text clips on a new film track, the file's second 0 at beat at (default 0). Answers their ids: style and animate them with edit_film.",
+            schema: || obj(json!({ "path": { "type": "string" }, "at": { "type": "number" } }), &["path"]),
+            run: import_captions,
+            edits: true,
         },
         Tool {
             name: "media_info",
@@ -945,14 +959,38 @@ fn set_track_video(c: &mut Ctx, a: &Value) -> Result<Value> {
 
 fn fx_kind(name: &str) -> Result<crate::video::fx::VideoFxType> {
     use crate::video::fx::VideoFxType;
-    let l = name.to_lowercase();
-    VideoFxType::ALL.into_iter().find(|k| format!("{k:?}").to_lowercase() == l || k.name().to_lowercase() == l).ok_or_else(|| anyhow!("no video effect {name} (see list_video_fx)"))
+    let l = name.trim().to_lowercase();
+    VideoFxType::every().find(|k| kind_id(*k).to_lowercase() == l || k.name().to_lowercase() == l).ok_or_else(|| anyhow!("no video effect {name} (see list_video_fx)"))
 }
 
-fn list_video_fx(_: &mut Ctx, _: &Value) -> Result<Value> {
+/// What names a kind of effect: Karvus's own word, or the library's id.
+fn kind_id(k: crate::video::fx::VideoFxType) -> String {
+    match k {
+        crate::video::fx::VideoFxType::Lib(l) => format!("{l:?}"),
+        k => format!("{k:?}"),
+    }
+}
+
+fn list_video_fx(_: &mut Ctx, a: &Value) -> Result<Value> {
     use crate::dsp::effects::PK;
+    use crate::ui::fxpanel::{catalog, matches};
+    use crate::video::fxlib::Show;
     use crate::video::fx::VideoFxType;
-    Ok(json!(VideoFxType::ALL
+    // what to call it by: its name, unless another one has it too
+    let word = |k: VideoFxType| if fx_kind(k.name()).is_ok_and(|x| x == k) { k.name().to_string() } else { kind_id(k) };
+    let kinds: Vec<VideoFxType> = if let Some(k) = str_arg(a, "kind") {
+        vec![fx_kind(k)?]
+    } else if let Some(f) = str_arg(a, "find") {
+        let f = f.to_lowercase();
+        VideoFxType::every().filter(|k| matches(*k, &f)).collect()
+    } else {
+        // (all their parameters would be a book)
+        return Ok(json!(catalog().iter().map(|(g, v)| (g.to_string(), json!(v.iter().map(|k| word(*k)).collect::<Vec<_>>()))).collect::<serde_json::Map<String, Value>>()));
+    };
+    if kinds.len() > 25 {
+        return Ok(json!({ "found": kinds.iter().map(|k| word(*k)).collect::<Vec<_>>(), "note": "too many to show their parameters: ask for one by kind" }));
+    }
+    Ok(json!(kinds
         .iter()
         .map(|k| {
             let params: Vec<Value> = k
@@ -969,7 +1007,28 @@ fn list_video_fx(_: &mut Ctx, _: &Value) -> Result<Value> {
                     o
                 })
                 .collect();
-            json!({ "kind": format!("{k:?}"), "name": k.name(), "params": params })
+            let mut o = json!({ "kind": kind_id(*k), "name": k.name(), "group": k.category(), "about": k.help(), "params": params });
+            if let VideoFxType::Lib(l) = k {
+                // what the plain numbers can't say
+                let mut notes = Vec::new();
+                for p in l.get().into_iter().flat_map(|l| &l.params) {
+                    let of = l.descs().get(p.at).map_or(p.name, |d| d.name);
+                    match &p.show {
+                        Show::Point => notes.push(format!("{} X / Y: fractions of the picture, 0-1", p.name)),
+                        Show::Track => notes.push(format!("{of}: a track of the film, by id (0: none)")),
+                        Show::Sound => notes.push(format!("{of}: what it listens to: -1 the whole song, -(id + 1) one track of the song, 0 nothing")),
+                        Show::Mask => notes.push(format!("{of}: a mask of the clip, from 1 (0: none)")),
+                        Show::Text => notes.push(format!("{}: text", p.name)),
+                        Show::Curve => notes.push(format!("{}: a curve as text, \"0,0 0.5,0.7 1,1\"", p.name)),
+                        Show::File(x) => notes.push(format!("{}: give it as file ({})", p.name, x.join(", "))),
+                        Show::Value | Show::Color => {}
+                    }
+                }
+                if !notes.is_empty() {
+                    o["notes"] = json!(notes);
+                }
+            }
+            o
         })
         .collect::<Vec<_>>()))
 }
@@ -1031,8 +1090,14 @@ fn get_film(c: &mut Ctx, _: &Value) -> Result<Value> {
                 o["source"] = json!("space");
                 o["space"] = json!(s);
             }
+            FilmKind::Adjust => o["source"] = json!("adjust"),
+            FilmKind::Comp { comp, from } => {
+                o["source"] = json!("comp");
+                o["comp"] = json!({ "comp": comp, "name": film.comp(*comp).map(|c| &c.name), "from": round(*from) });
+            }
             FilmKind::Media(p) => {
                 if let Some(s) = crate::video::text::source_text(p) {
+                    o["animate"] = json!(c.animate);
                     o["source"] = json!("text");
                     o["text"] = json!(s.text);
                 } else if let Some(rgb) = crate::video::source_color(p) {
@@ -1078,6 +1143,16 @@ fn get_film(c: &mut Ctx, _: &Value) -> Result<Value> {
         }
         // keyframes, at beats of the song
         o["keys"] = c.keys.iter().map(|(k, v)| (json!(k).as_str().unwrap_or_default().to_string(), v.iter().map(|k| json!({ "at": round(c.start + k.at), "value": k.v, "ease": k.ease })).collect())).collect::<serde_json::Map<String, Value>>().into();
+        if !c.masks.is_empty() {
+            o["masks"] = json!(c.masks);
+            // (their keyframes at beats of the song, like all others)
+            for k in o["masks"].as_array_mut().into_iter().flatten().filter_map(|m| m.get_mut("keys")?.as_array_mut()).flatten() {
+                k["at"] = json!(round(c.start + k["at"].as_f64().unwrap_or(0.0)));
+            }
+        }
+        if let Some(m) = &c.matte {
+            o["matte"] = json!(m);
+        }
         if c.has_audio {
             o["sound"] = json!(c.sound_on);
             o["sound_clip"] = json!(c.sound.map(|s| s.clip));
@@ -1087,22 +1162,35 @@ fn get_film(c: &mut Ctx, _: &Value) -> Result<Value> {
             .iter()
             .map(|f| {
                 let ps: serde_json::Map<String, Value> = f.kind.params().iter().enumerate().map(|(i, d)| (d.name.to_string(), json!(f.p(i)))).collect();
-                json!({ "fx": f.id, "kind": format!("{:?}", f.kind), "enabled": f.enabled, "params": ps, "file": f.file })
+                let mut o = json!({ "fx": f.id, "kind": kind_id(f.kind), "name": f.kind.name(), "enabled": f.enabled, "params": ps, "file": f.file });
+                if !f.texts.is_empty() {
+                    o["texts"] = json!(f.texts);
+                }
+                if !f.keys.is_empty() {
+                    let ds = f.kind.params();
+                    o["keys"] = f.keys.iter().filter_map(|(i, v)| Some((ds.get(*i as usize)?.name.to_string(), v.iter().map(|k| json!({ "at": round(c.start + k.at), "value": k.v, "ease": k.ease })).collect()))).collect::<serde_json::Map<String, Value>>().into();
+                }
+                o
             })
             .collect::<Vec<_>>()
             .into();
         o
     };
-    Ok(json!({
+    let tracks = |v: &[crate::video::film::FilmTrack]| v.iter().map(|t| json!({ "track": t.id, "name": t.name, "visible": t.visible, "solo": t.solo, "locked": t.locked, "clips": t.clips.iter().map(clip).collect::<Vec<_>>() })).collect::<Vec<_>>();
+    let mut o = json!({
         "width": p.video.width, "height": p.video.height, "fps": p.video.fps,
         "bg": film.bg, "ripple_all": film.ripple_all, "end": round(film.end()),
-        "tracks": film.tracks.iter().map(|t| json!({ "track": t.id, "name": t.name, "visible": t.visible, "solo": t.solo, "locked": t.locked, "clips": t.clips.iter().map(clip).collect::<Vec<_>>() })).collect::<Vec<_>>(),
-    }))
+        "tracks": tracks(&film.tracks),
+    });
+    if !film.comps.is_empty() {
+        o["comps"] = json!(film.comps.iter().map(|c| json!({ "comp": c.id, "name": c.name, "tracks": tracks(&c.tracks) })).collect::<Vec<_>>());
+    }
+    Ok(o)
 }
 
 /// Names in the 3D objects of an edit: tracks of the song, objects they belong to, files.
 fn space_names(e: &mut Value, film: &crate::video::film::Film, song_track: &dyn Fn(&mut Value) -> Result<()>) -> Result<()> {
-    let ids: Vec<(String, u64)> = e.get("clip").and_then(|v| v.as_u64()).and_then(|id| film.clip(id)?.space()).map(|s| s.nodes.iter().map(|n| (n.name.clone(), n.id)).collect()).unwrap_or_default();
+    let ids: Vec<(String, u64)> = e.get("clip").and_then(|v| v.as_u64()).and_then(|id| film.all_clips().find(|c| c.id == id)?.space()).map(|s| s.nodes.iter().map(|n| (n.name.clone(), n.id)).collect()).unwrap_or_default();
     let object = |v: &mut Value, ids: &[(String, u64)]| -> Result<()> {
         if let Some(n) = v.as_str() {
             *v = json!(ids.iter().find(|x| x.0.eq_ignore_ascii_case(n)).ok_or_else(|| anyhow!("the scene has no object {n}"))?.1);
@@ -1157,7 +1245,7 @@ fn edit_film(c: &mut Ctx, a: &Value) -> Result<Value> {
     // tracks by name, as they are when the edit's turn comes (one made just before counts)
     let named = |film: &crate::video::film::Film, v: &mut Value| -> Result<()> {
         if let Some(n) = v.as_str() {
-            let t = film.tracks.iter().find(|t| t.name.eq_ignore_ascii_case(n)).ok_or_else(|| anyhow!("no film track {n}"))?;
+            let t = film.all_tracks().find(|t| t.name.eq_ignore_ascii_case(n)).ok_or_else(|| anyhow!("no film track {n}"))?;
             *v = json!(t.id);
         }
         Ok(())
@@ -1172,7 +1260,30 @@ fn edit_film(c: &mut Ctx, a: &Value) -> Result<Value> {
         Ok(())
     };
     let ids = c.daw.film_edit_with(list.len(), &mut |i, film| {
-        let mut e = list[i].clone();
+        let mut whole = list[i].clone();
+        if let Some(v) = whole.get_mut("comp") {
+            if let Some(n) = v.as_str() {
+                *v = json!(film.comps.iter().find(|c| c.name.eq_ignore_ascii_case(n)).ok_or_else(|| anyhow!("no comp {n}"))?.id);
+            }
+        }
+        let inside = str_arg(&whole, "op") == Some("in");
+        let mut e = if inside { whole.get("edit").cloned().ok_or_else(|| anyhow!("in takes an edit"))? } else { whole.clone() };
+        for v in e.pointer_mut("/set/animate").and_then(|v| v.as_array_mut()).into_iter().flatten() {
+            // a ready-made one by its name, with what is changed about it
+            if let Some(n) = v.as_str().map(str::to_string).or_else(|| str_arg(v, "preset").map(str::to_string)) {
+                let mut a = serde_json::to_value(crate::video::textfx::preset(&n, None).ok_or_else(|| anyhow!("no text animation {n}: there are {}", crate::video::textfx::PRESETS.join(", ")))?)?;
+                if let Some(o) = v.as_object() {
+                    o.iter().filter(|(k, _)| *k != "preset").for_each(|(k, x)| a[k] = x.clone());
+                }
+                *v = a;
+            }
+            if let Some(t) = v.get_mut("track") {
+                song_track(t)?;
+            }
+        }
+        if let Some(v) = e.pointer_mut("/matte/track") {
+            named(film, v)?;
+        }
         if let Some(v) = e.get_mut("notes") {
             song_track(v)?;
         }
@@ -1185,7 +1296,7 @@ fn edit_film(c: &mut Ctx, a: &Value) -> Result<Value> {
             }
         }
         if let Some(k) = str_arg(&e, "kind") {
-            e["kind"] = json!(format!("{:?}", fx_kind(k)?));
+            e["kind"] = json!(fx_kind(k)?);
         }
         space_names(&mut e, film, &song_track)?;
         if let Some(v) = e.get_mut("track") {
@@ -1197,7 +1308,12 @@ fn edit_film(c: &mut Ctx, a: &Value) -> Result<Value> {
         for v in e.get_mut("moves").and_then(|v| v.as_array_mut()).into_iter().flatten().filter_map(|m| m.get_mut("track")) {
             named(film, v)?;
         }
-        serde_json::from_value::<Op>(e).map_err(|x| anyhow!("{x}"))
+        if inside {
+            whole["edit"] = e;
+        } else {
+            whole = e;
+        }
+        serde_json::from_value::<Op>(whole).map_err(|x| anyhow!("{x}"))
     })?;
     Ok(json!({ "ids": ids, "film_end": c.daw.project.video.film.end() }))
 }
@@ -1225,6 +1341,43 @@ fn video_frame(c: &mut Ctx, a: &Value) -> Result<Value> {
     let w = num(a, "width").unwrap_or(640.0).clamp(64.0, 1920.0) as u32;
     let img = c.daw.video_still(secs, w, c.headless)?;
     image_result(&img, json!({ "seconds": secs, "beat": t.beat(secs), "width": img.w, "height": img.h }))
+}
+
+fn track_motion(c: &mut Ctx, a: &Value) -> Result<Value> {
+    use crate::video::track::Use;
+    let Some(clip) = a.get("clip").and_then(|v| v.as_u64()) else {
+        return Ok(match &c.daw.tracking {
+            Some(j) => json!({ "following": j.clip, "progress": j.progress() }),
+            None => json!({ "following": null, "status": c.daw.status }),
+        });
+    };
+    let to = || a.get("to").and_then(|v| v.as_u64()).ok_or_else(|| anyhow!("to: which clip?"));
+    let what = match str_arg(a, "use").unwrap_or("mask") {
+        "mask" => Use::Mask,
+        "stabilize" => Use::Stabilize,
+        "follow" => Use::Follow(to()?),
+        "pin" => Use::Pin(to()?),
+        x => bail!("use is mask, stabilize, follow or pin, not {x}"),
+    };
+    let how = match a.get("how") {
+        Some(v) => serde_json::from_value(v.clone())?,
+        None => Default::default(),
+    };
+    let back = a.get("back").and_then(|v| v.as_bool()).unwrap_or(false);
+    let film = &c.daw.project.video.film;
+    let own = film.all_clips().find(|x| x.id == clip).ok_or_else(|| anyhow!("no clip {clip}"))?;
+    let at = num(a, "at").unwrap_or(if back { own.end() } else { own.start });
+    if !at.is_finite() {
+        bail!("no such beat");
+    }
+    c.daw.track_motion(clip, num(a, "mask").unwrap_or(0.0).max(0.0) as usize, at, back, how, what)?;
+    Ok(if c.headless { json!({ "done": c.daw.finish_tracking()? }) } else { json!({ "following": clip, "note": "in the background: call again without clip for how far it is" }) })
+}
+
+fn import_captions(c: &mut Ctx, a: &Value) -> Result<Value> {
+    let p = existing_path(a, "path")?;
+    let at = num(a, "at").filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0);
+    Ok(json!({ "clips": c.daw.add_captions(&p, at)? }))
 }
 
 fn media_info(_: &mut Ctx, a: &Value) -> Result<Value> {

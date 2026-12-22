@@ -773,7 +773,7 @@ fn what_menu(ui: &mut Ui, d: &DawState) -> Option<What> {
     let square = vec![[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
     let tetra = What::Mesh { points: vec![[-0.5, 0.0, 0.4], [0.5, 0.0, 0.4], [0.0, 0.0, -0.5], [0.0, 0.8, 0.0]], faces: vec![vec![0, 1, 3], vec![1, 2, 3], vec![2, 0, 3], vec![2, 1, 0]], smooth: false };
     let list = [
-        ("Screens that play tracks", What::Screens { tracks: video.clone(), voice: 0, dim: 0.4 }),
+        ("Screens that play tracks", What::Screens { tracks: Vec::new(), voice: 0, dim: 0.4 }),
         ("Text", What::Text(crate::video::text::TextSpec { text: "Text".into(), size: 0.3, ..Default::default() })),
         ("Cube", What::Cube),
         ("Ball", What::Ball { sides: 32 }),
@@ -867,13 +867,22 @@ fn color(ui: &mut Ui, c: &mut [u8; 3]) {
 }
 
 fn sources(ui: &mut Ui, tracks: &mut Vec<u64>, video: &[(u64, String)]) {
+    ui.horizontal(|ui| {
+        ui.label(if tracks.is_empty() { RichText::new("Pick the tracks to play").color(pal::accent()) } else { RichText::new(format!("{} of {} tracks", tracks.len(), video.len())) });
+        if ui.add_enabled(tracks.len() < video.len(), egui::Button::new("All").small()).clicked() {
+            tracks.extend(video.iter().map(|t| t.0).filter(|t| !tracks.contains(t)).collect::<Vec<_>>());
+        }
+        if ui.add_enabled(!tracks.is_empty(), egui::Button::new("None").small()).clicked() {
+            tracks.clear();
+        }
+    });
     ui.horizontal_wrapped(|ui| {
         for (id, name) in video {
             let on = tracks.contains(id);
             if ui.add(egui::Button::new(RichText::new(name).small()).selected(on)).hint("The copies share these tracks: the first shows the first one, and so on round").clicked() {
                 if !on {
                     tracks.push(*id);
-                } else if tracks.len() > 1 {
+                } else {
                     tracks.retain(|t| t != id);
                 }
             }
@@ -1182,7 +1191,7 @@ fn node(d: &mut DawState, ui: &mut Ui, n: &mut Node, beat: f64, tracks: &[(u64, 
                     n.skin = None;
                 }
                 if ui.add_enabled(!video.is_empty(), egui::Button::new("Tracks").selected(matches!(n.skin, Some(What::Screens { .. })))).hint("The note-driven video of tracks, all over it").clicked() {
-                    n.skin = Some(What::Screens { tracks: video.iter().map(|t| t.0).collect(), voice: 0, dim: 0.4 });
+                    n.skin = Some(What::Screens { tracks: Vec::new(), voice: 0, dim: 0.4 });
                 }
                 if ui.add(egui::Button::new("File…").selected(matches!(n.skin, Some(What::Picture { .. })))).clicked() {
                     n.skin = pick_picture().or(n.skin.take());

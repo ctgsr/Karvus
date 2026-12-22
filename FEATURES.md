@@ -287,6 +287,17 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
   - **Free view** (O): look around and work from anywhere, or from the front, side or top, while the scene's own camera stays as it is; *Put the camera here* makes the view the shot. The clip's effects can be switched off while you work.
   - In the picture: drag objects (Shift: nearer / farther), drag beside them to turn the camera, right-drag to slide it, wheel to go nearer.
   - The clip's effects, blending, masks, fades and place on screen work on top. *Posterize* has a dither, for old-computer looks.
+- **Over 230 more video effects**, for clips, tracks and notes alike, from the [EffectCraft](https://github.com/storytold/effectcraft) library: blurs, colour correction, curves and levels, keying and spill, distortions and warps, generators (lightning, beams, lens flare, fractals, light rays), particles, rain, snow, shatter, water, stylize, transitions, time effects, audio spectrum and waveform. The effect menu is one window with groups, a search and what you used lately. Effects that look at a track, a mask or a sound have a list for it; the ones that draw the sound listen to the song first (*Listen to the song*; renders do it by themselves). They run on the CPU: most take 1–100 ms for a full HD frame, a few (big radial blurs) up to a second.
+- **Keyframes on every effect parameter**, with the same buttons as the clip's own values, and rows on the timeline.
+- **Graph editor** (*Graph* over the timeline): the values of the selected clip and its effects as curves over time. Drag points in time and value (Shift: one way only), bend the way between them with handles, double-click for a new point, right-click to take one away; Smooth, Snap, Overshoot and the other easings by a click.
+- **Time** is a value with keyframes too: speed ramps, freezes, back and forth (picture only).
+- **Masks**, as many as you like per clip: rectangle, ellipse, star or drawn with a pen in the picture, with curve handles; add, subtract, intersect, difference; soft edge, opacity, invert; the shape can have keyframes. A path can also hide nothing and only lead effects such as Stroke, Scribble or Vegas.
+- **Mattes**: a clip only shows where another track does, or where that is bright (video inside letters, and so on).
+- **Adjustment layers**: their effects work on everything under them, with their own masks, blending and opacity.
+- **Groups**: several clips as one, to move, mask, colour and cut together. Open one (double-click) to work inside it, use it several times, put groups in groups, or take it apart again.
+- **Text that moves** by letters, words or lines: comes in, goes out, keeps moving, or follows the notes of a track (each note brings the next letter, or makes it jump). Eleven ready-made movements, each with everything to change: place, size, turn, opacity, colour, order, timing, easing; several add up.
+- **Motion tracking**: put a mask around something and *Follow what is in it*. Then the mask moves with it, the picture is held still (stabilizing), another clip moves, turns and grows with it, or another clip's corners are pinned to it (screens and signs). It makes ordinary keyframes.
+- **Subtitles** (.srt, .vtt) come in as text clips on a track of their own.
 - Frame by frame with Left / Right, cut to cut with Up / Down. Render (F5) includes the film.
 
 ## Sample editor

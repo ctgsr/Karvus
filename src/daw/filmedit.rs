@@ -7,9 +7,12 @@ use super::DawState;
 use crate::audio::AudioBuf;
 use crate::video::film::{Cx, Film, FilmClip, Media, Op, Sound};
 use crate::video::media::{self, Image};
+use crate::video::sound::SongSound;
+use crate::video::track;
 use anyhow::{anyhow, bail, Result};
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 /// Files up to this long (seconds) keep their whole sound; longer ones the part used, with
@@ -71,7 +74,100 @@ fn render_sound(c: &FilmClip, src_out: f64, sr: u32) -> Result<(Arc<AudioBuf>, S
     Ok((Arc::new(buf), Sound { clip: 0, at: if c.reverse { hi } else { lo }, rate: c.rate(), full }))
 }
 
+/// Something being followed through a video (`video::track`), and what for.
+pub struct TrackJob {
+    ask: Arc<track::Ask>,
+    pub what: track::Use,
+    pub clip: u64,
+    rx: std::sync::mpsc::Receiver<Result<track::Path>>,
+    progress: Arc<AtomicU32>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl TrackJob {
+    pub fn progress(&self) -> f32 {
+        self.progress.load(Ordering::Relaxed) as f32 / 1000.0
+    }
+}
+
 impl DawState {
+    /// Follow what is in a mask of a clip, from beat `at` on (or back), in the background.
+    pub fn track_motion(&mut self, clip: u64, mask: usize, at: f64, back: bool, how: track::How, what: track::Use) -> Result<()> {
+        if self.tracking.is_some() {
+            bail!("something is being followed already");
+        }
+        let v = &self.project.video;
+        // (what it is for has to work before the wait)
+        if let track::Use::Pin(id) = what {
+            let kind = crate::video::fx::VideoFxType::every().find(|k| k.name() == "Corner Pin").ok_or_else(|| anyhow!("no Corner Pin effect"))?;
+            if !v.film.all_clips().any(|c| c.id == id && c.fx.iter().any(|f| f.kind == kind)) {
+                self.film_edit(&[Op::AddFx { clip: id, kind, params: Default::default(), file: None }])?;
+            }
+        }
+        let v = &self.project.video;
+        let ask = Arc::new(track::Ask::new(&v.film, clip, mask, at, back, how, &self.project.tempo(), [v.width as f64, v.height as f64])?);
+        ask.ops(&v.film, &Vec::new(), what, &self.project.tempo())?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (progress, cancel) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicBool::new(false)));
+        let (a, p, c) = (ask.clone(), progress.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(a.run(&p, &c));
+        });
+        self.tracking = Some(TrackJob { ask, what, clip, rx, progress, cancel });
+        Ok(())
+    }
+
+    pub fn stop_tracking(&mut self) {
+        if let Some(j) = self.tracking.take() {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn poll_tracking(&mut self) {
+        if let Some(r) = self.tracking.as_ref().and_then(|j| match j.rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            r => Some(r.unwrap_or_else(|_| Err(anyhow!("following it failed")))),
+        }) {
+            let r = self.tracked(r);
+            self.status = Some(match r {
+                Ok(s) => s,
+                Err(e) => format!("{e:#}"),
+            });
+        }
+    }
+
+    /// Wait for it (headless).
+    pub fn finish_tracking(&mut self) -> Result<String> {
+        let r = self.tracking.as_ref().ok_or_else(|| anyhow!("nothing is being followed"))?.rx.recv();
+        self.tracked(r.unwrap_or_else(|_| Err(anyhow!("following it failed"))))
+    }
+
+    fn tracked(&mut self, r: Result<track::Path>) -> Result<String> {
+        let Some(j) = self.tracking.take() else { bail!("nothing is being followed") };
+        let path = r?;
+        let ops = j.ask.ops(&self.project.video.film, &path, j.what, &self.project.tempo())?;
+        self.push_undo();
+        self.film_edit(&ops)?;
+        let lost = if j.ask.whole(&path) { "" } else { ", then lost it: go on from there after moving the mask" };
+        Ok(format!("Followed it for {:.1} s ({} keyframes){lost}", path.last().map_or(0.0, |p| (p.0 - path[0].0).abs()), path.len()))
+    }
+
+    /// Subtitles as text clips on a track of their own, the first second of the file at `at`.
+    pub fn add_captions(&mut self, file: &Path, at: f64) -> Result<Vec<u64>> {
+        let list = crate::video::captions::read(file)?;
+        let t = self.project.tempo();
+        let name = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Captions".into());
+        let track = self.film_edit(&[Op::AddTrack { name: Some(name), index: None }])?[0][0];
+        let mut from = at;
+        let ops = list.iter().map(|(a, b, text)| {
+            let start = t.add_secs(at, *a).max(from);
+            let end = t.add_secs(at, *b);
+            from = end.max(start);
+            (start, end, text)
+        }).filter(|(a, b, _)| b - a > 0.01).map(|(start, end, text)| serde_json::from_value(serde_json::json!({ "op": "add", "text": text, "track": track, "start": start, "len": end - start, "set": { "y": 0.36, "scale": 0.6 } }))).collect::<Result<Vec<Op>, _>>()?;
+        Ok(self.film_edit(&ops)?.into_iter().flatten().collect())
+    }
+
     /// Do `ops` in order, all or nothing. Returns the ids each one made or acted on.
     pub fn film_edit(&mut self, ops: &[Op]) -> Result<Vec<Vec<u64>>> {
         self.film_edit_with(ops.len(), &mut |i, _| Ok(ops[i].clone()))
@@ -125,7 +221,7 @@ impl DawState {
                 };
                 if first && self.song_has_picture() {
                     let t = film.apply(&Op::AddTrack { name: Some("Song".into()), index: Some(0) }, &mut cx)?;
-                    film.apply(&Op::Add { path: None, text: None, color: None, song: true, notes: None, space: None, track: t.first().copied(), start: 0.0, len: None, src_in: 0.0, insert: false, set: None }, &mut cx)?;
+                    film.apply(&Op::Add { path: None, text: None, color: None, song: true, notes: None, space: None, adjust: false, comp: None, track: t.first().copied(), start: 0.0, len: None, src_in: 0.0, insert: false, set: None }, &mut cx)?;
                 }
                 out.push(film.apply(&op, &mut cx).map_err(step)?);
             }
@@ -166,11 +262,11 @@ impl DawState {
         let timing = |c: &FilmClip| (c.start, c.len, c.src_in, c.speed, c.reverse, c.sound_on, c.enabled);
         let mut used: HashSet<u64> = HashSet::new();
         let mut dirty = false;
-        for t in film.tracks.iter_mut() {
+        for t in film.all_tracks_mut() {
             // sounds of one video track share an audio track
             let mut home = t.clips.iter().filter_map(|c| c.sound).find_map(|s| self.project.tracks.iter().find(|t| t.clips.iter().any(|c| c.id == s.clip)).map(|t| t.id));
             for c in t.clips.iter_mut() {
-                let old = before.clip(c.id);
+                let old = before.all_clips().find(|x| x.id == c.id);
                 if !(c.sound_on && c.has_audio && c.path().is_some()) {
                     c.sound = None;
                     continue;
@@ -261,7 +357,7 @@ impl DawState {
             }
         }
         // sounds whose film clip went away
-        let gone: HashSet<u64> = before.clips().filter_map(|c| c.sound).map(|s| s.clip).filter(|id| !used.contains(id)).collect();
+        let gone: HashSet<u64> = before.all_clips().filter_map(|c| c.sound).map(|s| s.clip).filter(|id| !used.contains(id)).collect();
         if !gone.is_empty() {
             dirty = true;
             let mut dead = Vec::new();
@@ -283,10 +379,69 @@ impl DawState {
         self.snap_dirty |= dirty;
     }
 
+    /// What the video's effects listen to (`fxlib::Show::Sound`): -1 the song, else a track.
+    fn sounds_asked(&self) -> Vec<i64> {
+        use crate::video::fxlib::Show;
+        let p = &self.project;
+        let own = p.tracks.iter().flat_map(|t| t.video.fx.iter().chain(t.clips.iter().flat_map(|c| c.video_fx.iter())));
+        let mut v: Vec<i64> = p.video.film.all_clips().flat_map(|c| c.fx.iter()).chain(own).filter(|f| f.enabled).flat_map(|f| f.refs(Show::Sound).into_iter().map(|i| f.p(i).round() as i64)).filter(|v| *v < 0).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// A job that renders what they listen to (None: nothing). Stops playback.
+    pub fn sound_job(&self) -> Option<impl FnOnce() -> SongSound + Send + 'static> {
+        let asked = self.sounds_asked();
+        if asked.is_empty() {
+            return None;
+        }
+        type Job = Box<dyn FnOnce(&dyn Fn(f32)) -> AudioBuf + Send>;
+        let song: Option<Job> = asked.contains(&-1).then(|| Box::new(self.mixdown_range(0.0, self.project.song_end(), false)) as Job);
+        let tracks: Vec<(u64, Job)> = asked.iter().filter(|v| **v < -1).map(|v| (-v - 1) as u64).filter_map(|id| Some((id, Box::new(self.bounce_render(id, super::BounceFrom::Fader).ok()?) as Job))).collect();
+        Some(move || SongSound { song: song.map(|f| Arc::new(f(&|_| {}))), tracks: tracks.into_iter().map(|(id, f)| (id, Arc::new(f(&|_| {})))).collect() })
+    }
+
+    /// Listen to the song in the background, for effects that draw its sound.
+    pub fn listen(&mut self) {
+        let Some(job) = self.sound_job().filter(|_| !self.listening()) else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(job());
+        });
+        self.listen_job = Some(rx);
+    }
+
+    pub fn listening(&self) -> bool {
+        self.listen_job.is_some()
+    }
+
+    pub(super) fn poll_listen(&mut self) {
+        match self.listen_job.as_ref().map(|j| j.try_recv()) {
+            Some(Ok(s)) => {
+                self.song_sound = Some(Arc::new(s));
+                self.listen_job = None;
+                self.invalidate_video();
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => self.listen_job = None,
+            _ => {}
+        }
+    }
+
     /// The finished picture `secs` into the song, `w` pixels wide. Without `wait`, files that
     /// are still being decoded are an error saying so instead of a long pause.
     pub fn video_still(&mut self, secs: f64, w: u32, wait: bool) -> Result<Image> {
-        let snap = crate::video::snap::VideoSnap::build(&self.project);
+        self.project.video.film.enter(None);
+        // effects that draw the sound need to have heard it
+        if self.song_sound.is_none() {
+            if wait {
+                self.song_sound = self.sound_job().map(|j| Arc::new(j()));
+            } else if !self.sounds_asked().is_empty() {
+                self.listen();
+                bail!("listening to the song for its effects: try again in a few seconds");
+            }
+        }
+        let snap = crate::video::snap::VideoSnap { sound: self.song_sound.clone(), ..crate::video::snap::VideoSnap::build(&self.project) };
         let w = w.clamp(64, 3840) & !1;
         let h = ((w as f64 * snap.height as f64 / snap.width as f64).round() as u32).max(2) & !1;
         let mut sources = std::collections::HashMap::new();
@@ -326,6 +481,8 @@ impl DawState {
 mod tests {
     use super::*;
     use crate::video::film::{Edge, FilmKind, MoveTo};
+    use crate::video::fx::VideoFxType;
+    use crate::video::motion::Prop;
 
     /// An 8 s video: red for 4 s, then blue; the sound is silent for 4 s, then a tone.
     fn footage() -> Option<crate::video::TempFile> {
@@ -365,6 +522,143 @@ mod tests {
             .collect();
         v.sort_by(|a, b| a.0.total_cmp(&b.0));
         v
+    }
+
+    /// Masks, mattes, adjustment layers, groups and moving text, in the finished picture.
+    #[test]
+    fn layers_in_the_picture() {
+        use serde_json::json;
+        let mut d = DawState::new();
+        d.project.bpm = 60.0;
+        let go = |d: &mut DawState, v: serde_json::Value| d.film_edit(&[serde_json::from_value(v).unwrap()]).map(|r| r[0].clone());
+        let px = |d: &mut DawState, beat: f64, x: f32, y: f32| {
+            let i = d.video_still(beat, 320, true).unwrap();
+            let k = ((y * i.h as f32) as usize * i.w as usize + (x * i.w as f32) as usize) * 4;
+            [i.px[k], i.px[k + 1], i.px[k + 2]]
+        };
+        let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(&b).all(|(a, b)| a.abs_diff(*b) < 6);
+        let blue = go(&mut d, json!({ "op": "add", "color": [0, 0, 200], "start": 0, "len": 8 })).unwrap()[0];
+        let red = go(&mut d, json!({ "op": "add", "color": [200, 0, 0], "start": 0, "len": 8 })).unwrap()[0];
+        go(&mut d, json!({ "op": "add_mask", "clip": red, "mask": "rectangle" })).unwrap();
+        assert!(near(px(&mut d, 1.0, 0.5, 0.5), [200, 0, 0]) && near(px(&mut d, 1.0, 0.1, 0.5), [0, 0, 200]), "the mask cuts red out");
+        // an adjustment layer inverts all of it
+        let adj = go(&mut d, json!({ "op": "add", "adjust": true, "start": 4, "len": 4 })).unwrap()[0];
+        go(&mut d, json!({ "op": "add_fx", "clip": adj, "kind": "Invert", "params": { VideoFxType::Invert.params()[0].name: 1 } })).unwrap();
+        assert!(near(px(&mut d, 1.0, 0.5, 0.5), [200, 0, 0]) && near(px(&mut d, 5.0, 0.5, 0.5), [55, 255, 255]) && near(px(&mut d, 5.0, 0.1, 0.5), [255, 255, 55]));
+        // the two as one, half its size
+        let g = go(&mut d, json!({ "op": "group", "clips": [blue, red] })).unwrap()[0];
+        assert!(near(px(&mut d, 1.0, 0.5, 0.5), [200, 0, 0]) && near(px(&mut d, 1.0, 0.1, 0.5), [0, 0, 200]), "looks the same");
+        go(&mut d, json!({ "op": "set", "clip": g, "set": { "scale": 0.5 } })).unwrap();
+        assert!(near(px(&mut d, 1.0, 0.1, 0.5), [0, 0, 0]) && near(px(&mut d, 1.0, 0.3, 0.5), [0, 0, 200]) && near(px(&mut d, 1.0, 0.5, 0.5), [200, 0, 0]));
+        // a glow from the library reaches past it
+        let lib = |n: &str| VideoFxType::every().find(|k| k.name() == n).unwrap();
+        go(&mut d, json!({ "op": "add_fx", "clip": g, "kind": lib("Gaussian Blur"), "params": { "Blurriness": 60 } })).unwrap();
+        let p = px(&mut d, 1.0, 0.24, 0.5);
+        assert!(p[2] > 20 && p[2] < 150, "soft edge outside its box: {p:?}");
+        // cut by a text's letters that come in one by one
+        let t = go(&mut d, json!({ "op": "add", "text": "HHHHHH", "start": 0, "len": 8, "set": { "animate": [{ "opacity": 0.0, "beats": 0.01, "stagger": 1.0 }] } })).unwrap()[0];
+        let track = d.project.video.film.tracks.iter().find(|x| x.clips.iter().any(|c| c.id == t)).unwrap().id;
+        go(&mut d, json!({ "op": "set", "clip": g, "set": { "scale": 1.0 } })).unwrap();
+        go(&mut d, json!({ "op": "set_matte", "clip": g, "matte": { "track": track } })).unwrap();
+        let lit = |d: &mut DawState, beat: f64| d.video_still(beat, 320, true).unwrap().px.chunks_exact(4).filter(|p| p[0] as u32 + p[2] as u32 > 60).count();
+        let (a, b, c) = (lit(&mut d, 0.0), lit(&mut d, 1.5), lit(&mut d, 3.9));
+        assert!(a < b && b < c && c < 320 * 180 / 3, "{a} {b} {c}");
+        // it all comes back from a file
+        let before = d.video_still(3.5, 320, true).unwrap().px;
+        let dir = std::env::temp_dir().join(format!("karvus_layers_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("p.karvus");
+        crate::daw::file::save(&mut d, &f).unwrap();
+        let mut e = DawState::new();
+        crate::daw::file::load(&mut e, &f).unwrap();
+        assert!(e.video_still(3.5, 320, true).unwrap().px == before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A square that wanders and grows is followed: by its mask, another clip, corners pinned
+    /// to it, and by the picture itself so it stands still.
+    #[test]
+    fn motion_is_followed() {
+        use crate::video::track::{How, Use};
+        use serde_json::json;
+        let file = crate::video::TempFile::new("karvus_track", "mp4").unwrap();
+        // a patterned square on grey, 40 px a second to the right and 20 down
+        let made = std::process::Command::new(crate::video::tool("ffmpeg"))
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x606060:s=640x360:r=25:d=2", "-f", "lavfi", "-i", "testsrc=s=120x120:r=25:d=2,loop=-1:1", "-filter_complex", "[0][1]overlay=x=100+40*t:y=80+20*t:shortest=1", "-t", "2", "-c:v", "mpeg4", "-q:v", "2"])
+            .arg(&file.0)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let mut d = DawState::new();
+        d.project.bpm = 60.0;
+        (d.project.video.width, d.project.video.height) = (640, 360);
+        let go = |d: &mut DawState, v: serde_json::Value| d.film_edit(&[serde_json::from_value(v).unwrap()]).unwrap()[0].clone();
+        let c = go(&mut d, json!({ "op": "add", "path": file.0, "start": 1 }))[0];
+        let sq = |x: f32, y: f32| json!({ "x": x / 640.0, "y": y / 360.0 });
+        go(&mut d, json!({ "op": "add_mask", "clip": c, "mask": { "mode": "path", "points": [sq(100.0, 80.0), sq(220.0, 80.0), sq(220.0, 200.0), sq(100.0, 200.0)] } }));
+        let on = go(&mut d, json!({ "op": "add", "color": [255, 0, 0], "start": 0, "len": 4, "set": { "w": 0.1, "h": 0.1, "x": 0.1 } }))[0];
+        let run = |d: &mut DawState, at: f64, back: bool, what: Use| {
+            d.track_motion(c, 0, at, back, How::Turn, what).unwrap();
+            d.finish_tracking().unwrap()
+        };
+        run(&mut d, 1.0, false, Use::Mask);
+        let v = |d: &DawState, id: u64| d.project.video.film.clip(id).unwrap().clone();
+        let p = v(&d, c).masks[0].shape(1.5);
+        let near = |a: f32, b: f32, by: f32| (a - b).abs() < by;
+        assert!(near(p[0].x * 640.0, 160.0, 2.0) && near(p[0].y * 360.0, 110.0, 2.0) && near(p[2].x * 640.0, 280.0, 2.0), "{p:?}");
+        // back from the end gives the same way
+        let mut back = v(&d, c);
+        run(&mut d, 2.9, true, Use::Mask);
+        std::mem::swap(&mut back.masks, &mut d.project.video.film.clip_mut(c).unwrap().masks);
+        let q = back.masks[0].shape(0.1);
+        assert!(near(q[0].x * 640.0, 104.0, 3.0) && near(q[0].y * 360.0, 82.0, 3.0), "{q:?}");
+        run(&mut d, 1.0, false, Use::Follow(on));
+        let k = v(&d, on);
+        assert!(near(k.value(Prop::X, 2.5) * 640.0, 64.0 + 60.0, 2.0) && near(k.value(Prop::Y, 2.5) * 360.0, 30.0, 2.0) && near(k.value(Prop::Scale, 2.5), 1.0, 0.03));
+        // pinned: a full picture on the square's corners
+        let full = go(&mut d, json!({ "op": "add", "color": [0, 255, 0], "start": 0, "len": 4 }))[0];
+        run(&mut d, 1.0, false, Use::Pin(full));
+        let i = d.video_still(2.5, 640, true).unwrap();
+        let px = |x: usize, y: usize| { let k = (y * 640 + x) * 4; [i.px[k], i.px[k + 1], i.px[k + 2]] };
+        assert!(px(220, 170) == [0, 255, 0] && px(150, 170)[1] < 130 && px(220, 240)[1] < 130, "{:?} {:?}", px(220, 170), px(150, 170));
+        go(&mut d, json!({ "op": "delete", "clips": [full, on] }));
+        run(&mut d, 1.0, false, Use::Stabilize);
+        let k = v(&d, c);
+        assert!(near(k.value(Prop::X, 2.5) * 640.0, -60.0, 2.0) && near(k.value(Prop::Y, 2.5) * 360.0, -30.0, 2.0), "{} {}", k.value(Prop::X, 2.5) * 640.0, k.value(Prop::Y, 2.5) * 360.0);
+        // flat grey has nothing to follow
+        go(&mut d, json!({ "op": "add_mask", "clip": c, "mask": { "points": [sq(400.0, 10.0), sq(500.0, 10.0), sq(500.0, 60.0)] } }));
+        d.track_motion(c, 1, 1.0, false, How::Turn, Use::Mask).unwrap();
+        assert!(d.finish_tracking().is_err() && d.tracking.is_none());
+    }
+
+    #[test]
+    fn captions_become_text() {
+        let f = crate::video::TempFile::new("karvus_caps", "srt").unwrap();
+        std::fs::write(&f.0, "1\n00:00:01,000 --> 00:00:02,000\nOne\n\n2\n00:00:02,000 --> 00:00:04,000\nTwo\nlines\n").unwrap();
+        let mut d = DawState::new();
+        d.project.bpm = 120.0;
+        let ids = d.add_captions(&f.0, 4.0).unwrap();
+        let c = d.project.video.film.clip(ids[1]).unwrap();
+        assert_eq!((ids.len(), c.start, c.len), (2, 8.0, 4.0));
+        assert_eq!(crate::video::text::source_text(c.path().unwrap()).unwrap().text, "Two\nlines");
+    }
+
+    /// Effects that draw the sound hear the song.
+    #[test]
+    fn effects_hear_the_song() {
+        let mut d = DawState::new();
+        d.project.bpm = 60.0;
+        let sr = d.engine.sample_rate();
+        let mut b = AudioBuf::new(2, sr as usize * 4, sr);
+        b.channels.iter_mut().for_each(|c| c.iter_mut().enumerate().for_each(|(i, v)| *v = (i as f32 * 440.0 * std::f32::consts::TAU / sr as f32).sin() * 0.8));
+        d.add_audio_clip(None, 0.0, Arc::new(b), "tone", None);
+        let wave = VideoFxType::every().find(|k| k.name() == "Audio Waveform").unwrap();
+        let ops = [serde_json::json!({ "op": "add", "color": [0, 0, 0], "start": 0, "len": 8 })].map(|v| serde_json::from_value(v).unwrap());
+        let id = d.film_edit(&ops).unwrap()[0][0];
+        d.film_edit(&[serde_json::from_value(serde_json::json!({ "op": "add_fx", "clip": id, "kind": wave })).unwrap()]).unwrap();
+        let shown = |d: &mut DawState, beat: f64| d.video_still(beat, 320, true).unwrap().px;
+        assert!(shown(&mut d, 2.0) != shown(&mut d, 6.0), "the tone, then silence");
+        assert!(d.song_sound.is_some());
     }
 
     #[test]

@@ -30,28 +30,35 @@ fn source_heights(snap: &VideoSnap) -> HashMap<PathBuf, u32> {
         }
     }
     // film clips: the frame's size, times their own scale and crop
-    for i in snap.film.iter().flat_map(|f| f.items.iter()) {
+    let mut film = |i: &super::film::FilmItem, inside: bool| {
         use super::film::Pic;
         use super::motion::Prop;
+        // whole, wherever a camera or the clip they are in may bring them
+        let mut whole = |l: &super::snap::Layer| {
+            for p in &l.sources {
+                let e = m.entry(p.clone()).or_insert(0);
+                *e = (*e).max(snap.height);
+            }
+        };
         let l = match &i.pic {
-            Pic::Song => continue,
-            // (a camera may come close to any of them)
+            Pic::Song | Pic::Text(..) | Pic::Comp(..) | Pic::Adjust(_) => return,
             Pic::Space(l, s) => {
-                for p in s.space.tracks().iter().filter_map(|t| snap.layer(*t)).chain([l]).flat_map(|l| &l.sources) {
-                    let e = m.entry(p.clone()).or_insert(0);
-                    *e = (*e).max(snap.height);
-                }
-                continue;
+                s.space.tracks().iter().filter_map(|t| snap.layer(*t)).chain([l]).for_each(whole);
+                return;
             }
             Pic::Own(l) => l,
             Pic::Notes { track, .. } => match snap.layer(*track) {
                 Some(l) => l,
-                None => continue,
+                None => return,
             },
         };
+        if inside {
+            whole(l);
+        }
         let c = i.roam.crop_rect();
         let size = i.motion.most(Prop::Scale) * i.motion.most(Prop::Zoom).max(1.0);
-        let zoom = size.max(0.1) / (c[2] - c[0]).min(c[3] - c[1]) * l.fx.iter().filter(|f| f.enabled && f.kind == super::fx::VideoFxType::Transform).map(|f| f.p(0)).fold(1.0f32, |a, z| a * z.max(1.0));
+        let bigger = |f: &super::fx::VideoFx| f.keys.get(&0).map_or(f.p(0), |k| k.iter().map(|k| k.v).fold(1.0, f32::max));
+        let zoom = size.max(0.1) / (c[2] - c[0]).min(c[3] - c[1]) * l.fx.iter().chain(&i.fx).filter(|f| f.enabled && f.kind == super::fx::VideoFxType::Transform).map(bigger).fold(1.0f32, |a, z| a * z.max(1.0));
         // (a tall picture filling a wide box needs more lines than the box has)
         let (bw, bh) = (w * i.motion.most(Prop::W), h * i.motion.most(Prop::H));
         let need = if i.fit == super::model::Fit::Cover { bh.max(bw) } else { bh };
@@ -59,6 +66,9 @@ fn source_heights(snap: &VideoSnap) -> HashMap<PathBuf, u32> {
             let e = m.entry(p.clone()).or_insert(0);
             *e = (*e).max(((need * zoom).ceil() as u32).clamp(120, snap.height.max(120) * 2));
         }
+    };
+    if let Some(f) = &snap.film {
+        f.each(false, &mut film);
     }
     m
 }

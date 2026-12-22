@@ -118,7 +118,7 @@ MIDI) is built from, so it's built into Karvus without a download.
 
 Install the equivalents of:
 
-- **Build:** a C and C++ compiler (gcc and g++, or clang), `pkg-config` (or `pkgconf`), the ALSA development files (`alsa-lib-devel`, `alsa-devel`, `libasound2-dev`…), the JACK development files (`jack.pc`; or build with `--no-default-features`) and git.
+- **Build:** a C and C++ compiler (gcc and g++, or clang), `pkg-config` (or `pkgconf`), the ALSA development files (`alsa-lib-devel`, `alsa-devel`, `libasound2-dev`…), the JACK development files (`jack.pc`; or build with `--no-default-features`) and git. The first build fetches the EffectCraft crates (video effects, motion tracking) from GitHub at a pinned commit; after that it works offline.
 - **Run:** ffmpeg, and optionally Rubber Band 3.0+.
 - **Optional, for audio to MIDI:** CMake and a C++23 compiler, see [below](#audio-to-midi-muscriptor).
 

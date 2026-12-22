@@ -22,10 +22,12 @@ pub enum Prop {
     InnerX,
     InnerY,
     InnerRotate,
+    /// Which second of its file a video shows; without keyframes it just plays.
+    Time,
 }
 
 impl Prop {
-    pub const ALL: [Prop; 11] = [Prop::X, Prop::Y, Prop::W, Prop::H, Prop::Scale, Prop::Rotate, Prop::Opacity, Prop::Zoom, Prop::InnerX, Prop::InnerY, Prop::InnerRotate];
+    pub const ALL: [Prop; 12] = [Prop::X, Prop::Y, Prop::W, Prop::H, Prop::Scale, Prop::Rotate, Prop::Opacity, Prop::Zoom, Prop::InnerX, Prop::InnerY, Prop::InnerRotate, Prop::Time];
     pub fn label(self) -> &'static str {
         match self {
             Prop::X => "Across",
@@ -39,6 +41,7 @@ impl Prop {
             Prop::InnerX => "Across inside",
             Prop::InnerY => "Down inside",
             Prop::InnerRotate => "Turn inside",
+            Prop::Time => "Time",
         }
     }
     pub fn is_angle(self) -> bool {
@@ -51,6 +54,7 @@ impl Prop {
             Prop::Scale | Prop::Zoom => (0.01, 20.0),
             Prop::Rotate | Prop::InnerRotate => (-36_000.0, 36_000.0),
             Prop::Opacity => (0.0, 1.0),
+            Prop::Time => (0.0, 1e6),
         }
     }
     pub fn clamp(self, v: f32) -> f32 {
@@ -78,9 +82,11 @@ impl Prop {
             Prop::InnerX => c.place.inner_x,
             Prop::InnerY => c.place.inner_y,
             Prop::InnerRotate => c.place.inner_rotate,
+            Prop::Time => c.src_in as f32,
         }
     }
     pub fn set(self, c: &mut FilmClip, v: f32) {
+        let v = self.clamp(v);
         *match self {
             Prop::X => &mut c.x,
             Prop::Y => &mut c.y,
@@ -93,7 +99,11 @@ impl Prop {
             Prop::InnerX => &mut c.place.inner_x,
             Prop::InnerY => &mut c.place.inner_y,
             Prop::InnerRotate => &mut c.place.inner_rotate,
-        } = self.clamp(v);
+            Prop::Time => {
+                c.src_in = v as f64;
+                return;
+            }
+        } = v;
     }
 }
 
@@ -146,9 +156,13 @@ pub fn value(keys: &[Key], at: f64) -> Option<f32> {
 
 pub fn set_key(keys: &mut Keys, prop: Prop, k: Key) {
     let v = keys.entry(prop).or_default();
+    put_key(v, Key { v: prop.clamp(k.v), ..k });
+}
+
+pub fn put_key(v: &mut Vec<Key>, k: Key) {
     v.retain(|x| (x.at - k.at).abs() > KEY_EPS);
     let i = v.partition_point(|x| x.at < k.at);
-    v.insert(i, Key { v: prop.clamp(k.v), ..k });
+    v.insert(i, k);
 }
 
 /// Every note of a track pushes a value of the clip, which settles back.
@@ -184,7 +198,7 @@ pub type Onsets = Arc<Vec<(f64, f32)>>;
 /// How a clip moves, as the compositor uses it.
 #[derive(Clone, Debug, Default)]
 pub struct Motion {
-    pub base: [f32; 11],
+    pub base: [f32; 12],
     pub keys: Keys,
     pub hits: Vec<(Hit, Onsets)>,
     /// The clip's start.
@@ -206,6 +220,11 @@ impl Motion {
             v = if p.home() == 1.0 && p != Prop::Opacity { v * (1.0 + by) } else { v + by };
         }
         p.clamp(v)
+    }
+
+    /// The media second shown at a beat, when keyframes say so.
+    pub fn time(&self, beat: f64) -> Option<f64> {
+        self.keys.get(&Prop::Time).and_then(|k| value(k, beat - self.beat)).map(|v| v as f64)
     }
 
     /// The box in a `w` × `h` frame, its opacity, and how the picture sits in it.
