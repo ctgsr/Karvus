@@ -148,6 +148,34 @@ pub fn all() -> &'static [Tool] {
             edits: true,
         },
         Tool {
+            name: "get_film",
+            description: "The Video mode's film: its tracks bottom to top, each clip's place (beats and seconds), source, part of the file shown (seconds), look, effects and linked sound clip. An empty film means the video is the song's picture alone (get_video).",
+            schema: || obj(json!({}), &[]),
+            run: get_film,
+            edits: false,
+        },
+        Tool {
+            name: "edit_film",
+            description: "Edit the Video mode's film. edits is a list done in order as one undo step (one bad edit cancels all). Beats are quarter notes from the song start; clip and track ids come from get_film or from the answer, which lists the ids each edit made or changed. Tracks can be given by name, also ones made earlier in the list. If the song already has a picture, the first edit also puts it in as an until-the-end clip on a track called Song: footage on tracks below it shows behind the cells, on tracks above it covers them. Each edit is an object with an op:\n- add {start (beat), and one of path (video / picture file) | text | color [r,g,b] | song: true (the song's own scenes and note-driven cells, as one clip) | notes: a track of the song, by id or name (that track's note-driven video as a layer of its own: it keeps playing the track's notes in time, wherever the clip is; change the notes with the note tools); len (beats), src_in (seconds into the file), track (default: on top of everything), insert (push later clips along instead of covering them), set {...as in set}}\n- move {moves: [{clip, start, track?}], insert?} · duplicate {clips, start}\n- split {at, clips? (default: every track)}\n- trim {clip, edge: start | end, to (beat), ripple?} · roll {clip, to}: move the cut between it and the next clip · slip {clip, secs}: show another part of the file · slide {clip, to}: move it between its neighbours\n- speed {clip, speed? (0.1-10), reverse?, ripple?}\n- delete {clips, ripple? (close the gap)} · delete_range {from, to, tracks?, ripple?} · close_gap {track, at}\n- set {clip, set: {name, enabled, fit: Contain | Cover | Stretch, x, y (offset from the middle in frame widths / heights), scale (1 = fits the frame), rotate (degrees), w, h (its box, in frame widths / heights; the picture is fitted into it), zoom, inner_x, inner_y, inner_rotate (the picture inside the box), drift, drift_beats (wander), hits: [{track (of the song), prop, amount, secs?, alternate?}] (each note of that track pushes prop by amount, a share for sizes, and it settles back within secs; works on any clip), voice (0 = all, 1 = lowest note of chords…), delay (beats; both for notes clips), crop [left, top, right, bottom] (fractions), flip_h, flip_v, opacity (0-1), blend: Normal | Add | Screen | Multiply | Subtract | Lighten | Darken, fade_in, fade_out (beats), sound (use the file's own sound), text, color, until_end (song and notes clips)}}\n- unpack {clip}: replace the song clip by one notes clip for each cell of its scenes, looking the same (scene transitions become cuts), to move, animate and change each one by itself\n- set_key {clip, prop: x | y | w | h | scale | rotate | opacity | zoom | inner_x | inner_y | inner_rotate, at (beat of the song), value? (default: what it is there), ease? (to the next keyframe: Auto | Linear | In | Out | InOut | Back | Bounce | Elastic | Steps)} · remove_key {clip, prop, at? (default: all)} · move_keys {clip, from, to, prop?}. A property with keyframes is changed with set_key, not set\n- add_fx {clip, kind, params? {name: value}, file? (a LUT)} · set_fx {clip, fx, params?, enabled?, file?} · remove_fx {clip, fx}: kinds and parameters from list_video_fx\n- add_track {name?, index? (0 = bottom)} · set_track {track, name?, visible?, locked?, index?} · remove_track {track} · set_film {bg?, ripple_all? (ripples move every unlocked track)}\nTrims, slips and slides stop at the end of the media and at neighbouring clips. Look at the result with video_frame.",
+            schema: || obj(json!({ "edits": { "type": "array", "items": { "type": "object", "properties": { "op": { "type": "string", "enum": ["add", "move", "duplicate", "split", "trim", "roll", "slip", "slide", "speed", "delete", "delete_range", "close_gap", "set", "add_fx", "set_fx", "remove_fx", "unpack", "set_key", "remove_key", "move_keys", "add_track", "set_track", "remove_track", "set_film"] } }, "required": ["op"] } } }), &["edits"]),
+            run: edit_film,
+            edits: true,
+        },
+        Tool {
+            name: "video_frame",
+            description: "See the finished video at a beat (or at seconds): the picture as it would be rendered, with the film, the song's cells and every effect. Default: the playhead.",
+            schema: || obj(json!({ "beat": { "type": "number" }, "seconds": { "type": "number" }, "width": { "type": "integer", "description": "Pixels, 64-1920 (default 640)" } }), &[]),
+            run: video_frame,
+            edits: false,
+        },
+        Tool {
+            name: "media_info",
+            description: "A video, picture or sound file's length, size, frame rate and sound; with at (seconds), also the picture there, to choose which part to use.",
+            schema: || obj(json!({ "path": { "type": "string" }, "at": { "type": "number", "description": "Seconds" } }), &["path"]),
+            run: media_info,
+            edits: false,
+        },
+        Tool {
             name: "get_sampler",
             description: "A sampler's settings (the track's first sampler, or instrument id; sub 0 = the main sample, 1.. = a sub-sampler): root, flatten (autotune the sample flat onto its root), loop_mode (Off, Forward, PingPong) with loop_start / loop_end (0..1 of the region), start / end (region, 0..1), one_shot, cut_itself, attack_ms / decay_ms / sustain / release_ms, volume_db, pan, keytrack, pitch (pitch engine), vibrato, scratch, filter…",
             schema: || obj(json!({ "track": track_arg(), "instrument": { "type": "integer" }, "sub": { "type": "integer" } }), &["track"]),
@@ -792,6 +820,7 @@ fn get_video(c: &mut Ctx, _: &Value) -> Result<Value> {
     let mut v = serde_json::to_value(&p.video)?;
     if let Some(o) = v.as_object_mut() {
         o.remove("next_id");
+        o.remove("film");
     }
     v["tracks"] = p
         .tracks
@@ -943,7 +972,6 @@ fn list_video_fx(_: &mut Ctx, _: &Value) -> Result<Value> {
 }
 
 fn add_video_fx(c: &mut Ctx, a: &Value) -> Result<Value> {
-    use crate::dsp::effects::PK;
     let t = track_of(c.daw, a.get("track").unwrap_or(&Value::Null))?;
     if let Some(id) = a.get("remove").and_then(|v| v.as_u64()) {
         let tr = c.daw.project.track_mut(t).ok_or_else(|| anyhow!("no track"))?;
@@ -958,19 +986,7 @@ fn add_video_fx(c: &mut Ctx, a: &Value) -> Result<Value> {
     let kind = fx_kind(str_arg(a, "kind").ok_or_else(|| anyhow!("kind is missing"))?)?;
     let mut fx = crate::video::fx::VideoFx::new(kind);
     if let Some(ps) = a.get("params").and_then(|v| v.as_object()) {
-        for (name, val) in ps {
-            let i = kind.params().iter().position(|p| p.name.eq_ignore_ascii_case(name)).ok_or_else(|| anyhow!("{} has no parameter {name}", kind.name()))?;
-            let d = &kind.params()[i];
-            let x = match (val, d.kind) {
-                (Value::String(s), PK::Choice(opts)) => opts.iter().position(|o| o.eq_ignore_ascii_case(s)).ok_or_else(|| anyhow!("{name} is one of {}", opts.join(", ")))? as f32,
-                (Value::Bool(b), _) => *b as u8 as f32,
-                (v, _) => v.as_f64().ok_or_else(|| anyhow!("{name} needs a number"))? as f32,
-            };
-            if fx.params.len() <= i {
-                fx.params.resize(i + 1, 0.0);
-            }
-            fx.params[i] = x.clamp(d.min.min(d.max), d.max.max(d.min));
-        }
+        fx.set_named(ps)?;
     }
     let tr = c.daw.project.track_mut(t).ok_or_else(|| anyhow!("no track"))?;
     let id = tr.video.add_fx(fx);
@@ -984,6 +1000,186 @@ enum ScanState {
     Done(Arc<crate::finder::Scan>),
 }
 static SCANS: Mutex<Vec<(PathBuf, ScanState)>> = Mutex::new(Vec::new());
+
+fn get_film(c: &mut Ctx, _: &Value) -> Result<Value> {
+    use crate::video::film::FilmKind;
+    let p = &c.daw.project;
+    let film = &p.video.film;
+    let t = p.tempo();
+    let round = |v: f64| (v * 1e4).round() / 1e4;
+    let clip = |c: &crate::video::film::FilmClip| {
+        let mut o = json!({
+            "clip": c.id, "name": c.name, "start": round(c.start), "len": round(c.len), "end": round(c.end()),
+            "start_secs": round(t.secs(c.start)), "end_secs": round(t.secs(c.end())),
+            "enabled": c.enabled,
+        });
+        match &c.kind {
+            FilmKind::Song => {
+                o["source"] = json!("song");
+                o["until_end"] = json!(c.until_end);
+                return o;
+            }
+            FilmKind::Notes { track, voice, delay } => {
+                o["source"] = json!("notes");
+                o["notes"] = json!({ "track": track, "name": p.track(*track).map(|t| t.name.clone()), "voice": voice, "delay": delay });
+                o["until_end"] = json!(c.until_end);
+            }
+            FilmKind::Media(p) => {
+                if let Some(s) = crate::video::text::source_text(p) {
+                    o["source"] = json!("text");
+                    o["text"] = json!(s.text);
+                } else if let Some(rgb) = crate::video::source_color(p) {
+                    o["source"] = json!("color");
+                    o["color"] = json!(rgb);
+                } else {
+                    o["source"] = json!("file");
+                    o["path"] = json!(p);
+                }
+            }
+        }
+        if let Some(m) = c.media_len {
+            o["media_secs"] = json!(round(m));
+            o["src_in"] = json!(round(c.src_in));
+            o["src_out"] = json!(round(c.src_out(&t).min(m)));
+            o["speed"] = json!(c.speed);
+            o["reverse"] = json!(c.reverse);
+        }
+        for (k, v) in [
+            ("fit", json!(c.fit)),
+            ("x", json!(c.x)),
+            ("y", json!(c.y)),
+            ("scale", json!(c.scale)),
+            ("rotate", json!(c.rotate)),
+            ("w", json!(c.place.w)),
+            ("h", json!(c.place.h)),
+            ("zoom", json!(c.place.zoom)),
+            ("inner_x", json!(c.place.inner_x)),
+            ("inner_y", json!(c.place.inner_y)),
+            ("inner_rotate", json!(c.place.inner_rotate)),
+            ("drift", json!(c.place.drift)),
+            ("drift_beats", json!(c.place.drift_beats)),
+            ("hits", json!(c.hits)),
+            ("crop", json!(c.crop)),
+            ("flip_h", json!(c.flip_h)),
+            ("flip_v", json!(c.flip_v)),
+            ("opacity", json!(c.opacity)),
+            ("blend", json!(crate::video::fx::BlendMode::LABELS[(c.blend as usize).min(6)])),
+            ("fade_in", json!(round(c.fade_in))),
+            ("fade_out", json!(round(c.fade_out))),
+        ] {
+            o[k] = v;
+        }
+        // keyframes, at beats of the song
+        o["keys"] = c.keys.iter().map(|(k, v)| (json!(k).as_str().unwrap_or_default().to_string(), v.iter().map(|k| json!({ "at": round(c.start + k.at), "value": k.v, "ease": k.ease })).collect())).collect::<serde_json::Map<String, Value>>().into();
+        if c.has_audio {
+            o["sound"] = json!(c.sound_on);
+            o["sound_clip"] = json!(c.sound.map(|s| s.clip));
+        }
+        o["effects"] = c
+            .fx
+            .iter()
+            .map(|f| {
+                let ps: serde_json::Map<String, Value> = f.kind.params().iter().enumerate().map(|(i, d)| (d.name.to_string(), json!(f.p(i)))).collect();
+                json!({ "fx": f.id, "kind": format!("{:?}", f.kind), "enabled": f.enabled, "params": ps, "file": f.file })
+            })
+            .collect::<Vec<_>>()
+            .into();
+        o
+    };
+    Ok(json!({
+        "width": p.video.width, "height": p.video.height, "fps": p.video.fps,
+        "bg": film.bg, "ripple_all": film.ripple_all, "end": round(film.end()),
+        "tracks": film.tracks.iter().map(|t| json!({ "track": t.id, "name": t.name, "visible": t.visible, "locked": t.locked, "clips": t.clips.iter().map(clip).collect::<Vec<_>>() })).collect::<Vec<_>>(),
+    }))
+}
+
+fn edit_film(c: &mut Ctx, a: &Value) -> Result<Value> {
+    use crate::video::film::Op;
+    let list = a.get("edits").and_then(|v| v.as_array()).filter(|v| !v.is_empty()).ok_or_else(|| anyhow!("edits (a list) is missing"))?;
+    // tracks by name, as they are when the edit's turn comes (one made just before counts)
+    let named = |film: &crate::video::film::Film, v: &mut Value| -> Result<()> {
+        if let Some(n) = v.as_str() {
+            let t = film.tracks.iter().find(|t| t.name.eq_ignore_ascii_case(n)).ok_or_else(|| anyhow!("no film track {n}"))?;
+            *v = json!(t.id);
+        }
+        Ok(())
+    };
+    // the song's tracks too
+    let song = c.daw.project.tracks.iter().map(|t| (t.id, t.name.clone())).collect::<Vec<_>>();
+    let song_track = |v: &mut Value| -> Result<()> {
+        if let Some(n) = v.as_str() {
+            let t = song.iter().find(|t| t.1.eq_ignore_ascii_case(n)).ok_or_else(|| anyhow!("the song has no track {n}"))?;
+            *v = json!(t.0);
+        }
+        Ok(())
+    };
+    let ids = c.daw.film_edit_with(list.len(), &mut |i, film| {
+        let mut e = list[i].clone();
+        if let Some(v) = e.get_mut("notes") {
+            song_track(v)?;
+        }
+        for v in e.pointer_mut("/set/hits").and_then(|v| v.as_array_mut()).into_iter().flatten().filter_map(|h| h.get_mut("track")) {
+            song_track(v)?;
+        }
+        for k in ["path", "file"] {
+            if e.get(k).is_some_and(|v| v.is_string()) {
+                e[k] = json!(existing_path(&e, k)?);
+            }
+        }
+        if let Some(k) = str_arg(&e, "kind") {
+            e["kind"] = json!(format!("{:?}", fx_kind(k)?));
+        }
+        if let Some(v) = e.get_mut("track") {
+            named(film, v)?;
+        }
+        for v in e.get_mut("tracks").and_then(|v| v.as_array_mut()).into_iter().flatten() {
+            named(film, v)?;
+        }
+        for v in e.get_mut("moves").and_then(|v| v.as_array_mut()).into_iter().flatten().filter_map(|m| m.get_mut("track")) {
+            named(film, v)?;
+        }
+        serde_json::from_value::<Op>(e).map_err(|x| anyhow!("{x}"))
+    })?;
+    Ok(json!({ "ids": ids, "film_end": c.daw.project.video.film.end() }))
+}
+
+/// A picture for the model to look at (`mcp::handle` sends it as an image), with `info`.
+fn image_result(img: &crate::video::media::Image, mut info: Value) -> Result<Value> {
+    use base64::Engine as _;
+    let rgb: Vec<u8> = img.px.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85).encode(&rgb, img.w, img.h, image::ExtendedColorType::Rgb8)?;
+    info[super::IMAGE] = json!(base64::engine::general_purpose::STANDARD.encode(out));
+    Ok(info)
+}
+
+fn video_frame(c: &mut Ctx, a: &Value) -> Result<Value> {
+    let t = c.daw.project.tempo();
+    let secs = match (num(a, "seconds"), num(a, "beat")) {
+        (Some(s), _) => s,
+        (None, Some(b)) => t.secs(b),
+        _ => t.secs(c.daw.position_beats()),
+    };
+    if !secs.is_finite() || secs < 0.0 {
+        bail!("no such time");
+    }
+    let w = num(a, "width").unwrap_or(640.0).clamp(64.0, 1920.0) as u32;
+    let img = c.daw.video_still(secs, w, c.headless)?;
+    image_result(&img, json!({ "seconds": secs, "beat": t.beat(secs), "width": img.w, "height": img.h }))
+}
+
+fn media_info(_: &mut Ctx, a: &Value) -> Result<Value> {
+    let p = existing_path(a, "path")?;
+    let i = crate::video::media::probe(&p)?;
+    let info = json!({ "path": p, "seconds": i.duration, "has_video": i.has_video, "has_audio": i.has_audio, "width": i.width, "height": i.height, "fps": i.fps });
+    let Some(at) = num(a, "at") else { return Ok(info) };
+    if !i.has_video {
+        bail!("{} has no picture", p.display());
+    }
+    let w = 640u32;
+    let h = ((w as f64 * i.height.max(1) as f64 / i.width.max(1) as f64) as u32).clamp(64, 1280) & !1;
+    image_result(&crate::video::media::grab_frame(&p, at, w, h)?, info)
+}
 
 fn find_sounds(c: &mut Ctx, a: &Value) -> Result<Value> {
     use crate::finder::{self, Role};

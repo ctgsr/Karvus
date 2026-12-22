@@ -21,7 +21,10 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 pub const PROTOCOL: &str = "2025-06-18";
 const KNOWN: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "Karvus is a DAW and sample editor for YTPMV and sample-based music. Start with get_project to see the tracks, clips and devices (and their ids). Beats are quarter notes from the song start. Middle C is C5 in Karvus's default note naming (FL Studio's). Every change is one undo step in Karvus.";
+const INSTRUCTIONS: &str = "Karvus is a DAW and sample editor for YTPMV and sample-based music. Start with get_project to see the tracks, clips and devices (and their ids). Beats are quarter notes from the song start. Middle C is C5 in Karvus's default note naming (FL Studio's). The video has two parts: the song's picture (get_video: scenes and note-driven cells) and the film (get_film / edit_film: footage, text and the song's picture on a timeline, like a video editor). Look at the result with video_frame. Every change is one undo step in Karvus.";
+
+/// The key of a tool result that holds a picture (base64 JPEG): sent as image content.
+const IMAGE: &str = "_image";
 
 /// Answer one JSON-RPC message (None for notifications). `exec` runs a tool.
 pub fn handle(msg: &Value, exec: &mut dyn FnMut(&str, &Value) -> Result<Value>) -> Option<Value> {
@@ -50,7 +53,14 @@ pub fn handle(msg: &Value, exec: &mut dyn FnMut(&str, &Value) -> Result<Value>) 
             } else {
                 // a failing tool is a result the model reads, not a protocol error
                 Ok(match exec(name, &args) {
-                    Ok(v) => json!({ "content": [{ "type": "text", "text": text_of(&v) }], "structuredContent": wrap(v), "isError": false }),
+                    Ok(mut v) => {
+                        let img = v.as_object_mut().and_then(|o| o.remove(IMAGE));
+                        let mut content = vec![json!({ "type": "text", "text": text_of(&v) })];
+                        if let Some(data) = img {
+                            content.push(json!({ "type": "image", "data": data, "mimeType": "image/jpeg" }));
+                        }
+                        json!({ "content": content, "structuredContent": wrap(v), "isError": false })
+                    }
                     Err(e) => json!({ "content": [{ "type": "text", "text": format!("{e:#}") }], "isError": true }),
                 })
             }
@@ -434,6 +444,56 @@ mod tests {
         let r = call(daw, db, 9, "tools/call", json!({ "name": name, "arguments": args }));
         let r = &r["result"];
         (r["isError"].as_bool().unwrap(), r.get("structuredContent").cloned().unwrap_or_else(|| r["content"][0]["text"].clone()))
+    }
+
+    /// The film: a batch by track name is one undo step, a bad one changes nothing, and the
+    /// finished frame comes back as a picture.
+    #[test]
+    fn film_edits_and_frames() {
+        let mut daw = crate::daw::DawState::new();
+        let mut db = crate::plugins::db::PluginDb::new();
+        let (err, v) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [{ "op": "add_track", "name": "Back" }] }));
+        assert!(!err, "{v}");
+        let (err, v) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [
+            { "op": "add_track", "name": "Titles" },
+            { "op": "add", "color": [255, 0, 0], "track": "back", "start": 0, "len": 8 },
+            { "op": "add", "color": [0, 0, 255], "track": "Titles", "start": 4, "len": 4, "set": { "scale": 0.5, "blend": "Add" } }
+        ] }));
+        assert!(!err, "{v}");
+        let red = v["ids"][1][0].as_u64().unwrap();
+        let (err, v) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [{ "op": "add_fx", "clip": red, "kind": "blur" }, { "op": "split", "at": 2, "clips": [red] }] }));
+        assert!(!err, "{v}");
+        let (_, f) = tool(&mut daw, &mut db, "get_film", json!({}));
+        assert_eq!(f["tracks"][0]["clips"].as_array().unwrap().len(), 2, "{f}");
+        assert_eq!((&f["tracks"][0]["clips"][0]["effects"][0]["kind"], &f["tracks"][1]["clips"][0]["blend"]), (&json!("Blur"), &json!("Add")));
+        for bad in [json!([{ "op": "delete", "clips": [red] }, { "op": "trim", "clip": 9999, "edge": "end", "to": 3 }]), json!([{ "op": "add", "path": "/no/such.mp4", "start": 0 }]), json!([{ "op": "add", "text": "x", "start": 0, "track": "Nope" }]), json!([])] {
+            let (err, _) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": bad }));
+            assert!(err, "{bad}");
+        }
+        assert_eq!(daw.project.video.film.clips().count(), 3);
+        let r = call(&mut daw, &mut db, 5, "tools/call", json!({ "name": "video_frame", "arguments": { "beat": 6, "width": 160 } }));
+        let c = &r["result"]["content"];
+        assert_eq!((&c[1]["type"], &c[1]["mimeType"]), (&json!("image"), &json!("image/jpeg")), "{r}");
+        use base64::Engine as _;
+        let jpg = base64::engine::general_purpose::STANDARD.decode(c[1]["data"].as_str().unwrap()).unwrap();
+        let img = image::load_from_memory(&jpg).unwrap().to_rgb8();
+        let (mid, corner) = (img.get_pixel(80, 45).0, img.get_pixel(4, 4).0);
+        assert!(mid[0] > 200 && mid[2] > 200 && corner[0] > 200 && corner[2] < 60, "{mid:?} {corner:?}");
+        assert!(r["result"]["structuredContent"].get("_image").is_none());
+        tool(&mut daw, &mut db, "undo", json!({}));
+        assert_eq!(daw.project.video.film.clips().count(), 2);
+        tool(&mut daw, &mut db, "undo", json!({}));
+        assert_eq!((daw.project.video.film.clips().count(), daw.project.video.film.tracks.len()), (0, 1));
+        // a track of the song as a layer, by its name, moving to its own notes
+        let t = daw.project.add_track(crate::daw::project::TrackKind::Instrument, "Lead");
+        let (err, v) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [{ "op": "add", "notes": "lead", "start": 0, "set": { "w": 0.5, "hits": [{ "track": "Lead", "prop": "scale", "amount": 0.2 }] } }] }));
+        assert!(!err, "{v}");
+        let id = v["ids"][0][0].clone();
+        let (err, v) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [{ "op": "set_key", "clip": id, "prop": "x", "at": 2, "value": 0.25, "ease": "Back" }] }));
+        assert!(!err, "{v}");
+        let (_, f) = tool(&mut daw, &mut db, "get_film", json!({}));
+        let c = f["tracks"].as_array().unwrap().iter().flat_map(|t| t["clips"].as_array().unwrap()).find(|c| c["clip"] == id).unwrap();
+        assert_eq!((&c["source"], &c["notes"]["track"], &c["keys"]["x"][0]["ease"], &c["hits"][0]["track"]), (&json!("notes"), &json!(t), &json!("Back"), &json!(t)), "{c}");
     }
 
     /// A session: initialize, list, then build a track with notes, an effect and a parameter;

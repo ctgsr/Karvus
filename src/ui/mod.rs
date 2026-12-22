@@ -14,6 +14,7 @@ pub mod plugins;
 pub mod rawimport;
 pub mod sandbox;
 pub mod finder;
+pub mod film;
 pub mod settings;
 pub mod shortcuts;
 pub mod stretch;

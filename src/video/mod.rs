@@ -9,21 +9,27 @@
 //! - `compose`: the CPU compositor (the reference), and the plan both compositors draw from.
 //! - `gpu`: the GPU compositor (wgpu), used when Settings allow it and an adapter works.
 //! - `hwenc`: hardware H.264 / H.265 encoders (NVENC, QSV, AMF, VA-API), probed once.
+//! - `film`: the Video mode's timeline (footage, text and the song's picture on tracks).
+//! - `stream`: long files decoded in pieces, as they are needed.
 //! - `export`: offline render to a video file.
 //! - `timemap`: sample-editor edits applied to the picture (cut / reverse / stretch).
 
 pub mod compose;
 pub mod export;
+pub mod film;
 pub mod fx;
 pub mod gpu;
 pub mod hwenc;
 pub mod media;
 pub mod lut;
 pub mod model;
+pub mod motion;
 pub mod scopes;
 pub mod snap;
+pub mod stream;
 pub mod text;
 pub mod timemap;
+pub mod unpack;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

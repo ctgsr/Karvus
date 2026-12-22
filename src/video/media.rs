@@ -331,6 +331,8 @@ pub struct Source {
     state: RwLock<State>,
     lru: Mutex<(HashMap<usize, (Arc<Image>, u64)>, u64)>,
     cancel: AtomicBool,
+    /// Decoded in pieces (`film::stream_path`), not whole.
+    stream: Option<super::stream::Stream>,
 }
 
 impl Source {
@@ -356,6 +358,7 @@ impl Source {
             state: RwLock::new(State { fps: 1.0, duration: f64::INFINITY, frames: vec![Arc::from(&[0u8][..])], done: true, error: None }),
             lru: Mutex::new((lru, 0)),
             cancel: AtomicBool::new(false),
+            stream: None,
         })
     }
 
@@ -380,7 +383,12 @@ impl Source {
     /// The frame shown at `secs` into the file (clamped to the file). While the file is
     /// still decoding, the newest decoded frame stands in for frames not there yet.
     pub fn frame_at(&self, secs: f64) -> Option<Arc<Image>> {
-        let (idx, data) = {
+        let (idx, data) = if let Some(st) = &self.stream {
+            let s = self.state.read();
+            let (fps, dur) = (s.fps, s.duration);
+            drop(s);
+            st.frame(secs, fps, dur)?
+        } else {
             let s = self.state.read();
             if s.frames.is_empty() || s.fps <= 0.0 {
                 return None;
@@ -489,6 +497,44 @@ impl Source {
         }
     }
 
+    /// A long file read in pieces: learn its size and rate, then decode what is asked for
+    /// until the source is dropped from the cache (or `stop`).
+    fn run_stream(self: Arc<Self>) {
+        let info = probe(&self.path).and_then(|i| if i.has_video { Ok(i) } else { Err(anyhow!("no video stream")) }).and_then(|i| Ok((i, local_input(&self.path)?)));
+        let (info, input) = match info {
+            Ok(x) => x,
+            Err(e) => {
+                let mut st = self.state.write();
+                st.error = Some(format!("{e:#}"));
+                st.done = true;
+                return;
+            }
+        };
+        let h = (info.height.max(2).min(self.max_h.max(2)) / 2) * 2;
+        let fps = if info.fps > 0.0 { info.fps.min(self.fps_cap) } else { self.fps_cap.min(30.0) };
+        {
+            let mut st = self.state.write();
+            st.fps = fps;
+            st.duration = info.duration;
+            st.done = true;
+        }
+        let Some(s) = &self.stream else { return };
+        s.run(&input, h, fps, &self.cancel, |bytes| split_jpegs(bytes).0);
+    }
+
+    /// End a streaming source's decoding (an export's own sources).
+    pub fn stop(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(s) = &self.stream {
+            s.wake();
+        }
+    }
+
+    /// Whether a streaming source is still fetching what was last asked of it.
+    pub fn fetching(&self) -> bool {
+        self.stream.as_ref().is_some_and(|s| s.busy())
+    }
+
     /// Block until decoding finished (export). Returns the error, if any.
     pub fn wait(&self) -> Option<String> {
         while !self.done() {
@@ -523,6 +569,11 @@ impl VideoCache {
         if let Some(s) = map.get(&key) {
             return s.clone();
         }
+        if let Some(file) = super::film::streamed(path) {
+            let s = Self::open_stream(file, max_h, fps_cap, false);
+            map.insert(key, s.clone());
+            return s;
+        }
         if let Some(t) = super::text::source_text(path) {
             let s = Source::image(super::text::render(&t, max_h.min(1080)), path.to_path_buf());
             map.insert(key, s.clone());
@@ -544,11 +595,36 @@ impl VideoCache {
             state: RwLock::new(State::default()),
             lru: Mutex::new((HashMap::new(), 0)),
             cancel: AtomicBool::new(false),
+            stream: None,
         });
         map.insert(key, s.clone());
         let t = s.clone();
         std::thread::spawn(move || t.decode());
         s
+    }
+
+    fn open_stream(file: &Path, max_h: u32, fps_cap: f64, exact: bool) -> Arc<Source> {
+        let s = Arc::new(Source {
+            path: file.to_path_buf(),
+            max_h,
+            fps_cap,
+            state: RwLock::new(State::default()),
+            lru: Mutex::new((HashMap::new(), 0)),
+            cancel: AtomicBool::new(false),
+            stream: Some(super::stream::Stream::new(exact)),
+        });
+        let t = s.clone();
+        std::thread::spawn(move || t.run_stream());
+        s
+    }
+
+    /// `get` for renders: a streaming source of its own whose frames are waited for (the
+    /// preview's may stand in with the nearest one it has). `Source::stop` it when done.
+    pub fn get_exact(&self, path: &Path, max_h: u32, fps_cap: f64) -> Arc<Source> {
+        match super::film::streamed(path) {
+            Some(file) => Self::open_stream(file, max_h, fps_cap, true),
+            None => self.get(path, max_h, fps_cap),
+        }
     }
 
     /// Preview-size source.
@@ -576,7 +652,7 @@ impl VideoCache {
             let stale = (k.1, k.2) == old;
             // held only by the map (and its decode thread): nobody else needs it
             if stale && Arc::strong_count(s) <= 2 {
-                s.cancel.store(true, Ordering::Relaxed);
+                s.stop();
             }
             !stale
         });
@@ -587,7 +663,7 @@ impl VideoCache {
         self.map.lock().retain(|k, s| {
             let ok = keep.contains(&k.0);
             if !ok {
-                s.cancel.store(true, Ordering::Relaxed);
+                s.stop();
             }
             ok
         });
@@ -599,7 +675,7 @@ impl VideoCache {
         self.map.lock().retain(|k, s| {
             let ok = k.1 == h && k.2 == fps;
             if !ok {
-                s.cancel.store(true, Ordering::Relaxed);
+                s.stop();
             }
             ok
         });

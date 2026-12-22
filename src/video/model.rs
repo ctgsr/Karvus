@@ -775,6 +775,9 @@ pub struct VideoSettings {
     pub scenes: Vec<Scene>,
     /// Sorted by beat. Before the first cue, the first scene shows.
     pub cues: Vec<Cue>,
+    /// The Video mode's timeline. Empty: the video is the song's picture alone.
+    #[serde(skip_serializing_if = "super::film::Film::is_unused")]
+    pub film: super::film::Film,
     pub next_id: u64,
     /// Motion blur: frames averaged per output frame (0 or 1: off).
     pub motion_blur: u32,
@@ -784,7 +787,7 @@ pub struct VideoSettings {
 
 impl Default for VideoSettings {
     fn default() -> Self {
-        Self { width: 1280, height: 720, fps: 30, scenes: Vec::new(), cues: Vec::new(), next_id: 1, motion_blur: 0, shutter: 0.5 }
+        Self { width: 1280, height: 720, fps: 30, scenes: Vec::new(), cues: Vec::new(), film: Default::default(), next_id: 1, motion_blur: 0, shutter: 0.5 }
     }
 }
 
@@ -809,6 +812,7 @@ impl VideoSettings {
     }
     /// Remove a track from every scene.
     pub fn forget_track(&mut self, track: u64) {
+        self.film.map_tracks(|t| (t != track).then_some(t));
         for s in self.scenes.iter_mut() {
             s.grid.slots.retain(|x| x.track != track);
             for l in s.layers.iter_mut() {
@@ -818,6 +822,7 @@ impl VideoSettings {
     }
     /// Map track ids (saving: id -> index, loading: index -> id).
     pub fn map_tracks(&mut self, f: impl Fn(u64) -> Option<u64>) {
+        self.film.map_tracks(&f);
         for s in self.scenes.iter_mut() {
             s.map_tracks(&f);
         }

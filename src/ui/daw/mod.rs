@@ -157,7 +157,9 @@ pub fn panel_body(app: &mut App, ui: &mut Ui, w: Win) {
         Win::Mixer => mixer::view(app, ui),
         Win::Automation => automation::view(&mut app.daw, ui),
         Win::Video => video::editor(app, ui),
-        Win::Preview => video::preview(app, ui),
+        Win::Preview => {
+            video::preview(app, ui);
+        }
         Win::Render => render::view(app, ui),
         Win::Session => session::view(app, ui),
     }
@@ -180,7 +182,7 @@ fn default_rect(w: Win, area: egui::Rect) -> egui::Rect {
 
 /// The floating windows. A window comes to the front when it is opened; the one used last
 /// gets the keyboard (piano roll shortcuts).
-fn windows(app: &mut App, ui: &mut Ui) {
+pub fn windows(app: &mut App, ui: &mut Ui) {
     let area = ui.ctx().content_rect();
     let pressed = ui.input(|i| i.pointer.any_pressed());
     let released = ui.input(|i| i.pointer.any_released());
@@ -188,6 +190,10 @@ fn windows(app: &mut App, ui: &mut Ui) {
     let mut dragging = false;
     for w in Win::ALL {
         if app.daw.windows.is_docked(w) || !app.daw.is_open(w) {
+            continue;
+        }
+        // the Video mode has its own page for the rest
+        if app.mode == crate::app::Mode::Video && w != Win::Render {
             continue;
         }
         let mut open = true;
@@ -311,7 +317,8 @@ fn recent_menu(app: &mut App, ui: &mut Ui) {
     });
 }
 
-pub fn menus(app: &mut App, ui: &mut Ui) {
+/// The Project menu, in the DAW and the Video mode.
+pub fn project_menu(app: &mut App, ui: &mut Ui) {
     ui.menu_button("Project", |ui| {
         if ui.button("New project").clicked() {
             replace_project(app, Pending::New);
@@ -360,6 +367,10 @@ pub fn menus(app: &mut App, ui: &mut Ui) {
             ui.close();
         }
     });
+}
+
+pub fn menus(app: &mut App, ui: &mut Ui) {
+    project_menu(app, ui);
     ui.menu_button("Track", |ui| {
         if ui.button("Add instrument track").clicked() {
             app.daw.add_track(crate::daw::project::TrackKind::Instrument);
@@ -482,7 +493,7 @@ fn template_menu(app: &mut App, ui: &mut Ui) {
 }
 
 /// Snapshots: save a copy of the project next to it, or open one.
-fn cleanup_window(app: &mut App, ui: &mut Ui) {
+pub fn cleanup_window(app: &mut App, ui: &mut Ui) {
     use crate::daw::cleanup::{megabytes, remove, Kind};
     let Some(items) = app.daw.cleanup.as_mut() else { return };
     let mut open = true;
@@ -598,7 +609,8 @@ fn clip_copy(app: &mut App, ui: &Ui) {
     }
 }
 
-fn shortcuts(app: &mut App, ui: &mut Ui) {
+/// The DAW page's keys (the Video mode uses them while its song panel has the keyboard).
+pub fn shortcuts(app: &mut App, ui: &mut Ui) {
     use crate::ui::shortcuts::{on, Cmd};
     if on(ui, Cmd::SaveAs) {
         let _ = save_project(app, true);
@@ -755,7 +767,7 @@ fn computer_keyboard(app: &mut App, ui: &mut Ui) {
     }
 }
 
-fn transport(app: &mut App, ui: &mut Ui) {
+pub fn transport(app: &mut App, ui: &mut Ui) {
     let d = &mut app.daw;
     ui.horizontal_wrapped(|ui| {
         let playing = d.engine.shared.is_playing();
@@ -891,6 +903,12 @@ fn transport(app: &mut App, ui: &mut Ui) {
         let d = &mut app.daw;
         ui.toggle_value(&mut d.inspector.open, "Inspector").hint(format!("The selected track's and clip's settings, on the left ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Inspector)));
         ui.toggle_value(&mut d.inspector.browser, "Browser").hint(format!("Files, the project bin and plugins, on the right ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Browser)));
+        if app.mode == crate::app::Mode::Video {
+            if ui.toggle_value(&mut app.daw.is_open(Win::Render), "Render").hint(crate::ui::shortcuts::with_key("Render the project to a video or audio file", crate::ui::shortcuts::Cmd::WinRender)).clicked() {
+                app.daw.toggle(Win::Render);
+            }
+            return;
+        }
         ui.separator();
         ui.label(RichText::new("Windows").small().color(pal::text_dim()));
         window_buttons(app, ui);
@@ -966,7 +984,7 @@ pub fn meter(ui: &mut Ui, m: [f32; 2], w: f32) {
     }
 }
 
-fn status(app: &mut App, ui: &mut Ui) {
+pub fn status(app: &mut App, ui: &mut Ui) {
     // DSP load: rises at once, falls slowly
     let load = app.daw.engine.shared.take_load();
     let d = &mut app.daw;
@@ -1002,7 +1020,7 @@ fn status(app: &mut App, ui: &mut Ui) {
 }
 
 /// The browser panel (right): files on disk, the project bin, and plugins.
-fn side_browser(app: &mut App, ui: &mut Ui) {
+pub fn side_browser(app: &mut App, ui: &mut Ui) {
     use crate::daw::BrowserTab;
     ui.horizontal(|ui| {
         for (t, name, help) in [(BrowserTab::Files, "Files", "Samples, videos and projects on disk"), (BrowserTab::Bin, "Project bin", "Media gathered for this project"), (BrowserTab::Plugins, "Plugins", "Instruments and effects")] {

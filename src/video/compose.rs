@@ -29,13 +29,16 @@ pub(super) struct Placement<'a> {
     roam: Roam,
     /// Seconds per beat (drift).
     spb: f64,
+    /// Instead of the layer's fit, and after its effects (a note layer of the film).
+    fit: Option<Fit>,
+    fx: &'a [VideoFx],
 }
 
 impl<'a> Placement<'a> {
     fn of(snap: &'a VideoSnap, c: &Cell, alpha: f32) -> Option<Self> {
         match c.slot {
-            Some(s) => Some(Self { layer: Some(snap.layer(s.track)?), fill: [0; 3], rect: c.rect, alpha: c.alpha * alpha, voice: s.voice, delay: s.delay.max(0.0) * snap.spb, lens: s.lens, roam: s.roam, spb: snap.spb }),
-            None => Some(Self { layer: None, fill: c.fill, rect: c.rect, alpha: c.alpha * alpha, voice: 0, delay: 0.0, lens: Lens::default(), roam: Roam::default(), spb: snap.spb }),
+            Some(s) => Some(Self { layer: Some(snap.layer(s.track)?), fill: [0; 3], rect: c.rect, alpha: c.alpha * alpha, voice: s.voice, delay: s.delay.max(0.0) * snap.spb, lens: s.lens, roam: s.roam, spb: snap.spb, fit: None, fx: &[] }),
+            None => Some(Self { layer: None, fill: c.fill, rect: c.rect, alpha: c.alpha * alpha, voice: 0, delay: 0.0, lens: Lens::default(), roam: Roam::default(), spb: snap.spb, fit: None, fx: &[] }),
         }
     }
 }
@@ -406,14 +409,15 @@ pub(super) fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<P
     let (ev, at) = layer.active_voice(t, p.voice)?;
     let path = layer.sources.get(ev.source)?;
     // a Rhythm ping-pong / whirl plays its notes backwards on every other step
-    let fxs = || layer.fx.iter().chain(ev.fx.iter().flat_map(|v| v.iter())).filter(|f| f.enabled);
+    let fxs = || layer.fx.iter().chain(ev.fx.iter().flat_map(|v| v.iter())).chain(p.fx.iter()).filter(|f| f.enabled);
     let backwards = fxs().filter(|f| f.kind == VideoFxType::Rhythm).any(|f| matches!(f.p(0).round() as usize, RH_PINGPONG | RH_WHIRL) && rhythm_step(f, ev, 2) == 1);
     let at = if backwards { (ev.start + ev.end - at).clamp(ev.start, ev.end) } else { at };
-    let img = frames(path)?.frame_at(ev.src_time(at))?;
+    // (a hair early when going backwards: the frame ending there, not the one starting)
+    let img = frames(path)?.frame_at(ev.src_time(at) - if ev.rate < 0.0 { 1e-4 } else { 0.0 })?;
     let cr = p.roam.crop_rect();
     let src = [cr[0] * img.w as f32, cr[1] * img.h as f32, (cr[2] - cr[0]) * img.w as f32, (cr[3] - cr[1]) * img.h as f32];
     let (sw, sh) = (src[2].max(1.0), src[3].max(1.0));
-    let (mut sx, mut sy) = match layer.fit {
+    let (mut sx, mut sy) = match p.fit.unwrap_or(layer.fit) {
         Fit::Cover => {
             let s = (w / sw).max(h / sh);
             (s, s)
@@ -1394,7 +1398,7 @@ fn fill(out: &mut Image, bg: [u8; 3]) {
 fn with_echoes<'a>(list: &[Placement<'a>]) -> Vec<Placement<'a>> {
     let mut out = Vec::with_capacity(list.len());
     for p in list {
-        if let Some(fx) = p.layer.and_then(|l| l.fx.iter().find(|f| f.enabled && f.kind == VideoFxType::Echo)) {
+        if let Some(fx) = p.layer.and_then(|l| l.fx.iter().chain(p.fx).find(|f| f.enabled && f.kind == VideoFxType::Echo)) {
             let n = (fx.p(0).round() as usize).clamp(1, 8);
             for i in (1..=n).rev() {
                 let mut e = *p;
@@ -1447,10 +1451,8 @@ fn draw(out: &mut Image, list: &[Placement], t: f64, k: f32, frames: Frames) {
 }
 
 fn render_scene(snap: &VideoSnap, sc: usize, t: f64, out: &mut Image, k: f32, frames: Frames) {
-    let scene = &snap.scenes[sc];
-    fill(out, scene.bg);
-    let mut list = Vec::new();
-    scene_placements(snap, scene, out.w as f32, out.h as f32, 1.0, &mut list);
+    let (bg, list) = scene_list(snap, sc, t, out.w as f32, out.h as f32);
+    fill(out, bg);
     draw(out, &list, t, k, frames);
 }
 
@@ -1489,6 +1491,12 @@ pub(super) enum Plan<'a> {
 
 /// The plan of the frame at time `t`, `w` × `h` pixels (`snap` is already `at(t)`).
 pub(super) fn plan<'a>(snap: &'a VideoSnap, t: f64, w: f32, h: f32) -> Plan<'a> {
+    if let Some(f) = &snap.film {
+        let (clips, song, _) = f.at(t);
+        if !song {
+            return Plan::Cells(f.bg, film_placements(snap, clips, t, w, h));
+        }
+    }
     let (prev, cur, tr, p, curve) = snap.transition_at(t);
     if p >= 1.0 || prev == cur && tr != Transition::Flash {
         return Plan::Scene(cur);
@@ -1508,7 +1516,7 @@ pub(super) fn plan<'a>(snap: &'a VideoSnap, t: f64, w: f32, h: f32) -> Plan<'a> 
             let (ca, cb) = (a.cells(w, h), b.cells(w, h));
             // the same track and voice on the same layer is the same cell
             let same = |x: &Cell, y: &Cell| x.layer == y.layer && x.slot.zip(y.slot).is_some_and(|(s, t)| s.track == t.track && s.voice == t.voice);
-            let mut list = Vec::new();
+            let (bg, mut list) = under_scene(snap, bg, t, w, h);
             // cells only in the old scene leave (fade, or fly out), below the rest
             let dot = |r: [f32; 4]| {
                 let (x, y) = ((r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5);
@@ -1582,16 +1590,61 @@ pub(super) fn pick(tr: Transition, e: f32, x: i32, y: i32, w: i32, h: i32) -> (b
     }
 }
 
-/// The scene's placements, for drawing it on its own.
-pub(super) fn scene_list<'a>(snap: &'a VideoSnap, sc: usize, w: f32, h: f32) -> Vec<Placement<'a>> {
-    let mut list = Vec::new();
+/// A scene on its own: its background and placements, on top of the film clips under it.
+pub(super) fn scene_list<'a>(snap: &'a VideoSnap, sc: usize, t: f64, w: f32, h: f32) -> ([u8; 3], Vec<Placement<'a>>) {
+    let (bg, mut list) = under_scene(snap, snap.scenes[sc].bg, t, w, h);
     scene_placements(snap, &snap.scenes[sc], w, h, 1.0, &mut list);
-    list
+    (bg, list)
+}
+
+/// What is under the song's picture: with film clips there, its background is see-through.
+fn under_scene<'a>(snap: &'a VideoSnap, bg: [u8; 3], t: f64, w: f32, h: f32) -> ([u8; 3], Vec<Placement<'a>>) {
+    let Some(f) = &snap.film else { return (bg, Vec::new()) };
+    let (under, _, _) = f.at(t);
+    if under.is_empty() { (bg, Vec::new()) } else { (f.bg, film_placements(snap, under, t, w, h)) }
+}
+
+fn film_placements<'a>(snap: &'a VideoSnap, items: Vec<&'a super::film::FilmItem>, t: f64, w: f32, h: f32) -> Vec<Placement<'a>> {
+    use super::film::Pic;
+    let beat = snap.tempo.beat(t);
+    items
+        .into_iter()
+        .filter_map(|i| {
+            let (layer, voice, delay, fx): (_, _, _, &[VideoFx]) = match &i.pic {
+                Pic::Song => return None,
+                Pic::Own(l) => (l, 0, 0.0, &[]),
+                Pic::Notes { track, voice, delay, fx } => (snap.layer(*track)?, *voice, delay * snap.spb, fx),
+            };
+            let (rect, alpha, lens, rotate) = i.motion.place(t, beat, w, h);
+            let lens = Lens { flip_h: i.flip.0, flip_v: i.flip.1, ..lens };
+            Some(Placement { layer: Some(layer), fill: [0; 3], rect, alpha: alpha * i.faded(t), voice, delay, lens, roam: Roam { rotate, ..i.roam }, spb: snap.spb, fit: Some(i.fit), fx })
+        })
+        .collect()
+}
+
+/// The film clips over the song's picture, drawn last (its transitions don't move them).
+pub(super) fn over_scene(snap: &VideoSnap, t: f64, w: f32, h: f32) -> Vec<Placement<'_>> {
+    match &snap.film {
+        Some(f) => match f.at(t) {
+            (_, true, over) => film_placements(snap, over, t, w, h),
+            _ => Vec::new(),
+        },
+        None => Vec::new(),
+    }
 }
 
 fn render_at(snap: &VideoSnap, t: f64, out: &mut Image, frames: Frames) {
     let snap = &*snap.at(t);
     let k = out.h as f32 / snap.height.max(1) as f32;
+    let (w, h) = (out.w as f32, out.h as f32);
+    draw_plan(snap, t, out, k, frames);
+    let over = over_scene(snap, t, w, h);
+    if !over.is_empty() {
+        draw(out, &over, t, k, frames);
+    }
+}
+
+fn draw_plan(snap: &VideoSnap, t: f64, out: &mut Image, k: f32, frames: Frames) {
     let (w, h) = (out.w as f32, out.h as f32);
     match plan(snap, t, w, h) {
         Plan::Scene(sc) => render_scene(snap, sc, t, out, k, frames),
@@ -1692,7 +1745,7 @@ mod tests {
     }
 
     fn snap(scene: Scene, layers: Vec<Layer>) -> VideoSnap {
-        VideoSnap { width: 120, height: 120, fps: 30, scenes: vec![scene], cues: vec![], layers, end_secs: 10.0, spb: 0.5, tempo: Arc::new(crate::daw::tempo::Tempo::new(120.0, 4, &Default::default())), auto: None, blur: (0, 0.0) }
+        VideoSnap { width: 120, height: 120, fps: 30, scenes: vec![scene], cues: vec![], layers, end_secs: 10.0, spb: 0.5, tempo: Arc::new(crate::daw::tempo::Tempo::new(120.0, 4, &Default::default())), auto: None, blur: (0, 0.0), film: None }
     }
 
     fn colours() -> impl Fn(&Path) -> Option<Arc<Source>> + Sync {

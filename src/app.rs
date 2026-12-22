@@ -27,6 +27,8 @@ pub enum Pending {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Daw,
+    /// The film timeline (`video::film`).
+    Video,
     Editor,
 }
 
@@ -450,6 +452,14 @@ impl App {
             if ui::daw::is_project(&f) {
                 app.mode = Mode::Daw;
                 ui::daw::open_project_path(&mut app, &f);
+                // GUI checks: KARVUS_WINDOWS with "Film" opens the Video mode, its first clip selected
+                if std::env::var("KARVUS_WINDOWS").is_ok_and(|w| w.split(',').any(|x| x.trim().eq_ignore_ascii_case("film"))) {
+                    app.mode = Mode::Video;
+                    app.daw.film_ui.sel = app.daw.project.video.film.clips().take(1).map(|c| c.id).collect();
+                    // ... with "SongTracks" or "PianoRoll", the song's tracks or notes over the timeline
+                    let named = |n: &str| std::env::var("KARVUS_WINDOWS").is_ok_and(|w| w.split(',').any(|x| x.trim().eq_ignore_ascii_case(n)));
+                    app.daw.film_ui.song = if named("PianoRoll") { Some(ui::film::SongTab::Notes) } else { named("SongTracks").then_some(ui::film::SongTab::Tracks) };
+                }
                 // GUI checks: KARVUS_TRACK=N selects track N (from 1), for the Instrument window
                 if let Some(t) = std::env::var("KARVUS_TRACK").ok().and_then(|v| v.parse::<usize>().ok()).and_then(|i| app.daw.project.tracks.get(i.wrapping_sub(1))) {
                     app.daw.selected_track = Some(t.id);
@@ -1369,7 +1379,7 @@ impl eframe::App for App {
         // dropped), record a step if the project changed. Typing into a field
         // counts as one step, taken when the field loses focus.
         // (not while a note tool is being tried: Apply or Cancel makes it one step)
-        if self.mode == Mode::Daw && self.daw.commit_pending && !pointer_down && !ctx.egui_wants_keyboard_input() && self.confirm.is_none() && self.daw.pr.tool.is_none() {
+        if self.mode != Mode::Editor && self.daw.commit_pending && !pointer_down && !ctx.egui_wants_keyboard_input() && self.confirm.is_none() && self.daw.pr.tool.is_none() {
             self.daw.commit_pending = false;
             let _p = crate::prof::scope("checkpoint");
             self.daw.checkpoint();

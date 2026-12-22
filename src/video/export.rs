@@ -29,7 +29,41 @@ fn source_heights(snap: &VideoSnap) -> HashMap<PathBuf, u32> {
             }
         }
     }
+    // film clips: the frame's size, times their own scale and crop
+    for i in snap.film.iter().flat_map(|f| f.items.iter()) {
+        use super::film::Pic;
+        use super::motion::Prop;
+        let l = match &i.pic {
+            Pic::Song => continue,
+            Pic::Own(l) => l,
+            Pic::Notes { track, .. } => match snap.layer(*track) {
+                Some(l) => l,
+                None => continue,
+            },
+        };
+        let c = i.roam.crop_rect();
+        let size = i.motion.most(Prop::Scale) * i.motion.most(Prop::Zoom).max(1.0);
+        let zoom = size.max(0.1) / (c[2] - c[0]).min(c[3] - c[1]) * l.fx.iter().filter(|f| f.enabled && f.kind == super::fx::VideoFxType::Transform).map(|f| f.p(0)).fold(1.0f32, |a, z| a * z.max(1.0));
+        // (a tall picture filling a wide box needs more lines than the box has)
+        let (bw, bh) = (w * i.motion.most(Prop::W), h * i.motion.most(Prop::H));
+        let need = if i.fit == super::model::Fit::Cover { bh.max(bw) } else { bh };
+        for p in &l.sources {
+            let e = m.entry(p.clone()).or_insert(0);
+            *e = (*e).max(((need * zoom).ceil() as u32).clamp(120, snap.height.max(120) * 2));
+        }
+    }
     m
+}
+
+/// Ends the export's own streaming sources, however it ends.
+struct Streams(Vec<Arc<Source>>);
+
+impl Drop for Streams {
+    fn drop(&mut self) {
+        for s in &self.0 {
+            s.stop();
+        }
+    }
 }
 
 /// Render `snap` from `t0` seconds for `secs` seconds with `audio` into `out`, encoded
@@ -43,8 +77,15 @@ pub fn render_to_file(snap: &VideoSnap, audio: &AudioBuf, out: &Path, cache: &Vi
     progress(0.0, "Decoding video");
     let heights = source_heights(snap);
     let mut sources: HashMap<PathBuf, Arc<Source>> = HashMap::new();
+    let mut streams = Streams(Vec::new());
     for (p, h) in &heights {
-        sources.insert(p.clone(), cache.get(p, *h, fps.max(30.0)));
+        // streamed footage comes at the frame rate of the video
+        let streamed = super::film::streamed(p).is_some();
+        let s = cache.get_exact(p, *h, if streamed { fps } else { fps.max(30.0) });
+        if streamed {
+            streams.0.push(s.clone());
+        }
+        sources.insert(p.clone(), s);
     }
     for (p, s) in &sources {
         if cancel.load(Ordering::Relaxed) {

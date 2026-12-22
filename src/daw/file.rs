@@ -1,6 +1,7 @@
 //! Project files: `name.karvus` (JSON) + `name_files/` holding audio (WAV) and plugin
 //! state chunks. Plugins also store their parameter values as a fallback.
 
+use crate::video::film::SOUND_POS;
 use super::project::*;
 use super::sampler::SamplerSettings;
 use super::DawState;
@@ -518,6 +519,7 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
     let master_fx = p.master_fx.iter().map(|s| w.plugin(s)).collect::<Result<Vec<_>>>()?;
     let mut video = p.video.clone();
     video.map_tracks(|id| p.tracks.iter().position(|t| t.id == id).map(|i| i as u64));
+    video.film.map_sounds(|id| p.tracks.iter().enumerate().find_map(|(ti, t)| t.clips.iter().position(|c| c.id == id).map(|ci| ti as u64 * SOUND_POS + ci as u64)));
     let mut automation = p.automation.clone();
     let track_index = |id: u64| p.tracks.iter().position(|t| t.id == id).map(|i| i as u64);
     let plugin_index = |track: Option<u64>, pid: u64| match track.and_then(|t| p.track(t)) {
@@ -633,6 +635,8 @@ fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
     let mut slot_ids: Vec<(Vec<Option<u64>>, Vec<Option<u64>>)> = Vec::new();
     // clip effects per track: (clip index in the file, effect ids by position)
     let mut clip_fx_ids: Vec<Vec<Vec<Option<u64>>>> = Vec::new();
+    // clips by their index in the file (a film clip names its sound by it)
+    let mut clip_ids: Vec<Vec<Option<u64>>> = Vec::new();
     let mut pattern_ids: HashMap<u64, u64> = HashMap::new();
     for tf in &f.tracks {
         let id = d.project.add_track(tf.kind, &tf.name);
@@ -707,6 +711,7 @@ fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
         let fx: Vec<PluginSlot> = fx.into_iter().flatten().collect();
         let mut clips = Vec::new();
         let mut cfx_ids = Vec::new();
+        let mut cids: Vec<Option<u64>> = Vec::new();
         let mut slots = Vec::new();
         {
             let mut l = ClipLoad { dir: &dir, sr, plugin: &load_plugin, audio: &mut audio_cache, patterns: &mut pattern_ids, warnings: &mut warnings };
@@ -714,6 +719,7 @@ fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
                 let (c, ids) = load_clip(d, cf, &mut l);
                 // effect ids by the clip's index in the file (automation maps by it)
                 cfx_ids.push(ids);
+                cids.push(c.as_ref().map(|c| c.id));
                 if let Some(c) = c {
                     clips.push(c);
                 }
@@ -723,6 +729,7 @@ fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
             }
         }
         clip_fx_ids.push(cfx_ids);
+        clip_ids.push(cids);
         if let Some(t) = d.project.track_mut(id) {
             t.sel_inst = instruments.first().map(|s| s.id);
             t.instruments = instruments;
@@ -790,6 +797,9 @@ fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
     }
     let mut video = f.video.clone();
     video.map_tracks(|i| ids.get(i as usize).copied());
+    video.film.sanitize();
+    video.next_id = video.next_id.max(video.film.max_id() + 1);
+    video.film.map_sounds(|i| clip_ids.get((i / SOUND_POS) as usize)?.get((i % SOUND_POS) as usize).copied().flatten());
     d.project.video = video;
     let mut automation = f.automation.clone();
     let track_id = |i: u64| ids.get(i as usize).copied();

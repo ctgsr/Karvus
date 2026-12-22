@@ -673,7 +673,7 @@ impl Project {
 
     /// End of the last clip, in beats.
     pub fn song_end(&self) -> f64 {
-        self.tracks.iter().flat_map(|t| t.clips.iter()).map(|c| c.end()).fold(0.0, f64::max)
+        self.tracks.iter().flat_map(|t| t.clips.iter()).map(|c| c.end()).fold(self.video.film.end(), f64::max)
     }
 
     /// The compiled tempo map (beats <-> seconds, bars).

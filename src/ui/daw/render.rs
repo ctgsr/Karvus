@@ -65,7 +65,9 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let (a, b) = d.render_range();
     let tempo = d.project.tempo();
     let secs = tempo.dur(a, b.max(a));
-    let has_video = !crate::video::snap::VideoSnap::build(&d.project).layers.is_empty();
+    let snap = crate::video::snap::VideoSnap::build(&d.project);
+    let has_video = !snap.layers.is_empty() || snap.film.is_some();
+    drop(snap);
     let running = d.render.is_some();
     let project_name = d.project.name.clone();
     let project_path = d.project.path.clone();

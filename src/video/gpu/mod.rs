@@ -445,8 +445,8 @@ impl Gpu {
         t.create_view(&Default::default())
     }
 
-    /// Draw `cells` over `target`, cleared first to `bg`.
-    fn draw(&mut self, enc: &mut wgpu::CommandEncoder, target: &wgpu::Texture, bg: [u8; 3], cells: &[Prepared]) {
+    /// Draw `cells` over `target`, cleared first to `bg` (None: over what is there).
+    fn draw(&mut self, enc: &mut wgpu::CommandEncoder, target: &wgpu::Texture, bg: Option<[u8; 3]>, cells: &[Prepared]) {
         let (w, h) = (target.width(), target.height());
         let stride = (std::mem::size_of::<CellU>() as u64).div_ceil(self.align) * self.align;
         let ubuf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("cells"), size: (stride * cells.len().max(1) as u64).max(stride), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
@@ -492,10 +492,13 @@ impl Gpu {
             }), p.blend));
         }
         let view = target.create_view(&Default::default());
-        let clear = wgpu::Color { r: bg[0] as f64 / 255.0, g: bg[1] as f64 / 255.0, b: bg[2] as f64 / 255.0, a: 1.0 };
+        let load = match bg {
+            Some(bg) => wgpu::LoadOp::Clear(wgpu::Color { r: bg[0] as f64 / 255.0, g: bg[1] as f64 / 255.0, b: bg[2] as f64 / 255.0, a: 1.0 }),
+            None => wgpu::LoadOp::Load,
+        };
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("cells"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store } })],
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -514,10 +517,10 @@ impl Gpu {
     }
 
     fn scene(&mut self, enc: &mut wgpu::CommandEncoder, snap: &VideoSnap, sc: usize, t: f64, w: u32, h: u32, k: f32, frames: Frames) -> wgpu::Texture {
-        let list = compose::scene_list(snap, sc, w as f32, h as f32);
+        let (bg, list) = compose::scene_list(snap, sc, t, w as f32, h as f32);
         let cells = compose::prepare_list(&list, t, k, frames);
         let target = self.target(w, h);
-        self.draw(enc, &target, snap.scenes[sc].bg, &cells);
+        self.draw(enc, &target, Some(bg), &cells);
         target
     }
 
@@ -556,6 +559,16 @@ impl Gpu {
     fn render_at(&mut self, enc: &mut wgpu::CommandEncoder, snap: &VideoSnap, t: f64, w: u32, h: u32, frames: Frames) -> wgpu::Texture {
         let snap = &*snap.at(t);
         let k = h as f32 / snap.height.max(1) as f32;
+        let target = self.draw_plan(enc, snap, t, w, h, k, frames);
+        let over = compose::over_scene(snap, t, w as f32, h as f32);
+        if !over.is_empty() {
+            let cells = compose::prepare_list(&over, t, k, frames);
+            self.draw(enc, &target, None, &cells);
+        }
+        target
+    }
+
+    fn draw_plan(&mut self, enc: &mut wgpu::CommandEncoder, snap: &VideoSnap, t: f64, w: u32, h: u32, k: f32, frames: Frames) -> wgpu::Texture {
         match compose::plan(snap, t, w as f32, h as f32) {
             Plan::Scene(sc) => self.scene(enc, snap, sc, t, w, h, k, frames),
             Plan::Flash(sc, a) => {
@@ -565,7 +578,7 @@ impl Gpu {
             Plan::Cells(bg, list) => {
                 let cells = compose::prepare_list(&list, t, k, frames);
                 let target = self.target(w, h);
-                self.draw(enc, &target, bg, &cells);
+                self.draw(enc, &target, Some(bg), &cells);
                 target
             }
             Plan::Two(prev, cur, tr, e) => {
@@ -710,7 +723,7 @@ mod tests {
     }
 
     fn snap(scenes: Vec<Scene>, layers: Vec<Layer>, cues: Vec<CueSnap>) -> VideoSnap {
-        VideoSnap { width: 320, height: 180, fps: 30, scenes, cues, layers, end_secs: 10.0, spb: 0.5, tempo: Arc::new(crate::daw::tempo::Tempo::new(120.0, 4, &Default::default())), auto: None, blur: (0, 0.0) }
+        VideoSnap { width: 320, height: 180, fps: 30, scenes, cues, layers, end_secs: 10.0, spb: 0.5, tempo: Arc::new(crate::daw::tempo::Tempo::new(120.0, 4, &Default::default())), auto: None, blur: (0, 0.0), film: None }
     }
 
     /// Every effect on some cell, a turned and cropped cell, a lens, a sub-scene over it all.
@@ -799,6 +812,35 @@ mod tests {
             let (mean, far) = diff(&cpu, &gpu);
             eprintln!("{m:?}: mean {mean:.3}, far {:.3}%", far * 100.0);
             assert!(mean < 1.5 && far < 0.01, "{m:?}: mean {mean:.3}, far {:.2}%", far * 100.0);
+        }
+        // a film: a clip under the song's picture and a blended one over it, also while the
+        // scene changes, and clips alone
+        for (name, song, tr) in [("film", true, Transition::Cut), ("film, crossfade", true, Transition::Crossfade), ("film, morph", true, Transition::Morph), ("film, wipe", true, Transition::Wipe), ("film alone", false, Transition::Cut)] {
+            use crate::video::film::{FilmClip, FilmItem, FilmSnap, Pic};
+            use crate::video::motion::Motion;
+            let item = |pic: Pic, opacity: f32, scale: f32, rotate: f32| {
+                let c = FilmClip { opacity, scale, rotate, ..Default::default() };
+                let fit = if let Pic::Own(l) = &pic { l.fit } else { Fit::Cover };
+                FilmItem { start: 0.0, end: 10.0, pic, fit, flip: (false, false), roam: Default::default(), motion: Motion::of(&c, &mut |_| None), fade: (0.0, 0.0) }
+            };
+            let mut over = layers[1].clone();
+            over.fx.push(fx(VideoFxType::Blend, &[(0, 2.0)]));
+            let mut items = vec![item(Pic::Own(layers[0].clone()), 1.0, 1.0, 0.0)];
+            if song {
+                items.push(item(Pic::Song, 1.0, 1.0, 0.0));
+            }
+            items.push(item(Pic::Own(over), 0.7, 0.6, 20.0));
+            // a note layer with an effect of its own
+            items.push(item(Pic::Notes { track: layers[1].track, voice: 0, delay: 0.5, fx: vec![fx(VideoFxType::Vignette, &[])] }, 0.9, 0.4, -10.0));
+            let cues = vec![CueSnap { start: 0.0, len: 0.0, scene: 0, transition: Transition::Cut, ease: Default::default() }, CueSnap { start: 1.0, len: 2.0, scene: 1, transition: tr, ease: Ease::Auto }];
+            let mut s = snap(scenes.clone(), layers.clone(), cues);
+            let (plain, _) = both(&s, 1.7).unwrap();
+            s.film = Some(Arc::new(FilmSnap { bg: [10, 20, 30], items }));
+            let (cpu, gpu) = both(&s, 1.7).unwrap();
+            let (mean, far) = diff(&cpu, &gpu);
+            eprintln!("{name}: mean {mean:.3}, far {:.3}%", far * 100.0);
+            assert!(mean < 1.5 && far < 0.01, "{name}: mean {mean:.3}, far {:.2}%", far * 100.0);
+            assert!(diff(&plain, &cpu).0 > 2.0, "{name}: the film shows");
         }
         // the look effects, on a cell each, turned and zoomed too
         let look: [&[VideoFx]; 4] = [

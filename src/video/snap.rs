@@ -289,6 +289,8 @@ pub struct VideoSnap {
     pub auto: Option<Arc<VideoAuto>>,
     /// Motion blur: (frames averaged, seconds they span).
     pub blur: (u32, f64),
+    /// The Video mode's timeline, if there is one (the scenes then show where it says).
+    pub film: Option<Arc<super::film::FilmSnap>>,
 }
 
 /// Automated video effect parameters: lanes and modulators routed to them.
@@ -374,7 +376,7 @@ impl VideoSnap {
 
     /// Every video file used.
     pub fn paths(&self) -> Vec<PathBuf> {
-        let mut v: Vec<PathBuf> = self.layers.iter().flat_map(|l| l.sources.iter().cloned()).collect();
+        let mut v: Vec<PathBuf> = self.layers.iter().chain(self.film.iter().flat_map(|f| f.items.iter().filter_map(|i| if let super::film::Pic::Own(l) = &i.pic { Some(l) } else { None }))).flat_map(|l| l.sources.iter().cloned()).collect();
         v.sort();
         v.dedup();
         v
@@ -534,7 +536,7 @@ impl VideoSnap {
             .collect();
         cues.sort_by(|a, b| a.start.total_cmp(&b.start));
         let auto = VideoAuto::build(p, &layers);
-        VideoSnap { width: vs.width.max(16), height: vs.height.max(16), fps: vs.fps.clamp(1, 120), scenes, cues, layers, end_secs: tm.secs(p.song_end()), spb, tempo: tempo.clone(), auto, blur: (vs.motion_blur.min(16), vs.shutter.clamp(0.0, 1.0) as f64 / vs.fps.clamp(1, 120) as f64) }
+        VideoSnap { width: vs.width.max(16), height: vs.height.max(16), fps: vs.fps.clamp(1, 120), scenes, cues, layers, end_secs: tm.secs(p.song_end()), spb, tempo: tempo.clone(), auto, blur: (vs.motion_blur.min(16), vs.shutter.clamp(0.0, 1.0) as f64 / vs.fps.clamp(1, 120) as f64), film: super::film::FilmSnap::build(&vs.film, tm, p) }
     }
 
     /// Scenes showing at `t`: (previous scene, current scene, transition, progress 0..1).

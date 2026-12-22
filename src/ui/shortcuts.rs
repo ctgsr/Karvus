@@ -15,6 +15,7 @@ pub enum Scope {
     Editor,
     Kit,
     Daw,
+    Film,
 }
 
 impl Scope {
@@ -24,6 +25,7 @@ impl Scope {
             Scope::Editor => "Sample editor",
             Scope::Kit => "Drum kit",
             Scope::Daw => "Arrangement and piano roll",
+            Scope::Film => "Video mode",
         }
     }
     fn overlaps(self, o: Scope) -> bool {
@@ -94,6 +96,20 @@ commands! {
     WinVideo, "win_video", "Video", Daw, ["F11"];
     WinPreview, "win_preview", "Preview", Daw, ["F12"];
     WinSession, "win_session", "Session (clip launcher)", Daw, ["F3"];
+    FilmSelect, "film_select", "Select tool", Film, ["V"];
+    FilmRippleTool, "film_ripple", "Ripple tool", Film, ["B"];
+    FilmRoll, "film_roll", "Roll tool", Film, ["N"];
+    FilmSlip, "film_slip", "Slip tool", Film, ["Y"];
+    FilmSlide, "film_slide", "Slide tool", Film, ["U"];
+    FilmCut, "film_cut", "Cut tool", Film, ["C"];
+    FilmRippleDelete, "film_ripple_delete", "Delete and close the gap", Film, ["Shift+Backspace", "Alt+Delete"];
+    FilmTrimStart, "film_trim_start", "Trim the start to the playhead", Film, ["Q"];
+    FilmTrimEnd, "film_trim_end", "Trim the end to the playhead", Film, ["W"];
+    FilmPrevFrame, "film_prev_frame", "Back one frame", Film, ["Left"];
+    FilmNextFrame, "film_next_frame", "Forward one frame", Film, ["Right"];
+    FilmPrevCut, "film_prev_cut", "To the cut before", Film, ["Up"];
+    FilmNextCut, "film_next_cut", "To the next cut", Film, ["Down"];
+    FilmHome, "film_home", "To the start", Film, ["Home"];
 }
 
 /// "Ctrl+Shift+Z" -> the shortcut. Ctrl means Cmd on macOS.
@@ -271,7 +287,7 @@ pub fn editor(ui: &mut egui::Ui, prefs: &mut crate::settings::Settings) {
         Cmd::ALL.iter().copied().find(|o| *o != c && o.scope().overlaps(c.scope()) && table.get(o.id()).is_some_and(|v| v.contains(k)))
     };
     ui.label(egui::RichText::new("Click a key to change it, then press the new one (Esc: keep the old one).").color(pal::text_dim()));
-    for scope in [Scope::Everywhere, Scope::Daw, Scope::Editor, Scope::Kit] {
+    for scope in [Scope::Everywhere, Scope::Daw, Scope::Film, Scope::Editor, Scope::Kit] {
         ui.add_space(4.0);
         ui.label(egui::RichText::new(scope.label()).strong());
         egui::Grid::new(ui.scope_id().with(scope.label())).num_columns(2).spacing([12.0, 2.0]).striped(true).show(ui, |ui| {

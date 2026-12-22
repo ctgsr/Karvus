@@ -8,6 +8,7 @@ pub mod session;
 pub mod edit;
 pub mod engine;
 pub mod file;
+pub mod filmedit;
 pub mod flp;
 pub mod meter;
 pub mod midi_import;
@@ -599,6 +600,8 @@ pub struct DawState {
     /// The Chorus builder window.
     pub chorus: crate::ui::daw::chorus::ChorusUi,
     pub share: crate::ui::daw::share::ShareUi,
+    /// The Video mode's selection, tool and drag.
+    pub film_ui: crate::ui::film::FilmUi,
     /// Pattern copied in the Patterns window.
     pub pattern_clipboard: Option<u64>,
     /// Clip copied in the arrangement (Ctrl+C).
@@ -809,6 +812,7 @@ impl DawState {
             transcribe: Default::default(),
             chorus: Default::default(),
             share: Default::default(),
+            film_ui: Default::default(),
             pattern_clipboard: None,
             clip_clipboard: Vec::new(),
             clip_sel: Vec::new(),
@@ -1200,6 +1204,8 @@ impl DawState {
         self.redo.clear();
         self.undo_base = None;
         self.commit_pending = false;
+        // copied film clips name sounds of the project they came from
+        self.film_ui = Default::default();
     }
 
     fn restore(&mut self, s: UndoState) {

@@ -17,6 +17,7 @@ A DAW and sample editor for YTPMV work, written in Rust.
 
 - **DAW mode:** arrange sampler / VST instrument / audio tracks, write notes in a piano roll, mix them with plugin FX chains, automate and modulate anything, and render to audio or video.
 - **Video:** every note plays its sample's video in a grid cell, with flips, effects and scene changes, previewed live and rendered to MP4, WebM or MOV.
+- **Video mode:** a film timeline on the same song: footage, pictures and text with the note-driven video, whole or one layer per track, with keyframes, movement from notes, trimming tools, blending and effects.
 - **Sample editor:** tune samples to C5 (or any note), stretch and pitch them with many algorithms (including Rubber Band), run them through built-in effects and VST2 / VST3 / CLAP plugins, and fix drum hits.
 
 See **[FEATURES.md](FEATURES.md)** for the full list of features.

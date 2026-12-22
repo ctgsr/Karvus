@@ -15,7 +15,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
                 app.about_open = !app.about_open;
             }
             ui.add_space(6.0);
-            for (m, l) in [(Mode::Daw, "DAW"), (Mode::Editor, "Sample editor")] {
+            for (m, l) in [(Mode::Daw, "DAW"), (Mode::Video, "Video"), (Mode::Editor, "Sample editor")] {
                 let on = app.mode == m;
                 // (strong text has its own colour, which may not read on the chosen fill)
                 let text = RichText::new(l).strong();
@@ -26,6 +26,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
             ui.separator();
             match app.mode {
                 Mode::Daw => super::daw::menus(app, ui),
+                Mode::Video => super::film::menus(app, ui),
                 Mode::Editor => menus(app, ui),
             }
             if ui.add(egui::Button::new("Find sounds").selected(app.finder.open)).hint("Look through a long video or recording for drums, notes and noises to sample").clicked() {
@@ -49,6 +50,10 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     super::rawimport::window(app, ui);
     if app.mode == Mode::Daw {
         super::daw::draw(app, ui);
+        return;
+    }
+    if app.mode == Mode::Video {
+        super::film::draw(app, ui);
         return;
     }
     handle_drop(app, ui);

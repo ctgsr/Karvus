@@ -567,6 +567,28 @@ impl VideoFx {
     pub fn new(kind: VideoFxType) -> Self {
         Self { id: 0, kind, enabled: true, params: kind.defaults(), file: None }
     }
+    /// Set parameters by name: numbers, booleans for switches, or a choice's label.
+    pub fn set_named(&mut self, ps: &serde_json::Map<String, serde_json::Value>) -> anyhow::Result<()> {
+        use crate::dsp::effects::PK;
+        use anyhow::anyhow;
+        use serde_json::Value;
+        let kind = self.kind;
+        for (name, val) in ps {
+            let i = kind.params().iter().position(|p| p.name.eq_ignore_ascii_case(name)).ok_or_else(|| anyhow!("{} has no parameter {name}", kind.name()))?;
+            let d = &kind.params()[i];
+            let x = match (val, d.kind) {
+                (Value::String(s), PK::Choice(opts)) => opts.iter().position(|o| o.eq_ignore_ascii_case(s)).ok_or_else(|| anyhow!("{name} is one of {}", opts.join(", ")))? as f32,
+                (Value::Bool(b), _) => *b as u8 as f32,
+                (v, _) => v.as_f64().ok_or_else(|| anyhow!("{name} needs a number"))? as f32,
+            };
+            if self.params.len() <= i {
+                self.params = (0..=i).map(|k| self.p(k)).collect();
+            }
+            self.params[i] = x.clamp(d.min.min(d.max), d.max.max(d.min));
+        }
+        Ok(())
+    }
+
     /// Parameter `i`, falling back to the default (older files may have fewer values).
     pub fn p(&self, i: usize) -> f32 {
         self.params.get(i).copied().unwrap_or_else(|| self.kind.params().get(i).map(|d| d.default).unwrap_or(0.0))

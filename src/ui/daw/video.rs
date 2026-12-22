@@ -15,7 +15,11 @@ use egui::{pos2, vec2, Align2, Color32, Rect, RichText, Sense, Stroke, Ui};
 
 // ---------------------------------------------------------------- preview
 
-pub fn preview(app: &mut App, ui: &mut Ui) {
+/// Height of the row under the preview.
+pub const STATUS_H: f32 = 22.0;
+
+/// Returns where the picture itself is.
+pub fn preview(app: &mut App, ui: &mut Ui) -> egui::Rect {
     let d = &mut app.daw;
     let p = crate::prof::scope("preview: snap");
     let snap = d.video_snap();
@@ -23,7 +27,6 @@ pub fn preview(app: &mut App, ui: &mut Ui) {
     let t = d.project.beats_to_secs(d.position_beats());
     // the window's size decides the picture's, never the other way round: the picture and
     // the status row share exactly the space there is
-    const STATUS_H: f32 = 22.0;
     let full = ui.available_rect_before_wrap();
     let full = egui::Rect::from_min_size(full.min, full.size().max(vec2(32.0, 18.0 + STATUS_H)));
     ui.allocate_rect(full, egui::Sense::hover());
@@ -95,9 +98,12 @@ pub fn preview(app: &mut App, ui: &mut Ui) {
             busy = true;
             let total = (s.duration() * s.fps()).max(1.0);
             status += &format!("  ·  decoding {name} {:.0}%", (s.frame_count() as f64 / total * 100.0).min(100.0));
+        } else if s.fetching() {
+            // streamed footage: the right frame is on its way
+            busy = true;
         }
     }
-    if snap.layers.is_empty() {
+    if snap.layers.is_empty() && snap.film.is_none() {
         status = "No video yet: load a video file into a sampler, or import one as an audio clip".into();
     }
     let status_rect = egui::Rect::from_min_max(egui::pos2(full.min.x, full.max.y - STATUS_H), full.max);
@@ -129,6 +135,7 @@ pub fn preview(app: &mut App, ui: &mut Ui) {
     if busy {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
     }
+    pic_rect
 }
 
 /// The preview's quality picker (presets, then each value). Returns the new values when
@@ -251,6 +258,64 @@ fn colour_button(ui: &mut Ui, current: Option<&std::path::Path>) -> Option<std::
     out
 }
 
+/// The style of a text source (everything but the words).
+pub fn text_style(ui: &mut Ui, salt: usize, s: &mut crate::video::text::TextSpec) {
+    egui::Grid::new(("text_style", salt)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+        ui.label("Size");
+        ui.add(egui::Slider::new(&mut s.size, 0.03..=0.6).show_value(false));
+        ui.end_row();
+        ui.label("Colour");
+        let mut c = Color32::from_rgb(s.color[0], s.color[1], s.color[2]);
+        if egui::color_picker::color_edit_button_srgba(ui, &mut c, egui::color_picker::Alpha::Opaque).changed() {
+            s.color = [c.r(), c.g(), c.b()];
+        }
+        ui.end_row();
+        ui.label("Outline");
+        ui.horizontal(|ui| {
+            let mut c = Color32::from_rgb(s.outline[0], s.outline[1], s.outline[2]);
+            if egui::color_picker::color_edit_button_srgba(ui, &mut c, egui::color_picker::Alpha::Opaque).changed() {
+                s.outline = [c.r(), c.g(), c.b()];
+            }
+            ui.add(egui::Slider::new(&mut s.outline_w, 0.0..=0.2).show_value(false));
+        });
+        ui.end_row();
+        ui.label("Box");
+        ui.horizontal(|ui| {
+            let mut on = s.bg.is_some();
+            if ui.checkbox(&mut on, "").changed() {
+                s.bg = on.then_some([0, 0, 0]);
+            }
+            if let Some(bg) = &mut s.bg {
+                let mut c = Color32::from_rgb(bg[0], bg[1], bg[2]);
+                if egui::color_picker::color_edit_button_srgba(ui, &mut c, egui::color_picker::Alpha::Opaque).changed() {
+                    *bg = [c.r(), c.g(), c.b()];
+                }
+            }
+        });
+        ui.end_row();
+        ui.label("Align");
+        ui.horizontal(|ui| {
+            for (i, n) in ["Left", "Centre", "Right"].iter().enumerate() {
+                ui.selectable_value(&mut s.align, i as u8, *n);
+            }
+        });
+        ui.end_row();
+        ui.label("Font");
+        ui.horizontal(|ui| {
+            let name = s.font.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or("Built-in".into());
+            if ui.button(name).hint("A .ttf or .otf file").clicked() {
+                if let Some(p) = rfd::FileDialog::new().add_filter("Font", &["ttf", "otf", "TTF", "OTF"]).pick_file() {
+                    s.font = Some(p);
+                }
+            }
+            if s.font.is_some() && ui.small_button("×").clicked() {
+                s.font = None;
+            }
+        });
+        ui.end_row();
+    });
+}
+
 /// "Text…": make the instrument show text (titles, lyrics). The style is edited as a draft
 /// and used on Apply, so typing doesn't render a picture per keystroke.
 fn text_button(ui: &mut Ui, salt: usize, current: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
@@ -266,60 +331,7 @@ fn text_button(ui: &mut Ui, salt: usize, current: Option<&std::path::Path>) -> O
         let mut s: TextSpec = ui.data(|d| d.get_temp(draft_id)).unwrap_or_default();
         ui.set_width(280.0);
         ui.add(egui::TextEdit::multiline(&mut s.text).desired_rows(3).desired_width(f32::INFINITY));
-        egui::Grid::new(("text_style", salt)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-            ui.label("Size");
-            ui.add(egui::Slider::new(&mut s.size, 0.03..=0.6).show_value(false));
-            ui.end_row();
-            ui.label("Colour");
-            let mut c = Color32::from_rgb(s.color[0], s.color[1], s.color[2]);
-            if egui::color_picker::color_edit_button_srgba(ui, &mut c, egui::color_picker::Alpha::Opaque).changed() {
-                s.color = [c.r(), c.g(), c.b()];
-            }
-            ui.end_row();
-            ui.label("Outline");
-            ui.horizontal(|ui| {
-                let mut c = Color32::from_rgb(s.outline[0], s.outline[1], s.outline[2]);
-                if egui::color_picker::color_edit_button_srgba(ui, &mut c, egui::color_picker::Alpha::Opaque).changed() {
-                    s.outline = [c.r(), c.g(), c.b()];
-                }
-                ui.add(egui::Slider::new(&mut s.outline_w, 0.0..=0.2).show_value(false));
-            });
-            ui.end_row();
-            ui.label("Box");
-            ui.horizontal(|ui| {
-                let mut on = s.bg.is_some();
-                if ui.checkbox(&mut on, "").changed() {
-                    s.bg = on.then_some([0, 0, 0]);
-                }
-                if let Some(bg) = &mut s.bg {
-                    let mut c = Color32::from_rgb(bg[0], bg[1], bg[2]);
-                    if egui::color_picker::color_edit_button_srgba(ui, &mut c, egui::color_picker::Alpha::Opaque).changed() {
-                        *bg = [c.r(), c.g(), c.b()];
-                    }
-                }
-            });
-            ui.end_row();
-            ui.label("Align");
-            ui.horizontal(|ui| {
-                for (i, n) in ["Left", "Centre", "Right"].iter().enumerate() {
-                    ui.selectable_value(&mut s.align, i as u8, *n);
-                }
-            });
-            ui.end_row();
-            ui.label("Font");
-            ui.horizontal(|ui| {
-                let name = s.font.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or("Built-in".into());
-                if ui.button(name).hint("A .ttf or .otf file").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("Font", &["ttf", "otf", "TTF", "OTF"]).pick_file() {
-                        s.font = Some(p);
-                    }
-                }
-                if s.font.is_some() && ui.small_button("×").clicked() {
-                    s.font = None;
-                }
-            });
-            ui.end_row();
-        });
+        text_style(ui, salt, &mut s);
         ui.horizontal(|ui| {
             if ui.button("Apply").clicked() {
                 out = Some(text_source(&s));
@@ -536,7 +548,7 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
 
 /// The track's video effect chain: compact rows that fold open to show their settings.
 /// Returns the id of an effect the user removed.
-fn effects(ui: &mut Ui, v: &mut TrackVideo) -> Vec<u64> {
+pub fn effects(ui: &mut Ui, v: &mut TrackVideo) -> Vec<u64> {
     let mut removed = Vec::new();
     ui.horizontal(|ui| {
         ui.label(RichText::new("Effects").strong().color(pal::accent()));
