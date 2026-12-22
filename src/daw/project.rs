@@ -671,6 +671,13 @@ impl Project {
         self.tracks.iter_mut().find_map(|t| t.slots.iter_mut().flatten().find(|s| s.clip.id == clip).map(|s| &mut s.clip))
     }
 
+    /// Tracks that have a picture to show: id and name.
+    pub fn picture_tracks(&self) -> Vec<(u64, String)> {
+        let sub = |s: &InstSlot| s.sampler().is_some_and(|s| s.subs.iter().any(|u| u.video.is_some()));
+        let has = |t: &&Track| t.instruments.iter().any(|s| s.video.is_some() || sub(s)) || t.clips.iter().any(|c| matches!(&c.data, ClipData::Audio(a) if a.video.is_some()));
+        self.tracks.iter().filter(has).map(|t| (t.id, t.name.clone())).collect()
+    }
+
     /// End of the last clip, in beats.
     pub fn song_end(&self) -> f64 {
         self.tracks.iter().flat_map(|t| t.clips.iter()).map(|c| c.end()).fold(self.video.film.end(), f64::max)

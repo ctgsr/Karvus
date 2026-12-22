@@ -456,6 +456,20 @@ impl App {
                 if std::env::var("KARVUS_WINDOWS").is_ok_and(|w| w.split(',').any(|x| x.trim().eq_ignore_ascii_case("film"))) {
                     app.mode = Mode::Video;
                     app.daw.film_ui.sel = app.daw.project.video.film.clips().take(1).map(|c| c.id).collect();
+                    // ... KARVUS_SPACE=NAME: its first 3D scene, with the object (or tab) of that name open
+                    if let Ok(n) = std::env::var("KARVUS_SPACE") {
+                        let found = app.daw.project.video.film.clips().find_map(|c| Some((c.id, c.start, c.space()?.clone())));
+                        if let Some((id, start, space)) = found {
+                            app.daw.film_ui.space.sel = space.nodes.iter().find(|x| x.name.eq_ignore_ascii_case(&n)).map(|x| x.id);
+                            app.daw.film_ui.space.tab = match n.to_lowercase().as_str() {
+                                "camera" => ui::space::Tab::Camera,
+                                "world" => ui::space::Tab::World,
+                                _ => ui::space::Tab::Objects,
+                            };
+                            app.daw.film_ui.sel = [id].into_iter().collect();
+                            app.daw.seek_beat(start + 1.0);
+                        }
+                    }
                     // ... with "SongTracks" or "PianoRoll", the song's tracks or notes over the timeline
                     let named = |n: &str| std::env::var("KARVUS_WINDOWS").is_ok_and(|w| w.split(',').any(|x| x.trim().eq_ignore_ascii_case(n)));
                     app.daw.film_ui.song = if named("PianoRoll") { Some(ui::film::SongTab::Notes) } else { named("SongTracks").then_some(ui::film::SongTab::Tracks) };

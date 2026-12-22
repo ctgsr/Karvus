@@ -26,6 +26,7 @@ pub mod model;
 pub mod motion;
 pub mod scopes;
 pub mod snap;
+pub mod space;
 pub mod stream;
 pub mod text;
 pub mod timemap;

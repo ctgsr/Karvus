@@ -84,7 +84,7 @@ fn op_u(op: &Op) -> OpU {
             o.b = [amt, 0.0, 0.0, 0.0];
         }
         Op::Invert(amt) => o.a = [2.0, amt, 0.0, 0.0],
-        Op::Posterize(l) => o.a = [3.0, l, 0.0, 0.0],
+        Op::Posterize(l, dither, size) => o.a = [3.0, l, dither, size],
         Op::Scanlines(amt, sp) => o.a = [4.0, amt, sp, 0.0],
         Op::Lut(amt) => o.a = [7.0, amt, 0.0, 0.0],
         Op::Key { cb, cr, tol, soft, spill } => {
@@ -603,38 +603,8 @@ impl Gpu {
         }
     }
 
-    /// Copy a frame texture into `out`.
     fn read(&self, enc: wgpu::CommandEncoder, tex: &wgpu::Texture, out: &mut Image) -> Result<()> {
-        let mut enc = enc;
-        let (w, h) = (tex.width(), tex.height());
-        let row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("readback"), size: row as u64 * h as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
-        enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        );
-        let sub = self.queue.submit([enc.finish()]);
-        let slice = buf.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        let timeout = std::time::Duration::from_secs(10);
-        self.device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: Some(timeout) }).map_err(|e| anyhow!("GPU didn't finish: {e}"))?;
-        rx.recv_timeout(timeout).map_err(|_| anyhow!("GPU readback timed out"))?.map_err(|e| anyhow!("GPU readback: {e}"))?;
-        {
-            let data = slice.get_mapped_range().map_err(|e| anyhow!("GPU readback: {e:?}"))?;
-            let rw = (w * 4) as usize;
-            if out.w != w || out.h != h {
-                *out = Image::new(w, h);
-            }
-            for y in 0..h as usize {
-                out.px[y * rw..(y + 1) * rw].copy_from_slice(&data[y * row as usize..y * row as usize + rw]);
-            }
-        }
-        buf.unmap();
-        Ok(())
+        read_into(&self.device, &self.queue, enc, tex, out)
     }
 
     /// `compose::render` on the GPU: the frame at song time `t` into `out` (its size).
@@ -679,6 +649,47 @@ impl Gpu {
         }
         Ok(())
     }
+}
+
+/// Run `enc` and copy a frame texture into `out`.
+fn read_into(device: &wgpu::Device, queue: &wgpu::Queue, enc: wgpu::CommandEncoder, tex: &wgpu::Texture, out: &mut Image) -> Result<()> {
+    let mut enc = enc;
+    let (w, h) = (tex.width(), tex.height());
+    let row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("readback"), size: row as u64 * h as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    let sub = queue.submit([enc.finish()]);
+    let slice = buf.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let timeout = std::time::Duration::from_secs(10);
+    device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: Some(timeout) }).map_err(|e| anyhow!("GPU didn't finish: {e}"))?;
+    rx.recv_timeout(timeout).map_err(|_| anyhow!("GPU readback timed out"))?.map_err(|e| anyhow!("GPU readback: {e}"))?;
+    {
+        let data = slice.get_mapped_range().map_err(|e| anyhow!("GPU readback: {e:?}"))?;
+        let rw = (w * 4) as usize;
+        if out.w != w || out.h != h {
+            *out = Image::new(w, h);
+        }
+        for y in 0..h as usize {
+            out.px[y * rw..(y + 1) * rw].copy_from_slice(&data[y * row as usize..y * row as usize + rw]);
+        }
+    }
+    buf.unmap();
+    Ok(())
+}
+
+/// Run `enc` and copy a texture out of it.
+pub(super) fn read_texture(device: &wgpu::Device, queue: &wgpu::Queue, enc: wgpu::CommandEncoder, tex: &wgpu::Texture) -> Result<Image> {
+    let mut out = Image::new(tex.width(), tex.height());
+    read_into(device, queue, enc, tex, &mut out)?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -731,7 +742,7 @@ mod tests {
         let layers = vec![
             layer(1, vec![fx(VideoFxType::Color, &[(0, 0.1), (1, 1.2), (2, 0.6), (3, 40.0)]), fx(VideoFxType::Outline, &[(0, 4.0)]), fx(VideoFxType::Shadow, &[(0, 6.0), (3, 0.8)])]),
             layer(2, vec![fx(VideoFxType::Tint, &[(0, 200.0), (1, 0.6)]), fx(VideoFxType::Scanlines, &[]), fx(VideoFxType::Pixelate, &[(0, 6.0)]), fx(VideoFxType::Mirror, &[])]),
-            layer(3, vec![fx(VideoFxType::Grade, &[(0, 0.5), (4, 1.4), (6, 0.1)]), fx(VideoFxType::Posterize, &[(0, 5.0)]), fx(VideoFxType::Invert, &[(0, 0.3)]), fx(VideoFxType::Tv, &[(0, 0.5), (1, 0.3), (2, 2.0), (3, 0.8), (4, 0.2)])]),
+            layer(3, vec![fx(VideoFxType::Grade, &[(0, 0.5), (4, 1.4), (6, 0.1)]), fx(VideoFxType::Posterize, &[(0, 5.0), (1, 0.8), (2, 2.0)]), fx(VideoFxType::Invert, &[(0, 0.3)]), fx(VideoFxType::Tv, &[(0, 0.5), (1, 0.3), (2, 2.0), (3, 0.8), (4, 0.2)])]),
             layer(4, vec![fx(VideoFxType::Swirl, &[(0, 1.0), (1, 1.0), (3, 0.25)]), fx(VideoFxType::Wave, &[(0, 1.0), (1, 0.2), (2, 2.0), (3, 0.5)]), fx(VideoFxType::ChromaKey, &[(0, 0.0), (1, 0.2)]), fx(VideoFxType::Opacity, &[(0, 0.8)])]),
         ];
         let mut slots = vec![Slot::new(1, 0, 0, 1, 1), Slot::new(2, 1, 0, 1, 1), Slot::new(3, 0, 1, 1, 1), Slot::new(4, 1, 1, 1, 1)];

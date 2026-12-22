@@ -535,7 +535,15 @@ fn shade(x: i32, y: i32, fx: f32, fy: f32) -> vec4<f32> {
             col += (1.0 - 2.0 * col) * op.a.y;
         } else if (kind == 3) {
             let l = op.a.y;
-            col = round(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * (l - 1.0)) / (l - 1.0);
+            var d = 0.0;
+            if (op.a.z > 0.0) {
+                let qx = u32(f32(x) / op.a.w);
+                let qy = u32(f32(y) / op.a.w);
+                let qa = qx ^ qy;
+                let v = ((qa & 1u) << 3u) | ((qy & 1u) << 2u) | (qa & 2u) | ((qy >> 1u) & 1u);
+                d = ((f32(v) + 0.5) / 16.0 - 0.5) * op.a.z;
+            }
+            col = clamp(round(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * (l - 1.0) + d) / (l - 1.0), vec3<f32>(0.0), vec3<f32>(1.0));
         } else if (kind == 4) {
             let sp = op.a.z;
             let yy = f32(y);

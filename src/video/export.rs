@@ -35,6 +35,14 @@ fn source_heights(snap: &VideoSnap) -> HashMap<PathBuf, u32> {
         use super::motion::Prop;
         let l = match &i.pic {
             Pic::Song => continue,
+            // (a camera may come close to any of them)
+            Pic::Space(l, s) => {
+                for p in s.space.tracks().iter().filter_map(|t| snap.layer(*t)).chain([l]).flat_map(|l| &l.sources) {
+                    let e = m.entry(p.clone()).or_insert(0);
+                    *e = (*e).max(snap.height);
+                }
+                continue;
+            }
             Pic::Own(l) => l,
             Pic::Notes { track, .. } => match snap.layer(*track) {
                 Some(l) => l,

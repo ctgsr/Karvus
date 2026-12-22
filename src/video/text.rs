@@ -111,27 +111,7 @@ pub fn render(spec: &TextSpec, h: u32) -> Image {
     // outline: the letters grown by a disc (max filter)
     let r = (spec.outline_w.max(0.0) * px).round() as i32;
     let edge = if r > 0 {
-        let mut e = vec![0f32; wu * hu];
-        let offs: Vec<(i32, i32, f32)> = (-r - 1..=r + 1).flat_map(|dy| (-r - 1..=r + 1).map(move |dx| (dx, dy))).filter_map(|(dx, dy)| {
-            // a soft rim, one pixel wide
-            let k = (r as f32 + 0.5 - ((dx * dx + dy * dy) as f32).sqrt()).clamp(0.0, 1.0);
-            (k > 0.0).then_some((dx, dy, k))
-        }).collect();
-        for y in 0..hu as i32 {
-            for x in 0..wu as i32 {
-                let mut m = 0f32;
-                for &(dx, dy, k) in &offs {
-                    let (xx, yy) = (x + dx, y + dy);
-                    if xx >= 0 && yy >= 0 && xx < wu as i32 && yy < hu as i32 {
-                        m = m.max(fill[yy as usize * wu + xx as usize] * k);
-                        if m >= 1.0 {
-                            break;
-                        }
-                    }
-                }
-                e[y as usize * wu + x as usize] = m;
-            }
-        }
+        let e = grown(&fill, wu, r as usize);
         Some(e)
     } else {
         None
@@ -157,9 +137,114 @@ pub fn render(spec: &TextSpec, h: u32) -> Image {
     img
 }
 
+/// `fill` (rows of `w`) with every pixel spread over a disc of radius `r` with a soft rim one
+/// pixel wide: the most of what reaches each pixel. The full part of each of the disc's rows
+/// is a running maximum, so big outlines on big pictures stay quick.
+fn grown(fill: &[f32], w: usize, r: usize) -> Vec<f32> {
+    let mut e = vec![0f32; fill.len()];
+    let h = fill.len() / w.max(1);
+    // the part of each row with something in it
+    let used: Vec<Option<(usize, usize)>> = fill.chunks_exact(w).map(|l| Some((l.iter().position(|v| *v > 0.0)?, l.iter().rposition(|v| *v > 0.0)? + 1))).collect();
+    let threads = if h * r < 4000 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) };
+    let band = h.div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (i, to) in e.chunks_mut(band * w).enumerate() {
+            let used = &used;
+            s.spawn(move || grow_rows(fill, used, w, r, i * band, to));
+        }
+    });
+    e
+}
+
+/// The rows from `y0` of `grown`.
+fn grow_rows(fill: &[f32], used: &[Option<(usize, usize)>], w: usize, r: usize, y0: usize, out: &mut [f32]) {
+    let ri = r as i32;
+    let (mut pad, mut left, mut right) = (Vec::new(), Vec::new(), Vec::new());
+    for dy in -ri..=ri {
+        let k = |dx: i32| (r as f32 + 0.5 - ((dx * dx + dy * dy) as f32).sqrt()).clamp(0.0, 1.0);
+        // -full..full of this row of the disc are covered whole
+        let full = (0..=ri).take_while(|dx| k(*dx) >= 1.0).count();
+        let rim: Vec<(i32, f32)> = (full as i32..=ri + 1).flat_map(|dx| [(dx, k(dx)), (-dx, k(dx))]).filter(|x| x.1 > 0.0).collect();
+        for (oy, to) in out.chunks_exact_mut(w).enumerate() {
+            let y = (y0 + oy) as i32 - dy;
+            let Some((a, b)) = usize::try_from(y).ok().and_then(|y| *used.get(y)?) else { continue };
+            let from = &fill[y as usize * w + a..y as usize * w + b];
+            if full > 0 {
+                // van Herk: maxima from both ends of blocks as long as the window, with room for
+                // whole windows on both sides
+                let (reach, win) = (full - 1, 2 * full - 1);
+                pad.clear();
+                pad.resize(2 * reach, 0.0);
+                pad.extend_from_slice(from);
+                pad.resize(from.len() + 4 * reach, 0.0);
+                left.clone_from(&pad);
+                right.clone_from(&pad);
+                for c in left.chunks_mut(win) {
+                    let mut m = 0f32;
+                    c.iter_mut().for_each(|v| {
+                        m = m.max(*v);
+                        *v = m;
+                    });
+                }
+                for c in right.chunks_mut(win) {
+                    let mut m = 0f32;
+                    c.iter_mut().rev().for_each(|v| {
+                        m = m.max(*v);
+                        *v = m;
+                    });
+                }
+                let (x0, x1) = (a.saturating_sub(reach), (b + reach).min(w));
+                let lo = x0 + reach - a;
+                for ((t, r), l) in to[x0..x1].iter_mut().zip(&right[lo..]).zip(&left[lo + 2 * reach..]) {
+                    *t = t.max(*r).max(*l);
+                }
+            }
+            for &(dx, k) in &rim {
+                let (x0, x1) = ((a as i32 + dx).max(0), (b as i32 + dx).min(w as i32));
+                if x0 < x1 {
+                    let src = &from[(x0 - dx) as usize - a..(x1 - dx) as usize - a];
+                    for (t, v) in to[x0 as usize..x1 as usize].iter_mut().zip(src) {
+                        *t = t.max(v * k);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The quick outline is the plain one: each pixel's most over the whole disc.
+    #[test]
+    fn outlines_grow_by_a_disc() {
+        let (w, h) = (61usize, 40usize);
+        let mut x = 7u32;
+        let mut fill = vec![0f32; w * h];
+        for (i, v) in fill.iter_mut().enumerate() {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            let edge = i % w == 0 || i % w == w - 1 || i < w;
+            if (x >> 16) % if edge { 9 } else { 60 } == 0 {
+                *v = ((x >> 8) & 255) as f32 / 255.0;
+            }
+        }
+        for r in [1usize, 2, 3, 5, 9, 24, 110] {
+            let e = grown(&fill, w, r);
+            for (i, got) in e.iter().enumerate() {
+                let (px, py) = ((i % w) as i32, (i / w) as i32);
+                let want = fill.iter().enumerate().fold(0f32, |m, (j, v)| {
+                    let (dx, dy) = ((j % w) as i32 - px, (j / w) as i32 - py);
+                    m.max(v * (r as f32 + 0.5 - ((dx * dx + dy * dy) as f32).sqrt()).clamp(0.0, 1.0))
+                });
+                assert!((got - want).abs() < 1e-6, "radius {r} at {px}, {py}: {got}, not {want}");
+            }
+        }
+        // a big one at a render's size
+        let t = std::time::Instant::now();
+        render(&TextSpec { text: "W".into(), size: 1.0, outline_w: 0.1, ..Default::default() }, 2160);
+        assert!(t.elapsed().as_secs_f32() < 10.0, "{:?}", t.elapsed());
+    }
 
     #[test]
     fn text_pictures() {

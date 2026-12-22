@@ -449,6 +449,26 @@ mod tests {
     /// The film: a batch by track name is one undo step, a bad one changes nothing, and the
     /// finished frame comes back as a picture.
     #[test]
+    fn scenes_of_ones_own() {
+        let mut daw = crate::daw::DawState::new();
+        let mut db = crate::plugins::db::PluginDb::new();
+        let (_, t) = tool(&mut daw, &mut db, "add_track", json!({ "kind": "instrument", "name": "Lead" }));
+        let (err, v) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [{ "op": "add", "start": 0, "space": { "nodes": [
+            { "name": "Arm", "what": "group", "move": { "per_beat": { "yaw": 10 }, "hits": [{ "track": "lead", "prop": "yaw", "amount": 5 }] } },
+            { "name": "Hand", "parent": "arm", "what": { "mesh": { "points": [[0, 0, 0], [1, 0, 0], [0, 1, 0]], "faces": [[0, 1, 2]] } }, "skin": { "screens": { "tracks": ["Lead"] } } }] } }] }));
+        assert!(!err, "{v}");
+        let clip = v["ids"][0][0].as_u64().unwrap();
+        let (err, v) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [{ "op": "add_node", "clip": clip, "node": { "name": "Lamp", "what": "light", "parent": "Hand" } }, { "op": "set_node", "clip": clip, "node": "Lamp", "set": { "color": [255, 0, 0] } }] }));
+        assert!(!err, "{v}");
+        let (_, f) = tool(&mut daw, &mut db, "get_film", json!({}));
+        let c = f["tracks"].as_array().unwrap().iter().flat_map(|t| t["clips"].as_array().unwrap()).find(|c| c["clip"] == clip).unwrap();
+        let n = &c["space"]["nodes"];
+        assert_eq!((&n[1]["parent"], &n[2]["parent"], &n[2]["color"][0], &n[0]["move"]["hits"][0]["track"], &n[1]["skin"]["screens"]["tracks"][0]), (&n[0]["id"], &n[1]["id"], &json!(255), &t["track"], &t["track"]), "{c}");
+        let (err, _) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [{ "op": "set_node", "clip": clip, "node": "Arm", "set": { "parent": "Lamp" } }] }));
+        assert!(err, "a loop");
+    }
+
+    #[test]
     fn film_edits_and_frames() {
         let mut daw = crate::daw::DawState::new();
         let mut db = crate::plugins::db::PluginDb::new();

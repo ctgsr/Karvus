@@ -113,11 +113,13 @@ pub struct FilmUi {
     /// The song panel has the keyboard.
     song_keys: bool,
     pic_drag: Option<PicDrag>,
+    /// The 3D scene being edited.
+    pub space: super::space::SpaceUi,
 }
 
 impl Default for FilmUi {
     fn default() -> Self {
-        Self { sel: Vec::new(), tool: Tool::Select, drag: None, clipboard: Vec::new(), thumbs: HashMap::new(), thumb_job: None, rename: None, scroll: 0.0, song: None, song_keys: false, pic_drag: None }
+        Self { sel: Vec::new(), tool: Tool::Select, drag: None, clipboard: Vec::new(), thumbs: HashMap::new(), thumb_job: None, rename: None, scroll: 0.0, song: None, song_keys: false, pic_drag: None, space: Default::default() }
     }
 }
 
@@ -246,7 +248,7 @@ fn add_files(d: &mut DawState, files: &[PathBuf], track: Option<u64>, at: f64, i
             }
             continue;
         }
-        let op = Op::Add { path: Some(f.clone()), text: None, color: None, song: false, notes: None, track, start: at, len: None, src_in: 0.0, insert, set: None };
+        let op = Op::Add { path: Some(f.clone()), text: None, color: None, song: false, notes: None, space: None, track, start: at, len: None, src_in: 0.0, insert, set: None };
         let Some(id) = d.film_do(&[op]).and_then(|r| r.first()?.first().copied()) else { continue };
         let film = &d.project.video.film;
         if let Some((t, c)) = film.find(id) {
@@ -458,6 +460,13 @@ fn toolbar(d: &mut DawState, ui: &mut Ui) {
         })
         .response
         .hint("One track's note-driven video as a layer of its own, playing its notes live: move, animate and put effects on it");
+        ui.menu_button("+ 3D scene", |ui| {
+            if let Some(name) = super::space::menu(ui) {
+                add_op(d, serde_json::json!({ "op": "add", "space": name, "start": at }));
+            }
+        })
+        .response
+        .hint("A 3D world with its own objects, lights and cameras, moving with the song's notes");
         if ui.button("+ Track").clicked() {
             d.film_do(&[Op::AddTrack { name: None, index: None }]);
         }
@@ -1335,6 +1344,9 @@ fn clip_props_body(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
             }
         });
     }
+    if c.space().is_some() {
+        super::space::props(d, ui, c.id);
+    }
     if c.media_len.is_some() {
         head(ui, "Time");
         ui.horizontal(|ui| {
@@ -1628,6 +1640,17 @@ fn on_picture(d: &mut DawState, ui: &mut Ui, pic: Rect) {
         shown.extend(t.clips.iter().enumerate().filter(|(i, c)| c.enabled && c.start <= beat && beat < shown_end(film, ti, *i, song_end)).map(|(_, c)| c));
     }
     let sel = d.film_ui.sel.last().and_then(|id| shown.iter().find(|c| c.id == *id && c.kind != FilmKind::Song)).map(|c| (*c).clone());
+    if let Some(c) = sel.as_ref().filter(|c| c.space().is_some()) {
+        let q = Rect::from_points(&corners(c, beat, pic));
+        if super::space::on_picture(d, ui, c.id, q, &resp) {
+            return;
+        }
+    }
+    let film = &d.project.video.film;
+    let mut shown: Vec<&FilmClip> = Vec::new();
+    for (ti, t) in film.tracks.iter().enumerate().rev().filter(|(_, t)| t.visible && !t.locked) {
+        shown.extend(t.clips.iter().enumerate().filter(|(i, c)| c.enabled && c.start <= beat && beat < shown_end(film, ti, *i, song_end)).map(|(_, c)| c));
+    }
     let near = |p: egui::Pos2| sel.as_ref().is_some_and(|c| corners(c, beat, pic).iter().any(|k| k.distance(p) <= 8.0));
     let pick = |p: egui::Pos2| shown.iter().find(|c| if c.kind == FilmKind::Song { pic.contains(p) } else { inside(&corners(c, beat, pic), p) }).map(|c| (*c).clone());
     if resp.drag_started_by(egui::PointerButton::Primary) {

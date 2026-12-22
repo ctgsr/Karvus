@@ -125,7 +125,7 @@ impl DawState {
                 };
                 if first && self.song_has_picture() {
                     let t = film.apply(&Op::AddTrack { name: Some("Song".into()), index: Some(0) }, &mut cx)?;
-                    film.apply(&Op::Add { path: None, text: None, color: None, song: true, notes: None, track: t.first().copied(), start: 0.0, len: None, src_in: 0.0, insert: false, set: None }, &mut cx)?;
+                    film.apply(&Op::Add { path: None, text: None, color: None, song: true, notes: None, space: None, track: t.first().copied(), start: 0.0, len: None, src_in: 0.0, insert: false, set: None }, &mut cx)?;
                 }
                 out.push(film.apply(&op, &mut cx).map_err(step)?);
             }
@@ -140,9 +140,7 @@ impl DawState {
 
     /// The song's tracks that play video, with their names.
     pub fn picture_tracks(&self) -> Vec<(u64, String)> {
-        let sub = |s: &super::project::InstSlot| s.sampler().is_some_and(|s| s.subs.iter().any(|u| u.video.is_some()));
-        let has = |t: &&super::project::Track| t.instruments.iter().any(|s| s.video.is_some() || sub(s)) || t.clips.iter().any(|c| matches!(&c.data, ClipData::Audio(a) if a.video.is_some()));
-        self.project.tracks.iter().filter(has).map(|t| (t.id, t.name.clone())).collect()
+        self.project.picture_tracks()
     }
 
     /// `film_edit` for the window: an error goes to the status line.
@@ -556,6 +554,50 @@ mod tests {
         e.remove_track(bass);
         assert!(e.project.video.film.clips().all(|c| c.notes_track() != Some(bass) && c.hits.is_empty()));
         assert!(e.project.video.film.clip(lead).is_some());
+    }
+
+    #[test]
+    fn scenes_are_cut_saved_and_drawn() {
+        let (mut d, a, b) = song();
+        let one = |d: &mut DawState, v: serde_json::Value| d.film_edit(&[serde_json::from_value(v).unwrap()]);
+        let id = one(&mut d, serde_json::json!({ "op": "add", "start": 4, "len": 8, "space": { "world": { "sky": true, "top": [0, 0, 0], "bottom": [0, 0, 0], "stars": 0, "floor": false, "fog": 0 },
+            "shots": [{ "move": { "at": { "dist": 1.2 } } }],
+            "nodes": [{ "id": 1, "name": "s", "what": { "screens": { "tracks": [a, b], "dim": 1 } }, "copies": { "n": 2, "gap": [30, 0, 0] }, "move": { "at": { "x": 15 }, "keys": { "x": [{ "at": 0, "v": 15 }, { "at": 8, "v": 23 }] }, "hits": [{ "track": b, "prop": "edge", "amount": 1 }] } }] } })).unwrap()[0][0];
+        // a cut leaves both halves as they were
+        let at = |b: f64| d.project.tempo().secs(b);
+        let (t1, t2) = (at(5.0), at(9.0));
+        let was = [t1, t2].map(|t| d.video_still(t, 320, true).unwrap());
+        assert!(one(&mut d, serde_json::json!({ "op": "add_node", "clip": id, "node": { "what": { "screens": { "tracks": [77777] } } } })).is_err(), "no such track");
+        assert!(one(&mut d, serde_json::json!({ "op": "set_node", "clip": id, "node": 5555, "set": { "name": "x" } })).is_err());
+        one(&mut d, serde_json::json!({ "op": "split", "at": 7 })).unwrap();
+        for (t, w) in [t1, t2].iter().zip(&was) {
+            assert!(differs(w, &d.video_still(*t, 320, true).unwrap()) < 50, "at {t}");
+        }
+        if crate::video::space::draw::works() {
+            assert!(was[0].px.chunks_exact(4).filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 60).count() > 5000, "the screen shows the track");
+        }
+        // changed by parts
+        let n = d.project.video.film.clip(id).unwrap().space().unwrap().nodes[0].id;
+        one(&mut d, serde_json::json!({ "op": "set_node", "clip": id, "node": n, "set": { "move": { "at": { "y": 2 } }, "what": { "screens": { "dim": 0.5 } } } })).unwrap();
+        one(&mut d, serde_json::json!({ "op": "set_space", "clip": id, "set": { "world": { "fog": 0.5 } } })).unwrap();
+        let s = d.project.video.film.clip(id).unwrap().space().unwrap().clone();
+        assert_eq!((s.world.fog, s.world.floor, s.nodes[0].place.at.len(), s.tracks()), (0.5, false, 2, { let mut v = vec![a, b]; v.sort(); v }));
+        // saved and opened: it still names its tracks
+        let p = crate::video::TempFile::new("karvus_space", "d").unwrap();
+        std::fs::remove_file(&p.0).unwrap();
+        std::fs::create_dir_all(&p.0).unwrap();
+        let file = p.0.join("a.karvus");
+        crate::daw::file::save(&mut d, &file).unwrap();
+        let mut e = DawState::new();
+        crate::daw::file::load(&mut e, &file).unwrap();
+        std::fs::remove_dir_all(&p.0).unwrap();
+        let scenes: Vec<_> = e.project.video.film.clips().filter_map(|c| c.space()).collect();
+        assert_eq!((scenes.len(), scenes[1].from), (2, 3.0));
+        let names: Vec<String> = scenes[0].tracks().iter().map(|t| e.project.track(*t).unwrap().name.clone()).collect();
+        assert!(names.contains(&"Lead".to_string()) && names.contains(&"Bass".to_string()));
+        let bass = e.project.tracks.iter().find(|t| t.name == "Bass").unwrap().id;
+        e.remove_track(bass);
+        assert!(e.project.video.film.clips().filter_map(|c| c.space()).all(|s| s.tracks().len() == 1 && s.nodes[0].place.hits.is_empty()));
     }
 
     #[test]

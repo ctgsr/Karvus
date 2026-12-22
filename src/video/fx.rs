@@ -201,7 +201,7 @@ impl VideoFxType {
             Color => "Brightness, contrast, saturation and hue",
             Tint => "Colour the video with one hue",
             Invert => "Negative image",
-            Posterize => "Fewer colour levels",
+            Posterize => "Fewer colour levels, with a dot pattern in between (Dither) like an old 16-colour screen",
             Scanlines => "Dark horizontal lines, like an old screen",
             Tv => "Wobbling lines, colour bleed, noise, a dark border and a rolling picture, like a worn tape on an old set",
             ChromaKey => "Make one colour (green screen) transparent",
@@ -291,7 +291,7 @@ impl VideoFxType {
                 P
             }
             Posterize => {
-                const P: &[ParamDesc] = &[int("Levels", 2.0, 16.0, 4.0)];
+                const P: &[ParamDesc] = &[int("Levels", 2.0, 16.0, 4.0), lin("Dither", 0.0, 1.0, 0.0, ""), lin("Dither size", 1.0, 16.0, 3.0, "px")];
                 P
             }
             Scanlines => {

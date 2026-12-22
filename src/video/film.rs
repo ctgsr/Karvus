@@ -25,6 +25,7 @@
 //!   OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 //!   DEALINGS IN THE SOFTWARE.
 
+use super::space::{Node, Space, SpaceSnap};
 use super::fx::{BlendMode, VideoFx, VideoFxType};
 use super::model::{Ease, Fit, NoteEnd, Roam};
 use super::motion::{set_key, Hit, Key, Keys, Motion, Onsets, Place, Prop, KEY_EPS};
@@ -93,6 +94,8 @@ pub enum FilmKind {
         #[serde(default)]
         delay: f64,
     },
+    /// A 3D scene.
+    Space(Box<Space>),
 }
 
 /// The sound of a clip: an audio clip of the arrangement that follows it.
@@ -202,12 +205,15 @@ impl FilmClip {
     pub fn path(&self) -> Option<&Path> {
         match &self.kind {
             FilmKind::Media(p) => Some(p),
-            FilmKind::Song | FilmKind::Notes { .. } => None,
+            FilmKind::Song | FilmKind::Notes { .. } | FilmKind::Space(_) => None,
         }
     }
     /// The track whose notes it shows.
     pub fn notes_track(&self) -> Option<u64> {
         if let FilmKind::Notes { track, .. } = self.kind { Some(track) } else { None }
+    }
+    pub fn space(&self) -> Option<&Space> {
+        if let FilmKind::Space(s) = &self.kind { Some(s) } else { None }
     }
     /// `p` at a beat of the song, as the keyframes say (without the hits).
     pub fn value(&self, p: Prop, beat: f64) -> f32 {
@@ -225,6 +231,10 @@ impl FilmClip {
     fn shift_keys(&mut self, by: f64) {
         for k in self.keys.values_mut().flatten() {
             k.at += by;
+        }
+        // a scene goes on where it was, too
+        if let FilmKind::Space(s) = &mut self.kind {
+            s.from -= by;
         }
     }
     /// Media seconds shown.
@@ -322,6 +332,8 @@ pub struct Patch {
     pub sound: Option<bool>,
     /// New text of a text clip (its style stays), or a colour clip's colour.
     pub text: Option<String>,
+    /// Fields of a text clip's style: size, color, outline_w, outline, align, font, bg.
+    pub style: Option<serde_json::Map<String, serde_json::Value>>,
     pub color: Option<[u8; 3]>,
 }
 
@@ -387,7 +399,7 @@ pub enum Op {
         #[serde(default)]
         ripple_all: Option<bool>,
     },
-    /// One of path, text, color, song or notes.
+    /// One of path, text, color, song, notes or space.
     Add {
         #[serde(default)]
         path: Option<PathBuf>,
@@ -400,6 +412,9 @@ pub enum Op {
         /// A track of the song: its note-driven picture as a layer.
         #[serde(default)]
         notes: Option<u64>,
+        /// A 3D scene: a ready-made one's name, or a whole one.
+        #[serde(default)]
+        space: Option<SpaceFrom>,
         /// Default: the top track that is free there, or a new one.
         #[serde(default)]
         track: Option<u64>,
@@ -486,6 +501,11 @@ pub enum Op {
         file: Option<PathBuf>,
     },
     RemoveFx { clip: u64, fx: u64 },
+    /// Change a 3D scene: only what is given (`world`, `shots`, `repeat`, `nodes`…).
+    SetSpace { clip: u64, set: serde_json::Value },
+    AddNode { clip: u64, node: Box<Node> },
+    SetNode { clip: u64, node: u64, set: serde_json::Value },
+    RemoveNode { clip: u64, node: u64 },
     /// The song's picture as one clip for each of its cells.
     Unpack { clip: u64 },
     /// A keyframe at a beat of the song. Without a value: the one it has there.
@@ -563,6 +583,10 @@ impl Film {
                 c.hits.retain_mut(|h| f(h.track).map(|t| h.track = t).is_some());
                 match &mut c.kind {
                     FilmKind::Notes { track, .. } => f(*track).map(|t| *track = t).is_some(),
+                    FilmKind::Space(s) => {
+                        s.map_tracks(&f);
+                        true
+                    }
                     _ => true,
                 }
             });
@@ -571,13 +595,13 @@ impl Film {
 
     /// The highest id in use.
     pub fn max_id(&self) -> u64 {
-        self.tracks.iter().flat_map(|t| std::iter::once(t.id).chain(t.clips.iter().flat_map(|c| std::iter::once(c.id).chain(c.fx.iter().map(|f| f.id))))).max().unwrap_or(0).min(1 << 60)
+        self.tracks.iter().flat_map(|t| std::iter::once(t.id).chain(t.clips.iter().flat_map(|c| std::iter::once(c.id).chain(c.fx.iter().map(|f| f.id)).chain(c.space().into_iter().flat_map(|s| s.nodes.iter().map(|n| n.id)))))).max().unwrap_or(0).min(1 << 60)
     }
 
     /// Values from a file someone else made: sane numbers, sorted clips.
     pub fn sanitize(&mut self) {
         for t in self.tracks.iter_mut() {
-            t.clips.retain(|c| c.start.is_finite() && c.len.is_finite() && c.len > 0.0 && c.src_in.is_finite() && c.speed.is_finite());
+            t.clips.retain(|c| c.start.is_finite() && c.len.is_finite() && c.len > 0.0 && c.src_in.is_finite() && c.speed.is_finite() && c.space().is_none_or(|s| s.check().is_ok()));
             for c in t.clips.iter_mut() {
                 c.start = c.start.max(0.0);
                 c.src_in = c.src_in.max(0.0);
@@ -802,10 +826,26 @@ impl Film {
                 self.ripple_all = ripple_all.unwrap_or(self.ripple_all);
                 vec![]
             }
-            Op::Add { path, text, color, song, notes, track, start, len, src_in, insert, set } => {
+            Op::Add { path, text, color, song, notes, space, track, start, len, src_in, insert, set } => {
                 let start = ok(*start)?;
                 let mut c = FilmClip { id: (cx.new_id)(), start, ..Default::default() };
                 match (path, text, color, song, notes) {
+                    (None, None, None, false, None) if space.is_some() => {
+                        let s = match space {
+                            Some(SpaceFrom::Own(s)) => s.clone(),
+                            Some(SpaceFrom::Preset(n)) => Box::new(super::space::presets::make(n, &cx.project.map(|p| p.picture_tracks()).unwrap_or_default().iter().map(|t| t.0).collect::<Vec<_>>()).ok_or_else(|| anyhow!("no 3D scene {n}: there are {}", super::space::presets::NAMES.join(", ")))?),
+                            None => unreachable!(),
+                        };
+                        c.name = if let Some(SpaceFrom::Preset(n)) = space { n.clone() } else { "3D scene".into() };
+                        c.len = 16.0;
+                        // (checked before too: ids that aren't one each can't be told apart)
+                        s.check()?;
+                        c.kind = FilmKind::Space(s);
+                        if let FilmKind::Space(s) = &mut c.kind {
+                            s.renumber(cx.new_id);
+                        }
+                        checked(&c, cx)?;
+                    }
                     (Some(p), None, None, false, None) => {
                         let m = (cx.probe)(p)?;
                         c.kind = FilmKind::Media(p.clone());
@@ -845,7 +885,7 @@ impl Film {
                         c.until_end = len.is_none();
                         c.len = (cx.song_end - start).max(4.0);
                     }
-                    _ => bail!("add takes one of path, text, color, notes (a track of the song) or song: true"),
+                    _ => bail!("add takes one of path, text, color, notes (a track of the song), space (a 3D scene) or song: true"),
                 }
                 if let Some(l) = len {
                     if !l.is_finite() || *l <= 0.0 {
@@ -1144,6 +1184,53 @@ impl Film {
                 }
                 vec![*fx]
             }
+            Op::SetSpace { clip, set } => {
+                let (ti, i) = self.at(*clip)?;
+                let c = &mut self.tracks[ti].clips[i];
+                let s = space_of(c)?;
+                let from = s.from;
+                *s = merged(s, set)?;
+                if set.get("from").is_none() {
+                    s.from = from;
+                }
+                // objects without an id are new
+                for n in s.nodes.iter_mut().filter(|n| n.id == 0) {
+                    n.id = (cx.new_id)();
+                }
+                checked(c, cx)?;
+                vec![*clip]
+            }
+            Op::AddNode { clip, node } => {
+                let (ti, i) = self.at(*clip)?;
+                let c = &mut self.tracks[ti].clips[i];
+                let mut n = (**node).clone();
+                n.id = (cx.new_id)();
+                if n.name.is_empty() {
+                    n.name = n.what.label().into();
+                }
+                let id = n.id;
+                space_of(c)?.nodes.push(n);
+                checked(c, cx)?;
+                vec![id]
+            }
+            Op::SetNode { clip, node, set } => {
+                let (ti, i) = self.at(*clip)?;
+                let c = &mut self.tracks[ti].clips[i];
+                let n = space_of(c)?.nodes.iter_mut().find(|n| n.id == *node).ok_or_else(|| anyhow!("the scene has no object {node}"))?;
+                *n = merged(n, set)?;
+                n.id = *node;
+                checked(c, cx)?;
+                vec![*node]
+            }
+            Op::RemoveNode { clip, node } => {
+                let (ti, i) = self.at(*clip)?;
+                let s = space_of(&mut self.tracks[ti].clips[i])?;
+                if s.node(*node).is_none() {
+                    bail!("the scene has no object {node}");
+                }
+                s.remove(*node);
+                vec![*node]
+            }
             Op::Unpack { clip } => {
                 self.at(*clip)?;
                 let p = cx.project.ok_or_else(|| anyhow!("no song"))?;
@@ -1208,6 +1295,51 @@ impl Film {
     }
 }
 
+/// Where a new 3D scene comes from.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum SpaceFrom {
+    Preset(String),
+    Own(Box<Space>),
+}
+
+fn space_of(c: &mut FilmClip) -> Result<&mut Space> {
+    match &mut c.kind {
+        FilmKind::Space(s) => Ok(s),
+        _ => bail!("clip {} isn't a 3D scene", c.id),
+    }
+}
+
+/// Nothing wrong with the scene, and the song has the tracks it names.
+fn checked(c: &FilmClip, cx: &Cx) -> Result<()> {
+    let Some(s) = c.space() else { return Ok(()) };
+    s.check()?;
+    s.tracks().iter().try_for_each(|t| cx.song_track(*t).map(|_| ()))
+}
+
+/// `v` with the fields of `set` put in: objects field by field (null takes one out), the rest
+/// as a whole.
+fn merged<T: Serialize + serde::de::DeserializeOwned>(v: &T, set: &serde_json::Value) -> Result<T> {
+    fn put(v: &mut serde_json::Value, set: &serde_json::Value, key: &str) {
+        match (v.as_object_mut(), set.as_object()) {
+            // (another kind of thing, not more fields of the same)
+            (Some(v), Some(set)) if key != "what" || set.keys().all(|k| v.contains_key(k)) => {
+                for (k, x) in set {
+                    if x.is_null() {
+                        v.remove(k);
+                    } else {
+                        put(v.entry(k.clone()).or_insert(serde_json::Value::Null), x, k);
+                    }
+                }
+            }
+            _ => *v = set.clone(),
+        }
+    }
+    let mut j = serde_json::to_value(v)?;
+    put(&mut j, set, "");
+    serde_json::from_value(j).map_err(|e| anyhow!("{e}"))
+}
+
 fn patch(c: &mut FilmClip, p: &Patch) -> Result<()> {
     macro_rules! take {
         ($($f:ident),*) => { $(if let Some(v) = &p.$f { c.$f = v.clone(); })* };
@@ -1252,9 +1384,16 @@ fn patch(c: &mut FilmClip, p: &Patch) -> Result<()> {
     if let Some(b) = &p.blend {
         c.blend = BlendMode::LABELS.iter().position(|l| l.eq_ignore_ascii_case(b)).ok_or_else(|| anyhow!("blend is one of {}", BlendMode::LABELS.join(", ")))? as u8;
     }
-    if let Some(t) = &p.text {
+    if p.text.is_some() || p.style.is_some() {
         let mut spec = c.path().and_then(super::text::source_text).ok_or_else(|| anyhow!("{} isn't a text clip", c.name))?;
-        spec.text = t.clone();
+        if let Some(m) = &p.style {
+            let mut j = serde_json::to_value(&spec)?;
+            for (k, v) in m {
+                *j.get_mut(k).filter(|_| k != "text").ok_or_else(|| anyhow!("text has no style {k}"))? = v.clone();
+            }
+            spec = serde_json::from_value(j).map_err(|e| anyhow!("style: {e}"))?;
+        }
+        spec.text = p.text.clone().unwrap_or(spec.text);
         let path = super::text::text_source(&spec);
         c.name = super::source_label(&path);
         c.kind = FilmKind::Media(path);
@@ -1296,6 +1435,8 @@ pub enum Pic {
     Own(Layer),
     /// A track's layer in the snapshot (none while it has no notes, or is muted).
     Notes { track: u64, voice: u32, delay: f64, fx: Vec<VideoFx> },
+    /// A 3D scene; the layer has its one event, effects and files.
+    Space(Layer, Arc<SpaceSnap>),
 }
 
 #[derive(Clone, Debug)]
@@ -1370,6 +1511,11 @@ impl FilmSnap {
                 let pic = match &c.kind {
                     FilmKind::Song => Pic::Song,
                     FilmKind::Media(p) => Pic::Own(own(p, fx)),
+                    FilmKind::Space(s) => {
+                        let on = s.tracks().into_iter().filter_map(|id| Some((id, onsets(id)?))).collect();
+                        let l = Layer { sources: s.sources(), ..own(Path::new(""), fx) };
+                        Pic::Space(l, Arc::new(SpaceSnap { space: (**s).clone(), onsets: on, beat: c.start - s.from }))
+                    }
                     FilmKind::Notes { track, voice, delay } => {
                         fade = (t.dur(c.start, c.start + c.fade_in), t.dur(c.end() - c.fade_out, c.end()));
                         Pic::Notes { track: *track, voice: *voice, delay: *delay, fx }
@@ -1460,7 +1606,7 @@ mod tests {
             self.go(op)
         }
         fn add(&mut self, track: Option<u64>, start: f64, len: f64, src_in: f64) -> u64 {
-            self.go(Op::Add { path: Some("a.mp4".into()), text: None, color: None, song: false, notes: None, track, start, len: Some(len), src_in, insert: false, set: None }).unwrap()[0]
+            self.go(Op::Add { path: Some("a.mp4".into()), text: None, color: None, song: false, notes: None, space: None, track, start, len: Some(len), src_in, insert: false, set: None }).unwrap()[0]
         }
         fn c(&self, id: u64) -> &FilmClip {
             self.film.clip(id).unwrap()
@@ -1598,7 +1744,10 @@ mod tests {
         let mut t = T::new();
         let id = t.json(serde_json::json!({ "op": "add", "text": "Hello", "start": 0, "len": 4, "set": { "y": 0.3, "blend": "screen" } })).unwrap()[0];
         assert_eq!((t.c(id).y, t.c(id).blend), (0.3, 2));
-        t.json(serde_json::json!({ "op": "set", "clip": id, "set": { "text": "Bye", "opacity": 7 } })).unwrap();
+        t.json(serde_json::json!({ "op": "set", "clip": id, "set": { "text": "Bye", "opacity": 7, "style": { "size": 0.5, "align": 0 } } })).unwrap();
+        let spec = super::super::text::source_text(t.c(id).path().unwrap()).unwrap();
+        assert_eq!((spec.text.as_str(), spec.size, spec.align), ("Bye", 0.5, 0));
+        assert!(t.json(serde_json::json!({ "op": "set", "clip": id, "set": { "style": { "sise": 0.5 } } })).is_err());
         assert_eq!((t.c(id).name.as_str(), t.c(id).opacity), ("Text: Bye", 1.0));
         assert!(t.json(serde_json::json!({ "op": "set", "clip": id, "set": { "colour": 1 } })).is_err());
         assert!(t.json(serde_json::json!({ "op": "add", "start": 0 })).is_err());

@@ -376,7 +376,7 @@ impl VideoSnap {
 
     /// Every video file used.
     pub fn paths(&self) -> Vec<PathBuf> {
-        let mut v: Vec<PathBuf> = self.layers.iter().chain(self.film.iter().flat_map(|f| f.items.iter().filter_map(|i| if let super::film::Pic::Own(l) = &i.pic { Some(l) } else { None }))).flat_map(|l| l.sources.iter().cloned()).collect();
+        let mut v: Vec<PathBuf> = self.layers.iter().chain(self.film.iter().flat_map(|f| f.items.iter().filter_map(|i| if let super::film::Pic::Own(l) | super::film::Pic::Space(l, _) = &i.pic { Some(l) } else { None }))).flat_map(|l| l.sources.iter().cloned()).collect();
         v.sort();
         v.dedup();
         v
