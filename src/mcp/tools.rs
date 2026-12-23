@@ -1679,11 +1679,11 @@ fn use_sound(c: &mut Ctx, a: &Value) -> Result<Value> {
     let slot = first_sampler(c.daw, t);
     let sub = pick_sub(c.daw, t, slot, a)?;
     let id = if sub == 0 { c.daw.load_sample_into(t, slot, buf, &name, None, root) } else { c.daw.load_sample_into_sub(t, slot.unwrap(), sub, buf, &name, None, root) }.ok_or_else(|| anyhow!("couldn't load the sample"))?;
+    let target = if sub == 0 { VideoTarget::Slot(t, id) } else { VideoTarget::Sub(t, id, sub) };
     if video {
-        let target = if sub == 0 { VideoTarget::Slot(t, id) } else { VideoTarget::Sub(t, id, sub) };
         c.daw.set_edited_video(target, path, map, sr);
-    } else if sub == 0 {
-        c.daw.set_slot_video(t, id, None);
+    } else {
+        c.daw.set_target_video(target, None);
     }
     Ok(json!({ "track": t, "instrument": id, "sub": sub, "name": name }))
 }

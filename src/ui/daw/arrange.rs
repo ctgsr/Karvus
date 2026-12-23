@@ -847,7 +847,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             let tid = row_at(p.y);
             let inst = tid.filter(|t| app.daw.project.track(*t).is_some_and(|t| t.kind == TrackKind::Instrument));
             let r = match inst {
-                Some(t) => crate::ui::finder::to_sampler(app, &s, Some(t)),
+                Some(t) => crate::ui::finder::to_sampler(app, &s, t),
                 None => crate::ui::finder::to_clip(app, &s, tid, beat),
             };
             if let Err(e) = r {

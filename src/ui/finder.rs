@@ -6,8 +6,9 @@ use crate::ui::HintExt as _;
 use crate::app::App;
 use crate::audio::AudioBuf;
 use crate::daw::project::TrackKind;
-use crate::daw::{VideoTarget, Win};
+use crate::daw::{DawState, VideoTarget, Win};
 use crate::finder::{self, Cand, Detect, Filter, Pick, Role, Scan, ScanJob};
+use crate::ui::daw::files::{sampler_menu, sampler_spots, selected_sampler, SamplerTo};
 use crate::ui::theme::*;
 use crate::video::timemap::{Seg, TimeMap};
 use egui::{Color32, RichText, Ui};
@@ -150,24 +151,49 @@ impl Found {
     }
 }
 
-/// Load the sound into a sampler: on `track` (an instrument track), else on a new track.
-pub fn to_sampler(app: &mut App, s: &Found, track: Option<u64>) -> anyhow::Result<()> {
+/// Load the sound into the sampler of `track` (an instrument track).
+pub fn to_sampler(app: &mut App, s: &Found, track: u64) -> anyhow::Result<()> {
     let buf = s.cut()?;
-    let (sr, len) = (buf.sample_rate, buf.len());
-    let d = &mut app.daw;
-    let tid = match track.filter(|t| d.project.track(*t).is_some_and(|t| t.kind == TrackKind::Instrument)) {
-        Some(t) => t,
-        None => d.add_track(TrackKind::Instrument),
+    load_cut(&mut app.daw, s, buf, track, None, 0)
+}
+
+/// Load the sound where the Sampler menu says.
+fn to_spot(d: &mut DawState, s: &Found, buf: AudioBuf, to: SamplerTo) -> anyhow::Result<()> {
+    let (track, slot, sub) = match to {
+        SamplerTo::NewTrack => (d.add_track(TrackKind::Instrument), None, 0),
+        SamplerTo::Into(t, slot, sub) => (t, Some(slot), sub),
+        SamplerTo::NewSub(t, slot) => (t, Some(slot), d.add_sub_sampler(t, slot).ok_or_else(|| anyhow::anyhow!("no room for another sub-sampler"))?),
     };
-    let sid = d.load_sample_into(tid, None, Arc::new(buf), &s.name, None, s.root).ok_or_else(|| anyhow::anyhow!("no sampler"))?;
-    if s.video {
-        d.set_edited_video(VideoTarget::Slot(tid, sid), s.path.clone(), s.map(len, sr), sr);
-    } else {
-        d.set_slot_video(tid, sid, None);
+    load_cut(d, s, buf, track, slot, sub)
+}
+
+/// Into sampler `slot` of a track (None: its selected or first one, else a new one),
+/// sub-sampler `sub` (0: the main sample).
+fn load_cut(d: &mut DawState, s: &Found, buf: AudioBuf, track: u64, slot: Option<u64>, sub: usize) -> anyhow::Result<()> {
+    let (sr, len) = (buf.sample_rate, buf.len());
+    let buf = Arc::new(buf);
+    let sid = match slot {
+        Some(slot) => d.load_sample_into_sub(track, slot, sub, buf, &s.name, None, s.root),
+        None => d.load_sample_into(track, None, buf, &s.name, None, s.root),
     }
-    d.selected_track = Some(tid);
+    .ok_or_else(|| anyhow::anyhow!("no sampler"))?;
+    let target = if sub == 0 { VideoTarget::Slot(track, sid) } else { VideoTarget::Sub(track, sid, sub) };
+    if s.video {
+        d.set_edited_video(target, s.path.clone(), s.map(len, sr), sr);
+    } else {
+        d.set_target_video(target, None);
+    }
+    // show what it went into
+    if let Some(t) = d.project.track_mut(track) {
+        t.sel_inst = Some(sid);
+        if let Some(x) = t.instruments.iter_mut().find(|x| x.id == sid).and_then(|x| x.sampler_mut()) {
+            x.sel_sub = sub;
+        }
+    }
+    d.selected_track = Some(track);
     d.show(Win::Instrument);
-    d.status = Some(format!("Loaded {} into a sampler", s.name));
+    let name = d.project.track(track).map(|t| t.name.clone()).unwrap_or_default();
+    d.status = Some(if sub == 0 { format!("Loaded {} into the sampler of {name}", s.name) } else { format!("Loaded {} into sub-sampler {sub} of {name}", s.name) });
     Ok(())
 }
 
@@ -186,14 +212,15 @@ pub fn to_clip(app: &mut App, s: &Found, track: Option<u64>, beat: f64) -> anyho
 
 /// Open the sound in the sample editor.
 fn to_editor(app: &mut App, s: &Found) -> anyhow::Result<()> {
-    if app.dirty {
-        anyhow::bail!("The sample editor has unsaved changes: save them first (or send the sound to a sampler or a clip)");
-    }
     let buf = s.cut()?;
+    let kept = app.dirty && !app.buf.is_empty();
     let map = s.map(buf.len(), buf.sample_rate);
     app.editor_open_cut(buf, s.video.then(|| s.path.clone()), map, s.root);
     app.mode = crate::app::Mode::Editor;
     app.status = format!("{} (from {})", s.name, s.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+    if kept {
+        app.status += ". Undo brings back the sample before it";
+    }
     Ok(())
 }
 
@@ -564,6 +591,8 @@ fn results(app: &mut App, ui: &mut Ui) {
         }
     });
     let rows = rows(f, &scan, &filter);
+    let (samplers, selected) = (sampler_spots(&app.daw), selected_sampler(&app.daw));
+    let mut to: Option<(Found, SamplerTo)> = None;
     let mut export = None;
     let conv0 = app.convention;
     ui.horizontal(|ui| {
@@ -662,9 +691,13 @@ fn results(app: &mut App, ui: &mut Ui) {
                     if ui.small_button("Clip").hint("Put it on an audio track at the playhead").clicked() {
                         action = Some((s.clone(), 2));
                     }
-                    if ui.small_button("Sampler").hint("A new instrument track with a sampler playing it (tuned to its note)").clicked() {
-                        action = Some((s.clone(), 1));
-                    }
+                    let m = ui.menu_button(RichText::new("Sampler").small(), |ui| {
+                        if let Some(t) = sampler_menu(ui, &samplers, selected) {
+                            to = Some((s.clone(), t));
+                            ui.close();
+                        }
+                    });
+                    m.response.hint("Load it into a sampler or sub-sampler, or a new track, tuned to its note");
                     if ui.button("Play").clicked() {
                         action = Some((s.clone(), 0));
                     }
@@ -672,10 +705,13 @@ fn results(app: &mut App, ui: &mut Ui) {
             });
         }
     });
+    if let Some((s, to)) = to {
+        let r = s.cut().and_then(|b| to_spot(&mut app.daw, &s, b, to));
+        app.finder.error = r.err().map(|e| format!("{e:#}"));
+    }
     if let Some((s, what)) = action {
         let r = match what {
             0 => preview(app, &s),
-            1 => to_sampler(app, &s, None),
             2 => {
                 let (track, beat) = app.daw.clip_drop_spot();
                 to_clip(app, &s, track, beat)
@@ -701,4 +737,62 @@ fn preview(app: &mut App, s: &Found) -> anyhow::Result<()> {
     };
     app.daw.engine.shared.preview(b);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Sampler menu's choices: the selected sampler or its open sub-sampler first, a new
+    /// sub-sampler, a new track; each loads there, tuned, and is then the selected one.
+    #[test]
+    fn sounds_go_to_the_chosen_sampler() {
+        let found = |name: &str| Found { path: "x.wav".into(), start: 0.0, dur: 0.1, name: name.into(), root: Some((64, 10.0)), video: false, fade_in_ms: 0.0, fade_out_ms: 0.0, normalize: false };
+        let buf = || AudioBuf::from_channels(vec![vec![0.1; 4410]], 44100);
+        let mut d = DawState::new();
+        let t = d.project.tracks.iter().find(|t| t.kind == TrackKind::Instrument).unwrap().id;
+        d.selected_track = Some(t);
+        let (_, slot, _) = selected_sampler(&d).unwrap();
+        // what the menu shows, and what a click on `label` gives
+        let pick = |d: &DawState, label: &str| {
+            let ctx = egui::Context::default();
+            let (spots, sel) = (sampler_spots(d), selected_sampler(d));
+            let mut got = None;
+            let mut at = egui::Pos2::ZERO;
+            for k in 0..5 {
+                let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                let events = match k {
+                    2 => vec![egui::Event::PointerMoved(at)],
+                    3 => vec![press(true)],
+                    4 => vec![press(false)],
+                    _ => vec![],
+                };
+                let out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| got = got.or(sampler_menu(ui, &spots, sel)));
+                let texts: Vec<_> = out.shapes.iter().filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some((t.galley.text().to_string(), t.visual_bounding_rect().center())) } else { None }).collect();
+                at = texts.iter().find(|x| x.0.starts_with(label)).unwrap_or_else(|| panic!("no {label} in {texts:?}")).1;
+            }
+            got.unwrap()
+        };
+        let to = pick(&d, "Selected: ");
+        assert_eq!(to, SamplerTo::Into(t, slot, 0));
+        to_spot(&mut d, &found("kick"), buf(), to).unwrap();
+        let to = pick(&d, "New sub-sampler in it");
+        assert_eq!(to, SamplerTo::NewSub(t, slot));
+        to_spot(&mut d, &found("snare"), buf(), to).unwrap();
+        // the new one is open now: it is what "selected" means
+        assert_eq!(selected_sampler(&d), Some((t, slot, 1)));
+        let to = pick(&d, "Selected: Sub-sampler 1 (snare)");
+        assert_eq!(to, SamplerTo::Into(t, slot, 1));
+        d.set_target_video(VideoTarget::Sub(t, slot, 1), Some("old.mp4".into()));
+        to_spot(&mut d, &found("clap"), buf(), to).unwrap();
+        let s = d.project.track(t).unwrap().instruments[0].sampler().unwrap();
+        assert_eq!((s.sample_name.as_str(), s.subs.len(), s.subs[0].s.sample_name.as_str()), ("kick", 1, "clap"));
+        assert!((s.subs[0].s.settings.root - 64.1).abs() < 1e-6 && s.subs[0].video.is_none());
+        let n = d.project.tracks.len();
+        let to = pick(&d, "New sampler track");
+        to_spot(&mut d, &found("hat"), buf(), to).unwrap();
+        assert_eq!(d.project.tracks.len(), n + 1);
+        assert_eq!(selected_sampler(&d).unwrap().0, d.project.tracks.last().unwrap().id);
+        assert!(sampler_spots(&d).iter().any(|s| s.label.contains("(hat)")));
+    }
 }

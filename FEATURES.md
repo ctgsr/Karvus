@@ -173,7 +173,7 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Measures each sound: cleanliness, attack, length, brightness, noisiness, percussiveness, note, voicing, pitch steadiness.
 - Strictness per category, with Loose / Default / Strict presets for all of them.
 - Filters that apply without a new scan, and detection settings that need a rescan. All settings are remembered.
-- Video thumbnails. Play a sound, or send it to a new sampler (tuned to its note), as a clip, or to the sample editor. Drag sounds onto tracks. Export them as WAVs with root notes. The sound's video comes along, cut to match.
+- Video thumbnails. Play a sound, or send it to a sampler (the selected sampler or sub-sampler, a new sub-sampler, any other sampler or a new track; tuned to its note), as a clip, or to the sample editor (unsaved work there is one undo away). Drag sounds onto tracks. Export them as WAVs with root notes. The sound's video comes along, cut to match.
 - Scans are cached.
 
 ### MIDI

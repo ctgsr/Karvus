@@ -182,8 +182,9 @@ pub struct App {
     input_last_frame: bool,
     /// Close the window on the next frame (after "Don't save" or a save).
     pub quit_requested: bool,
-    pub undo: Vec<(Arc<AudioBuf>, SampleMeta, String, TimeMap)>,
-    pub redo: Vec<(Arc<AudioBuf>, SampleMeta, String, TimeMap)>,
+    /// (with the video it came from: undo can go back to the sample before this one)
+    pub undo: Vec<(Arc<AudioBuf>, SampleMeta, String, TimeMap, Option<PathBuf>)>,
+    pub redo: Vec<(Arc<AudioBuf>, SampleMeta, String, TimeMap, Option<PathBuf>)>,
     pub clipboard: Option<AudioBuf>,
     /// The video the editor's sample came from, and where each part of the edited sample
     /// is in it (cuts, reverses and stretches follow the audio).
@@ -611,14 +612,20 @@ impl App {
     /// say where it is in its video.
     pub fn editor_open_cut(&mut self, buf: AudioBuf, video: Option<PathBuf>, map: TimeMap, root: Option<(u8, f32)>) {
         self.stop();
+        // work that isn't saved is one undo away
+        if self.dirty && !self.buf.is_empty() {
+            self.push_undo("Open another sound");
+        } else {
+            self.undo.clear();
+            self.redo.clear();
+        }
         self.video_map = if map.len() == buf.len() { map } else { TimeMap::identity(buf.len(), buf.sample_rate) };
         self.video_src = video;
         self.buf = Arc::new(buf);
         self.meta = SampleMeta { root_note: root.map(|r| r.0), fine_cents: root.map(|r| r.1).unwrap_or(0.0), loop_points: None };
         self.generation += 1;
-        self.undo.clear();
-        self.redo.clear();
         self.selection = None;
+        self.cursor = 0;
         self.path = None;
         self.editor_link = None;
         self.dirty = true;
@@ -878,7 +885,7 @@ impl App {
     // ------------------------------------------------------------------ editing
 
     pub fn push_undo(&mut self, label: &str) {
-        self.undo.push((self.buf.clone(), self.meta.clone(), label.to_string(), self.video_map.clone()));
+        self.undo.push((self.buf.clone(), self.meta.clone(), label.to_string(), self.video_map.clone(), self.video_src.clone()));
         if self.undo.len() > 100 {
             self.undo.remove(0);
         }
@@ -907,8 +914,8 @@ impl App {
     }
 
     pub fn undo(&mut self) {
-        if let Some((b, m, label, vm)) = self.undo.pop() {
-            self.redo.push((self.buf.clone(), self.meta.clone(), label.clone(), std::mem::replace(&mut self.video_map, vm)));
+        if let Some((b, m, label, vm, src)) = self.undo.pop() {
+            self.redo.push((self.buf.clone(), self.meta.clone(), label.clone(), std::mem::replace(&mut self.video_map, vm), std::mem::replace(&mut self.video_src, src)));
             self.buf = b;
             self.meta = m;
             self.generation += 1;
@@ -919,8 +926,8 @@ impl App {
     }
 
     pub fn redo(&mut self) {
-        if let Some((b, m, label, vm)) = self.redo.pop() {
-            self.undo.push((self.buf.clone(), self.meta.clone(), label.clone(), std::mem::replace(&mut self.video_map, vm)));
+        if let Some((b, m, label, vm, src)) = self.redo.pop() {
+            self.undo.push((self.buf.clone(), self.meta.clone(), label.clone(), std::mem::replace(&mut self.video_map, vm), std::mem::replace(&mut self.video_src, src)));
             self.buf = b;
             self.meta = m;
             self.generation += 1;
