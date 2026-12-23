@@ -63,6 +63,8 @@ pub struct Settings {
     pub midi: MidiSettings,
     /// Quality of the live video preview (renders always use the full size).
     pub video_preview: VideoPreview,
+    /// How tall the tracks of the Video mode are.
+    pub film_row: f32,
     /// The scope over the video preview.
     pub video_scope: crate::video::scopes::Scope,
     /// The panels kept in the dock along the bottom (by name; None: the default set).
@@ -248,6 +250,7 @@ impl Default for Settings {
             nostr: Default::default(),
             midi: Default::default(),
             video_preview: Default::default(),
+            film_row: crate::ui::film::ROW_H,
             video_scope: Default::default(),
             docked: None,
             mcp_live: false,
@@ -343,6 +346,8 @@ impl Settings {
         self.finder_detect.sanitize();
         self.finder_filter.sanitize();
         self.video_preview.sanitize();
+        let r = crate::ui::film::ROW_RANGE;
+        self.film_row = if self.film_row.is_finite() { self.film_row.clamp(*r.start(), *r.end()) } else { crate::ui::film::ROW_H };
     }
 }
 

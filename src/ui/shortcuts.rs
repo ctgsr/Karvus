@@ -112,6 +112,8 @@ commands! {
     FilmHide, "film_hide", "Hide / show the selected clips or object", Film, ["H"];
     FilmSolo, "film_solo", "Solo the selected tracks or object", Film, ["S"];
     FilmShowAll, "film_show_all", "Show everything, end solo", Film, ["Alt+H"];
+    FilmLock, "film_lock", "Lock the selected clips' tracks or object", Film, ["Ctrl+L"];
+    FilmUnlockAll, "film_unlock_all", "Unlock everything", Film, ["Ctrl+Shift+L"];
     SpaceMove, "space_move", "3D: move", Film, ["E"];
     SpaceTurn, "space_turn", "3D: turn", Film, ["R"];
     SpaceScale, "space_scale", "3D: size", Film, ["T"];

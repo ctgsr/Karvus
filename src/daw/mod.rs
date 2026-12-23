@@ -1226,7 +1226,9 @@ impl DawState {
         self.undo_base = None;
         self.commit_pending = false;
         // copied film clips name sounds of the project they came from
+        let row_h = self.film_ui.row_h;
         self.film_ui = Default::default();
+        self.film_ui.row_h = row_h;
         self.song_sound = None;
         self.listen_job = None;
         self.stop_tracking();

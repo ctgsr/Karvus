@@ -478,7 +478,7 @@ pub struct Node {
     /// While any object is solo, only the solo ones (and what belongs to them, and the lights) show.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub solo: bool,
-    /// Left alone by the mouse in the picture.
+    /// Can't be selected in the editor, nor can what belongs to it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
     /// The object it belongs to (it moves, and is copied, with it).
@@ -720,10 +720,19 @@ impl Space {
 
     /// The object or something it belongs to is solo.
     pub fn in_solo(&self, n: &Node) -> bool {
+        self.within(n, |n| n.solo)
+    }
+
+    /// The object or something it belongs to is locked.
+    pub fn in_lock(&self, n: &Node) -> bool {
+        self.within(n, |n| n.locked)
+    }
+
+    fn within(&self, n: &Node, is: impl Fn(&Node) -> bool) -> bool {
         let mut at = Some(n);
         for _ in 0..33 {
             match at {
-                Some(x) if x.solo => return true,
+                Some(x) if is(x) => return true,
                 Some(x) => at = x.parent.and_then(|p| self.node(p)),
                 None => return false,
             }

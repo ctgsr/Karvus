@@ -28,7 +28,13 @@ use std::sync::mpsc::{channel, Receiver};
 const HEAD_W: f32 = 186.0;
 const RULER_H: f32 = 22.0;
 const SONG_H: f32 = 30.0;
-const ROW_H: f32 = 40.0;
+/// How tall the tracks are at first, and may be.
+pub const ROW_H: f32 = 40.0;
+pub const ROW_RANGE: std::ops::RangeInclusive<f32> = 18.0..=140.0;
+/// Pixels a beat can have.
+const PX_RANGE: std::ops::RangeInclusive<f32> = 2.0..=600.0;
+/// The line under the tracks, with the zooms.
+const FOOT_H: f32 = 22.0;
 /// A row of keyframes under an unfolded track.
 const KEY_H: f32 = 18.0;
 /// How near an edge the pointer grabs it, and how near a drag sticks to something.
@@ -169,6 +175,8 @@ pub struct FilmUi {
     thumb_job: Option<(ThumbKey, Receiver<Option<Image>>)>,
     rename: Option<(u64, String)>,
     scroll: f32,
+    /// How tall each track is.
+    pub row_h: f32,
     pub song: Option<SongTab>,
     /// The song panel has the keyboard.
     song_keys: bool,
@@ -198,7 +206,7 @@ pub struct FilmUi {
 
 impl Default for FilmUi {
     fn default() -> Self {
-        Self { sel: Vec::new(), tool: Tool::Select, drag: None, clipboard: Vec::new(), thumbs: HashMap::new(), thumb_job: None, rename: None, scroll: 0.0, song: None, song_keys: false, pic_drag: None, space: Default::default(), left: Left::Media, props: PropTab::Clip, open: HashSet::new(), key_drag: None, head_drag: None, was_space: None, fx_find: String::new(), chains: None, layers: Default::default(), draw: None, graph: Default::default(), comp: None, comp_back: None }
+        Self { sel: Vec::new(), tool: Tool::Select, drag: None, clipboard: Vec::new(), thumbs: HashMap::new(), thumb_job: None, rename: None, scroll: 0.0, row_h: ROW_H, song: None, song_keys: false, pic_drag: None, space: Default::default(), left: Left::Media, props: PropTab::Clip, open: HashSet::new(), key_drag: None, head_drag: None, was_space: None, fx_find: String::new(), chains: None, layers: Default::default(), draw: None, graph: Default::default(), comp: None, comp_back: None }
     }
 }
 
@@ -216,6 +224,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
 }
 
 fn page(app: &mut App, ui: &mut Ui) {
+    let_go(&mut app.daw);
     keys(app, ui);
     let bar = |c: Color32, y: i8| egui::Frame::new().fill(c).inner_margin(egui::Margin::symmetric(10, y));
     egui::Panel::top("film_transport").frame(bar(pal::bg(), 6)).show(ui, |ui| super::daw::transport(app, ui));
@@ -228,6 +237,7 @@ fn page(app: &mut App, ui: &mut Ui) {
         egui::Panel::right("film_props").resizable(true).default_size(300.0).size_range(240.0..=460.0).frame(side).show(ui, |ui| properties(&mut app.daw, ui));
     }
     egui::Panel::bottom("film_timeline").resizable(true).default_size((h * 0.38).max(220.0)).size_range(150.0..=(h * 0.75).max(160.0)).frame(side).show(ui, |ui| timeline(&mut app.daw, ui));
+    remember(app, ui);
     if app.daw.film_ui.graph.open {
         egui::Panel::bottom("film_graph").resizable(true).default_size((h * 0.3).max(180.0)).size_range(110.0..=(h * 0.6).max(140.0)).frame(side).show(ui, |ui| super::graph::view(&mut app.daw, ui, HEAD_W));
     }
@@ -260,6 +270,20 @@ fn page(app: &mut App, ui: &mut Ui) {
 }
 
 /// The 3D clip that is selected, if one is.
+/// Keep the tracks' height for the next session, once the mouse is done with it.
+fn remember(app: &mut App, ui: &Ui) {
+    let h = app.daw.film_ui.row_h;
+    if app.prefs.film_row == h || !ui.input(|i| !i.pointer.any_down() && i.smooth_scroll_delta() == egui::Vec2::ZERO && i.zoom_delta() == 1.0) {
+        return;
+    }
+    app.prefs.film_row = h;
+    let mut s = crate::settings::get();
+    s.film_row = h;
+    if let Err(e) = crate::settings::save(&s) {
+        app.daw.status = Some(format!("Couldn't save the tracks' height: {e}"));
+    }
+}
+
 fn sel_space(d: &DawState) -> Option<u64> {
     d.film_ui.sel.last().copied().filter(|id| d.project.video.film.clip(*id).is_some_and(|c| c.space().is_some()))
 }
@@ -448,6 +472,24 @@ fn show_all(d: &mut DawState) {
     }
 }
 
+/// Lock what is worked on (the object of the open 3D scene, else the selected clips' tracks), or
+/// unlock everything there.
+fn set_locks(d: &mut DawState, lock: bool) {
+    if let (Some(clip), Left::Scene) = (sel_space(d), d.film_ui.left) {
+        if !lock || d.film_ui.space.sel.is_some() {
+            super::space::set_locks(d, clip, lock);
+            return;
+        }
+    }
+    let sel = &d.film_ui.sel;
+    let of = |t: &&crate::video::film::FilmTrack| t.locked != lock && (!lock || t.clips.iter().any(|c| sel.contains(&c.id)));
+    let ops: Vec<Op> = d.project.video.film.tracks.iter().filter(of).map(|t| set_track(t.id, |s| s.locked = Some(lock))).collect();
+    if !ops.is_empty() {
+        d.film_do(&ops);
+        let_go(d);
+    }
+}
+
 #[derive(Default)]
 struct TrackSet {
     name: Option<String>,
@@ -624,6 +666,11 @@ fn edit_keys(d: &mut DawState, ui: &mut Ui) {
     if on(ui, Cmd::FilmShowAll) {
         show_all(d);
     }
+    for (cmd, lock) in [(Cmd::FilmLock, true), (Cmd::FilmUnlockAll, false)] {
+        if on(ui, cmd) {
+            set_locks(d, lock);
+        }
+    }
     if let Some(clip) = sel_space(d) {
         if super::space::keys(d, ui, clip) {
             return;
@@ -654,7 +701,7 @@ fn edit_keys(d: &mut DawState, ui: &mut Ui) {
         duplicate(d);
     }
     if on(ui, Cmd::SelectAll) {
-        d.film_ui.sel = d.project.video.film.clips().map(|c| c.id).collect();
+        d.film_ui.sel = d.project.video.film.tracks.iter().filter(|t| !t.locked).flat_map(|t| &t.clips).map(|c| c.id).collect();
     }
     if on(ui, Cmd::Deselect) {
         d.film_ui.sel.clear();
@@ -868,6 +915,8 @@ struct View {
     beat0: f64,
     px: f32,
     rows: usize,
+    /// Of a track without its keyframe rows.
+    row_h: f32,
     /// Top and height (its keyframe rows too) of each film track.
     at: Vec<(f32, f32)>,
 }
@@ -888,7 +937,7 @@ impl View {
     }
     fn rect(&self, track: usize, c: &FilmClip, end: f64) -> Rect {
         let y = self.row(track);
-        Rect::from_min_max(pos2(self.x(c.start), y + 2.0), pos2(self.x(end), y + ROW_H - 2.0))
+        Rect::from_min_max(pos2(self.x(c.start), y + 2.0), pos2(self.x(end), y + self.row_h - 2.0))
     }
 }
 
@@ -1005,10 +1054,11 @@ pub fn timeline(d: &mut DawState, ui: &mut Ui) {
     toolbar(d, ui);
     super::filmlayers::crumbs(d, ui);
     ui.add_space(4.0);
-    let full = ui.available_rect_before_wrap();
-    if full.width() < HEAD_W + 40.0 || full.height() < RULER_H + SONG_H {
+    let mut full = ui.available_rect_before_wrap();
+    if full.width() < HEAD_W + 40.0 || full.height() < RULER_H + SONG_H + FOOT_H {
         return;
     }
+    full.max.y -= FOOT_H;
     let resp = ui.allocate_rect(full, Sense::click_and_drag());
     let painter = ui.painter_at(full);
     let lanes = Rect::from_min_max(pos2(full.left() + HEAD_W, full.top()), full.max);
@@ -1018,7 +1068,10 @@ pub fn timeline(d: &mut DawState, ui: &mut Ui) {
         let c = d.film_ui.open.contains(&t.id).then(|| open_clip(d, t)).flatten()?;
         Some((c.clone(), key_lanes(c)))
     }).collect();
-    let heights: Vec<f32> = keys.iter().zip(&d.project.video.film.tracks).map(|(k, t)| ROW_H + if d.film_ui.open.contains(&t.id) { k.as_ref().map_or(1, |k| k.1.len().max(1)) as f32 * KEY_H } else { 0.0 }).collect();
+    zooms(d, ui, Rect::from_min_max(full.left_bottom(), pos2(full.right(), full.bottom() + FOOT_H)), lanes, rows_area);
+    wheel_zoom(d, ui, lanes, rows_area);
+    let row_h = d.film_ui.row_h;
+    let heights: Vec<f32> = keys.iter().zip(&d.project.video.film.tracks).map(|(k, t)| row_h + if d.film_ui.open.contains(&t.id) { k.as_ref().map_or(1, |k| k.1.len().max(1)) as f32 * KEY_H } else { 0.0 }).collect();
     navigate(d, ui, lanes, rows_area, heights.iter().sum());
     let mut y = rows_area.top() - d.film_ui.scroll;
     let mut at = vec![(0.0, 0.0); n];
@@ -1026,8 +1079,8 @@ pub fn timeline(d: &mut DawState, ui: &mut Ui) {
         at[t] = (y, heights[t]);
         y += heights[t];
     }
-    let v = View { lanes, x0: lanes.left(), beat0: d.view_beat, px: d.px_per_beat, rows: n, at };
-    d.film_ui.sel.retain(|id| d.project.video.film.clip(*id).is_some());
+    let v = View { lanes, x0: lanes.left(), beat0: d.view_beat, px: d.px_per_beat, rows: n, row_h, at };
+    let_go(d);
 
     // what a drag would do
     pointer(d, ui, &resp, &v);
@@ -1082,7 +1135,7 @@ pub fn timeline(d: &mut DawState, ui: &mut Ui) {
             }
         }
         if t.locked {
-            let r = Rect::from_min_size(pos2(lanes.left(), v.row(ti)), vec2(lanes.width(), ROW_H));
+            let r = Rect::from_min_size(pos2(lanes.left(), v.row(ti)), vec2(lanes.width(), v.at[ti].1));
             cp.rect_filled(r, 0.0, pal::bg_deep().gamma_multiply(0.45));
         }
     }
@@ -1103,15 +1156,80 @@ pub fn timeline(d: &mut DawState, ui: &mut Ui) {
     thumb_work(d, ui);
 }
 
-/// Wheel: up / down over the tracks, Shift or sideways through time, Ctrl zooms. Follows the
-/// playhead while playing.
+/// Clips that are gone or on a locked track can't stay selected.
+fn let_go(d: &mut DawState) {
+    let film = &d.project.video.film;
+    d.film_ui.sel.retain(|id| film.find(*id).is_some_and(|(t, _)| !film.tracks[t].locked));
+}
+
+/// Make the tracks `k` times as tall; what is `y` under the top of the tracks stays there.
+fn zoom_rows(u: &mut FilmUi, k: f32, y: f32) {
+    let was = u.row_h;
+    u.row_h = (was * k).clamp(*ROW_RANGE.start(), *ROW_RANGE.end());
+    u.scroll = (u.scroll + y) * (u.row_h / was) - y;
+}
+
+/// Ctrl+wheel over the names, or Alt+wheel anywhere: taller or thinner tracks.
+fn wheel_zoom(d: &mut DawState, ui: &Ui, lanes: Rect, rows: Rect) {
+    let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| rows.union(lanes).contains(*p)) else { return };
+    let (zoom, scroll, alt) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta().y, i.modifiers.alt));
+    let k = if zoom != 1.0 && p.x < lanes.left() { zoom } else if alt { (scroll * 0.005).exp() } else { 1.0 };
+    if k != 1.0 {
+        zoom_rows(&mut d.film_ui, k, (p.y - rows.top()).max(0.0));
+    }
+}
+
+/// The line under the tracks: how tall they are (under the names), and how much time shows.
+fn zooms(d: &mut DawState, ui: &mut Ui, r: Rect, lanes: Rect, rows: Rect) {
+    ui.painter().rect_filled(r, 0.0, pal::bg());
+    let line = |ui: &mut Ui, id: &str, at: Rect, width: f32, body: &mut dyn FnMut(&mut Ui)| {
+        ui.scope_builder(egui::UiBuilder::new().id_salt(id).max_rect(at).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            ui.spacing_mut().slider_width = width;
+            ui.spacing_mut().item_spacing.x = 5.0;
+            body(ui);
+        });
+    };
+    let mark = |ui: &mut Ui, i: Icon| {
+        let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+        i.paint(ui.painter(), r, 13.0, pal::text_dim());
+    };
+    let (head, time) = (Rect::from_min_max(r.min + vec2(6.0, 2.0), pos2(lanes.left() - 4.0, r.bottom())), Rect::from_min_max(pos2(lanes.left() + 6.0, r.top() + 2.0), r.max));
+    line(ui, "film_rows", head, 90.0, &mut |ui| {
+        mark(ui, Icon::RowsThin);
+        let mut h = d.film_ui.row_h;
+        let s = ui.add(egui::Slider::new(&mut h, ROW_RANGE).logarithmic(true).show_value(false)).hint("How tall the tracks are (also Alt+wheel, or Ctrl+wheel over their names). Double-click: as at first");
+        if s.double_clicked() {
+            h = ROW_H;
+        }
+        if h != d.film_ui.row_h {
+            let k = h / d.film_ui.row_h;
+            zoom_rows(&mut d.film_ui, k, 0.0);
+        }
+        mark(ui, Icon::RowsTall);
+    });
+    line(ui, "film_time", time, 160.0, &mut |ui| {
+        mark(ui, Icon::ZoomOut);
+        let mut px = d.px_per_beat;
+        if ui.add(egui::Slider::new(&mut px, PX_RANGE).logarithmic(true).show_value(false)).hint("How much time shows (also Ctrl+wheel). The playhead stays in its place").changed() {
+            // round the playhead, or the middle when it is out of view
+            let x = ((d.position_beats() - d.view_beat) * d.px_per_beat as f64) as f32;
+            let x = if (0.0..=rows.right() - lanes.left()).contains(&x) { x } else { lanes.width() / 2.0 };
+            let k = px / d.px_per_beat;
+            arrange::zoom_time_at(&mut d.view_beat, &mut d.px_per_beat, k, x, *PX_RANGE.start(), *PX_RANGE.end());
+        }
+        mark(ui, Icon::ZoomIn);
+    });
+}
+
+/// Wheel: up / down over the tracks, Shift or sideways through time, Ctrl zooms (over the names
+/// and with Alt: see `wheel_zoom`). Follows the playhead while playing.
 fn navigate(d: &mut DawState, ui: &Ui, lanes: Rect, rows: Rect, tall: f32) {
     let hover = ui.input(|i| i.pointer.hover_pos()).filter(|p| rows.union(lanes).contains(*p));
     let max = (tall - rows.height() + 12.0).max(0.0);
     if let Some(p) = hover {
-        let (zoom, scroll) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta()));
-        if zoom != 1.0 {
-            arrange::zoom_time_at(&mut d.view_beat, &mut d.px_per_beat, zoom, (p.x - lanes.left()).max(0.0), 2.0, 600.0);
+        let (zoom, scroll) = ui.input(|i| (i.zoom_delta(), if i.modifiers.alt { egui::Vec2::ZERO } else { i.smooth_scroll_delta() }));
+        if zoom != 1.0 && p.x >= lanes.left() {
+            arrange::zoom_time_at(&mut d.view_beat, &mut d.px_per_beat, zoom, p.x - lanes.left(), *PX_RANGE.start(), *PX_RANGE.end());
         }
         d.view_beat = (d.view_beat - (scroll.x / d.px_per_beat) as f64).max(0.0);
         if max > 0.0 {
@@ -1195,7 +1313,10 @@ fn clip(d: &mut DawState, ui: &Ui, p: &egui::Painter, v: &View, c: &FilmClip, r:
     if (c.speed - 1.0).abs() > 1e-6 || c.reverse {
         name += &format!("  {}{:.0}%", if c.reverse { "-" } else { "" }, c.speed * 100.0);
     }
-    inner.text(pos2(x, r.top() + 3.0), Align2::LEFT_TOP, name, fid(11.0), super::color::polarity_text(look.body));
+    // (thin: the name alone, in the middle)
+    let thin = r.height() < 30.0;
+    let (at, anchor) = if thin { (pos2(x, r.center().y), Align2::LEFT_CENTER) } else { (pos2(x, r.top() + 3.0), Align2::LEFT_TOP) };
+    inner.text(at, anchor, name, fid(if r.height() < 18.0 { 9.5 } else { 11.0 }), super::color::polarity_text(look.body));
     let mut tags = Vec::new();
     if c.sound.is_some() {
         tags.push("sound".to_string());
@@ -1209,7 +1330,9 @@ fn clip(d: &mut DawState, ui: &Ui, p: &egui::Painter, v: &View, c: &FilmClip, r:
     if c.until_end {
         tags.push("until the end".into());
     }
-    inner.text(pos2(x, r.bottom() - 4.0), Align2::LEFT_BOTTOM, tags.join(" · "), fid(9.0), super::color::polarity_text(look.body).gamma_multiply(0.65));
+    if !thin {
+        inner.text(pos2(x, r.bottom() - 4.0), Align2::LEFT_BOTTOM, tags.join(" · "), fid(9.0), super::color::polarity_text(look.body).gamma_multiply(0.65));
+    }
     for (len, from, to) in [(c.fade_in, r.left(), 1.0f32), (c.fade_out, r.right(), -1.0)] {
         if len > 0.0 {
             let w = (len as f32 * v.px).min(r.width()) * to;
@@ -1238,7 +1361,7 @@ fn key_beats(c: &FilmClip) -> Vec<f64> {
 /// A track's clips and notes, where they are in the song.
 fn notes_in(t: &crate::daw::project::Track, p: &egui::Painter, v: &View, r: Rect, ink: Color32) {
     let shown = p.clip_rect();
-    let area = Rect::from_min_max(pos2(r.left(), r.top() + 16.0), pos2(r.right(), r.bottom() - 3.0));
+    let area = Rect::from_min_max(pos2(r.left(), r.top() + if r.height() < 30.0 { 3.0 } else { 16.0 }), pos2(r.right(), r.bottom() - 3.0));
     for c in t.clips.iter().filter(|c| !c.muted && v.x(c.end()) >= shown.left() && v.x(c.start) <= shown.right()) {
         let b = Rect::from_x_y_ranges(v.x(c.start)..=v.x(c.end()), area.y_range());
         p.rect_filled(b, 0.0, ink.gamma_multiply(0.12));
@@ -1254,7 +1377,7 @@ fn notes_in(t: &crate::daw::project::Track, p: &egui::Painter, v: &View, r: Rect
     }
 }
 
-/// The clip under a point, and which part of it.
+/// The clip under a point, and which part of it. Those of locked tracks are out of reach.
 fn hit(d: &DawState, v: &View, p: egui::Pos2) -> Option<(u64, usize, DragKind)> {
     let film = &d.project.video.film;
     let t = v.track(p.y)?;
@@ -1263,7 +1386,7 @@ fn hit(d: &DawState, v: &View, p: egui::Pos2) -> Option<(u64, usize, DragKind)> 
     }
     let song_end = d.project.song_end();
     let clips = &film.tracks[t].clips;
-    if p.y > v.row(t) + ROW_H {
+    if p.y > v.row(t) + v.row_h || film.tracks[t].locked {
         return None;
     }
     // inside a clip first, then just outside an edge
@@ -1272,8 +1395,8 @@ fn hit(d: &DawState, v: &View, p: egui::Pos2) -> Option<(u64, usize, DragKind)> 
     let edge = EDGE.min(r.width() / 4.0);
     let near = |x: f32| (p.x - x).abs() <= edge;
     let c = &clips[i];
-    let top = p.y < r.top() + 9.0;
-    let key = key_beats(c).into_iter().find(|b| (v.x(*b) - p.x).abs() <= 5.0).filter(|_| d.film_ui.sel.contains(&c.id) && p.y > r.bottom() - 12.0);
+    let top = p.y < r.top() + (r.height() * 0.3).min(9.0);
+    let key = key_beats(c).into_iter().find(|b| (v.x(*b) - p.x).abs() <= 5.0).filter(|_| d.film_ui.sel.contains(&c.id) && p.y > r.bottom() - (r.height() * 0.5).min(12.0));
     let kind = if let Some(k) = key {
         DragKind::Key(k)
     } else if top && r.width() > 40.0 && near(r.left() + c.fade_in as f32 * v.px + edge) {
@@ -1324,10 +1447,6 @@ fn pointer(d: &mut DawState, ui: &mut Ui, resp: &egui::Response, v: &View) {
             } else {
                 match hit(d, v, p) {
                     _ if tool == Tool::Cut => None,
-                    Some((_, t, _)) if d.project.video.film.tracks[t].locked => {
-                        d.status = Some("The track is locked".into());
-                        None
-                    }
                     Some((id, _, k)) => {
                         if !d.film_ui.sel.contains(&id) {
                             if !(mods.shift || mods.command) {
@@ -1371,6 +1490,9 @@ fn pointer(d: &mut DawState, ui: &mut Ui, resp: &egui::Response, v: &View) {
                 }
             } else {
                 d.film_ui.sel.clear();
+                if let Some(t) = v.track(p.y).map(|t| &d.project.video.film.tracks[t]).filter(|t| t.locked) {
+                    d.status = Some(format!("{} is locked", t.name));
+                }
             }
         }
     }
@@ -1405,7 +1527,13 @@ fn pointer(d: &mut DawState, ui: &mut Ui, resp: &egui::Response, v: &View) {
         match id.and_then(|id| d.project.video.film.clip(id).cloned()) {
             Some(c) => clip_menu(d, ui, &c, beat),
             None => {
-                if let Some(t) = track {
+                let locked = track.is_some_and(|t| d.project.video.film.tracks.iter().any(|x| x.id == t && x.locked));
+                if let Some(t) = track.filter(|_| locked) {
+                    if ui.button("Unlock this track").clicked() {
+                        d.film_do(&[set_track(t, |s| s.locked = Some(false))]);
+                        ui.close();
+                    }
+                } else if let Some(t) = track {
                     if ui.button("Close this gap").clicked() {
                         d.film_do(&[Op::CloseGap { track: t, at: beat }]);
                         ui.close();
@@ -1539,7 +1667,7 @@ fn drag_ops(d: &mut DawState, ui: &Ui, v: &View, g: &Drag, p: egui::Pos2) -> Vec
                 let song_end = d.project.song_end();
                 let film = &d.project.video.film;
                 let mut sel = g.was.clone();
-                for (t, tr) in film.tracks.iter().enumerate() {
+                for (t, tr) in film.tracks.iter().enumerate().filter(|(_, t)| !t.locked) {
                     for (i, c) in tr.clips.iter().enumerate() {
                         if v.rect(t, c, shown_end(film, t, i, song_end)).intersects(b) && !sel.contains(&c.id) {
                             sel.push(c.id);
@@ -1617,7 +1745,7 @@ fn key_rows(d: &mut DawState, ui: &mut Ui, v: &View, keys: &[Option<(FilmClip, V
         let Some((c, lanes)) = k else { continue };
         let locked = d.project.video.film.tracks[t].locked;
         for (i, l) in lanes.iter().enumerate() {
-            let r = Rect::from_min_size(pos2(v.lanes.left(), v.row(t) + ROW_H + i as f32 * KEY_H), vec2(v.lanes.width(), KEY_H));
+            let r = Rect::from_min_size(pos2(v.lanes.left(), v.row(t) + v.row_h + i as f32 * KEY_H), vec2(v.lanes.width(), KEY_H));
             if !r.intersects(area) {
                 continue;
             }
@@ -1758,7 +1886,10 @@ fn drop_media(d: &mut DawState, ui: &Ui, resp: &egui::Response, v: &View, p: &eg
     if let Some(f) = resp.dnd_release_payload::<FxDrag>() {
         match hit(d, v, at) {
             Some((id, _, _)) => add_effect(d, &[id], &f),
-            None => d.status = Some("Drop the effect on a clip".into()),
+            None => {
+                let locked = v.track(at.y).is_some_and(|t| d.project.video.film.tracks[t].locked);
+                d.status = Some(if locked { "The track is locked" } else { "Drop the effect on a clip" }.into());
+            }
         }
     }
     if let Some(f) = resp.dnd_release_payload::<PathBuf>() {
@@ -1779,7 +1910,7 @@ fn heads(d: &mut DawState, ui: &mut Ui, v: &View, keys: &[Option<(FilmClip, Vec<
     let pointer = ui.input(|i| i.pointer.latest_pos());
     for (t, tr) in film.tracks.iter().enumerate() {
         let (top, tall) = v.at[t];
-        let r = Rect::from_min_size(pos2(col.left(), top), vec2(HEAD_W, ROW_H)).shrink2(vec2(1.0, 1.0));
+        let r = Rect::from_min_size(pos2(col.left(), top), vec2(HEAD_W, v.row_h)).shrink2(vec2(1.0, 1.0));
         if top + tall < rows.top() || top > rows.bottom() {
             continue;
         }
@@ -1800,7 +1931,7 @@ fn heads(d: &mut DawState, ui: &mut Ui, v: &View, keys: &[Option<(FilmClip, Vec<
             d.film_ui.open.insert(tr.id);
         }
         // switches, from the right
-        let sq = |i: usize| Rect::from_min_size(pos2(r.right() - 22.0 * (i + 1) as f32, r.center().y - 11.0), vec2(22.0, 22.0)).intersect(clip);
+        let sq = |i: usize| Rect::from_min_size(pos2(r.right() - 22.0 * (i + 1) as f32, r.center().y - r.height().min(22.0) / 2.0), vec2(22.0, r.height().min(22.0))).intersect(clip);
         let name = Rect::from_min_max(pos2(fr.right() + 2.0, r.top()), pos2(sq(2).left() - 2.0, r.bottom()));
         let eye = icons::toggle(ui, sq(2), base.with("eye"), if tr.visible { Icon::Eye } else { Icon::EyeOff }, tr.visible && shows, pal::text(), "Show this track's clips (their sound plays either way). Ctrl-click: only this one, and back");
         if eye.clicked() {
@@ -1818,12 +1949,17 @@ fn heads(d: &mut DawState, ui: &mut Ui, v: &View, keys: &[Option<(FilmClip, Vec<
             }
             ops.push(set_track(tr.id, |s| s.solo = Some(!tr.solo || mods.command)));
         }
-        if icons::toggle(ui, sq(0), base.with("lock"), if tr.locked { Icon::Lock } else { Icon::Unlock }, tr.locked, pal::accent(), "Lock: keep edits (ripples too) off this track").clicked() {
-            ops.push(set_track(tr.id, |s| s.locked = Some(!tr.locked)));
+        if icons::toggle(ui, sq(0), base.with("lock"), if tr.locked { Icon::Lock } else { Icon::Unlock }, tr.locked, pal::accent(), "Lock: its clips can't be selected, and edits (ripples too) leave them alone. Ctrl-click: lock all the others, and back").clicked() {
+            if mods.command {
+                let only = film.tracks.iter().all(|x| x.locked == (x.id != tr.id));
+                ops.extend(film.tracks.iter().map(|x| set_track(x.id, |s| s.locked = Some(!only && x.id != tr.id))));
+            } else {
+                ops.push(set_track(tr.id, |s| s.locked = Some(!tr.locked)));
+            }
         }
         match d.film_ui.rename.clone().filter(|x| x.0 == tr.id) {
             Some((id, mut n)) => {
-                let e = ui.put(name.shrink2(vec2(0.0, 8.0)), egui::TextEdit::singleline(&mut n));
+                let e = ui.put(name.shrink2(vec2(0.0, ((name.height() - 22.0) / 2.0).max(0.0))), egui::TextEdit::singleline(&mut n));
                 if e.lost_focus() {
                     d.film_ui.rename = None;
                     ops.push(set_track(id, |s| s.name = Some(n)));
@@ -1833,11 +1969,13 @@ fn heads(d: &mut DawState, ui: &mut Ui, v: &View, keys: &[Option<(FilmClip, Vec<
                 }
             }
             None => {
-                p.with_clip_rect(name.intersect(clip)).text(pos2(name.left(), name.center().y), Align2::LEFT_CENTER, &tr.name, fid(12.0), if shows { pal::text() } else { pal::text_dim() });
+                p.with_clip_rect(name.intersect(clip)).text(pos2(name.left(), name.center().y), Align2::LEFT_CENTER, &tr.name, fid(if v.row_h < 24.0 { 10.5 } else { 12.0 }), if shows { pal::text() } else { pal::text_dim() });
             }
         }
         if hr.double_clicked() {
             d.film_ui.rename = Some((tr.id, tr.name.clone()));
+        } else if hr.clicked() && tr.locked {
+            d.status = Some(format!("{} is locked", tr.name));
         } else if hr.clicked() {
             d.film_ui.sel = tr.clips.iter().map(|c| c.id).collect();
         }
@@ -1870,11 +2008,20 @@ fn heads(d: &mut DawState, ui: &mut Ui, v: &View, keys: &[Option<(FilmClip, Vec<
                 d.film_ui.rename = Some((tr.id, tr.name.clone()));
                 ui.close();
             }
+            ui.separator();
+            if ui.button(if tr.locked { "Unlock" } else { "Lock" }).clicked() {
+                ops.push(set_track(tr.id, |s| s.locked = Some(!tr.locked)));
+                ui.close();
+            }
+            if ui.add_enabled(film.tracks.iter().any(|x| x.locked), egui::Button::new(with_key("Unlock every track", Cmd::FilmUnlockAll))).clicked() {
+                ops.extend(film.tracks.iter().filter(|x| x.locked).map(|x| set_track(x.id, |s| s.locked = Some(false))));
+                ui.close();
+            }
         });
         // the names of its keyframe rows
         if open {
             let lanes = keys.get(t).and_then(|k| k.as_ref()).map(|k| k.1.as_slice()).unwrap_or_default();
-            let line = |i: usize| Rect::from_min_size(pos2(col.left() + 1.0, top + ROW_H + i as f32 * KEY_H), vec2(HEAD_W - 2.0, KEY_H));
+            let line = |i: usize| Rect::from_min_size(pos2(col.left() + 1.0, top + v.row_h + i as f32 * KEY_H), vec2(HEAD_W - 2.0, KEY_H));
             if lanes.is_empty() {
                 p.text(line(0).left_center() + vec2(24.0, 0.0), Align2::LEFT_CENTER, "No keyframes yet", fid(10.0), pal::text_dim());
             }
@@ -1886,8 +2033,13 @@ fn heads(d: &mut DawState, ui: &mut Ui, v: &View, keys: &[Option<(FilmClip, Vec<
     if ui.input(|i| i.pointer.any_released()) {
         d.film_ui.head_drag = None;
     }
-    for op in ops {
-        d.film_do(&[op]);
+    if !ops.is_empty() {
+        // (one after the other: each may fail by itself)
+        for op in ops {
+            d.film_do(&[op]);
+        }
+        let_go(d);
+        ui.ctx().request_repaint();
     }
 }
 
@@ -2994,11 +3146,59 @@ mod tests {
         assert!(f.tracks[0].solo && f.tracks[0].visible && f.shows(&f.tracks[0]));
         u.key(egui::Key::H, Modifiers::ALT);
         assert!(!u.d.project.video.film.tracks[0].solo);
+        u.d.film_ui.sel = vec![u.d.project.video.film.tracks[0].clips[0].id];
         u.click(pos2(x - 12.0, v1.y));
-        assert!(u.d.project.video.film.tracks[0].locked);
+        assert!(u.d.project.video.film.tracks[0].locked && u.d.film_ui.sel.is_empty(), "locking lets go");
         let (a, b) = (u.at(2.0, 0.0), u.at(12.0, 0.0));
         u.drag(a, b);
         assert_eq!(u.clips(), vec![(0.0, 4.0), (5.0, 3.0)]);
+        // nor can anything select them: a click, a box, the header, all
+        u.click(a);
+        assert!(u.d.film_ui.sel.is_empty());
+        let (c, e) = (u.at(12.0, 0.0), u.at(1.0, 5.0));
+        u.drag(c, e);
+        assert!(u.d.film_ui.sel.is_empty());
+        u.click(v1);
+        u.key(egui::Key::A, Modifiers::COMMAND);
+        assert!(u.d.film_ui.sel.is_empty());
+        // by keys: everything unlocked, then the selected clip's track locked
+        u.key(egui::Key::L, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert!(!u.d.project.video.film.tracks[0].locked);
+        u.click(a);
+        assert_eq!(u.d.film_ui.sel.len(), 1);
+        u.key(egui::Key::L, Modifiers::COMMAND);
+        assert!(u.d.project.video.film.tracks[0].locked && u.d.film_ui.sel.is_empty());
+    }
+
+    /// Taller and thinner tracks: the wheel, and clips that still take the mouse when thin.
+    #[test]
+    fn track_heights() {
+        let mut u = Ui1::new();
+        let wheel = |u: &mut Ui1, p: egui::Pos2, m: Modifiers, y: f32| {
+            u.frame(vec![Event::PointerMoved(p), Event::ModifiersChanged(m)]);
+            u.frame(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, y), modifiers: m, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel }]);
+            for _ in 0..30 {
+                u.frame(vec![]);
+            }
+            u.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        };
+        let (p, px) = (u.at(2.0, 0.0), u.d.px_per_beat);
+        wheel(&mut u, p, Modifiers::ALT, 100.0);
+        assert!(u.d.film_ui.row_h > ROW_H * 1.2 && u.d.px_per_beat == px, "{}", u.d.film_ui.row_h);
+        let name = u.frame(vec![]).into_iter().find(|l| l.0 == "V1").unwrap().1;
+        wheel(&mut u, name, Modifiers::COMMAND, -2000.0);
+        assert!(u.d.film_ui.row_h == *ROW_RANGE.start() && u.d.px_per_beat == px, "{}", u.d.film_ui.row_h);
+        // (no fade or keyframe handles in the way of a drag)
+        let y = u.frame(vec![]).into_iter().find(|l| l.0 == "V1").unwrap().1.y;
+        let x = u.left() + HEAD_W;
+        u.drag(pos2(x + 120.0, y), pos2(x + 180.0, y));
+        assert_eq!(u.clips(), vec![(0.0, 4.0), (7.0, 4.0)]);
+        // the wheel over the lanes still zooms time
+        wheel(&mut u, pos2(x + 50.0, y), Modifiers::COMMAND, 100.0);
+        assert!(u.d.px_per_beat > px && u.d.film_ui.row_h == *ROW_RANGE.start());
+        // another project keeps the height
+        u.d.clear_history();
+        assert_eq!(u.d.film_ui.row_h, *ROW_RANGE.start());
     }
 
     #[test]

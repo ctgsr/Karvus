@@ -180,12 +180,29 @@ pub fn put(d: &mut DawState, clip: u64, s: Space) {
         d.status = Some(format!("{e:#}"));
         return;
     }
+    let_go(&mut d.film_ui.space, &s);
     let v = &mut d.project.video;
     if let Some(c) = v.film.clip_mut(clip) {
         c.kind = FilmKind::Space(Box::new(s));
     }
     v.next_id = v.next_id.max(v.film.max_id() + 1);
     d.invalidate_video();
+}
+
+/// A locked object can't stay selected.
+fn let_go(u: &mut SpaceUi, s: &Space) {
+    if u.sel.and_then(|id| s.node(id)).is_some_and(|n| s.in_lock(n)) {
+        u.sel = None;
+        u.points.clear();
+    }
+}
+
+/// Lock the selected object, or unlock them all.
+pub fn set_locks(d: &mut DawState, clip: u64, lock: bool) {
+    let Some((mut s, _)) = scene(d, clip) else { return };
+    let sel = d.film_ui.space.sel;
+    s.nodes.iter_mut().filter(|n| !lock || Some(n.id) == sel).for_each(|n| n.locked = lock);
+    put(d, clip, s);
 }
 
 /// The scene as the picture shows it: from the free view, if that is on.
@@ -504,6 +521,7 @@ const ROW: f32 = 22.0;
 pub fn outliner(d: &mut DawState, ui: &mut Ui, clip: u64) {
     let Some((mut s, beat)) = scene(d, clip) else { return };
     let was = s.clone();
+    let_go(&mut d.film_ui.space, &s);
     let sel = d.film_ui.space.sel.filter(|id| s.node(*id).is_some());
     let mut todo: Option<(u64, Act)> = None;
     ui.horizontal(|ui| {
@@ -536,6 +554,11 @@ pub fn outliner(d: &mut DawState, ui: &mut Ui, clip: u64) {
         ui.add_enabled_ui(s.nodes.iter().any(|n| n.solo || !n.visible), |ui| {
             if icons::button(ui, Icon::Eye, false, with_key("Show everything: nothing hidden, nothing solo", Cmd::FilmShowAll)).clicked() {
                 s.nodes.iter_mut().for_each(|n| (n.visible, n.solo) = (true, false));
+            }
+        });
+        ui.add_enabled_ui(s.nodes.iter().any(|n| n.locked), |ui| {
+            if icons::button(ui, Icon::Unlock, false, with_key("Unlock everything", Cmd::FilmUnlockAll)).clicked() {
+                s.nodes.iter_mut().for_each(|n| n.locked = false);
             }
         });
     });
@@ -587,6 +610,9 @@ fn row_back(ui: &Ui, r: Rect, on: bool, hover: bool) {
 fn object_row(d: &mut DawState, ui: &mut Ui, s: &mut Space, i: usize, depth: usize, any_solo: bool, todo: &mut Option<(u64, Act)>) {
     let id = s.nodes[i].id;
     let kids = s.nodes.iter().any(|n| n.parent == Some(id));
+    let locked = s.in_lock(&s.nodes[i]);
+    // (by what it belongs to, not by itself)
+    let held = locked && !s.nodes[i].locked;
     let shows = {
         // (hidden with what holds it)
         let mut at = Some(&s.nodes[i]);
@@ -635,8 +661,13 @@ fn object_row(d: &mut DawState, ui: &mut Ui, s: &mut Space, i: usize, depth: usi
     let only = ui.input(|i| i.modifiers.command);
     let eye = icons::toggle(ui, sq(2), base.with("eye"), if n.visible { Icon::Eye } else { Icon::EyeOff }, n.visible && shows, pal::text(), "Show it, and what belongs to it. Shift-click: what belongs to it too").clicked();
     let solo = icons::toggle(ui, sq(1), base.with("solo"), Icon::Solo, n.solo, pal::warn(), "Solo: only solo objects (with what belongs to them, and the lights) show. Ctrl-click: this one alone").clicked();
-    if icons::toggle(ui, sq(0), base.with("lock"), if n.locked { Icon::Lock } else { Icon::Unlock }, n.locked, pal::accent(), "Lock: clicks and drags in the picture pass through it").clicked() {
-        n.locked = !n.locked;
+    let (lock, help) = if held { (pal::accent().gamma_multiply(0.45), "Locked with what it belongs to") } else { (pal::accent(), "Lock: it can't be selected, here or in the picture, nor can what belongs to it") };
+    if icons::toggle(ui, sq(0), base.with("lock"), if locked { Icon::Lock } else { Icon::Unlock }, locked, lock, help).clicked() {
+        if held {
+            d.status = Some("Locked with what it belongs to: unlock that".into());
+        } else {
+            n.locked = !n.locked;
+        }
     }
     if eye {
         n.visible = !n.visible;
@@ -651,6 +682,26 @@ fn object_row(d: &mut DawState, ui: &mut Ui, s: &mut Space, i: usize, depth: usi
             s.nodes.iter_mut().for_each(|n| n.solo = false);
         }
         s.nodes[i].solo = to;
+    }
+    if locked {
+        if resp.clicked() {
+            d.status = Some(format!("{} is locked", title(&s.nodes[i])));
+        }
+        resp.hint(if held { "Locked with what it belongs to" } else { "Locked: it can't be selected. Its lock or a right-click unlocks it" }).context_menu(|ui| {
+            // (the one that holds it, when it isn't locked itself)
+            let mut at = Some(id);
+            while let Some(n) = at.and_then(|x| s.nodes.iter_mut().find(|n| n.id == x)) {
+                if n.locked {
+                    if ui.button(if held { format!("Unlock {}", title(n)) } else { "Unlock".into() }).clicked() {
+                        n.locked = false;
+                        ui.close();
+                    }
+                    break;
+                }
+                at = n.parent;
+            }
+        });
+        return;
     }
     if resp.clicked() || resp.secondary_clicked() {
         if d.film_ui.space.sel != Some(id) {
@@ -1846,6 +1897,7 @@ pub fn on_picture(d: &mut DawState, ui: &mut Ui, clip: u64, pic: Rect, resp: &eg
     let Some((s, beat)) = scene(d, clip) else { return false };
     let none = HashMap::new();
     let now = Now { t: 0.0, beat, spb: 0.5, onsets: &none };
+    let_go(&mut d.film_ui.space, &s);
     let list = space::items(&s, &now);
     let view = Pic { r: pic, v: space::view(&seen(&d.film_ui.space, &s), &now) };
     let sel = d.film_ui.space.sel;
@@ -1858,7 +1910,7 @@ pub fn on_picture(d: &mut DawState, ui: &mut Ui, clip: u64, pic: Rect, resp: &eg
     let dot_at = |p: Pos2| dots.iter().filter(|x| x.1.distance(p) < 9.0).min_by(|a, b| a.1.distance(p).total_cmp(&b.1.distance(p))).map(|x| x.0);
     let pick = |u: &mut SpaceUi, p: Pos2| {
         let ray = view.ray(p);
-        list.iter().filter(|i| !s.nodes[i.node].locked).filter_map(|i| Some((meets(&i.m, bounds_of(u, &s.nodes[i.node].what), view.v.eye, ray)?, s.nodes[i.node].id))).min_by(|a, b| a.0.total_cmp(&b.0)).map(|x| x.1)
+        list.iter().filter(|i| !s.in_lock(&s.nodes[i.node])).filter_map(|i| Some((meets(&i.m, bounds_of(u, &s.nodes[i.node].what), view.v.eye, ray)?, s.nodes[i.node].id))).min_by(|a, b| a.0.total_cmp(&b.0)).map(|x| x.1)
     };
     let handles = if dots.is_empty() || d.film_ui.space.points.is_empty() { sel.filter(|_| d.film_ui.space.tab == Tab::Objects).and_then(|id| Handles::of(&s, &now, &view, id, first(id).map(|i| i.m), d.film_ui.space.tool)) } else { None };
     let u: &mut SpaceUi = &mut d.film_ui.space;
@@ -2473,6 +2525,10 @@ mod tests {
         // (locked: the picture's clicks miss it, and the others aren't drawn)
         w.click(PIC.center());
         assert_eq!(w.d.film_ui.space.sel, None);
+        // nor does the list select it
+        let p = at(&mut w, "two");
+        w.click(p);
+        assert_eq!(w.d.film_ui.space.sel, None);
         show_all(&mut w.d, w.clip);
         let (a, b) = (at(&mut w, "three"), at(&mut w, "one"));
         w.drag(a, b, PointerButton::Primary);
@@ -2480,6 +2536,36 @@ mod tests {
         let (a, b) = (at(&mut w, "one"), at(&mut w, "three"));
         w.drag(a, b, PointerButton::Primary);
         assert_eq!(w.s().nodes[0].parent, None, "it would hold itself");
+    }
+
+    /// A locked group keeps all in it from being selected; locking lets go of what is selected.
+    #[test]
+    fn locked_groups() {
+        let g = |id, parent, name: &str| Node { id, parent, ..Node::new(name, What::Group, Moves::default()) };
+        let mut w = W::new(vec![g(1, None, "outer"), g(2, Some(1), "inner"), Node { id: 3, parent: Some(2), ..Node::new("cube", What::Cube, Moves::default()) }]);
+        let at = |w: &mut W, l: &str| w.frame(vec![]).into_iter().find(|x| x.0 == l && x.1.x < 300.0 && x.1.y > PIC.bottom()).unwrap().1;
+        w.click(PIC.center());
+        assert_eq!(w.d.film_ui.space.sel, Some(3));
+        let y = at(&mut w, "outer").y;
+        w.click(pos2(300.0 - 10.0, y));
+        assert!(w.s().nodes[0].locked && !w.s().nodes[2].locked);
+        assert_eq!(w.d.film_ui.space.sel, None, "locked with its group");
+        w.click(PIC.center());
+        for l in ["outer", "inner", "cube"] {
+            let p = at(&mut w, l);
+            w.click(p);
+            assert_eq!(w.d.film_ui.space.sel, None, "{l}");
+        }
+        // a drag over it turns the camera instead
+        let was = w.s().nodes;
+        w.drag(PIC.center(), PIC.center() + vec2(50.0, 0.0), PointerButton::Primary);
+        assert!(w.s().nodes == was && w.s().shots[0].place.value(P3::Yaw, 0.0) != 0.0);
+        set_locks(&mut w.d, w.clip, false);
+        let p = at(&mut w, "cube");
+        w.click(p);
+        assert_eq!(w.d.film_ui.space.sel, Some(3));
+        set_locks(&mut w.d, w.clip, true);
+        assert!(w.s().nodes[2].locked && w.d.film_ui.space.sel.is_none());
     }
 
     /// Arrows move along one axis, rings turn it with the pointer, handles size one side; the

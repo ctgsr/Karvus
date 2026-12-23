@@ -389,6 +389,7 @@ impl App {
         app.keyboard_enabled = prefs.computer_keyboard;
         app.daw.follow = prefs.follow;
         app.daw.video_cache.set_preview(prefs.video_preview.height, prefs.video_preview.fps);
+        app.daw.film_ui.row_h = prefs.film_row;
         // GUI checks: KARVUS_WINDOWS with "Settings" opens the Settings window
         app.settings_open = std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("settings")).unwrap_or(false);
         // ... with "About", the About window
