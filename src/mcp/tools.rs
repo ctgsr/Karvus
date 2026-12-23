@@ -2,6 +2,7 @@
 //! `DawState` (the open project in a running Karvus, or one loaded headless) and is one undo
 //! step. Tracks are named by id or by name, notes by MIDI number or note name.
 
+use super::song;
 use crate::daw::project::{ClipData, InstKind, Note, TrackKind};
 use crate::daw::DawState;
 use crate::plugins::PluginRef;
@@ -52,7 +53,7 @@ fn notes_arg() -> Value {
 
 pub fn all() -> &'static [Tool] {
     static TOOLS: &[Tool] = &[
-        Tool { name: "get_project", description: "The open project: tempo, time signature, length, tracks (id, name, kind, volume, mute / solo, instruments, effects, clips) and the master effects.", schema: || obj(json!({}), &[]), run: get_project, edits: false },
+        Tool { name: "get_project", description: "The open project: tempo, time signature and their changes, loop, markers, key, length, tracks (id, name, kind, volume, mute / solo, output, sends, instruments, effects, clips) and the master effects.", schema: || obj(json!({}), &[]), run: get_project, edits: false },
         Tool {
             name: "add_track",
             description: "Add a track. kind: instrument (plays MIDI clips through its instruments), audio (plays audio clips) or group (a bus other tracks play into). Returns its id.",
@@ -63,8 +64,8 @@ pub fn all() -> &'static [Tool] {
         Tool { name: "remove_track", description: "Remove a track and its clips.", schema: || obj(json!({ "track": track_arg() }), &["track"]), run: remove_track, edits: true },
         Tool {
             name: "set_track",
-            description: "Change a track: name, volume (linear gain, 1 = 0 dB), pan (-1..1), mute, video_only (silent, but its picture still shows), solo, colour (0-11), output (a group track, or null for the master).",
-            schema: || obj(json!({ "track": track_arg(), "name": { "type": "string" }, "volume": { "type": "number" }, "pan": { "type": "number" }, "mute": { "type": "boolean" }, "video_only": { "type": "boolean" }, "solo": { "type": "boolean" }, "color": { "type": "integer" }, "output": { "type": ["integer", "string", "null"] } }), &["track"]),
+            description: "Change a track: name, volume (linear gain, 1 = 0 dB), pan (-1..1), mute, video_only (silent, but its picture still shows), solo, colour (0-11), output (a group track, or null for the master), invert (polarity), comment, before / after (another track: moves it there in the list).",
+            schema: || obj(json!({ "track": track_arg(), "name": { "type": "string" }, "volume": { "type": "number" }, "pan": { "type": "number" }, "mute": { "type": "boolean" }, "video_only": { "type": "boolean" }, "solo": { "type": "boolean" }, "color": { "type": "integer" }, "output": { "type": ["integer", "string", "null"] }, "invert": { "type": "boolean" }, "comment": { "type": "string" }, "before": track_arg(), "after": track_arg() }), &["track"]),
             run: set_track,
             edits: true,
         },
@@ -233,12 +234,12 @@ pub fn all() -> &'static [Tool] {
         },
         Tool {
             name: "add_effect",
-            description: "Add an effect at the end of a track's insert chain (no track: the master). plugin is a device id (builtin:karvus.reverb) or a plugin's name. Returns the effect id.",
-            schema: || obj(json!({ "track": track_arg(), "plugin": { "type": "string" } }), &["plugin"]),
+            description: "Add an effect at the end of a track's insert chain (no track: the master), or with clip: an audio clip's own chain. plugin is a device id (builtin:karvus.reverb) or a plugin's name. Returns the effect id.",
+            schema: || obj(json!({ "track": track_arg(), "clip": { "type": "integer" }, "plugin": { "type": "string" } }), &["plugin"]),
             run: add_effect,
             edits: true,
         },
-        Tool { name: "remove_effect", description: "Remove an effect from a track's chain (no track: the master).", schema: || obj(json!({ "track": track_arg(), "effect": { "type": "integer" } }), &["effect"]), run: remove_effect, edits: true },
+        Tool { name: "remove_effect", description: "Remove an effect from a track's chain (no track: the master; clip: that clip's).", schema: || obj(json!({ "track": track_arg(), "clip": { "type": "integer" }, "effect": { "type": "integer" } }), &["effect"]), run: remove_effect, edits: true },
         Tool {
             name: "get_params",
             description: "Parameters of a device: an effect (by its id) or an instrument slot (by its id), with index, name, normalised value 0..1 and the value as shown.",
@@ -255,8 +256,8 @@ pub fn all() -> &'static [Tool] {
         },
         Tool {
             name: "set_tempo",
-            description: "Set the starting tempo (BPM) and / or time signature (beats per bar).",
-            schema: || obj(json!({ "bpm": { "type": "number" }, "beats_per_bar": { "type": "integer" } }), &[]),
+            description: "Set the starting tempo (BPM) and / or time signature (beats per bar), and the changes after it. changes (if given) replaces every tempo change: [{beat, bpm, ramp (true: glide there from the tempo before)}]; signatures (if given) every signature change: [{beat, num, den}] (one at beat 0 is the start's, for 6/8). Beats are quarter notes.",
+            schema: || obj(json!({ "bpm": { "type": "number" }, "beats_per_bar": { "type": "integer" }, "changes": { "type": "array", "items": { "type": "object" } }, "signatures": { "type": "array", "items": { "type": "object" } } }), &[]),
             run: set_tempo,
             edits: true,
         },
@@ -284,10 +285,117 @@ pub fn all() -> &'static [Tool] {
         },
         Tool {
             name: "render",
-            description: "Render the song to a file. The extension picks the format: wav, flac, mp3, ogg, opus (audio) or mp4, webm, mov (video with the mixdown). range: song (default) or loop.",
-            schema: || obj(json!({ "path": { "type": "string" }, "range": { "type": "string", "enum": ["song", "loop"] } }), &["path"]),
+            description: "Render the song to a file. The extension picks the format: wav, flac, mp3, ogg, opus (audio) or mp4, webm, mov (video with the mixdown). range: song (default) or loop; or from / to (beats) for a part. quality (video): Best | High | Medium | Small; h265 (mp4); bits (wav): 16 | 24 | 32; kbps (mp3, ogg, opus, and a video's sound); loudness: bring it to this many LUFS, with the true peak under ceiling (dBTP, default -1). stems (sound only): a file per track in a folder NAME stems: mix (through groups and master, they add up to the song) or track. What isn't given is as in the project's render settings, which stay as they are.",
+            schema: || obj(json!({ "path": { "type": "string" }, "range": { "type": "string", "enum": ["song", "loop"] }, "from": { "type": "number" }, "to": { "type": "number" }, "quality": { "type": "string", "enum": ["Best", "High", "Medium", "Small"] }, "h265": { "type": "boolean" }, "bits": { "type": "integer", "enum": [16, 24, 32] }, "kbps": { "type": "integer" }, "loudness": { "type": "number" }, "ceiling": { "type": "number" }, "stems": { "type": "string", "enum": ["mix", "track"] } }), &["path"]),
             run: render,
             edits: false,
+        },
+        Tool {
+            name: "render_status",
+            description: "How far the render running in Karvus is, or how the last one went. cancel: true stops it.",
+            schema: || obj(json!({ "cancel": { "type": "boolean" } }), &[]),
+            run: song::render_status,
+            edits: false,
+        },
+        Tool {
+            name: "set_loop",
+            description: "The loop region (beats): playback loops there while on, and render can write just that part. Turned on unless on: false.",
+            schema: || obj(json!({ "start": { "type": "number" }, "end": { "type": "number" }, "on": { "type": "boolean" } }), &[]),
+            run: song::set_loop,
+            edits: true,
+        },
+        Tool {
+            name: "set_markers",
+            description: "Replace the named markers on the timeline (get_project lists them).",
+            schema: || obj(json!({ "markers": { "type": "array", "items": { "type": "object", "properties": { "beat": { "type": "number" }, "name": { "type": "string" } }, "required": ["beat"] } } }), &["markers"]),
+            run: song::set_markers,
+            edits: true,
+        },
+        Tool {
+            name: "set_project",
+            description: "Settings of the whole song: master_volume (linear gain, 1 = 0 dB), key (C, F#…) and scale (Chromatic, Major, Natural minor, Dorian…) shown in the piano roll, snap_to_scale, metronome.",
+            schema: || obj(json!({ "master_volume": { "type": "number" }, "key": { "type": "string" }, "scale": { "type": "string" }, "snap_to_scale": { "type": "boolean" }, "metronome": { "type": "boolean" } }), &[]),
+            run: song::set_project,
+            edits: true,
+        },
+        Tool {
+            name: "set_clip",
+            description: "Change a clip: name, key (number key 1-9 that places a copy, 0 = none); audio clips: gain (linear), fade_in / fade_out (beats) and their curves (-1 fast start, 0 straight, 1 slow start). move_clip changes its place, length and mute.",
+            schema: || obj(json!({ "clip": { "type": "integer" }, "name": { "type": "string" }, "key": { "type": "integer" }, "gain": { "type": "number" }, "fade_in": { "type": "number" }, "fade_out": { "type": "number" }, "fade_in_curve": { "type": "number" }, "fade_out_curve": { "type": "number" } }), &["clip"]),
+            run: song::set_clip,
+            edits: true,
+        },
+        Tool {
+            name: "split_clip",
+            description: "Cut a clip in two at a beat of the song. Returns the ids of both parts.",
+            schema: || obj(json!({ "clip": { "type": "integer" }, "at": { "type": "number" } }), &["clip", "at"]),
+            run: song::split_clip,
+            edits: true,
+        },
+        Tool {
+            name: "duplicate_clips",
+            description: "Copy clips, keeping their places to each other: the first copy starts at beat at (default: right after them), times copies, one every so many beats (default: their length). MIDI copies stay linked (editing one edits all) unless linked is false. track: put them there instead. Returns the new ids.",
+            schema: || obj(json!({ "clips": { "type": "array", "items": { "type": "integer" } }, "at": { "type": "number" }, "times": { "type": "integer" }, "every": { "type": "number" }, "linked": { "type": "boolean" }, "track": track_arg() }), &["clips"]),
+            run: song::duplicate_clips,
+            edits: true,
+        },
+        Tool {
+            name: "import_midi",
+            description: "Import a MIDI file at beat at (default 0): a new instrument track per part, or everything as one clip on track. An empty project takes the file's tempo.",
+            schema: || obj(json!({ "path": { "type": "string" }, "at": { "type": "number" }, "track": track_arg() }), &["path"]),
+            run: song::import_midi,
+            edits: true,
+        },
+        Tool {
+            name: "set_send",
+            description: "Send some of a track's sound to a group track (a bus) besides its own output: makes the send or changes it. amount: linear gain (default 0.5), pre: before the fader. remove: true takes it away.",
+            schema: || obj(json!({ "track": track_arg(), "to": track_arg(), "amount": { "type": "number" }, "pre": { "type": "boolean" }, "on": { "type": "boolean" }, "remove": { "type": "boolean" } }), &["track", "to"]),
+            run: song::set_send,
+            edits: true,
+        },
+        Tool {
+            name: "set_effect",
+            description: "Change an effect in its chain (track, master or clip): on, mix (0..1 dry to wet), position (0 = first), sidechain (the track that drives it, for effects with a key input; null: none). set_param changes its parameters.",
+            schema: || obj(json!({ "effect": { "type": "integer" }, "on": { "type": "boolean" }, "mix": { "type": "number" }, "position": { "type": "integer" }, "sidechain": { "type": ["integer", "string", "null"] } }), &["effect"]),
+            run: song::set_effect,
+            edits: true,
+        },
+        Tool {
+            name: "set_instrument",
+            description: "An instrument's place in a track's rack, where all play together: on, volume (linear), pan, transpose (semitones), key_low / key_high (the keys it answers to), position (0 = first).",
+            schema: || obj(json!({ "track": track_arg(), "instrument": { "type": "integer" }, "on": { "type": "boolean" }, "volume": { "type": "number" }, "pan": { "type": "number" }, "transpose": { "type": "integer" }, "key_low": { "type": ["integer", "string"] }, "key_high": { "type": ["integer", "string"] }, "position": { "type": "integer" } }), &["track", "instrument"]),
+            run: song::set_instrument,
+            edits: true,
+        },
+        Tool { name: "remove_instrument", description: "Remove an instrument from a track's rack.", schema: || obj(json!({ "track": track_arg(), "instrument": { "type": "integer" } }), &["track", "instrument"]), run: song::remove_instrument, edits: true },
+        Tool { name: "get_automation", description: "The automation lanes (target, points with beat and value 0..1) and the modulators (LFOs, envelopes, step sequences, note expression) with their settings and routes.", schema: || obj(json!({}), &[]), run: song::get_automation, edits: false },
+        Tool {
+            name: "set_automation",
+            description: "Automate something over the song: points [{beat, value, curve (-1..1, the bend to the next point), ease (Auto | Linear | In | Out | InOut | Back | Bounce | Elastic | Steps)}] replaces the target's lane (append: true adds to it). Values are 0..1 of the range (volume: 1 is the fader's top; pan: 0.5 is the middle), or with real: true in the target's own unit (linear gain, pan -1..1, Hz, dB…). on: false switches the lane off, remove: true takes it away.",
+            schema: || obj(json!({ "target": song::target_arg(), "points": { "type": "array", "items": { "type": "object", "properties": { "beat": { "type": "number" }, "value": { "type": "number" }, "curve": { "type": "number" }, "ease": { "type": "string" } }, "required": ["beat", "value"] } }, "real": { "type": "boolean" }, "append": { "type": "boolean" }, "on": { "type": "boolean" }, "remove": { "type": "boolean" } }), &["target"]),
+            run: song::set_automation,
+            edits: true,
+        },
+        Tool {
+            name: "set_modulator",
+            description: "Make a modulator, or change one (modulator: its id), or remove it. settings, as get_automation shows them: name, enabled, kind (Lfo | Envelope | Steps | Expression), shape (Sine | Triangle | SawUp | SawDown | Square | Random | Smooth), sync (beats a cycle or step) or hz, phase, skew, bipolar, trigger (Free | Note | Single), source (the track whose notes it hears), delay, fade, attack / decay / release (seconds), sustain, steps (values 0..1), glide, expr (Velocity | Key | Gate). routes replaces what it moves: [{target, amount (-1..1 of the range), base (0..1, the middle for a plugin parameter; default where it is now)}]. Returns the id.",
+            schema: || obj(json!({ "modulator": { "type": "integer" }, "settings": { "type": "object" }, "routes": { "type": "array", "items": { "type": "object", "properties": { "target": song::target_arg(), "amount": { "type": "number" }, "base": { "type": "number" } }, "required": ["target"] } }, "remove": { "type": "boolean" } }), &[]),
+            run: song::set_modulator,
+            edits: true,
+        },
+        Tool {
+            name: "freeze_track",
+            description: "Freeze a track (its instruments, clips and effects play as rendered audio, which saves processing), or with on: false play it live again.",
+            schema: || obj(json!({ "track": track_arg(), "on": { "type": "boolean" } }), &["track"]),
+            run: song::freeze_track,
+            edits: true,
+        },
+        Tool {
+            name: "bounce_track",
+            description: "Render a track to a new audio track under it. from: inserts (after its effects; the new track takes over fader, sends and group; default), fader, or mix (through groups and master). video_only: the old track goes silent but keeps its picture. Mute or remove the old one otherwise.",
+            schema: || obj(json!({ "track": track_arg(), "from": { "type": "string", "enum": ["inserts", "fader", "mix"] }, "video_only": { "type": "boolean" } }), &["track"]),
+            run: song::bounce_track,
+            edits: true,
         },
     ];
     TOOLS
@@ -303,6 +411,9 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Value> {
     if tool.edits {
         ctx.daw.checkpoint();
     }
+    if ctx.headless && matches!(name, "render" | "video_frame" | "freeze_track" | "bounce_track") {
+        ctx.daw.settle();
+    }
     let r = (tool.run)(ctx, args);
     if tool.edits {
         ctx.daw.snap_dirty = true;
@@ -313,24 +424,24 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Value> {
 
 // ---- arguments
 
-fn str_arg<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
+pub(super) fn str_arg<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
     a.get(k).and_then(|v| v.as_str())
 }
 
-fn num(a: &Value, k: &str) -> Option<f64> {
+pub(super) fn num(a: &Value, k: &str) -> Option<f64> {
     a.get(k).and_then(|v| v.as_f64())
 }
 
-fn need_num(a: &Value, k: &str) -> Result<f64> {
+pub(super) fn need_num(a: &Value, k: &str) -> Result<f64> {
     num(a, k).filter(|v| v.is_finite()).ok_or_else(|| anyhow!("{k} (a number) is missing"))
 }
 
-fn id_arg(a: &Value, k: &str) -> Result<u64> {
+pub(super) fn id_arg(a: &Value, k: &str) -> Result<u64> {
     a.get(k).and_then(|v| v.as_u64()).ok_or_else(|| anyhow!("{k} (an id) is missing"))
 }
 
 /// A track by id or name.
-fn track_of(d: &DawState, v: &Value) -> Result<u64> {
+pub(super) fn track_of(d: &DawState, v: &Value) -> Result<u64> {
     if let Some(id) = v.as_u64() {
         if d.project.track(id).is_some() {
             return Ok(id);
@@ -346,7 +457,7 @@ fn track_of(d: &DawState, v: &Value) -> Result<u64> {
     bail!("track must be an id or a name")
 }
 
-fn opt_track(d: &DawState, a: &Value) -> Result<Option<u64>> {
+pub(super) fn opt_track(d: &DawState, a: &Value) -> Result<Option<u64>> {
     match a.get("track") {
         None | Some(Value::Null) => Ok(None),
         Some(v) => track_of(d, v).map(Some),
@@ -354,7 +465,7 @@ fn opt_track(d: &DawState, a: &Value) -> Result<Option<u64>> {
 }
 
 /// A file path from the caller: made absolute, and it must exist.
-fn existing_path(a: &Value, k: &str) -> Result<PathBuf> {
+pub(super) fn existing_path(a: &Value, k: &str) -> Result<PathBuf> {
     let p = PathBuf::from(str_arg(a, k).ok_or_else(|| anyhow!("{k} (a path) is missing"))?);
     let p = if p.is_absolute() { p } else { std::env::current_dir()?.join(p) };
     if !p.is_file() {
@@ -441,7 +552,7 @@ fn get_project(c: &mut Ctx, _: &Value) -> Result<Value> {
     let d = &c.daw;
     let p = &d.project;
     let conv = crate::settings::get().note_names;
-    let fx = |list: &Vec<crate::daw::project::PluginSlot>| list.iter().map(|s| json!({ "id": s.id, "name": s.name, "on": s.enabled, "mix": s.mix })).collect::<Vec<_>>();
+    let fx = |list: &Vec<crate::daw::project::PluginSlot>| list.iter().map(|s| json!({ "id": s.id, "name": s.name, "on": s.enabled, "mix": s.mix, "sidechain": s.sidechain })).collect::<Vec<_>>();
     let tracks: Vec<Value> = p
         .tree(false)
         .into_iter()
@@ -450,9 +561,11 @@ fn get_project(c: &mut Ctx, _: &Value) -> Result<Value> {
             json!({
                 "id": t.id, "name": t.name, "kind": kind_name(t.kind), "volume": t.volume, "pan": t.pan,
                 "mute": t.mute, "solo": t.solo, "color": t.color,
-                "output": t.parent,
+                "output": t.parent, "video_only": t.video_only, "invert": t.invert, "comment": t.comment, "frozen": t.frozen.is_some(),
+                "sends": t.sends.iter().map(|s| json!({ "to": s.to, "amount": s.amount, "pre": s.pre, "on": s.enabled })).collect::<Vec<_>>(),
                 "instruments": t.instruments.iter().map(|s| {
                     let mut o = json!({ "id": s.id, "name": s.name(), "on": s.enabled });
+                    song::slot_extras(&mut o, s);
                     if let Some(sm) = s.sampler() {
                         // the sounds a note's `sub` picks: 0 = the main sample, then the sub-samplers
                         o["samples"] = (0..=sm.subs.len()).filter_map(|i| sm.unit(i).map(|u| json!({ "sub": i, "name": u.sample_name }))).collect();
@@ -473,6 +586,7 @@ fn get_project(c: &mut Ctx, _: &Value) -> Result<Value> {
                             o["file"] = json!(a.path.as_ref().map(|p| p.display().to_string()));
                         }
                     }
+                    song::clip_extras(&mut o, cl);
                     o
                 }).collect::<Vec<_>>(),
             })
@@ -483,6 +597,13 @@ fn get_project(c: &mut Ctx, _: &Value) -> Result<Value> {
         "path": p.path.as_ref().map(|p| p.display().to_string()),
         "bpm": p.bpm,
         "beats_per_bar": p.beats_per_bar,
+        "tempo_changes": p.tempo_map.points,
+        "signatures": p.tempo_map.sigs,
+        "loop": { "start": p.loop_start, "end": p.loop_end, "on": p.loop_on },
+        "markers": p.markers.iter().map(|m| json!({ "beat": m.beat, "name": m.name })).collect::<Vec<_>>(),
+        "master_volume": p.master_volume,
+        "key": crate::dsp::notes::NOTE_NAMES[p.key_scale.root as usize % 12],
+        "scale": p.key_scale.scale.label(),
         "length_beats": p.song_end(),
         "note_names": format!("{} (middle C = {})", conv.label(), conv.midi_to_name(60)),
         "tracks": tracks,
@@ -518,7 +639,19 @@ fn set_track(c: &mut Ctx, a: &Value) -> Result<Value> {
         Some(Value::Null) => Some(None),
         Some(v) => Some(Some(track_of(c.daw, v)?)),
     };
+    let place = match (a.get("before"), a.get("after")) {
+        (None, None) => None,
+        (Some(v), None) => Some((track_of(c.daw, v)?, false)),
+        (None, Some(v)) => Some((track_of(c.daw, v)?, true)),
+        _ => bail!("before or after, not both"),
+    };
     let t = c.daw.project.track_mut(tid).ok_or_else(|| anyhow!("no such track"))?;
+    if let Some(v) = a.get("invert").and_then(|v| v.as_bool()) {
+        t.invert = v;
+    }
+    if let Some(v) = str_arg(a, "comment") {
+        t.comment = v.to_string();
+    }
     if let Some(n) = str_arg(a, "name") {
         t.name = n.to_string();
     }
@@ -544,6 +677,9 @@ fn set_track(c: &mut Ctx, a: &Value) -> Result<Value> {
         if !c.daw.set_track_group(tid, g) {
             bail!("that output is not a group, or would make a loop");
         }
+    }
+    if let Some((by, after)) = place {
+        c.daw.move_track(tid, by, after);
     }
     Ok(json!("changed"))
 }
@@ -1592,6 +1728,13 @@ fn add_effect(c: &mut Ctx, a: &Value) -> Result<Value> {
     let track = opt_track(c.daw, a)?;
     let name = str_arg(a, "plugin").ok_or_else(|| anyhow!("plugin is missing"))?;
     let r = plugin_of(c.db, name)?;
+    if a.get("clip").is_some_and(|v| !v.is_null()) {
+        let clip = id_arg(a, "clip")?;
+        if c.daw.project.clip(clip).is_none_or(|(_, x)| x.is_midi()) {
+            bail!("effects of their own are for audio clips");
+        }
+        return c.daw.add_clip_fx(clip, &r).map(|id| json!({ "effect": id })).ok_or_else(|| anyhow!(c.daw.status.clone().unwrap_or_else(|| "couldn't add it".into())));
+    }
     let before: Vec<u64> = c.daw.fx_list(track).map(|l| l.iter().map(|s| s.id).collect()).unwrap_or_default();
     c.daw.add_fx(track, &r);
     let new = c.daw.fx_list(track).and_then(|l| l.iter().find(|s| !before.contains(&s.id)).map(|s| s.id));
@@ -1608,6 +1751,14 @@ fn add_effect(c: &mut Ctx, a: &Value) -> Result<Value> {
 fn remove_effect(c: &mut Ctx, a: &Value) -> Result<Value> {
     let track = opt_track(c.daw, a)?;
     let id = id_arg(a, "effect")?;
+    if a.get("clip").is_some_and(|v| !v.is_null()) {
+        let clip = id_arg(a, "clip")?;
+        if c.daw.project.clip(clip).is_none_or(|(_, x)| x.fx.iter().all(|s| s.id != id)) {
+            bail!("no effect {id} there");
+        }
+        c.daw.remove_clip_fx(clip, id);
+        return Ok(json!("removed"));
+    }
     if !c.daw.fx_list(track).is_some_and(|l| l.iter().any(|s| s.id == id)) {
         bail!("no effect {id} there");
     }
@@ -1659,18 +1810,33 @@ fn get_params(c: &mut Ctx, a: &Value) -> Result<Value> {
     Ok(json!({ "device": slot.name, "params": out }))
 }
 
+/// Which parameter of a device this is, by index or name.
+pub(super) fn param_index(slot: &crate::daw::project::PluginSlot, pv: &Value) -> Result<usize> {
+    let n = pv.as_str();
+    let (count, by_name) = match &slot.builtin {
+        Some(sh) => (sh.desc.params.len(), n.and_then(|n| sh.desc.params.iter().position(|p| p.name.eq_ignore_ascii_case(n)))),
+        None => {
+            let mut p = slot.plugin.lock();
+            let count = p.param_count();
+            (count, n.and_then(|n| (0..count).find(|i| p.param_info(*i).is_some_and(|x| x.name.eq_ignore_ascii_case(n)))))
+        }
+    };
+    match (pv.as_u64(), n) {
+        (Some(i), _) if (i as usize) < count => Ok(i as usize),
+        (Some(i), _) => bail!("no parameter {i}"),
+        (_, Some(n)) => by_name.ok_or_else(|| anyhow!("{} has no parameter {n}", slot.name)),
+        _ => bail!("param must be an index or a name"),
+    }
+}
+
 fn set_param(c: &mut Ctx, a: &Value) -> Result<Value> {
     let id = id_arg(a, "device")?;
     let slot = device(c.daw, id).ok_or_else(|| anyhow!("no plugin device {id}"))?;
     let v = need_num(a, "value")?;
     let real = a.get("real").and_then(|v| v.as_bool()).unwrap_or(false);
     let pv = a.get("param").ok_or_else(|| anyhow!("param is missing"))?;
+    let i = param_index(&slot, pv)?;
     if let Some(sh) = &slot.builtin {
-        let i = match (pv.as_u64(), pv.as_str()) {
-            (Some(i), _) => i as usize,
-            (_, Some(n)) => sh.desc.params.iter().position(|p| p.name.eq_ignore_ascii_case(n)).ok_or_else(|| anyhow!("{} has no parameter {n}", slot.name))?,
-            _ => bail!("param must be an index or a name"),
-        };
         let pd = sh.desc.params.get(i).ok_or_else(|| anyhow!("no parameter {i}"))?;
         if real {
             sh.set(i, (v as f32).clamp(pd.min.min(pd.max), pd.max.max(pd.min)));
@@ -1683,33 +1849,23 @@ fn set_param(c: &mut Ctx, a: &Value) -> Result<Value> {
         bail!("real values are for Karvus devices; give a normalised 0..1 value");
     }
     let mut p = slot.plugin.lock();
-    let i = match (pv.as_u64(), pv.as_str()) {
-        (Some(i), _) => i as usize,
-        (_, Some(n)) => (0..p.param_count()).find(|i| p.param_info(*i).is_some_and(|x| x.name.eq_ignore_ascii_case(n))).ok_or_else(|| anyhow!("{} has no parameter {n}", slot.name))?,
-        _ => bail!("param must be an index or a name"),
-    };
-    if i >= p.param_count() {
-        bail!("no parameter {i}");
-    }
     p.set_param(i, v.clamp(0.0, 1.0));
     Ok(json!({ "index": i, "text": p.param_text(i) }))
 }
 
 fn set_tempo(c: &mut Ctx, a: &Value) -> Result<Value> {
     let p = &mut c.daw.project;
-    if let Some(b) = num(a, "bpm") {
-        if !(10.0..=999.0).contains(&b) {
-            bail!("bpm must be 10-999");
-        }
-        p.bpm = b;
+    let map = song::tempo_changes(p, a)?;
+    let bpm = num(a, "bpm").unwrap_or(p.bpm);
+    if !(10.0..=999.0).contains(&bpm) {
+        bail!("bpm must be 10-999");
     }
-    if let Some(n) = a.get("beats_per_bar").and_then(|v| v.as_u64()) {
-        if !(1..=32).contains(&n) {
-            bail!("beats_per_bar must be 1-32");
-        }
-        p.beats_per_bar = n as u32;
+    let n = a.get("beats_per_bar").and_then(|v| v.as_u64()).unwrap_or(p.beats_per_bar as u64);
+    if !(1..=32).contains(&n) {
+        bail!("beats_per_bar must be 1-32");
     }
-    Ok(json!({ "bpm": p.bpm, "beats_per_bar": p.beats_per_bar }))
+    (p.bpm, p.beats_per_bar, p.tempo_map) = (bpm, n as u32, map);
+    Ok(json!({ "bpm": p.bpm, "beats_per_bar": p.beats_per_bar, "tempo_changes": p.tempo_map.points, "signatures": p.tempo_map.sigs }))
 }
 
 fn transport(c: &mut Ctx, a: &Value) -> Result<Value> {
@@ -1750,8 +1906,9 @@ fn render(c: &mut Ctx, a: &Value) -> Result<Value> {
     let path = if path.is_absolute() { path } else { std::env::current_dir()?.join(path) };
     crate::video::local_output(&path)?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let old = c.daw.project.render.clone();
-    let s = &mut c.daw.project.render;
+    use crate::daw::render::{LoudnessTarget, StemContent};
+    let mut set = c.daw.project.render.clone();
+    let s = &mut set;
     match ext.as_str() {
         "wav" => (s.what, s.audio) = (What::Audio, if matches!(s.audio, AudioFormat::Wav16 | AudioFormat::Wav24 | AudioFormat::Wav32) { s.audio } else { AudioFormat::Wav24 }),
         "flac" => (s.what, s.audio) = (What::Audio, AudioFormat::Flac),
@@ -1766,15 +1923,63 @@ fn render(c: &mut Ctx, a: &Value) -> Result<Value> {
     s.range = if str_arg(a, "range") == Some("loop") { Range::Loop } else { Range::Song };
     s.folder = path.parent().map(|p| p.to_path_buf());
     s.name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    s.stems = false;
+    if let Some(q) = a.get("quality") {
+        s.quality = serde_json::from_value(q.clone()).map_err(|_| anyhow!("no quality {q}"))?;
+    }
+    if let (Some(h), "mp4") = (a.get("h265").and_then(|v| v.as_bool()), ext.as_str()) {
+        s.video = if h { VideoFormat::Mp4H265 } else { VideoFormat::Mp4H264 };
+    }
+    if let (Some(b), "wav") = (a.get("bits").and_then(|v| v.as_u64()), ext.as_str()) {
+        s.audio = match b {
+            16 => AudioFormat::Wav16,
+            24 => AudioFormat::Wav24,
+            32 => AudioFormat::Wav32,
+            _ => bail!("bits is 16, 24 or 32"),
+        };
+    }
+    if let Some(k) = a.get("kbps").and_then(|v| v.as_u64()) {
+        s.kbps = k.clamp(32, 512) as u32;
+    }
+    if let Some(l) = num(a, "loudness") {
+        if !(-70.0..=0.0).contains(&l) {
+            bail!("loudness is from -70 to 0 LUFS");
+        }
+        s.loudness = LoudnessTarget { on: true, lufs: l as f32, ceiling: num(a, "ceiling").unwrap_or(-1.0).clamp(-20.0, 0.0) as f32 };
+    }
+    s.stems = match str_arg(a, "stems") {
+        None => false,
+        Some(_) if s.what == What::Video => bail!("stems are sound files: give a wav, flac, mp3, ogg or opus path"),
+        Some("mix") => {
+            s.stem_content = StemContent::Mix;
+            true
+        }
+        Some("track") => {
+            s.stem_content = StemContent::TrackOnly;
+            true
+        }
+        Some(x) => bail!("stems is mix or track, not {x}"),
+    };
+    let p = &c.daw.project;
+    let mut part = (p.loop_start, p.loop_end);
+    if a.get("from").is_some() || a.get("to").is_some() {
+        part = (num(a, "from").unwrap_or(0.0), num(a, "to").unwrap_or_else(|| p.song_end()));
+        if !(part.0 >= 0.0 && part.1 > part.0 && part.1 < 1e6) {
+            bail!("to must be after from");
+        }
+        s.range = Range::Loop;
+    }
+    // the project's own render settings and loop stay as they were
+    let p = &mut c.daw.project;
+    let old = (std::mem::replace(&mut p.render, set), p.loop_start, p.loop_end);
+    (p.loop_start, p.loop_end) = part;
     c.daw.start_render();
-    // the render settings of the project stay as they were
-    c.daw.project.render = old;
+    let p = &mut c.daw.project;
+    (p.render, p.loop_start, p.loop_end) = old;
     if c.daw.render.is_none() {
         bail!(c.daw.status.clone().or_else(|| c.daw.last_render.clone().and_then(|r| r.err())).unwrap_or_else(|| "the render didn't start".into()));
     }
     if !c.headless {
-        return Ok(json!({ "started": path.display().to_string(), "note": "rendering in the background; get_project shows nothing about it, the file appears when done" }));
+        return Ok(json!({ "started": path.display().to_string(), "note": "rendering in the background; render_status shows how far it is" }));
     }
     while c.daw.render.is_some() {
         std::thread::sleep(std::time::Duration::from_millis(50));

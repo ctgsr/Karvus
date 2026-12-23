@@ -56,20 +56,26 @@ pub fn gpu_in_use() -> bool {
     crate::settings::get().video_gpu && !GPU_FAILED.load(Ordering::Relaxed) && gpu::get().is_some()
 }
 
+fn gpu_failed(e: &anyhow::Error) {
+    if !GPU_FAILED.swap(true, Ordering::Relaxed) {
+        eprintln!("karvus: GPU video failed ({e:#}); drawing on the CPU from now on");
+    }
+}
+
 /// Draw the frame at song time `t` (seconds) into `out` (any size): on the GPU when Settings
 /// allow it and it works, else with the CPU compositor.
-pub fn render(snap: &snap::VideoSnap, t: f64, out: &mut media::Image, frames: compose::Frames) {
+pub fn render<'a>(snap: &snap::VideoSnap, t: f64, out: &mut media::Image, frames: impl Into<compose::Frames<'a>>) {
+    let frames = frames.into();
     if gpu_in_use() {
         if let Some(g) = gpu::get() {
-            match g.lock().render(snap, t, out, frames) {
-                Ok(()) => {
+            match g.render(snap, t, out, frames) {
+                // (a part of it may have failed)
+                Ok(()) if !GPU_FAILED.load(Ordering::Relaxed) => {
                     fxgpu::frame_end();
                     return;
                 }
-                Err(e) => {
-                    eprintln!("karvus: GPU video failed ({e:#}); drawing on the CPU from now on");
-                    GPU_FAILED.store(true, Ordering::Relaxed);
-                }
+                Ok(()) => {}
+                Err(e) => gpu_failed(&e),
             }
         }
     }

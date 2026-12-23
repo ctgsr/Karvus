@@ -63,12 +63,14 @@ pub fn open_id() -> egui::Id {
 
 /// A button that opens the effect picker. Returns the one chosen.
 pub fn add_button(ui: &mut Ui, label: &str) -> Option<VideoFxType> {
-    let r = ui.menu_button(label, picker);
+    // (menus close on any click: groups and the search have to stay open)
+    let stay = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let (response, inner) = egui::containers::menu::MenuButton::new(label).config(stay).ui(ui, picker);
     if ui.data_mut(|d| d.remove_temp::<bool>(open_id())).is_some() {
-        egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&r.response));
+        egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&response));
     }
-    r.response.hint("Every video effect, by kind; type to search");
-    r.inner.flatten()
+    response.hint("Every video effect, by kind; type to search");
+    inner.and_then(|r| r.inner)
 }
 
 /// The picker itself: groups on the left, their effects on the right, a search over both.
@@ -650,6 +652,48 @@ mod tests {
         let key = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
         let (got, _) = run(vec![key(true)]);
         assert_eq!(got.map(|k| k.name()), Some("Lens Flare"));
+    }
+
+    /// Choosing a group or clicking in the search leaves the list open; an effect closes it.
+    #[test]
+    fn picker_stays_open_until_an_effect_is_chosen() {
+        let ctx = egui::Context::default();
+        let run = |events: Vec<egui::Event>| {
+            let mut got = None;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 700.0))), events, ..Default::default() };
+            let out = ctx.run_ui(input, |ui| got = add_button(ui, "+ Add"));
+            let mut texts = Vec::new();
+            fn walk(s: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+                match s {
+                    egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect().center())),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            out.shapes.iter().for_each(|s| walk(&s.shape, &mut texts));
+            (got, texts)
+        };
+        let click = |what: &str| {
+            run(vec![]);
+            let (_, t) = run(vec![]);
+            let pos = t.iter().find(|x| x.0 == what).unwrap_or_else(|| panic!("no {what} in {t:?}")).1;
+            let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            run(vec![egui::Event::PointerMoved(pos)]);
+            run(vec![b(true)]);
+            run(vec![b(false)]).0
+        };
+        let open = || {
+            run(vec![]);
+            run(vec![]).1.iter().any(|x| x.0 == "Looks")
+        };
+        click("+ Add");
+        assert!(open());
+        assert!(click("Colour").is_none());
+        assert!(open(), "a group closed the list");
+        click("Search all effects…");
+        assert!(open(), "the search closed the list");
+        assert_eq!(click("Posterize").map(|k| k.name()), Some("Posterize"));
+        assert!(!open());
     }
 
     /// Changing a value with keyframes makes one at the playhead.

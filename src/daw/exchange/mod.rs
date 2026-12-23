@@ -20,7 +20,7 @@ use super::project::{AudioClip, Clip, ClipData, Fade, InstKind, InstSlot, Note, 
 use super::session::{SlotClip, SlotSettings};
 use super::tempo::Tempo;
 use super::DawState;
-use crate::audio::AudioBuf;
+use crate::audio::{AudioBuf, Budget};
 use crate::plugins::db::{format_rank, PluginDb};
 use crate::plugins::{builtin, Format, PluginRef};
 use anyhow::{anyhow, bail, Context, Result};
@@ -160,10 +160,9 @@ pub fn load(path: &Path, sr: u32, progress: &(dyn Fn(f32) + Sync)) -> Result<Loa
         sources
             .into_par_iter()
             .map(|(key, src)| {
-                let m = if used.load(Ordering::Relaxed) > MAX_AUDIO { Err("the project has too much audio to hold in memory".to_string()) } else { decode(path, &key, src, sr) };
-                if let Ok(m) = &m {
-                    used.fetch_add(bytes(&m.buf), Ordering::Relaxed);
-                }
+                let mut b = Budget::new(&used, MAX_AUDIO);
+                let m = decode(path, src, sr, &mut b);
+                b.keep(m.as_ref().map_or(0, |m| bytes(&m.buf)));
                 progress((done.fetch_add(1, Ordering::Relaxed) + 1) as f32 / n as f32);
                 (key, m)
             })
@@ -176,7 +175,7 @@ fn bytes(b: &AudioBuf) -> u64 {
     b.len() as u64 * b.num_channels() as u64 * 4
 }
 
-fn decode(archive: &Path, key: &str, src: Src, sr: u32) -> Result<Media, String> {
+fn decode(archive: &Path, src: Src, sr: u32, budget: &mut Budget) -> Result<Media, String> {
     let file_name = |p: &str| p.rsplit(['/', '\\']).next().unwrap_or(p).to_string();
     let (path, name, tmp) = match src {
         Src::File(p) => (p.clone(), file_name(&p.to_string_lossy()), None),
@@ -195,13 +194,12 @@ fn decode(archive: &Path, key: &str, src: Src, sr: u32) -> Result<Media, String>
         }
         Src::Missing => return Err("file not found".into()),
     };
-    let (buf, _) = DawState::load_audio(&path, sr)?;
+    let (buf, _) = DawState::load_audio_within(&path, sr, Some(budget))?;
     // the same sound on both sides needs only one
     let buf = match &buf.channels[..] {
         [l, r] if l == r => Arc::new(AudioBuf::from_channels(vec![l.clone()], buf.sample_rate)),
         _ => buf,
     };
-    let _ = key;
     Ok(Media { buf, name, path: if tmp.is_some() { None } else { Some(path) } })
 }
 
@@ -386,7 +384,12 @@ fn restretch_many(buf: &AudioBuf, points: &[(f64, f64)], fit: Fit) -> AudioBuf {
         let (first, last) = (i == 0, i + 2 == points.len());
         // a little more on both sides, for the crossfades and the stretcher to settle
         let pad = 0.03;
-        let piece = restretch(&cut(buf, a.1 - pad * rate, b.1 + pad * rate), rate, fit);
+        // only what this stretch of time plays, and where there is sound: a point can be anywhere
+        let start = a.1 - pad * rate;
+        let lo = start.max(-pad * rate);
+        let hi = b.1.min(a.1 + (b.0 - a.0) * rate).min(secs) + pad * rate;
+        let piece = restretch(&cut(buf, lo, hi), rate, fit);
+        let pad = pad - (lo - start) / rate;
         let from = if first { a.0 } else { a.0 - X };
         let to = if last { b.0 } else { b.0 + X };
         let (i0, i1) = ((from * sr).round() as i64, (to * sr).round() as i64);
@@ -394,7 +397,11 @@ fn restretch_many(buf: &AudioBuf, points: &[(f64, f64)], fit: Fit) -> AudioBuf {
             let t = k as f64 / sr;
             let fin = if first { 1.0 } else { ((t - from) / (2.0 * X)).clamp(0.0, 1.0) };
             let fout = if last { 1.0 } else { ((to - t) / (2.0 * X)).clamp(0.0, 1.0) };
-            let j = ((t - a.0 + pad) * sr).round() as usize;
+            let j = ((t - a.0 + pad) * sr).round();
+            if j < 0.0 {
+                continue; // before the sound starts
+            }
+            let j = j as usize;
             for (o, p) in out.channels.iter_mut().zip(&piece.channels) {
                 o[k as usize] += p.get(j).copied().unwrap_or(0.0) * (fin * fout) as f32;
             }
@@ -740,10 +747,12 @@ impl Builder<'_> {
                     Speed::One(r) => (w.to - w.from) / r,
                     Speed::Many(p) => p.last().map_or(0.0, |p| p.0),
                 };
-                let need = (secs * w.buf.sample_rate as f64) as u64 * w.buf.num_channels() as u64 * 4;
-                if used.fetch_add(need, Ordering::Relaxed) + need > MAX_AUDIO {
+                let need = (secs * w.buf.sample_rate as f64 * w.buf.num_channels() as f64 * 4.0) as u64;
+                let mut b = Budget::new(&used, MAX_AUDIO);
+                if b.take(need).is_err() {
                     return (k.clone(), None);
                 }
+                b.keep(need);
                 let out = match &w.speed {
                     Speed::One(r) => restretch(&cut(&w.buf, w.from, w.to), *r, w.fit),
                     Speed::Many(p) => restretch_many(&w.buf, p, w.fit),
@@ -938,6 +947,39 @@ mod unit_tests {
     }
 
     /// Two speeds in one clip: clicks land where the points say, and the pitch stays.
+    /// Points far outside the sound ask for no memory, and what plays stays where it was.
+    #[test]
+    fn far_points_cost_nothing() {
+        let sr = 48_000;
+        let b = AudioBuf::from_channels(vec![(0..sr).map(|i| (i as f32 * 0.05).sin()).collect()], sr as u32);
+        let t = std::time::Instant::now();
+        // (from an hour before the sound to days after it)
+        let out = restretch_many(&b, &[(0.0, -3600.0), (72.0, 0.0), (73.0, 1.0), (74.0, 1e12)], Fit::Tape);
+        assert!(t.elapsed().as_secs() < 5 && out.len() == 74 * sr);
+        let loud = |a: usize, e: usize| out.channels[0][a..e].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(loud(0, 71 * sr) == 0.0 && loud(72 * sr + 4800, 73 * sr - 4800) > 0.9 && loud(73 * sr + 4800, 74 * sr) == 0.0);
+    }
+
+    #[test]
+    fn decoding_stays_in_its_budget() {
+        let tmp = crate::video::TempFile::new("karvus_budget", "wav").unwrap();
+        let save = |b: &AudioBuf| crate::audio::save_wav(&tmp.0, b, crate::audio::WavFormat::Pcm16, &Default::default()).unwrap();
+        save(&AudioBuf::from_channels(vec![vec![0.0; 50_000]], 48_000));
+        let used = AtomicU64::new(100);
+        let load = |sr, max| {
+            let mut b = Budget::new(&used, max);
+            let r = DawState::load_audio_within(&tmp.0, sr, Some(&mut b)).map(|r| r.0.len());
+            (r, used.load(Ordering::Relaxed))
+        };
+        assert_eq!(load(48_000, 300_000), (Ok(50_000), 200_100));
+        assert!(load(48_000, 150_000).0.is_err());
+        // (the resampled copy counts too)
+        assert!(load(96_000, 300_000).0.is_err());
+        assert_eq!(used.load(Ordering::Relaxed), 100, "all given back");
+        save(&AudioBuf::from_channels(vec![vec![0.0; 1000]], 1));
+        assert!(load(48_000, 1 << 40).0.unwrap_err().contains("sample rate"));
+    }
+
     #[test]
     fn warped_audio_lands_on_its_points() {
         let sr = 48_000;

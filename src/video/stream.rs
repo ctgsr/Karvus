@@ -5,14 +5,15 @@
 use parking_lot::{Condvar, Mutex};
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Seconds per piece.
 const PIECE: f64 = 2.0;
-/// JPEG bytes kept per file.
+/// JPEG bytes kept per file, and of all files of a render together (when that is more).
 const KEEP: usize = 192 << 20;
+const KEEP_ALL: usize = 1536 << 20;
 /// How long a render waits for a piece.
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -22,6 +23,9 @@ type Jpegs = Vec<Arc<[u8]>>;
 struct Pieces {
     map: HashMap<usize, Jpegs>,
     bytes: usize,
+    /// When each was asked for last.
+    used: HashMap<usize, u64>,
+    tick: u64,
     /// To decode, most wanted last.
     want: Vec<usize>,
     /// Being decoded.
@@ -72,6 +76,9 @@ impl Stream {
         let mut p = self.p.lock();
         loop {
             let c = idx / n;
+            p.tick += 1;
+            let tick = p.tick;
+            p.used.insert(c, tick);
             if let Some(v) = p.map.get(&c) {
                 if let Some(j) = v.get((idx - c * n).min(v.len().saturating_sub(1))) {
                     let r = (c * n + (idx - c * n).min(v.len() - 1), j.clone());
@@ -118,7 +125,8 @@ impl Stream {
             p.want.retain(|x| *x != c);
             p.want.push(c);
             // scrubbing leaves pieces behind that nobody waits for any more
-            if p.want.len() > 3 {
+            // (a render's frames, drawn side by side, wait for all of theirs)
+            if p.want.len() > if self.exact { 16 } else { 3 } {
                 p.want.remove(0);
             }
         }
@@ -128,6 +136,17 @@ impl Stream {
     /// Decode what is asked for until `cancel` (on the source's own thread).
     pub fn run(&self, input: &str, h: u32, fps: f64, cancel: &AtomicBool, split: impl Fn(&[u8]) -> Jpegs) {
         let n = per_piece(fps);
+        static OPEN: AtomicUsize = AtomicUsize::new(0);
+        struct Open;
+        impl Drop for Open {
+            fn drop(&mut self) {
+                OPEN.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let _open = self.exact.then(|| {
+            OPEN.fetch_add(1, Ordering::Relaxed);
+            Open
+        });
         loop {
             let c = {
                 let mut p = self.p.lock();
@@ -162,10 +181,13 @@ impl Stream {
             p.now = None;
             p.bytes += v.iter().map(|j| j.len()).sum::<usize>();
             p.map.insert(c, v);
-            // the pieces furthest from here go first
-            while p.bytes > KEEP && p.map.len() > 3 {
+            // the pieces furthest from here go first; in a render, whose notes jump about in
+            // the file, those not used for longest
+            let keep = if self.exact { (KEEP_ALL / OPEN.load(Ordering::Relaxed).max(1)).max(KEEP) } else { KEEP };
+            while p.bytes > keep && p.map.len() > 3 {
                 let at = p.at;
-                let Some(far) = p.map.keys().copied().max_by_key(|k| k.abs_diff(at)) else { break };
+                let old = |k: &usize| if *k == c { 0 } else { u64::MAX - p.used.get(k).copied().unwrap_or(0) };
+                let Some(far) = p.map.keys().copied().max_by_key(|k| if self.exact { old(k) } else { k.abs_diff(at) as u64 }) else { break };
                 if let Some(v) = p.map.remove(&far) {
                     p.bytes -= v.iter().map(|j| j.len()).sum::<usize>();
                 }

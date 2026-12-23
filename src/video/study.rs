@@ -104,7 +104,7 @@ pub fn needs(c: &FilmClip, t: &crate::daw::tempo::Tempo, p: &crate::daw::project
     if moving {
         text += &format!(" at {}", c.start);
     }
-    if let Some(m) = c.path().and_then(|p| p.metadata().ok()) {
+    if let Some(m) = c.path().and_then(|p| crate::platform::stat(p).ok()) {
         text += &format!(" {} {:?}", m.len(), m.modified().ok());
     }
     if let super::film::FilmKind::Comp { .. } = c.kind {
@@ -223,7 +223,7 @@ impl<'a> Shots<'a> {
         // (a little into it: no rounding to the one before)
         let t = self.item.start + (f as f64 + 0.01) / self.fps;
         let get = |p: &std::path::Path| self.sources.get(p).cloned();
-        let b = super::compose::clip_input(self.snap, self.item, fx, t, [self.size[0] as f32, self.size[1] as f32], &get)?;
+        let b = super::compose::clip_input(self.snap, self.item, fx, t, [self.size[0] as f32, self.size[1] as f32], super::compose::Frames::from(&get))?;
         Some(roto::layer_grid(&Buf { scale: 1.0, ..b }, self.size))
     }
 }

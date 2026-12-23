@@ -9,6 +9,7 @@
 //! The live link is a TCP socket on 127.0.0.1 with a random token; its port and token are in a
 //! private file (`link_path`) only the user can read.
 
+mod song;
 pub mod tools;
 
 use anyhow::{anyhow, Context as _, Result};
@@ -635,6 +636,112 @@ mod tests {
         }
         tool(&mut daw, &mut db, "undo", json!({}));
         assert_eq!(daw.project.clip(cid).unwrap().1.len, 4.0, "one undo step per call");
+    }
+
+    /// The timeline, clips, routing, racks, automation, freeze / bounce and parts of renders.
+    #[test]
+    fn mcp_reaches_the_rest_of_the_song() {
+        let mut daw = crate::daw::DawState::new();
+        let mut db = crate::plugins::db::PluginDb::new();
+        let mut ok = |name: &str, args: Value| {
+            let (err, v) = tool(&mut daw, &mut db, name, args.clone());
+            assert!(!err, "{name} {args}: {v}");
+            v
+        };
+        let lead = ok("add_track", json!({ "kind": "instrument", "name": "Lead" }))["track"].clone();
+        let bus = ok("add_track", json!({ "kind": "group", "name": "Bus" }))["track"].clone();
+        let inst = ok("add_instrument", json!({ "track": "Lead", "plugin": "builtin:karvus.trio" }))["instrument"].clone();
+        let clip = ok("add_midi_clip", json!({ "track": "Lead", "start": 0, "length": 4, "notes": [{ "key": 60, "start": 0, "length": 1 }, { "key": 64, "start": 2, "length": 1 }] }))["clip"].clone();
+        ok("set_loop", json!({ "start": 1, "end": 3 }));
+        ok("set_markers", json!({ "markers": [{ "beat": 8, "name": "Drop" }, { "beat": 0 }] }));
+        ok("set_tempo", json!({ "bpm": 120, "changes": [{ "beat": 4, "bpm": 180, "ramp": true }], "signatures": [{ "beat": 0, "num": 6, "den": 8 }] }));
+        ok("set_project", json!({ "master_volume": 0.5, "key": "F#", "scale": "dorian" }));
+        ok("set_track", json!({ "track": "Lead", "after": "Bus", "comment": "hi", "invert": true }));
+        let halves = ok("split_clip", json!({ "clip": clip, "at": 2 }))["clips"].clone();
+        let copies = ok("duplicate_clips", json!({ "clips": halves, "times": 2, "linked": false }))["clips"].clone();
+        assert_eq!(copies.as_array().unwrap().len(), 4);
+        ok("set_clip", json!({ "clip": copies[0], "name": "Copy", "key": 3 }));
+        ok("set_send", json!({ "track": "Lead", "to": "Bus", "amount": 0.25, "pre": true }));
+        ok("set_instrument", json!({ "track": "Lead", "instrument": inst, "transpose": -12, "key_low": "C4", "volume": 0.5 }));
+        let a = ok("add_effect", json!({ "track": "Lead", "plugin": "builtin:karvus.reverb" }))["effect"].clone();
+        let b = ok("add_effect", json!({ "track": "Lead", "plugin": "builtin:karvus.compressor" }))["effect"].clone();
+        let v = ok("set_effect", json!({ "effect": b, "position": 0, "mix": 0.5, "on": false, "sidechain": "Bus" }));
+        assert_eq!((&v["chain"][0]["id"], &v["chain"][1]["id"]), (&b, &a));
+        ok("set_automation", json!({ "target": { "kind": "track_volume", "track": "Lead" }, "real": true, "points": [{ "beat": 4, "value": 0.0 }, { "beat": 0, "value": 1.0, "ease": "InOut" }] }));
+        ok("set_automation", json!({ "target": { "kind": "param", "device": a, "param": "mix" }, "points": [{ "beat": 0, "value": 0.2 }] }));
+        let m = ok("set_modulator", json!({ "settings": { "name": "Wob", "shape": "SawUp", "beats": 0.5, "source": "Lead" }, "routes": [{ "target": { "kind": "track_pan", "track": lead }, "amount": 0.3 }] }))["modulator"].clone();
+        ok("set_modulator", json!({ "modulator": m, "settings": { "kind": "Steps" } }));
+        let v = ok("get_automation", json!({}));
+        assert_eq!(v["lanes"][0]["target"], json!({ "kind": "track_volume", "track": lead }));
+        assert_eq!((v["lanes"][0]["points"][0]["beat"].as_f64(), v["lanes"][0]["points"][0]["ease"].as_str(), v["lanes"][1]["target"]["param"].as_str()), (Some(0.0), Some("InOut"), Some("Mix")), "{v}");
+        assert_eq!((&v["modulators"][0]["kind"], &v["modulators"][0]["shape"], &v["modulators"][0]["routes"][0]["target"]["kind"]), (&json!("Steps"), &json!("SawUp"), &json!("track_pan")), "{v}");
+        let v = ok("get_project", json!({}));
+        assert_eq!((&v["loop"], &v["markers"][1]["name"], &v["key"], &v["scale"]), (&json!({ "start": 1.0, "end": 3.0, "on": true }), &json!("Drop"), &json!("F#"), &json!("Dorian")), "{v}");
+        assert_eq!((v["tempo_changes"][0]["bpm"].as_f64(), v["signatures"][0]["den"].as_u64()), (Some(180.0), Some(8)));
+        let t = v["tracks"].as_array().unwrap().iter().find(|t| t["id"] == lead).unwrap();
+        assert_eq!((&t["sends"][0]["to"], &t["sends"][0]["pre"], &t["invert"], &t["instruments"][0]["transpose"], &t["effects"][0]["sidechain"]), (&bus, &json!(true), &json!(true), &json!(-12), &bus), "{t}");
+
+        // what can't be is refused and changes nothing
+        let same = crate::daw::file::edit_fingerprint(&daw);
+        for (name, args) in [
+            ("set_loop", json!({ "start": 5, "end": 2 })),
+            ("set_tempo", json!({ "bpm": 90, "changes": [{ "beat": 4, "bpm": 5 }] })),
+            ("split_clip", json!({ "clip": halves[0], "at": 99 })),
+            ("set_clip", json!({ "clip": halves[0], "gain": 2 })),
+            ("set_send", json!({ "track": "Bus", "to": "Bus" })),
+            ("set_send", json!({ "track": "Bus", "to": "Lead" })),
+            ("set_effect", json!({ "effect": a, "mix": 0.1, "sidechain": "Bus" })),
+            ("set_automation", json!({ "target": { "kind": "track_pan", "track": "Lead" }, "points": [{ "beat": 0, "value": 3 }] })),
+            ("set_automation", json!({ "target": { "kind": "param", "device": a, "param": "nope" }, "points": [{ "beat": 0, "value": 0 }] })),
+            ("set_modulator", json!({ "settings": { "wobble": 1 } })),
+            ("render", json!({ "path": "a.wav", "from": 3, "to": 1 })),
+            ("render", json!({ "path": "a.mp4", "stems": "mix" })),
+        ] {
+            let (err, v) = tool(&mut daw, &mut db, name, args.clone());
+            assert!(err, "{name} {args}: {v}");
+        }
+        assert_eq!(crate::daw::file::edit_fingerprint(&daw), same);
+
+        // a freeze and a bounce are done when the call returns, and make sound
+        tool(&mut daw, &mut db, "set_automation", json!({ "target": { "kind": "track_volume", "track": "Lead" }, "remove": true }));
+        let (err, v) = tool(&mut daw, &mut db, "bounce_track", json!({ "track": "Lead" }));
+        assert!(!err, "{v}");
+        assert!(daw.project.track(v["track"].as_u64().unwrap()).unwrap().clips[0].len > 1.0);
+        let (err, v) = tool(&mut daw, &mut db, "freeze_track", json!({ "track": "Lead" }));
+        assert!(!err && daw.project.track(lead.as_u64().unwrap()).unwrap().frozen.is_some(), "{v}");
+    }
+
+    /// A project opened headless plays its samplers in a render that comes first, before
+    /// anything else made them ready; a part of the song leaves the loop alone.
+    #[test]
+    fn first_render_has_sound() {
+        let sr = 48_000;
+        let mut daw = crate::daw::DawState::new();
+        let t = daw.add_track(crate::daw::project::TrackKind::Instrument);
+        let mut buf = crate::audio::AudioBuf::new(1, sr as usize, sr);
+        buf.channels[0].iter_mut().enumerate().for_each(|(i, v)| *v = (i as f32 * 0.05).sin() * 0.5);
+        let slot = daw.load_sample_into(t, None, std::sync::Arc::new(buf), "sine", None, None).unwrap();
+        let s = daw.project.track_mut(t).unwrap().instruments.iter_mut().find(|s| s.id == slot).unwrap().sampler_mut().unwrap();
+        // (made on a thread of its own)
+        s.settings.flatten = true;
+        let mut db = crate::plugins::db::PluginDb::new();
+        tool(&mut daw, &mut db, "add_midi_clip", json!({ "track": t, "start": 0, "length": 4, "notes": [{ "key": 60, "start": 0, "length": 1 }, { "key": 62, "start": 2, "length": 1 }] }));
+        let dir = std::env::temp_dir().join(format!("karvus_first_render_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("p.karvus");
+        crate::daw::file::save(&mut daw, &file).unwrap();
+        let mut daw = crate::daw::DawState::new();
+        crate::daw::file::load(&mut daw, &file).unwrap();
+        let (a, b) = (daw.project.loop_start, daw.project.loop_end);
+        let out = dir.join("part.wav");
+        let (err, v) = tool(&mut daw, &mut db, "render", json!({ "path": out, "from": 0, "to": 3, "bits": 16 }));
+        assert!(!err, "{v}");
+        let (got, _) = crate::daw::DawState::load_audio(&out, sr).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(got.channels[0].iter().any(|v| v.abs() > 0.05), "silent");
+        let secs = got.len() as f64 / got.sample_rate as f64;
+        assert!((secs - daw.project.beats_to_secs(3.0)).abs() < 0.05, "{secs}");
+        assert_eq!((daw.project.loop_start, daw.project.loop_end), (a, b));
     }
 
     /// Video through MCP: scenes with gaps and slots by track name, a sub-scene, cues by scene

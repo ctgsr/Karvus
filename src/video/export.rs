@@ -87,24 +87,23 @@ impl Drop for Streams {
     }
 }
 
-/// Render `snap` from `t0` seconds for `secs` seconds with `audio` into `out`, encoded
-/// with `codec` (ffmpeg arguments). `progress` gets 0..1.
-#[allow(clippy::too_many_arguments)]
-pub fn render_to_file(snap: &VideoSnap, audio: &AudioBuf, out: &Path, cache: &VideoCache, cancel: &AtomicBool, t0: f64, secs: f64, codec: &[String], progress: &dyn Fn(f32, &str)) -> Result<()> {
+type Opened = HashMap<PathBuf, Arc<Source>>;
+
+/// Every file `snap` shows, decoded at the size it's needed (streamed ones: ready to).
+fn open_sources(snap: &VideoSnap, cache: &VideoCache, cancel: &AtomicBool) -> Result<(Opened, Streams)> {
     let fps = snap.fps as f64;
-    let secs = secs.max(0.1);
-    let frames_total = (secs * fps).ceil() as u64;
-    super::study::all(snap, progress, cancel)?;
-    // 1. decode every file at the size it's needed
-    progress(0.0, "Decoding video");
-    let heights = source_heights(snap);
-    let mut sources: HashMap<PathBuf, Arc<Source>> = HashMap::new();
+    let mut sources = Opened::new();
     let mut streams = Streams(Vec::new());
-    for (p, h) in &heights {
+    let heights: Vec<(PathBuf, u32)> = source_heights(snap).into_iter().collect();
+    let long: Vec<bool> = {
+        use rayon::prelude::*;
+        heights.par_iter().map(|(p, h)| VideoCache::is_long(p, *h, fps.max(30.0))).collect()
+    };
+    for ((p, h), long) in heights.iter().zip(long) {
         // streamed footage comes at the frame rate of the video
         let streamed = super::film::streamed(p).is_some();
-        let s = cache.get_exact(p, *h, if streamed { fps } else { fps.max(30.0) });
-        if streamed {
+        let s = if long { VideoCache::get_long(p, *h, fps.max(30.0)) } else { cache.get_exact(p, *h, if streamed { fps } else { fps.max(30.0) }) };
+        if streamed || long {
             streams.0.push(s.clone());
         }
         sources.insert(p.clone(), s);
@@ -117,6 +116,141 @@ pub fn render_to_file(snap: &VideoSnap, audio: &AudioBuf, out: &Path, cache: &Vi
             return Err(anyhow!("{}: {e}", p.display()));
         }
     }
+    Ok((sources, streams))
+}
+
+/// Frames drawn side by side. The card takes turns with what the processor does for each (files,
+/// masks, texts), fewer of big frames so they fit its memory; without a card every frame uses the
+/// whole processor already.
+fn at_once((w, h): (u32, u32)) -> usize {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let fit = (6 * 1920 * 1080) / (w as usize * h as usize).max(1);
+    if super::gpu_in_use() { (cores / 2).min(fit).clamp(1, 6) } else { 1 }
+}
+
+/// Frames on their way from those who draw them to the one who takes them in order.
+#[derive(Default)]
+struct Belt {
+    /// The next one to draw, and to take.
+    draw: u64,
+    take: u64,
+    done: HashMap<u64, Image>,
+    spare: Vec<Image>,
+    stop: bool,
+}
+
+/// Draws `total` frames, several at once, and gives them to `take` in order. It returns false to
+/// stop. (A few are always drawn ahead, also while one is written.)
+fn in_order(total: u64, size: (u32, u32), workers: usize, draw: impl Fn(u64, &mut Image) + Sync, mut take: impl FnMut(u64, &Image) -> bool) {
+    use parking_lot::{Condvar, Mutex};
+    let ahead = workers as u64 + 2;
+    let (belt, moved) = (Mutex::new(Belt::default()), Condvar::new());
+    // however a thread ends, nobody waits for it
+    struct Stop<'a>(&'a Mutex<Belt>, &'a Condvar, bool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            if self.2 || std::thread::panicking() {
+                self.0.lock().stop = true;
+                self.1.notify_all();
+            }
+        }
+    }
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                let _stop = Stop(&belt, &moved, false);
+                loop {
+                    let (n, mut img) = {
+                        let mut b = belt.lock();
+                        while !b.stop && b.draw < total && b.draw >= b.take + ahead {
+                            moved.wait(&mut b);
+                        }
+                        if b.stop || b.draw >= total {
+                            return;
+                        }
+                        b.draw += 1;
+                        (b.draw - 1, b.spare.pop().unwrap_or_else(|| Image::new(size.0, size.1)))
+                    };
+                    draw(n, &mut img);
+                    belt.lock().done.insert(n, img);
+                    moved.notify_all();
+                }
+            });
+        }
+        let _stop = Stop(&belt, &moved, true);
+        for n in 0..total {
+            let img = {
+                let mut b = belt.lock();
+                loop {
+                    if let Some(i) = b.done.remove(&n) {
+                        break i;
+                    }
+                    if b.stop {
+                        return;
+                    }
+                    moved.wait(&mut b);
+                }
+            };
+            if !take(n, &img) {
+                return;
+            }
+            let mut b = belt.lock();
+            b.take = n + 1;
+            b.spare.push(img);
+            drop(b);
+            moved.notify_all();
+        }
+    });
+}
+
+/// Times the picture of a project (`--video-bench`): `parts` places all through the song, `run`
+/// frames in a row at each, at `size`; the first of each goes to `keep` as well.
+pub fn bench(snap: &VideoSnap, cache: &VideoCache, (w, h): (u32, u32), parts: usize, run: usize, mut keep: impl FnMut(f64, &Image) -> Result<()>) -> Result<()> {
+    let cancel = AtomicBool::new(false);
+    let began = std::time::Instant::now();
+    super::study::all(snap, &|_, _| {}, &cancel)?;
+    let (sources, _streams) = open_sources(snap, cache, &cancel)?;
+    println!("{} files ready in {:.1} s", sources.len(), began.elapsed().as_secs_f64());
+    let get = |p: &Path| sources.get(p).cloned();
+    let mut img = Image::new(w, h);
+    let mut slow = Vec::new();
+    crate::prof::measure();
+    for i in 0..parts {
+        let t0 = snap.end_secs * (i as f64 + 0.5) / parts as f64;
+        let mut ms = Vec::new();
+        for n in 0..run {
+            let at = std::time::Instant::now();
+            super::render(snap, t0 + n as f64 / snap.fps.max(1) as f64, &mut img, &get);
+            ms.push(at.elapsed().as_secs_f64() * 1e3);
+            if n == 0 {
+                keep(t0, &img)?;
+            }
+        }
+        slow.push((ms[1..].iter().sum::<f64>() / (run - 1).max(1) as f64, ms[0], t0));
+    }
+    let lines = crate::prof::measured(parts * run);
+    // as a render does it: side by side, places as long as before one after the other
+    let began = std::time::Instant::now();
+    let at = |n: u64| snap.end_secs * ((n / run as u64) as f64 + 0.5) / parts as f64 + (n % run as u64) as f64 / snap.fps.max(1) as f64;
+    in_order((parts * run) as u64, (w, h), at_once((w, h)), |n, img| super::render(snap, at(n), img, &get), |_, _| true);
+    println!("{:.1} ms a frame, {} at once", began.elapsed().as_secs_f64() * 1e3 / (parts * run) as f64, at_once((w, h)));
+    println!("{:.1} ms a frame (the first of a place: {:.1})", slow.iter().map(|s| s.0).sum::<f64>() / parts as f64, slow.iter().map(|s| s.1).sum::<f64>() / parts as f64);
+    slow.iter().for_each(|(ms, first, t)| println!("  at {t:7.2} s: {ms:7.1} ms, first {first:7.1}"));
+    lines.iter().for_each(|l| println!("{l}"));
+    Ok(())
+}
+
+/// Render `snap` from `t0` seconds for `secs` seconds with `audio` into `out`, encoded
+/// with `codec` (ffmpeg arguments). `progress` gets 0..1.
+#[allow(clippy::too_many_arguments)]
+pub fn render_to_file(snap: &VideoSnap, audio: &AudioBuf, out: &Path, cache: &VideoCache, cancel: &AtomicBool, t0: f64, secs: f64, codec: &[String], progress: &dyn Fn(f32, &str)) -> Result<()> {
+    let fps = snap.fps as f64;
+    let secs = secs.max(0.1);
+    let frames_total = (secs * fps).ceil() as u64;
+    super::study::all(snap, progress, cancel)?;
+    // 1. decode every file at the size it's needed
+    progress(0.0, "Decoding video");
+    let (sources, _streams) = open_sources(snap, cache, cancel)?;
     // 2. audio to a temporary WAV
     // padded to the video's length, so both streams end together
     let output = super::local_output(out)?;
@@ -135,22 +269,18 @@ pub fn render_to_file(snap: &VideoSnap, audio: &AudioBuf, out: &Path, cache: &Vi
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().context("running ffmpeg (is ffmpeg installed?)")?;
     let mut stdin = child.stdin.take().expect("piped stdin");
     let get = |p: &Path| sources.get(p).cloned();
-    let mut img = Image::new(w, h);
+    crate::platform::widen_pipe(&stdin);
     let mut result = Ok(());
-    for n in 0..frames_total {
+    in_order(frames_total, (w, h), at_once((w, h)), |n, img| super::render(snap, t0 + n as f64 / fps, img, &get), |n, img| {
         if cancel.load(Ordering::Relaxed) {
             result = Err(anyhow!("cancelled"));
-            break;
-        }
-        super::render(snap, t0 + n as f64 / fps, &mut img, &get);
-        if let Err(e) = stdin.write_all(&img.px) {
+        } else if let Err(e) = stdin.write_all(&img.px) {
             result = Err(anyhow!("ffmpeg stopped taking frames: {e}"));
-            break;
-        }
-        if n % 8 == 0 {
+        } else if n % 8 == 0 {
             progress(n as f32 / frames_total as f32, "Rendering video");
         }
-    }
+        result.is_ok()
+    });
     drop(stdin);
     let mut err = String::new();
     if let Some(mut e) = child.stderr.take() {
@@ -166,3 +296,33 @@ pub fn render_to_file(snap: &VideoSnap, audio: &AudioBuf, out: &Path, cache: &Vi
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Frames drawn side by side arrive in order, never many ahead; stopping early or a thread
+    /// that falls over leaves nobody waiting.
+    #[test]
+    fn frames_arrive_in_order() {
+        use std::sync::atomic::AtomicU64;
+        let taken = AtomicU64::new(0);
+        let draw = |n: u64, img: &mut Image| {
+            assert!(n < taken.load(Ordering::SeqCst) + 7, "{n} is far ahead");
+            // the first ones take longest
+            std::thread::sleep(std::time::Duration::from_millis(7 - n % 7));
+            img.px[..8].copy_from_slice(&n.to_le_bytes());
+        };
+        let next = |n: u64, img: &Image| {
+            assert_eq!(img.px[..8], n.to_le_bytes());
+            assert_eq!(taken.fetch_add(1, Ordering::SeqCst), n);
+            n < 60
+        };
+        in_order(50, (2, 1), 4, draw, next);
+        assert_eq!(taken.swap(0, Ordering::SeqCst), 50);
+        in_order(1000, (2, 1), 4, draw, next);
+        assert_eq!(taken.load(Ordering::SeqCst), 61);
+        in_order(0, (2, 1), 4, draw, next);
+        let fell = std::panic::catch_unwind(|| in_order(50, (2, 1), 4, |n, _| assert!(n != 5, "on purpose"), |_, _| true));
+        assert!(fell.is_err());
+    }
+}

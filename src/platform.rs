@@ -253,6 +253,20 @@ pub fn is_network_path(path: &Path) -> bool {
     cfg!(windows) && names_network(&path.to_string_lossy())
 }
 
+/// `std::fs::metadata` for a path that came out of a project: a network path is an error and
+/// isn't touched. Use it (or `is_project_file`) instead of `metadata`, `is_file` and `exists`.
+pub fn stat(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    if is_network_path(path) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "a network path"));
+    }
+    std::fs::metadata(path)
+}
+
+/// Is there a file at this path of a project? (See `stat`.)
+pub fn is_project_file(path: &Path) -> bool {
+    stat(path).is_ok_and(|m| m.is_file())
+}
+
 /// `is_network_path` by the text alone. Of the device paths (`\\?\`, `\\.\`, `\??\`) only those of
 /// a drive or volume are local for certain: `\\?\GLOBALROOT\Device\Mup\host` is a share too.
 fn names_network(path: &str) -> bool {
@@ -263,6 +277,18 @@ fn names_network(path: &str) -> bool {
         return !drive && !rest.to_ascii_lowercase().starts_with("volume{");
     }
     s.starts_with("\\\\") || s.starts_with("\\??\\")
+}
+
+/// A bigger pipe to a program that takes whole pictures: fewer turns for each.
+pub fn widen_pipe(to: &std::process::ChildStdin) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // (what it can't have it does without)
+        unsafe { libc::fcntl(to.as_raw_fd(), libc::F_SETPIPE_SZ, 1 << 20) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = to;
 }
 
 #[cfg(test)]

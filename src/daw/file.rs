@@ -757,7 +757,7 @@ fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
                 }
             }
             for s in &t.instruments {
-                if let Some(v) = s.video.as_ref().filter(|p| !crate::video::is_generated(p) && !p.exists()) {
+                if let Some(v) = s.video.as_ref().filter(|p| !crate::video::is_generated(p) && !crate::platform::is_project_file(p)) {
                     warnings.push(format!("video {} is missing", v.display()));
                 }
             }

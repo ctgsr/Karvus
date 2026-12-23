@@ -5,7 +5,8 @@
 use super::mesh::{self, Vertex};
 use super::{items, view, Item, Node, Now, SpaceSnap, View, What, M34, P3, V3};
 use crate::video::model::Fit;
-use crate::video::compose::{self, Frames};
+use crate::video::compose::{self, Frames, Later};
+use crate::video::gpu::{self, Made};
 use crate::video::media::Image;
 use crate::video::snap::VideoSnap;
 use anyhow::{anyhow, Result};
@@ -89,6 +90,10 @@ struct Space3d {
     dark: wgpu::RenderPipeline,
     sum: wgpu::RenderPipeline,
     show: wgpu::RenderPipeline,
+    halve: wgpu::RenderPipeline,
+    plain: wgpu::RenderPipeline,
+    /// On the compositor's device: its pictures can be used without a trip.
+    shared: bool,
     lone: wgpu::BindGroupLayout,
     shadow: wgpu::TextureView,
     near: wgpu::Sampler,
@@ -121,8 +126,13 @@ fn get() -> Option<&'static Mutex<Space3d>> {
         .as_ref()
 }
 
-/// The scene at song time `t`, `w` × `h`. `snap` has the notes its screens play.
-pub fn render(snap: &VideoSnap, s: &SpaceSnap, t: f64, w: u32, h: u32, frames: Frames) -> Option<Arc<Image>> {
+/// The scene at song time `t`, `w` × `h`. `snap` has the notes its screens play. When the card
+/// draws the frame, only the size comes back beside the picture there.
+pub fn render<'f>(snap: &VideoSnap, s: &SpaceSnap, t: f64, w: u32, h: u32, frames: impl Into<Frames<'f>>) -> Option<(Arc<Image>, Option<Made>)> {
+    let space = get()?;
+    let frames: Frames = frames.into();
+    let frames = if frames.card && !space.lock().shared { frames.on_cpu() } else { frames };
+    let _p = crate::prof::scope("video: 3D scene");
     let (w, h) = (w.clamp(2, 8192), h.clamp(2, 8192));
     let beat = snap.tempo.beat(t);
     let now = Now { t, beat: beat - s.beat, spb: snap.tempo.dur(beat, beat + 1.0), onsets: &s.onsets };
@@ -150,9 +160,10 @@ pub fn render(snap: &VideoSnap, s: &SpaceSnap, t: f64, w: u32, h: u32, frames: F
         v.eye = [0, 1, 2].map(|c| v.eye[c] + v.right[c] * lens[0] + v.up[c] * lens[1]);
         Moment { now, list, v, lens }
     }).collect();
-    let r = get()?.lock().draw(s, &shots, &pics, w, h);
+    let r = space.lock().draw(s, &shots, &pics, w, h, frames.card);
     match r {
-        Ok(i) => Some(Arc::new(i)),
+        Ok(Drawn::Here(i)) => Some((Arc::new(i), None)),
+        Ok(Drawn::There(t)) => Some((compose::hollow(w, h), Some(Arc::new(t)))),
         Err(e) => {
             // (once, not for every frame)
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -171,8 +182,15 @@ struct Moment<'a> {
     lens: [f32; 2],
 }
 
+enum Drawn {
+    Here(Image),
+    There(wgpu::Texture),
+}
+
 struct Shown {
     img: Option<Arc<Image>>,
+    /// Made on the card (`img` is only its size).
+    later: Option<Arc<Later>>,
     /// Its colour on the whole, for what it lights.
     mean: V3,
     /// Brightness (between its notes a screen is dimmer).
@@ -209,23 +227,26 @@ fn pictures(snap: &VideoSnap, s: &SpaceSnap, list: &[Item], v: &super::View, t: 
     let work: Vec<(PicKey, f32)> = need.into_iter().filter(|(_, px)| *px > 1.0).collect();
     let one = |&(key, px): &(PicKey, f32)| -> (PicKey, Shown) {
         let n = &s.space.nodes[key.0];
-        let Some((_, w)) = n.looks().find(|l| l.0 == key.1) else { return (key, Shown { img: None, mean: [0.0; 3], lit: 1.0 }) };
+        let Some((_, w)) = n.looks().find(|l| l.0 == key.1) else { return (key, Shown { img: None, later: None, mean: [0.0; 3], lit: 1.0 }) };
         let mut shown = match w {
             What::Screens { voice, dim, .. } => {
                 let ph = sizes.into_iter().find(|x| *x as f32 >= px).unwrap_or(1080);
                 let w = (ph as f32 * mesh::SCREEN_W).round() as u32;
-                let (img, lit) = snap.layer(key.2).and_then(|l| compose::cell_image(snap, l, *voice, t, (w, ph), frames)).map_or((None, 0.0), |(i, l)| (Some(i), l));
-                Shown { img, mean: [0.0; 3], lit: dim + (1.0 - dim) * lit }
+                let (img, later, lit) = snap.layer(key.2).and_then(|l| compose::cell_image(snap, l, *voice, t, (w, ph), frames)).map_or((None, None, 0.0), |(i, m, l)| (Some(i), m, l));
+                Shown { img, later, mean: [0.0; 3], lit: dim + (1.0 - dim) * lit }
             }
             What::Picture { from, .. } => {
                 let start = snap.tempo.secs(s.beat.max(0.0));
                 let at = if s.beat < 0.0 { t + snap.tempo.dur(0.0, -s.beat) } else { t - start } + from;
-                Shown { img: w.source().and_then(|p| frames(&p)?.frame_at(at.max(0.0))), mean: [0.0; 3], lit: 1.0 }
+                Shown { img: w.source().and_then(|p| frames.of(&p)?.frame_at(at.max(0.0))), later: None, mean: [0.0; 3], lit: 1.0 }
             }
-            _ => Shown { img: w.source().and_then(|p| frames(&p)?.frame_at(0.0)), mean: [0.0; 3], lit: 1.0 },
+            _ => Shown { img: w.source().and_then(|p| frames.of(&p)?.frame_at(0.0)), later: None, mean: [0.0; 3], lit: 1.0 },
         };
         if let Some(i) = shown.img.as_ref().filter(|_| lights && w.is_screen()) {
-            shown.mean = mean(i);
+            shown.mean = match &shown.later {
+                Some(l) => gpu::read_plain(l).map_or([0.0; 3], |i| mean(&i)),
+                None => mean(i),
+            };
         }
         (key, shown)
     };
@@ -298,7 +319,8 @@ struct Batch {
 }
 
 impl Space3d {
-    fn new() -> Result<Self> {
+    /// A device of its own, where the compositor has none: a software one will do.
+    fn device() -> Result<(wgpu::Device, wgpu::Queue)> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = if cfg!(windows) { wgpu::Backends::PRIMARY } else { wgpu::Backends::PRIMARY | wgpu::Backends::GL };
         let instance = wgpu::Instance::new(desc);
@@ -307,6 +329,15 @@ impl Space3d {
         let limits = wgpu::Limits { max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d.min(16384), ..wgpu::Limits::downlevel_defaults() };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("karvus-3d"), required_limits: limits, ..Default::default() })).map_err(|e| anyhow!("no GPU device: {e}"))?;
         device.on_uncaptured_error(Arc::new(|e| eprintln!("karvus: GPU error (3D): {e}")));
+        Ok((device, queue))
+    }
+
+    fn new() -> Result<Self> {
+        let shared = gpu::get();
+        let (device, queue) = match shared {
+            Some(g) => (g.device.clone(), g.queue.clone()),
+            None => Self::device()?,
+        };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("karvus-3d"), source: wgpu::ShaderSource::Wgsl(include_str!("space.wgsl").into()) });
         let uniform = wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None };
         let globals = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -384,10 +415,11 @@ impl Space3d {
         };
         let part = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Constant, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
         let (sum, show) = (flat("copy_fs", SUM, Some(wgpu::BlendState { color: part, alpha: part })), flat("copy_fs", COLOR, None));
+        let (halve, plain) = (flat("halve_fs", COLOR, None), flat("plain_fs", COLOR, None));
         let shadow = device.create_texture(&wgpu::TextureDescriptor { label: Some("3d-shadow"), size: wgpu::Extent3d { width: SHADOW, height: SHADOW, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: DEPTH, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }).create_view(&Default::default());
         let mut white = Image::new(1, 1);
         white.px.fill(255);
-        Ok(Self { device, queue, sky, floor, solid, clear, dark, sum, show, lone, shadow, near, tiled, globals, pic, sampler, white: Arc::new(white), meshes: HashMap::new(), pics: HashMap::new(), frame: 0 })
+        Ok(Self { device, queue, sky, floor, solid, clear, dark, sum, show, halve, plain, shared: shared.is_some(), lone, shadow, near, tiled, globals, pic, sampler, white: Arc::new(white), meshes: HashMap::new(), pics: HashMap::new(), frame: 0 })
     }
 
     fn mesh(&mut self, key: &str, n: &Node) {
@@ -429,34 +461,87 @@ impl Space3d {
             p.used = self.frame;
             return key;
         }
-        let levels = (img.w.max(img.h).max(1).ilog2() + 1).min(6);
-        let size = |w: u32, h: u32| wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let tex = self.with_smaller(&mut enc, img.w, img.h, |tex, _| {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &img.px,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(img.w * 4), rows_per_image: Some(img.h) },
+                wgpu::Extent3d { width: img.w, height: img.h, depth_or_array_layers: 1 },
+            );
+        });
+        self.queue.submit([enc.finish()]);
+        self.keep(key, img, &tex, tiled);
+        key
+    }
+
+    fn keep(&mut self, key: usize, img: &Arc<Image>, tex: &wgpu::Texture, tiled: bool) {
+        let bg = self.bind(&tex.create_view(&Default::default()), if tiled { &self.tiled } else { &self.sampler });
+        self.pics.insert(key, GpuPic { _img: img.clone(), bg, used: self.frame });
+    }
+
+    fn bind(&self, view: &wgpu::TextureView, sampler: &wgpu::Sampler) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("3d-picture"),
+            layout: &self.pic,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) }],
+        })
+    }
+
+    /// A texture `fill` puts a picture into, and the smaller versions made of that.
+    fn with_smaller(&self, enc: &mut wgpu::CommandEncoder, w: u32, h: u32, fill: impl FnOnce(&wgpu::Texture, &mut wgpu::CommandEncoder)) -> wgpu::Texture {
+        let (w, h) = (w.max(1), h.max(1));
+        let levels = (w.max(h).ilog2() + 1).min(6);
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("3d-picture"),
-            size: size(img.w.max(1), img.h.max(1)),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: COLOR,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
-        let mut small: Option<Image> = None;
-        for l in 0..levels {
-            if l > 0 {
-                small = Some(halve(small.as_ref().unwrap_or(img)));
-            }
-            let i = small.as_ref().unwrap_or(img);
-            self.queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: l, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All }, &i.px, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(i.w * 4), rows_per_image: Some(i.h) }, size(i.w, i.h));
+        fill(&tex, enc);
+        let level = |l: u32| tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: l, mip_level_count: Some(1), ..Default::default() });
+        // (the layout has globals no one reads here)
+        let globals = self.nothing();
+        for l in 1..levels {
+            let from = self.bind(&level(l - 1), &self.sampler);
+            let mut pass = self.flat_pass(enc, &level(l), true);
+            pass.set_pipeline(&self.halve);
+            pass.set_bind_group(0, &globals, &[]);
+            pass.set_bind_group(1, &from, &[]);
+            pass.draw(0..3, 0..1);
         }
-        let view = tex.create_view(&Default::default());
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("3d-picture"),
-            layout: &self.pic,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(if tiled { &self.tiled } else { &self.sampler }) }],
-        });
-        self.pics.insert(key, GpuPic { _img: img.clone(), bg, used: self.frame });
-        key
+        tex
+    }
+
+    fn nothing(&self) -> wgpu::BindGroup {
+        let b = self.buffer("3d", &[0; size_of::<Globals>()], wgpu::BufferUsages::UNIFORM);
+        self.bind_globals(&b)
+    }
+
+    fn bind_globals(&self, b: &wgpu::Buffer) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("3d"),
+            layout: &self.globals,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: b.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.shadow) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.near) },
+            ],
+        })
+    }
+
+    /// The screens the compositor draws, straight into textures here.
+    fn screens(&mut self, enc: &mut wgpu::CommandEncoder, pics: &HashMap<PicKey, Shown>) {
+        let Some(g) = gpu::get() else { return };
+        for (img, l) in pics.values().filter_map(|p| p.img.as_ref().zip(p.later.as_ref())) {
+            let from = g.recorder(enc).plain(l);
+            let tex = self.with_smaller(enc, img.w, img.h, |to, enc| enc.copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), from.size()));
+            self.keep(Arc::as_ptr(img) as usize, img, &tex, false);
+        }
     }
 
     fn texture(&self, format: wgpu::TextureFormat, w: u32, h: u32, samples: u32) -> wgpu::Texture {
@@ -472,10 +557,10 @@ impl Space3d {
         })
     }
 
-    fn draw(&mut self, s: &SpaceSnap, shots: &[Moment], pics: &HashMap<PicKey, Shown>, w: u32, h: u32) -> Result<Image> {
+    fn draw(&mut self, s: &SpaceSnap, shots: &[Moment], pics: &HashMap<PicKey, Shown>, w: u32, h: u32, stay: bool) -> Result<Drawn> {
         self.frame += 1;
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let r = self.draw_inner(s, shots, pics, w, h);
+        let r = self.draw_inner(s, shots, pics, w, h, stay);
         let err = pollster::block_on(scope.pop());
         let keep = self.frame.saturating_sub(40);
         self.pics.retain(|_, p| p.used + 3 >= self.frame);
@@ -723,7 +808,7 @@ impl Space3d {
         }
     }
 
-    fn draw_inner(&mut self, s: &SpaceSnap, shots: &[Moment], pics: &HashMap<PicKey, Shown>, w: u32, h: u32) -> Result<Image> {
+    fn draw_inner(&mut self, s: &SpaceSnap, shots: &[Moment], pics: &HashMap<PicKey, Shown>, w: u32, h: u32, stay: bool) -> Result<Drawn> {
         let keys: Vec<String> = s.space.nodes.iter().map(mesh_key).collect();
         let white = self.picture(&self.white.clone(), false);
         let wd = &s.space.world_at(shots[shots.len() / 2].now.beat);
@@ -735,6 +820,7 @@ impl Space3d {
         let (mv, dv, ov) = (view(&msaa), view(&depth), view(&out));
         let sum = (shots.len() > 1).then(|| self.texture(SUM, w, h, 1));
         let mut enc = self.device.create_command_encoder(&Default::default());
+        self.screens(&mut enc, pics);
         let read = |s: &Self, t: &wgpu::TextureView| {
             s.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("3d-sum"), layout: &s.pic, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(t) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&s.sampler) }] })
         };
@@ -774,16 +860,7 @@ impl Space3d {
             };
             let bind = |g: &Globals| {
                 let b = self.buffer("3d", bytemuck::bytes_of(g), wgpu::BufferUsages::UNIFORM);
-                let g = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("3d"),
-                    layout: &self.globals,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: b.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.shadow) },
-                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.near) },
-                    ],
-                });
-                (g, b)
+                (self.bind_globals(&b), b)
             };
             let ((g, gb), (gm, _)) = (bind(&main), bind(&Globals { misc: [wd.floor_y, 1.0, 0.85, main.misc[3]], ..main }));
             // the light doesn't move with the lens: one look at the shadows does for all
@@ -847,17 +924,23 @@ impl Space3d {
             pass.set_bind_group(1, &all, &[]);
             pass.draw(0..3, 0..1);
         }
-        let mut img = crate::video::gpu::read_texture(&self.device, &self.queue, enc, &out)?;
-        if !wd.sky {
-            // the compositor takes plain colours beside their opacity
-            for p in img.px.chunks_exact_mut(4).filter(|p| p[3] > 0 && p[3] < 255) {
-                let a = p[3] as u32;
-                for c in p.iter_mut().take(3) {
-                    *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
-                }
-            }
+        let out = if wd.sky {
+            out
+        } else {
+            let (to, from) = (self.texture(COLOR, w, h, 1), read(self, &ov));
+            let mut pass = self.flat_pass(&mut enc, &view(&to), true);
+            pass.set_pipeline(&self.plain);
+            pass.set_bind_group(0, first.as_ref().ok_or_else(|| anyhow!("nothing to draw"))?, &[]);
+            pass.set_bind_group(1, &from, &[]);
+            pass.draw(0..3, 0..1);
+            drop(pass);
+            to
+        };
+        if stay {
+            self.queue.submit([enc.finish()]);
+            return Ok(Drawn::There(out));
         }
-        Ok(img)
+        gpu::read_texture(&self.device, &self.queue, enc, &out).map(Drawn::Here)
     }
 }
 
@@ -867,7 +950,7 @@ fn mesh_key(n: &Node) -> String {
         What::Screens { .. } | What::Picture { .. } => "screen".into(),
         What::Text(_) => "text".into(),
         // (a model that was changed on disk is read again)
-        What::Model { path } => format!("{}|{:?}", path.display(), std::fs::metadata(path).ok().and_then(|m| Some((m.modified().ok()?, m.len())))),
+        What::Model { path } => format!("{}|{:?}", path.display(), crate::platform::stat(path).ok().and_then(|m| Some((m.modified().ok()?, m.len())))),
         w => format!("{w:?}"),
     };
     if n.sides.is_empty() {
@@ -877,25 +960,9 @@ fn mesh_key(n: &Node) -> String {
     format!("{whole}|{sides:?}")
 }
 
-/// Half as big.
-fn halve(i: &Image) -> Image {
-    let (w, h) = ((i.w / 2).max(1), (i.h / 2).max(1));
-    let mut o = Image::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let at = |dx: u32, dy: u32| (((y * 2 + dy).min(i.h - 1) * i.w + (x * 2 + dx).min(i.w - 1)) * 4) as usize;
-            let q = [at(0, 0), at(1, 0), at(0, 1), at(1, 1)];
-            let k = ((y * w + x) * 4) as usize;
-            for c in 0..4 {
-                o.px[k + c] = ((q.iter().map(|p| i.px[p + c] as u32).sum::<u32>() + 2) / 4) as u8;
-            }
-        }
-    }
-    o
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use super::super::{presets, Copies, Moves, Node, Shot, Space, World, P3};
     use super::*;
     use crate::daw::project::Project;
@@ -919,7 +986,7 @@ mod tests {
         let world = World { sky: false, floor: true, floor_y: 0.0, mirror: 1.0, grid: 0.0, ambient: 1.0, ..Default::default() };
         let cam = Shot { place: Moves::of(&[(P3::Dist, 5.0), (P3::Pitch, 4.0)]), ..Default::default() };
         let (v, mut s) = empty(Space { world, nodes: vec![red], shots: vec![cam], ..Default::default() });
-        let i = render(&v, &s, 0.0, 320, 180, &|_| None).unwrap();
+        let i = render(&v, &s, 0.0, 320, 180, &|_: &Path| None).unwrap().0;
         let (cube, below, side) = (px(&i, 0.5, 0.32), px(&i, 0.5, 0.7), px(&i, 0.05, 0.1));
         assert!(cube[0] > 200 && cube[1] < 60 && cube[3] == 255, "{cube:?}");
         assert!(below[0] > 100 && below[1] < 60, "its mirror image: {below:?}");
@@ -927,7 +994,7 @@ mod tests {
         // farther things stay behind nearer ones, in whatever order they come
         let blue = Node { id: 2, color: [0, 0, 255], ..Node::new("b", What::Cube, Moves::of(&[(P3::Y, 1.0), (P3::Z, -2.0), (P3::Size, 1.2)])) };
         s.space.nodes.push(blue);
-        let j = render(&v, &s, 0.0, 320, 180, &|_| None).unwrap();
+        let j = render(&v, &s, 0.0, 320, 180, &|_: &Path| None).unwrap().0;
         assert_eq!(px(&j, 0.5, 0.32), cube);
 
         let mut img = Image::new(64, 36);
@@ -939,7 +1006,7 @@ mod tests {
         s.space.nodes = vec![Node { edge_width: 0.0, copies: Copies::default(), ..Node::new("p", What::Picture { path: "a.png".into(), from: 0.0 }, Moves::default()) }];
         s.space.world.floor = false;
         s.space.shots[0].place = Moves::of(&[(P3::Dist, 1.5)]);
-        let i = render(&v, &s, 0.0, 320, 180, &|_| Some(src.clone())).unwrap();
+        let i = render(&v, &s, 0.0, 320, 180, &|_: &Path| Some(src.clone())).unwrap().0;
         let q = [px(&i, 0.3, 0.3), px(&i, 0.7, 0.3), px(&i, 0.3, 0.7), px(&i, 0.7, 0.7)].map(|p| [p[0] > 128, p[1] > 128]);
         assert_eq!(q, [[true, true], [false, true], [true, false], [false, false]]);
 
@@ -947,14 +1014,14 @@ mod tests {
         s.space.world.ambient = 1.0;
         s.space.nodes = vec![Node { skin: Some(What::Picture { path: "a.png".into(), from: 0.0 }), ..Node::new("c", What::Cube, Moves::default()) }];
         s.space.shots[0].place = Moves::of(&[(P3::Dist, 2.0)]);
-        let i = render(&v, &s, 0.0, 320, 180, &|_| Some(src.clone())).unwrap();
+        let i = render(&v, &s, 0.0, 320, 180, &|_: &Path| Some(src.clone())).unwrap().0;
         let q = [px(&i, 0.42, 0.35), px(&i, 0.58, 0.35), px(&i, 0.42, 0.65), px(&i, 0.58, 0.65)].map(|p| [p[0] > 128, p[1] > 128]);
         assert_eq!(q, [[true, true], [false, true], [true, false], [false, false]]);
         s.space.world.ambient = 0.0;
         (s.space.world.light_yaw, s.space.nodes[0].skin) = (180.0, None);
-        let dark = px(&render(&v, &s, 0.0, 320, 180, &|_| None).unwrap(), 0.5, 0.5);
+        let dark = px(&render(&v, &s, 0.0, 320, 180, &|_: &Path| None).unwrap().0, 0.5, 0.5);
         s.space.nodes.push(Node { id: 2, color: [0, 255, 0], ..Node::new("l", What::Light, Moves::of(&[(P3::Z, 2.0)])) });
-        let lit = px(&render(&v, &s, 0.0, 320, 180, &|_| None).unwrap(), 0.5, 0.5);
+        let lit = px(&render(&v, &s, 0.0, 320, 180, &|_: &Path| None).unwrap().0, 0.5, 0.5);
         assert!(lit[1] > dark[1] + 80 && lit[0] < dark[0] + 20, "{dark:?} {lit:?}");
     }
 
@@ -980,7 +1047,7 @@ mod tests {
             s.space.nodes[0].sides = sides;
             s.space.check().unwrap();
             s.space.shots[0].place = Moves::of(&[(P3::Dist, 2.0), (P3::Yaw, yaw), (P3::Pitch, pitch)]);
-            let i = render(&v, &s, 0.0, 320, 180, &|_| Some(src.clone())).unwrap();
+            let i = render(&v, &s, 0.0, 320, 180, &|_: &Path| Some(src.clone())).unwrap().0;
             [px(&i, 0.42, 0.35), px(&i, 0.58, 0.35), px(&i, 0.42, 0.65), px(&i, 0.58, 0.65)].map(|p| [p[0] > 128, p[1] > 128, p[2] > 128, p[3] > 128])
         };
         let upright = [[true, true, false, true], [false, true, false, true], [true, false, false, true], [false, false, false, true]];
@@ -1002,7 +1069,7 @@ mod tests {
         let mut look = |back: Option<Side>, yaw: f32| {
             s.space.nodes[0].sides = back.into_iter().collect();
             s.space.shots[0].place = Moves::of(&[(P3::Dist, 1.5), (P3::Yaw, yaw)]);
-            px(&render(&v, &s, 0.0, 320, 180, &|_| Some(src.clone())).unwrap(), 0.4, 0.4)
+            px(&render(&v, &s, 0.0, 320, 180, &|_: &Path| Some(src.clone())).unwrap().0, 0.4, 0.4)
         };
         let back = || Side { side: "back".into(), ..Default::default() };
         let yellow = |p: [u8; 4]| p[0] > 200 && p[1] > 200;
@@ -1026,7 +1093,7 @@ mod tests {
         let cam = Shot { place: Moves::of(&[(P3::Dist, 9.0), (P3::Pitch, 70.0)]), ..Default::default() };
         let cube = Node { id: 1, ..Node::new("c", What::Cube, Moves::of(&[(P3::Y, 0.5)])) };
         let (v, mut s) = empty(Space { world, nodes: vec![cube], shots: vec![cam], ..Default::default() });
-        let at = |s: &SpaceSnap, x: f32, y: f32| px(&render(&v, s, 0.0, 320, 180, &|_| None).unwrap(), x, y);
+        let at = |s: &SpaceSnap, x: f32, y: f32| px(&render(&v, s, 0.0, 320, 180, &|_: &Path| None).unwrap().0, x, y);
         // the light comes from the right: the shadow is on the left
         let (l, r) = (at(&s, 0.4, 0.5), at(&s, 0.6, 0.5));
         assert!(l[0].abs_diff(r[0]) < 6, "none unless asked for: {l:?} {r:?}");
@@ -1046,7 +1113,7 @@ mod tests {
         s.space.world = World { floor_clear: false, shadows: 0.0, ambient: 0.0, ..s.space.world };
         s.space.nodes = vec![Node { id: 1, ..Node::new("p", pic(), Moves::of(&[(P3::Y, 1.0), (P3::Pitch, 90.0)])) }];
         s.space.shots[0].place = Moves::of(&[(P3::Dist, 5.0), (P3::Pitch, 8.0)]);
-        let with = |s: &SpaceSnap, t: f64, x: f32, y: f32| px(&render(&v, s, t, 320, 180, &|_| Some(green.clone())).unwrap(), x, y);
+        let with = |s: &SpaceSnap, t: f64, x: f32, y: f32| px(&render(&v, s, t, 320, 180, &|_: &Path| Some(green.clone())).unwrap().0, x, y);
         let dark = with(&s, 0.0, 0.5, 0.62);
         s.space.world.screen_light = 2.0;
         let lit = with(&s, 0.0, 0.5, 0.62);
@@ -1092,7 +1159,7 @@ mod tests {
         let (v, mut s) = empty(Space { world, nodes: vec![cube(1, -0.8, 0.0), cube(2, 2.0, -4.0)], shots: vec![cam], ..Default::default() });
         // points of a row that are neither in nor out, on each half
         let soft = |s: &SpaceSnap| {
-            let i = render(&v, s, 0.5, 640, 360, &|_| None).unwrap();
+            let i = render(&v, s, 0.5, 640, 360, &|_: &Path| None).unwrap().0;
             let n = |a: usize, b: usize| (a..b).filter(|x| (20..235).contains(&i.px[(180 * 640 + x) * 4 + 3])).count();
             (n(0, 320), n(320, 640))
         };
@@ -1120,7 +1187,7 @@ mod tests {
         }
         for n in presets::NAMES {
             let (v, s) = empty(presets::make(n, &[1, 2, 3]).unwrap());
-            let i = render(&v, &s, 1.0, 320, 180, &|_| None).unwrap();
+            let i = render(&v, &s, 1.0, 320, 180, &|_: &Path| None).unwrap().0;
             assert!(i.px.chunks_exact(4).all(|p| p[3] == 255), "{n}: the sky is everywhere");
             let seen: std::collections::HashSet<&[u8]> = i.px.chunks_exact(4).collect();
             assert!(seen.len() > 30, "{n}: {} colours", seen.len());

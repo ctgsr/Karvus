@@ -3,6 +3,7 @@
 use anyhow::{anyhow, Context, Result};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Non-interleaved multichannel float buffer.
 #[derive(Clone, Debug, Default)]
@@ -110,9 +111,46 @@ pub struct SampleMeta {
     pub loop_points: Option<(usize, usize)>,
 }
 
+/// Memory that decoding may use, shared by all that use it: files that say they are small can
+/// unpack to anything. What was taken is given back when this is dropped.
+pub struct Budget<'a> {
+    used: &'a AtomicU64,
+    max: u64,
+    held: u64,
+}
+
+impl<'a> Budget<'a> {
+    pub fn new(used: &'a AtomicU64, max: u64) -> Self {
+        Self { used, max, held: 0 }
+    }
+    /// Count `n` bytes before they are used.
+    pub fn take(&mut self, n: u64) -> Result<()> {
+        let add = |u: u64| u.checked_add(n).filter(|u| *u <= self.max);
+        self.used.try_update(Ordering::Relaxed, Ordering::Relaxed, add).map_err(|_| anyhow!("too much audio to hold in memory"))?;
+        self.held += n;
+        Ok(())
+    }
+    /// Leave `n` bytes counted for good, and give back the rest.
+    pub fn keep(mut self, n: u64) {
+        let n = n.min(self.held);
+        self.held -= n;
+    }
+}
+
+impl Drop for Budget<'_> {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.held, Ordering::Relaxed);
+    }
+}
+
 pub fn load_file(path: &Path) -> Result<(AudioBuf, SampleMeta)> {
+    load_file_within(path, None)
+}
+
+/// `load_file`, stopping when `budget` is used up.
+pub fn load_file_within(path: &Path, mut budget: Option<&mut Budget>) -> Result<(AudioBuf, SampleMeta)> {
     if crate::video::is_video(path) {
-        return Ok((crate::video::media::extract_audio(path)?, SampleMeta::default()));
+        return Ok((crate::video::media::extract_audio(path, budget)?, SampleMeta::default()));
     }
     use symphonia::core::codecs::audio::AudioDecoderOptions;
     use symphonia::core::codecs::CodecParameters;
@@ -171,6 +209,9 @@ pub fn load_file(path: &Path) -> Result<(AudioBuf, SampleMeta)> {
         }
         interleaved.clear();
         decoded.copy_to_vec_interleaved(&mut interleaved);
+        if let Some(b) = budget.as_deref_mut() {
+            b.take(interleaved.len() as u64 * 4)?;
+        }
         for frame in interleaved.chunks(ch) {
             for (c, s) in frame.iter().enumerate().take(nch) {
                 channels[c].push(*s);
@@ -189,35 +230,35 @@ pub fn load_file(path: &Path) -> Result<(AudioBuf, SampleMeta)> {
 }
 
 fn read_wav_smpl(path: &Path) -> Option<SampleMeta> {
-    let data = std::fs::read(path).ok()?;
-    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+    use std::io::{Read, Seek, SeekFrom};
+    // (from chunk to chunk: the sound itself isn't read)
+    let mut f = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let mut head = [0u8; 12];
+    f.read_exact(&mut head).ok()?;
+    if &head[0..4] != b"RIFF" || &head[8..12] != b"WAVE" {
         return None;
     }
-    let mut pos = 12;
-    while pos + 8 <= data.len() {
-        let id = &data[pos..pos + 4];
-        let size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
-        let body = pos + 8;
-        if id == b"smpl" && body + 36 <= data.len() {
-            let rd = |o: usize| u32::from_le_bytes(data[body + o..body + o + 4].try_into().unwrap());
-            let note = rd(12);
-            let frac = rd(16);
-            let nloops = rd(28);
-            let mut meta = SampleMeta {
-                root_note: Some(note.min(127) as u8),
-                fine_cents: (frac as f64 / 4294967296.0 * 100.0) as f32,
-                loop_points: None,
-            };
-            if nloops > 0 && body + 36 + 24 <= data.len() {
-                let s = rd(36 + 8) as usize;
-                let e = rd(36 + 12) as usize;
-                meta.loop_points = Some((s, e + 1));
-            }
-            return Some(meta);
+    loop {
+        let mut c = [0u8; 8];
+        f.read_exact(&mut c).ok()?;
+        let size = u32::from_le_bytes([c[4], c[5], c[6], c[7]]) as u64;
+        if &c[0..4] != b"smpl" {
+            f.seek(SeekFrom::Current((size + (size & 1)) as i64)).ok()?;
+            continue;
         }
-        pos = body + size + (size & 1);
+        let mut b = Vec::new();
+        f.take(36 + 24).read_to_end(&mut b).ok()?;
+        if b.len() < 36 {
+            return None;
+        }
+        let rd = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        let loops = rd(28) > 0 && b.len() >= 36 + 24;
+        return Some(SampleMeta {
+            root_note: Some(rd(12).min(127) as u8),
+            fine_cents: (rd(16) as f64 / 4294967296.0 * 100.0) as f32,
+            loop_points: loops.then(|| (rd(36 + 8) as usize, rd(36 + 12) as usize + 1)),
+        });
     }
-    None
 }
 
 // ---------------------------------------------------------------------------

@@ -2301,7 +2301,7 @@ fn patch(c: &mut FilmClip, p: &Patch) -> Result<()> {
             if !spec.sane() {
                 bail!("style: outline_w goes from 0 to 1");
             }
-            if let Some(f) = spec.font.as_ref().filter(|f| !f.is_file()) {
+            if let Some(f) = spec.font.as_ref().filter(|f| !crate::platform::is_project_file(f)) {
                 bail!("style: {} is not a font file", f.display());
             }
         }

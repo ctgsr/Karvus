@@ -114,7 +114,7 @@ pub(super) fn layout(spec: &TextSpec, f: &FontArc, h: u32) -> Vec<Letter> {
 
 pub(super) fn font(spec: &TextSpec) -> FontArc {
     // (projects come from other people: only a plain file, not a pipe or a device, and no giant)
-    let read = |p: &PathBuf| std::fs::metadata(p).ok().filter(|m| m.is_file() && m.len() <= MAX_FONT).and_then(|_| std::fs::read(p).ok());
+    let read = |p: &PathBuf| crate::platform::stat(p).ok().filter(|m| m.is_file() && m.len() <= MAX_FONT).and_then(|_| std::fs::read(p).ok());
     if let Some(f) = spec.font.as_ref().and_then(read).and_then(|b| FontArc::try_from_vec(b).ok()) {
         return f;
     }

@@ -900,7 +900,7 @@ fn start_with(path: PathBuf, mut d: Detect, use_cache: bool) -> ScanJob {
 
 pub(crate) fn cache_file(path: &Path, d: &Detect) -> Option<PathBuf> {
     use sha2::{Digest, Sha256};
-    let meta = std::fs::metadata(path).ok()?;
+    let meta = crate::platform::stat(path).ok()?;
     let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
     let canon = path.canonicalize().ok()?;
     let key = format!("{VERSION}|{}|{mtime}|{}|{}", canon.display(), meta.len(), serde_json::to_string(d).ok()?);

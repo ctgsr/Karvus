@@ -7,6 +7,7 @@ use super::model::Ease;
 use super::motion::Onsets;
 use super::text::{self, TextSpec};
 use ab_glyph::{Font, PxScale};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -266,6 +267,7 @@ impl TextSnap {
 
     /// The picture at song time `t` (which is `beat`), 16:9 and `h` high.
     pub fn draw(&self, t: f64, beat: f64, h: u32) -> Image {
+        let _p = crate::prof::scope("video: moving text");
         let h = h.clamp(16, 2160);
         let most = self.anims.iter().map(|a| a.scale).fold(1.0f32, f32::max).min(4.0);
         let set = set(&self.spec, h, most);
@@ -359,8 +361,15 @@ impl TextSnap {
                     continue;
                 }
                 let col = if edge { outline } else { p.color };
-                for y in p.clip[1]..p.clip[3] {
-                    for x in p.clip[0]..p.clip[2] {
+                let rows = p.clip[1].max(0) as usize..p.clip[3].max(p.clip[1]).max(0) as usize;
+                let (xa, xb) = (p.clip[0], p.clip[2]);
+                if rows.is_empty() || xa >= xb {
+                    continue;
+                }
+                let band = &mut acc[rows.start * w as usize..rows.end * w as usize];
+                let draw = |(j, row): (usize, &mut [[f32; 4]])| {
+                    let y = (rows.start + j) as i32;
+                    for x in xa..xb {
                         let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
                         let (sx, sy) = (p.m[0] * fx + p.m[2] * fy + p.m[4], p.m[1] * fx + p.m[3] * fy + p.m[5]);
                         let mut a = Sprite::at(v, p.s.w, p.s.h, sx, sy) * p.alpha;
@@ -370,21 +379,29 @@ impl TextSnap {
                             a *= (1.0 - f) / (1.0 - p.alpha * f);
                         }
                         if a > 0.002 {
-                            let o = &mut acc[(y * wi + x) as usize];
+                            let o = &mut row[x as usize];
                             for k in 0..3 {
                                 o[k] = col[k] * a + o[k] * (1.0 - a);
                             }
                             o[3] = a + o[3] * (1.0 - a);
                         }
                     }
+                };
+                // (small letters aren't worth the threads)
+                if rows.len() * (xb - xa) as usize > 20_000 {
+                    band.par_chunks_mut(w as usize).enumerate().for_each(draw);
+                } else {
+                    band.chunks_mut(w as usize).enumerate().for_each(draw);
                 }
             }
         }
         let rim = if self.spec.outline_w > 0.0 { self.spec.outline } else { self.spec.color };
-        for (o, p) in img.px.chunks_exact_mut(4).zip(&acc) {
-            let c = if p[3] > 0.0 { [0, 1, 2].map(|k| (p[k] / p[3]).round() as u8) } else { rim };
-            o.copy_from_slice(&[c[0], c[1], c[2], (p[3] * 255.0).round() as u8]);
-        }
+        img.px.par_chunks_mut(w as usize * 4).zip(acc.par_chunks(w as usize)).for_each(|(row, acc)| {
+            for (o, p) in row.chunks_exact_mut(4).zip(acc) {
+                let c = if p[3] > 0.0 { [0, 1, 2].map(|k| (p[k] / p[3] + 0.5) as u8) } else { rim };
+                o.copy_from_slice(&[c[0], c[1], c[2], (p[3] * 255.0 + 0.5) as u8]);
+            }
+        });
         img
     }
 }

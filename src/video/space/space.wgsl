@@ -167,6 +167,19 @@ struct Out {
     return g.sun_vp * vec4<f32>(dot(v.m0, p), dot(v.m1, p), dot(v.m2, p), 1.0);
 }
 
+// Half as big: the next smaller version of a picture.
+@fragment fn halve_fs(i: SkyOut) -> @location(0) vec4<f32> {
+    let at = vec2<i32>(i.pos.xy) * 2;
+    let most = vec2<i32>(textureDimensions(pic)) - 1;
+    return (textureLoad(pic, min(at, most), 0) + textureLoad(pic, min(at + vec2<i32>(1, 0), most), 0) + textureLoad(pic, min(at + vec2<i32>(0, 1), most), 0) + textureLoad(pic, min(at + 1, most), 0)) * 0.25;
+}
+
+// The compositor takes plain colours beside their opacity.
+@fragment fn plain_fs(i: SkyOut) -> @location(0) vec4<f32> {
+    let c = textureLoad(pic, vec2<i32>(i.pos.xy), 0);
+    return vec4<f32>(c.rgb / select(c.a, 1.0, c.a <= 0.0), c.a);
+}
+
 @fragment fn copy_fs(i: SkyOut) -> @location(0) vec4<f32> {
     return textureLoad(pic, vec2<i32>(i.pos.xy), 0);
 }

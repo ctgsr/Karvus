@@ -16,8 +16,101 @@ use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Where frames come from (preview and export decode at different sizes).
-pub type Frames<'a> = &'a (dyn Fn(&Path) -> Option<Arc<Source>> + Sync);
+/// Where frames come from (preview and export decode at different sizes), and who draws.
+#[derive(Clone, Copy)]
+pub struct Frames<'a> {
+    get: &'a (dyn Fn(&Path) -> Option<Arc<Source>> + Sync),
+    /// The graphics card draws: pictures inside pictures are only described (`Later`), so
+    /// nothing goes there and back. Otherwise all is worked out here.
+    pub(super) card: bool,
+}
+
+impl<'a, F: Fn(&Path) -> Option<Arc<Source>> + Sync> From<&'a F> for Frames<'a> {
+    fn from(get: &'a F) -> Self {
+        Self { get, card: false }
+    }
+}
+
+impl<'a> Frames<'a> {
+    pub(super) fn on_card(self) -> Self {
+        Self { card: true, ..self }
+    }
+    pub(super) fn on_cpu(self) -> Self {
+        Self { card: false, ..self }
+    }
+    pub(super) fn of(&self, p: &Path) -> Option<Arc<Source>> {
+        (self.get)(p)
+    }
+}
+
+/// A picture the graphics card makes when the frame is drawn, `w` × `h`.
+pub(super) struct Later {
+    pub(super) w: u32,
+    pub(super) h: u32,
+    pub(super) how: How,
+    /// What cuts it (only a see-through one).
+    pub(super) cut: Option<Cut>,
+}
+
+pub(super) enum How {
+    /// Cells over a colour, or over nothing.
+    Cells(Option<[u8; 3]>, Vec<Prepared>),
+    Frame(Ready),
+}
+
+pub(super) enum Cut {
+    /// Masks.
+    Cover(Arc<super::mask::Cover>),
+    /// Another picture of the same size, by how opaque or bright it is.
+    Matte { by: Arc<Later>, luma: bool, invert: bool },
+}
+
+/// A picture that is only on the graphics card.
+#[derive(Clone)]
+pub(super) enum Far {
+    Later(Arc<Later>),
+    Made(super::gpu::Made),
+}
+
+/// The size of a picture that is somewhere else.
+pub(super) fn hollow(w: u32, h: u32) -> Arc<Image> {
+    Arc::new(Image { w, h, px: Vec::new() })
+}
+
+/// One scene's background and cells.
+pub(super) type Drawn = ([u8; 3], Vec<Prepared>);
+
+/// A `Plan` with its cells prepared: all the card needs to draw it.
+pub(super) enum Ready {
+    /// Whitened by the last one.
+    One(Drawn, f32),
+    Two(Drawn, Drawn, Transition, f32),
+}
+
+/// The plan of a moment, ready for the card.
+pub(super) fn ready_plan(snap: &VideoSnap, t: f64, w: f32, h: f32, k: f32, frames: Frames) -> Ready {
+    let scene = |sc: usize| -> Drawn {
+        let (bg, list) = scene_list(snap, sc, t, w, h, k, frames);
+        (bg, prepare_list(&list, t, k, frames))
+    };
+    match plan(snap, t, w, h, k, frames) {
+        Plan::Scene(sc) => Ready::One(scene(sc), 0.0),
+        Plan::Flash(sc, a) => Ready::One(scene(sc), a),
+        Plan::Cells(bg, list) => Ready::One((bg, prepare_list(&list, t, k, frames)), 0.0),
+        Plan::Two(prev, cur, tr, e) => Ready::Two(scene(prev), scene(cur), tr, e as f32),
+    }
+}
+
+/// A whole moment for the card: the plan, and what is drawn over it.
+pub(super) fn ready(snap: &VideoSnap, t: f64, w: u32, h: u32, frames: Frames) -> (Ready, Vec<Prepared>) {
+    let snap = &*snap.at(t);
+    let k = h as f32 / snap.height.max(1) as f32;
+    let (w, h) = (w as f32, h as f32);
+    let main = ready_plan(snap, t, w, h, k, frames);
+    let over = over_scene(snap, t, w, h, k, frames);
+    let over = if over.is_empty() { Vec::new() } else { prepare_list(&over, t, k, frames) };
+    (main, over)
+}
 
 /// Where a placement's picture comes from.
 #[derive(Clone)]
@@ -32,6 +125,7 @@ pub(super) enum Pix<'a> {
     Text(&'a super::textfx::TextSnap),
     /// A picture made already (see-through where it is).
     Still(Arc<Image>),
+    Later(Arc<Later>),
     /// All that is under it (an adjustment layer: `on_top_of` fills it in).
     Below,
 }
@@ -111,7 +205,11 @@ impl<'a> Placement<'a> {
 
     /// A finished picture in its place.
     fn still(snap: &'a VideoSnap, img: Arc<Image>, rect: [f32; 4], frame: (f32, f32)) -> Self {
-        Self { pix: Pix::Still(img), fit: Some(Fit::Stretch), flipped: true, chain: Some(Vec::new()), ..Self::new(snap, Some(still_layer()), rect, frame) }
+        Self::made(snap, Pix::Still(img), rect, frame)
+    }
+
+    fn made(snap: &'a VideoSnap, pix: Pix<'a>, rect: [f32; 4], frame: (f32, f32)) -> Self {
+        Self { pix, fit: Some(Fit::Stretch), flipped: true, chain: Some(Vec::new()), ..Self::new(snap, Some(still_layer()), rect, frame) }
     }
 
     /// The effects that are on, in order, and how many of them come before the clip's own.
@@ -220,6 +318,8 @@ pub(super) struct Mask {
     pub(super) dist: Vec<f32>,
     /// Blurred alpha (shadow).
     pub(super) soft: Vec<f32>,
+    /// How far the blur reaches, in mask pixels (the card works both out itself).
+    pub(super) blur: usize,
     pub(super) outline: Option<([f32; 3], f32, f32, f32)>,
     /// (colour, offset x, offset y, opacity)
     pub(super) shadow: Option<([f32; 3], f32, f32, f32)>,
@@ -248,7 +348,9 @@ impl Mask {
 }
 
 pub(super) struct Prepared {
+    /// Only its size when the picture is `far`.
     pub(super) img: Arc<Image>,
+    pub(super) far: Option<Far>,
     pub(super) clip: [i32; 4],
     pub(super) cx: f32,
     pub(super) cy: f32,
@@ -471,33 +573,93 @@ pub(super) fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<P
         None => prepare_one(p, t, k, frames)?,
     };
     match p.item.and_then(|i| i.matte) {
-        Some(m) if p.depth < DEEPEST => matted(p, &pr, &m, t, k, frames),
+        Some(m) if p.depth < DEEPEST => matted(p, pr, &m, t, k, frames),
         _ => Some(pr),
     }
 }
 
 /// `pr` with the matte's track cutting it, as a picture of the whole frame.
-fn matted(p: &Placement, pr: &Prepared, m: &super::film::Matte, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
+fn matted(p: &Placement, pr: Prepared, m: &super::film::Matte, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
     let (w, h) = (p.frame.0.round().max(1.0) as u32, p.frame.1.round().max(1.0) as u32);
-    let mut img = to_fine(pr, w, h);
+    let whole = [0.0, 0.0, w as f32, h as f32];
+    if frames.card {
+        let Some(by) = p.film.and_then(|f| track_later(p.snap, f, m.track, t, k, p.frame, p.depth + 1, frames)) else { return m.invert.then_some(pr) };
+        let blend = pr.blend;
+        let all = Later { w, h, how: How::Cells(None, vec![pr]), cut: Some(Cut::Matte { by: Arc::new(by), luma: m.luma, invert: m.invert }) };
+        let q = Placement::made(p.snap, Pix::Later(Arc::new(all)), whole, p.frame);
+        return Some(Prepared { blend, ..prepare_one(&q, 0.0, k, frames)? });
+    }
+    let mut img = to_fine(&pr, w, h);
     let by = p.film.and_then(|f| track_image(p.snap, f, m.track, t, k, p.frame, p.depth + 1, frames)).unwrap_or_else(|| Fine::new(w, h));
     img.data.par_iter_mut().zip(&by.data).for_each(|(a, b)| {
         let c = if m.luma { 0.2126 * b[0] + 0.7152 * b[1] + 0.0722 * b[2] } else { b[3] }.clamp(0.0, 1.0);
         let c = if m.invert { 1.0 - c } else { c };
         a.iter_mut().for_each(|v| *v *= c);
     });
-    let q = Placement::still(p.snap, Arc::new(to_plain(&img)), [0.0, 0.0, w as f32, h as f32], p.frame);
+    let q = Placement::still(p.snap, Arc::new(to_plain(&img)), whole, p.frame);
     Some(Prepared { blend: pr.blend, ..prepare_one(&q, 0.0, k, frames)? })
+}
+
+/// The clips of a film track at `t`, if there are any (and it isn't too deep inside others).
+fn on_track(film: &FilmSnap, track: u64, t: f64, depth: u8) -> Option<Vec<&FilmItem>> {
+    let items: Vec<&FilmItem> = film.items.iter().filter(|i| i.track == track && i.start <= t + 1e-9 && t + 1e-9 < i.end).collect();
+    (!items.is_empty() && depth <= DEEPEST).then_some(items)
 }
 
 /// What a film track shows at `t` by itself, in a frame of its own.
 #[allow(clippy::too_many_arguments)]
 fn track_image(snap: &VideoSnap, film: &FilmSnap, track: u64, t: f64, k: f32, frame: (f32, f32), depth: u8, frames: Frames) -> Option<Fine> {
-    let items: Vec<&FilmItem> = film.items.iter().filter(|i| i.track == track && i.start <= t + 1e-9 && t + 1e-9 < i.end).collect();
-    if items.is_empty() || depth > DEEPEST {
-        return None;
+    if frames.card {
+        return track_later(snap, film, track, t, k, frame, depth, frames).map(|l| super::gpu::read_fine(l));
     }
-    Some(film_image(snap, film, &items, t, k, frame, depth, frames))
+    Some(film_image(snap, film, &on_track(film, track, t, depth)?, t, k, frame, depth, frames))
+}
+
+/// `track_image` for the card.
+#[allow(clippy::too_many_arguments)]
+fn track_later(snap: &VideoSnap, film: &FilmSnap, track: u64, t: f64, k: f32, frame: (f32, f32), depth: u8, frames: Frames) -> Option<Later> {
+    Some(film_later(snap, film, &on_track(film, track, t, depth)?, t, k, frame, depth, frames))
+}
+
+/// `film_image` for the card.
+#[allow(clippy::too_many_arguments)]
+fn film_later(snap: &VideoSnap, film: &FilmSnap, items: &[&FilmItem], t: f64, k: f32, frame: (f32, f32), depth: u8, frames: Frames) -> Later {
+    let (w, h) = (frame.0.round().max(1.0) as u32, frame.1.round().max(1.0) as u32);
+    let whole = |how: How| Placement::made(snap, Pix::Later(Arc::new(Later { w, h, how, cut: None })), [0.0, 0.0, w as f32, h as f32], frame);
+    let place = |items: Vec<_>| film_placements(snap, film, items, t, frame.0, frame.1, depth);
+    let mut cells: Vec<Prepared> = Vec::new();
+    let mut run: Vec<&FilmItem> = Vec::new();
+    for i in items {
+        match &i.pic {
+            Pic::Song => {
+                run.clear();
+                cells.clear();
+                if depth < DEEPEST {
+                    let alone = VideoSnap { film: None, ..snap.clone() };
+                    let all = whole(How::Frame(ready_plan(&alone, t, w as f32, h as f32, k, frames)));
+                    cells.extend(prepare_one(&all, 0.0, k, frames));
+                }
+            }
+            Pic::Adjust(_) => {
+                cells.extend(prepare_list(&place(std::mem::take(&mut run)), t, k, frames));
+                let below = whole(How::Cells(None, std::mem::take(&mut cells)));
+                let mut kept = true;
+                for mut p in place(vec![*i]) {
+                    p.pix = below.pix.clone();
+                    let all = p.alpha >= 1.0 && i.masks.is_empty() && i.matte.is_none();
+                    let v = prepare_list(&[p], t, k, frames);
+                    kept &= !(all && v.iter().all(|p| p.blend == BlendMode::Normal));
+                    cells.extend(v);
+                }
+                if kept {
+                    cells.splice(0..0, prepare_one(&below, 0.0, k, frames));
+                }
+            }
+            _ => run.push(i),
+        }
+    }
+    cells.extend(prepare_list(&place(run), t, k, frames));
+    Later { w, h, how: How::Cells(None, cells), cut: None }
 }
 
 /// These clips drawn over nothing.
@@ -544,6 +706,7 @@ fn film_image(snap: &VideoSnap, film: &FilmSnap, items: &[&FilmItem], t: f64, k:
 
 /// Prepared cells over a see-through picture.
 fn blend_into(out: &mut Fine, list: &[Prepared]) {
+    let _p = crate::prof::scope("video: blend into (CPU)");
     let w = out.width as usize;
     if list.is_empty() || w == 0 {
         return;
@@ -572,6 +735,7 @@ fn blend_into(out: &mut Fine, list: &[Prepared]) {
 
 /// A prepared cell alone, on nothing.
 fn to_fine(p: &Prepared, w: u32, h: u32) -> Fine {
+    let _p = crate::prof::scope("video: cell to picture (CPU)");
     let mut out = Fine::new(w, h);
     out.data.par_chunks_mut(w.max(1) as usize).enumerate().for_each(|(y, row)| {
         let y = y as i32;
@@ -587,6 +751,7 @@ fn to_fine(p: &Prepared, w: u32, h: u32) -> Fine {
 /// 8 bits, with plain colours beside their opacity; the colour of the edge goes on into what is
 /// see-through, so scaling leaves no dark rim.
 fn to_plain(f: &Fine) -> Image {
+    let _p = crate::prof::scope("video: to 8 bits");
     let mut img = Image::new(f.width, f.height);
     let w = f.width as usize;
     let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -652,27 +817,68 @@ fn stacked<'a>(p: &Placement<'a>, t: f64, k: f32, frames: Frames) -> Option<Opti
     if w < 1.0 || h < 1.0 || p.alpha <= 0.001 {
         return Some(None);
     }
+    let there = |rect: [f32; 4], pix: Pix<'a>, rest: Vec<VideoFx>| Placement {
+        rect,
+        pix,
+        fit: Some(Fit::Stretch),
+        lens: Lens::default(),
+        roam: Roam { rotate: p.roam.rotate, ..Default::default() },
+        chain: Some(rest),
+        unit: Some((w, h)),
+        flipped: true,
+        ..p.clone()
+    };
+    if frames.card && !any {
+        // only masks: the card cuts the picture itself
+        let (chain, base) = p.effects(layer, ev);
+        let (iw, ih) = (w.round().clamp(1.0, 4096.0), h.round().clamp(1.0, 4096.0));
+        let q = boxed(p, (iw, ih), chain[..base].to_vec());
+        let Some(cell) = prepare_one(&q, t, k, frames) else { return Some(None) };
+        let (iw, ih) = (iw as u32, ih as u32);
+        let cut = p.item.and_then(|i| super::mask::cover_kept(&i.masks, clip_beat(p, ev, t), iw as usize, ih as usize)).map(Cut::Cover);
+        let d = p.roam.wander(t, p.spb);
+        let r = [p.rect[0] + d.0 * w, p.rect[1] + d.1 * h, p.rect[2] + d.0 * w, p.rect[3] + d.1 * h];
+        let mut rest: Vec<VideoFx> = chain[..base].iter().filter(|f| f.kind == VideoFxType::Blend).cloned().collect();
+        rest.extend_from_slice(&chain[base..]);
+        return Some(Some(there(r, Pix::Later(Arc::new(Later { w: iw, h: ih, how: How::Cells(None, vec![cell]), cut })), rest)));
+    }
     Some(stack(p, t, k, frames, None).map(|(b, rest)| {
+        let d = p.roam.wander(t, p.spb);
+        if b.offset == [0.0; 2] && (b.img.width as f32, b.img.height as f32) == (w.round().clamp(1.0, 4096.0), h.round().clamp(1.0, 4096.0)) {
+            // no effect made it bigger: it goes exactly where the clip is, also between pixels
+            return there([p.rect[0] + d.0 * w, p.rect[1] + d.1 * h, p.rect[2] + d.0 * w, p.rect[3] + d.1 * h], Pix::Still(Arc::new(to_plain(&b.img))), rest);
+        }
         let size = [(w / k) as f64, (h / k) as f64];
         let b = centred(b, size);
         // back to the size it has in the frame
         let s = k as f64 / b.scale;
         let (hw, hh) = ((b.img.width as f64 * s * 0.5) as f32, (b.img.height as f64 * s * 0.5) as f32);
         let (mut cx, mut cy) = ((p.rect[0] + p.rect[2]) * 0.5, (p.rect[1] + p.rect[3]) * 0.5);
-        let d = p.roam.wander(t, p.spb);
         (cx, cy) = (cx + d.0 * w, cy + d.1 * h);
-        Placement {
-            rect: [cx - hw, cy - hh, cx + hw, cy + hh],
-            pix: Pix::Still(Arc::new(to_plain(&b.img))),
-            fit: Some(Fit::Stretch),
-            lens: Lens::default(),
-            roam: Roam { rotate: p.roam.rotate, ..Default::default() },
-            chain: Some(rest),
-            unit: Some((w, h)),
-            flipped: true,
-            ..p.clone()
-        }
+        there([cx - hw, cy - hh, cx + hw, cy + hh], Pix::Still(Arc::new(to_plain(&b.img))), rest)
     }))
+}
+
+/// The clip alone in a box of its own, through these effects.
+fn boxed<'a>(p: &Placement<'a>, (w, h): (f32, f32), chain: Vec<VideoFx>) -> Placement<'a> {
+    Placement { rect: [0.0, 0.0, w, h], alpha: 1.0, delay: 0.0, item: None, roam: Roam { crop: p.roam.crop, ..Default::default() }, chain: Some(chain), ..p.clone() }
+}
+
+/// Beats from the clip's (or note's) start.
+fn clip_beat(p: &Placement, ev: &Event, t: f64) -> f64 {
+    p.snap.tempo.beat(t) - p.item.map_or_else(|| p.snap.tempo.beat(ev.start), |i| i.motion.beat)
+}
+
+/// A cell alone, on nothing, for effects that need its pixels; on the card when that draws.
+fn cell_alone(pr: Prepared, w: u32, h: u32, cut: Option<Arc<super::mask::Cover>>, frames: Frames) -> Fine {
+    if frames.card {
+        return super::gpu::read_fine(Later { w, h, how: How::Cells(None, vec![pr]), cut: cut.map(Cut::Cover) });
+    }
+    let mut img = to_fine(&pr, w, h);
+    if let Some(c) = cut {
+        img.data.par_iter_mut().zip(&c.v).for_each(|(p, c)| p.iter_mut().for_each(|v| *v *= *c as f32 / 255.0));
+    }
+    img
 }
 
 /// The clip's picture through its effects: up to the last one that needs all of it (the rest
@@ -689,12 +895,9 @@ fn stack(p: &Placement, t: f64, k: f32, frames: Frames, upto: Option<usize>) -> 
     let (w, h) = (p.rect[2] - p.rect[0], p.rect[3] - p.rect[1]);
     let (iw, ih) = (w.round().clamp(1.0, 4096.0), h.round().clamp(1.0, 4096.0));
     let plain = Placement { rect: [0.0, 0.0, iw, ih], alpha: 1.0, delay: 0.0, item: None, ..p.clone() };
-    let q = Placement { roam: Roam { crop: p.roam.crop, ..Default::default() }, chain: Some(chain[..start].to_vec()), ..plain.clone() };
-    let mut img = to_fine(&prepare_one(&q, t, k, frames)?, iw as u32, ih as u32);
-    let clip_beat = p.snap.tempo.beat(t) - p.item.map_or_else(|| p.snap.tempo.beat(ev.start), |i| i.motion.beat);
-    if let Some(c) = super::mask::cover(masks, clip_beat, iw as usize, ih as usize) {
-        img.data.par_iter_mut().zip(&c).for_each(|(p, c)| p.iter_mut().for_each(|v| *v *= c));
-    }
+    let clip_beat = clip_beat(p, ev, t);
+    let cut = super::mask::cover_kept(masks, clip_beat, iw as usize, ih as usize);
+    let img = cell_alone(prepare_one(&boxed(p, (iw, ih), chain[..start].to_vec()), t, k, frames)?, iw as u32, ih as u32, cut, frames);
     let size = [(w / k) as f64, (h / k) as f64];
     let shapes: Vec<MaskShape> = masks
         .iter()
@@ -744,7 +947,7 @@ fn stack(p: &Placement, t: f64, k: f32, frames: Frames, upto: Option<usize>) -> 
             flipped: true,
             ..plain.clone()
         };
-        b.img = prepare_one(&q, t, k, frames).map_or_else(|| Fine::new(bw, bh), |p| to_fine(&p, bw, bh));
+        b.img = prepare_one(&q, t, k, frames).map_or_else(|| Fine::new(bw, bh), |p| cell_alone(p, bw, bh, None, frames));
         i = j;
     }
     // how it mixes with what is under it is for the end
@@ -807,7 +1010,7 @@ impl EffectHost for Host<'_, '_> {
         self.p.snap.sound.as_ref()?.part(id, start, frames, rate)
     }
     fn self_at(&self, t: f64, n: usize) -> Option<Buf> {
-        if self.p.depth >= DEEPEST || matches!(self.p.pix, Pix::Still(_)) {
+        if self.p.depth >= DEEPEST || matches!(self.p.pix, Pix::Still(_) | Pix::Later(_)) {
             return None;
         }
         let t = self.start + t;
@@ -843,6 +1046,7 @@ fn prepare_one(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared
         img.px.copy_from_slice(&[p.fill[0], p.fill[1], p.fill[2], 255]);
         return Some(Prepared {
             img: Arc::new(img),
+            far: None,
             clip,
             cx: (x0 + x1) * 0.5,
             cy: (y0 + y1) * 0.5,
@@ -882,9 +1086,19 @@ fn prepare_one(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared
     let at = if backwards { (ev.start + ev.end - at).clamp(ev.start, ev.end) } else { at };
     // (a hair early when going backwards: the frame ending there, not the one starting)
     let fine = || p.lens.zoom.max(1.0).min(4096.0 / w.max(h)).max(0.05);
+    let mut far = None;
+    let mut later = |l: Arc<Later>| {
+        let size = hollow(l.w, l.h);
+        far = Some(Far::Later(l));
+        size
+    };
     let (img, src_alpha) = match &p.pix {
         // as fine as it is seen (within reason, when it is zoomed far in)
-        Pix::Space(s) => (super::space::draw::render(p.snap, s, t, (w * fine()).round() as u32, (h * fine()).round() as u32, frames)?, !s.space.world.sky),
+        Pix::Space(s) => {
+            let (img, on_card) = super::space::draw::render(p.snap, s, t, (w * fine()).round() as u32, (h * fine()).round() as u32, frames)?;
+            far = on_card.map(Far::Made);
+            (img, !s.space.world.sky)
+        }
         Pix::Comp(f, by) => {
             if p.depth >= DEEPEST {
                 return None;
@@ -893,15 +1107,21 @@ fn prepare_one(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared
             let (fw, fh) = ((p.frame.0 * fine()).round().max(1.0), (p.frame.1 * fine()).round().max(1.0));
             let t = p.snap.tempo.secs((p.snap.tempo.beat(t) + by).max(0.0));
             let items: Vec<&FilmItem> = f.items.iter().filter(|i| i.shown && i.start <= t + 1e-9 && t + 1e-9 < i.end).collect();
-            (Arc::new(to_plain(&film_image(p.snap, f, &items, t, k * fw / p.frame.0, (fw, fh), p.depth + 1, frames))), true)
+            let k = k * fw / p.frame.0;
+            if frames.card {
+                (later(Arc::new(film_later(p.snap, f, &items, t, k, (fw, fh), p.depth + 1, frames))), true)
+            } else {
+                (Arc::new(to_plain(&film_image(p.snap, f, &items, t, k, (fw, fh), p.depth + 1, frames))), true)
+            }
         }
         Pix::Text(x) => (Arc::new(x.draw(t, p.snap.tempo.beat(t), (h * fine()).round().max(1.0) as u32)), true),
         Pix::Still(i) => (i.clone(), true),
+        Pix::Later(l) => (later(l.clone()), true),
         Pix::Below => return None,
         Pix::File => {
             let path = layer.sources.get(ev.source)?;
             let secs = p.item.and_then(|i| i.motion.time(p.snap.tempo.beat(t))).unwrap_or_else(|| ev.src_time(at) - if ev.rate < 0.0 { 1e-4 } else { 0.0 });
-            (frames(path)?.frame_at(secs)?, super::text::is_text(path))
+            (frames.of(path)?.frame_at(secs)?, super::text::is_text(path))
         }
     };
     let cr = p.roam.crop_rect();
@@ -1237,6 +1457,7 @@ fn prepare_one(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared
     let clip = if reach > 0 && cell.is_none() { [clip[0] - reach, clip[1] - reach, clip[2] + reach, clip[3] + reach].map(|v| v.max(0)) } else { clip };
     let mut pr = Prepared {
         img,
+        far,
         clip,
         cx,
         cy,
@@ -1263,7 +1484,7 @@ fn prepare_one(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared
         src_alpha,
     };
     if outline.is_some() || shadow.is_some() {
-        pr.mask = Some(build_mask(&pr, outline, shadow));
+        pr.mask = Some(build_mask(&pr, outline, shadow, frames.card));
     }
     Some(pr)
 }
@@ -1275,18 +1496,34 @@ fn hsv(h: f32, s: f32, v: f32) -> [f32; 3] {
 
 /// The cell's drawn alpha on a coarse grid over its clip, turned into a distance field
 /// (outline) and a blurred copy (shadow).
-fn build_mask(p: &Prepared, outline: Option<([f32; 3], f32, f32, f32)>, shadow: Option<(f32, f32, f32, f32, f32)>) -> Mask {
+fn build_mask(p: &Prepared, outline: Option<([f32; 3], f32, f32, f32)>, shadow: Option<(f32, f32, f32, f32, f32)>, card: bool) -> Mask {
+    let _p = crate::prof::scope("video: outline and shadow masks");
     let [x0, y0, x1, y1] = p.clip;
     let (cw, ch) = ((x1 - x0).max(1) as f32, (y1 - y0).max(1) as f32);
     let f = (cw.max(ch) / 360.0).max(1.0);
     let (w, h) = ((cw / f).ceil() as usize + 1, (ch / f).ceil() as usize + 1);
-    let mut base = vec![0.0f32; w * h];
-    for j in 0..h {
-        for i in 0..w {
-            let (sx, sy) = (x0 as f32 + (i as f32 + 0.5) * f, y0 as f32 + (j as f32 + 0.5) * f);
-            base[j * w + i] = shade(p, sx as i32, sy as i32, sx, sy).map(|x| x.1).unwrap_or(0.0);
-        }
+    let made = Mask {
+        x0: x0 as f32,
+        y0: y0 as f32,
+        f,
+        w,
+        h,
+        dist: Vec::new(),
+        soft: Vec::new(),
+        blur: shadow.map_or(0, |s| (s.2 / f / 1.7).round() as usize),
+        outline,
+        shadow: shadow.map(|(dx, dy, _, op, br)| ([br; 3], dx, dy, op)),
+    };
+    if card {
+        return made;
     }
+    let mut base = vec![0.0f32; w * h];
+    base.par_chunks_mut(w).enumerate().for_each(|(j, row)| {
+        for (i, o) in row.iter_mut().enumerate() {
+            let (sx, sy) = (x0 as f32 + (i as f32 + 0.5) * f, y0 as f32 + (j as f32 + 0.5) * f);
+            *o = shade(p, sx as i32, sy as i32, sx, sy).map(|x| x.1).unwrap_or(0.0);
+        }
+    });
     // chamfer distance to the shape, in mask pixels
     let mut dist: Vec<f32> = base.iter().map(|a| if *a > 0.5 { 0.0 } else { 1e6 }).collect();
     if outline.is_some() {
@@ -1319,9 +1556,9 @@ fn build_mask(p: &Prepared, outline: Option<([f32; 3], f32, f32, f32)>, shadow: 
     }
     // box blur, three passes each way
     let mut soft = Vec::new();
-    if let Some(s) = shadow {
+    if shadow.is_some() {
         soft = base.clone();
-        let r = (s.2 / f / 1.7).round() as usize;
+        let r = made.blur;
         if r > 0 {
             let mut tmp = vec![0.0f32; w * h];
             for _ in 0..3 {
@@ -1347,17 +1584,7 @@ fn build_mask(p: &Prepared, outline: Option<([f32; 3], f32, f32, f32)>, shadow: 
             }
         }
     }
-    Mask {
-        x0: x0 as f32,
-        y0: y0 as f32,
-        f,
-        w,
-        h,
-        dist,
-        soft,
-        outline: outline.map(|(c, th, soft, op)| (c, th, soft, op)),
-        shadow: shadow.map(|(dx, dy, _, op, br)| ([br; 3], dx, dy, op)),
-    }
+    Mask { dist, soft, ..made }
 }
 
 #[inline]
@@ -1917,9 +2144,13 @@ fn with_echoes<'a>(list: &[Placement<'a>]) -> Vec<Placement<'a>> {
 /// The cells of `list` (with their echoes) ready to draw, in z order. Frames are fetched (and
 /// JPEG-decoded) in parallel.
 pub(super) fn prepare_list(list: &[Placement], t: f64, k: f32, frames: Frames) -> Vec<Prepared> {
+    let _p = crate::prof::scope("video: prepare");
     let echoed = with_echoes(list);
     let list = &echoed[..];
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 12);
+    if list.len() < 2 {
+        return list.iter().filter_map(|p| prepare(p, t, k, frames)).collect();
+    }
     let mut prepared: Vec<Option<Prepared>> = Vec::new();
     std::thread::scope(|s| {
         let hs: Vec<_> = list.chunks(list.len().div_ceil(threads).max(1)).map(|ch| s.spawn(move || ch.iter().map(|p| prepare(p, t, k, frames)).collect::<Vec<_>>())).collect();
@@ -1932,6 +2163,7 @@ pub(super) fn prepare_list(list: &[Placement], t: f64, k: f32, frames: Frames) -
 
 /// Rasterise placements (in z order) on top of `out`.
 fn draw(out: &mut Image, list: &[Placement], t: f64, k: f32, frames: Frames) {
+    let _p = crate::prof::scope("video: draw (CPU)");
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 12);
     let prepared = prepare_list(list, t, k, frames);
     if prepared.is_empty() {
@@ -1959,7 +2191,8 @@ fn render_scene(snap: &VideoSnap, sc: usize, t: f64, out: &mut Image, k: f32, fr
 
 /// Draw the frame at song time `t` (seconds) into `out` (any size: the layout scales).
 /// With motion blur, several moments up to `t` are averaged.
-pub fn render(snap: &VideoSnap, t: f64, out: &mut Image, frames: Frames) {
+pub fn render<'a>(snap: &VideoSnap, t: f64, out: &mut Image, frames: impl Into<Frames<'a>>) {
+    let frames = frames.into();
     let (n, span) = snap.blur;
     if n < 2 || span <= 0.0 {
         return render_at(snap, t, out, frames);
@@ -1995,7 +2228,7 @@ pub(super) fn plan<'a>(snap: &'a VideoSnap, t: f64, w: f32, h: f32, k: f32, fram
     if let Some(f) = &snap.film {
         let (clips, song, _) = f.at(t);
         if !song {
-            return Plan::Cells(f.bg, on_top_of(film_placements(snap, f, clips, t, w, h, 0), t, w, h, k, frames, || plain(f.bg, w, h)));
+            return Plan::Cells(f.bg, on_top_of(film_placements(snap, f, clips, t, w, h, 0), t, w, h, k, frames, || plain(f.bg, w, h), || plain_later(f.bg, w, h)));
         }
     }
     let (prev, cur, tr, p, curve) = snap.transition_at(t);
@@ -2102,7 +2335,11 @@ pub(super) fn scene_list<'a>(snap: &'a VideoSnap, sc: usize, t: f64, w: f32, h: 
 fn under_scene<'a>(snap: &'a VideoSnap, bg: [u8; 3], t: f64, w: f32, h: f32, k: f32, frames: Frames) -> ([u8; 3], Vec<Placement<'a>>) {
     let Some(f) = &snap.film else { return (bg, Vec::new()) };
     let (under, _, _) = f.at(t);
-    if under.is_empty() { (bg, Vec::new()) } else { (f.bg, on_top_of(film_placements(snap, f, under, t, w, h, 0), t, w, h, k, frames, || plain(f.bg, w, h))) }
+    if under.is_empty() { (bg, Vec::new()) } else { (f.bg, on_top_of(film_placements(snap, f, under, t, w, h, 0), t, w, h, k, frames, || plain(f.bg, w, h), || plain_later(f.bg, w, h))) }
+}
+
+fn plain_later(bg: [u8; 3], w: f32, h: f32) -> Later {
+    Later { w: w as u32, h: h as u32, how: How::Cells(Some(bg), Vec::new()), cut: None }
 }
 
 fn plain(bg: [u8; 3], w: f32, h: f32) -> Image {
@@ -2112,10 +2349,41 @@ fn plain(bg: [u8; 3], w: f32, h: f32) -> Image {
 }
 
 /// `list` with its adjustment layers given what is under them: up to the last one, everything
-/// becomes one picture. `base` is what is under the list.
-fn on_top_of<'a>(mut list: Vec<Placement<'a>>, t: f64, w: f32, h: f32, k: f32, frames: Frames, base: impl FnOnce() -> Image) -> Vec<Placement<'a>> {
+/// becomes one picture. `base` is what is under the list (`card_base` for the card).
+#[allow(clippy::too_many_arguments)]
+fn on_top_of<'a>(mut list: Vec<Placement<'a>>, t: f64, w: f32, h: f32, k: f32, frames: Frames, base: impl FnOnce() -> Image, card_base: impl FnOnce() -> Later) -> Vec<Placement<'a>> {
     let Some(last) = list.iter().rposition(|p| matches!(p.pix, Pix::Below)) else { return list };
     let snap = list[last].snap;
+    if frames.card {
+        let rest = list.split_off(last + 1);
+        let mut top = list.pop();
+        let mut img = Arc::new(card_base());
+        let mut run: Vec<Placement> = Vec::new();
+        let onto = |img: &Arc<Later>, run: &mut Vec<Placement>| {
+            if run.is_empty() {
+                return img.clone();
+            }
+            let mut cells: Vec<Prepared> = prepare_one(&Placement::made(snap, Pix::Later(img.clone()), [0.0, 0.0, w, h], (w, h)), 0.0, k, frames).into_iter().collect();
+            cells.extend(prepare_list(run, t, k, frames));
+            run.clear();
+            Arc::new(Later { w: w as u32, h: h as u32, how: How::Cells(Some([0; 3]), cells), cut: None })
+        };
+        for mut p in list {
+            if matches!(p.pix, Pix::Below) {
+                img = onto(&img, &mut run);
+                p.pix = Pix::Later(img.clone());
+            }
+            run.push(p);
+        }
+        img = onto(&img, &mut run);
+        if let Some(p) = &mut top {
+            p.pix = Pix::Later(img.clone());
+        }
+        let mut out = vec![Placement::made(snap, Pix::Later(img), [0.0, 0.0, w, h], (w, h))];
+        out.extend(top);
+        out.extend(rest);
+        return out;
+    }
     let mut img = base();
     let rest = list.split_off(last + 1);
     let mut top = list.pop();
@@ -2163,7 +2431,7 @@ fn film_placements<'a>(snap: &'a VideoSnap, film: &'a FilmSnap, items: Vec<&'a F
 /// What a track's layer shows at `t` by itself, `w` × `h`, for a screen in a 3D scene; and how
 /// lit it is. After its note it holds the last frame while the light goes down, before its
 /// first one it waits, dark, on that one's first frame.
-pub(super) fn cell_image(snap: &VideoSnap, layer: &Layer, voice: u32, t: f64, (w, h): (u32, u32), frames: Frames) -> Option<(Arc<Image>, f32)> {
+pub(super) fn cell_image(snap: &VideoSnap, layer: &Layer, voice: u32, t: f64, (w, h): (u32, u32), frames: Frames) -> Option<(Arc<Image>, Option<Arc<Later>>, f32)> {
     let left = |end: f64| (1.0 - (t - end).max(0.0) as f32 / 0.3).clamp(0.0, 1.0);
     let (t, lit) = match layer.active_voice(t, voice) {
         Some((e, _)) => (t, left(e.end)),
@@ -2176,16 +2444,19 @@ pub(super) fn cell_image(snap: &VideoSnap, layer: &Layer, voice: u32, t: f64, (w
             }
         }
     };
-    let mut out = Image::new(w, h);
-    fill(&mut out, [0; 3]);
     let p = Placement { voice, ..Placement::new(snap, Some(layer), [0.0, 0.0, w as f32, h as f32], (w as f32, h as f32)) };
     let k = h as f32 / snap.height.max(1) as f32;
     // (the screens of a scene are drawn side by side already: no threads for each)
     let list: Vec<Prepared> = with_echoes(&[p]).iter().filter_map(|p| prepare(p, t, k, frames)).collect();
+    if frames.card {
+        return Some((hollow(w, h), Some(Arc::new(Later { w, h, how: How::Cells(Some([0; 3]), list), cut: None })), lit));
+    }
+    let mut out = Image::new(w, h);
+    fill(&mut out, [0; 3]);
     for p in &list {
         raster(p, &mut out.px, 0, w as i32);
     }
-    Some((Arc::new(out), lit))
+    Some((Arc::new(out), None, lit))
 }
 
 /// The film clips over the song's picture, drawn last (its transitions don't move them).
@@ -2196,7 +2467,7 @@ pub(super) fn over_scene<'a>(snap: &'a VideoSnap, t: f64, w: f32, h: f32, k: f32
                 let mut img = Image::new(w as u32, h as u32);
                 draw_plan(snap, t, &mut img, k, frames);
                 img
-            }),
+            }, || Later { w: w as u32, h: h as u32, how: How::Frame(ready_plan(snap, t, w, h, k, frames)), cut: None }),
             _ => Vec::new(),
         },
         None => Vec::new(),

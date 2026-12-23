@@ -627,6 +627,21 @@ fn over(dst: vec4<f32>, col: vec3<f32>, a: f32) -> vec4<f32> {
     return vec4<f32>(s * a + dst.rgb * (1.0 - a), a + dst.a * (1.0 - a));
 }
 
+// How opaque the cell is at the points of its coarse mask (compose::build_mask).
+@vertex
+fn vs_all(@builtin(vertex_index) i: u32) -> VOut {
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    var o: VOut;
+    o.pos = vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
+    return o;
+}
+
+@fragment
+fn fs_alpha(in: VOut) -> @location(0) vec4<f32> {
+    let p = c.mask.xy + (floor(in.pos.xy) + 0.5) * c.mask.z;
+    return vec4<f32>(shade(i32(p.x), i32(p.y), p.x, p.y).a, 0.0, 0.0, 1.0);
+}
+
 @fragment
 fn fs(in: VOut) -> @location(0) vec4<f32> {
     let x = i32(floor(in.pos.x));

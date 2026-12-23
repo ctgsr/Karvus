@@ -39,7 +39,7 @@ pub struct Model {
 pub fn load(path: &Path) -> Result<Arc<Model>> {
     type Kept = (PathBuf, Option<(std::time::SystemTime, u64)>, Result<Arc<Model>, String>);
     static KEPT: parking_lot::Mutex<Vec<Kept>> = parking_lot::Mutex::new(Vec::new());
-    let stamp = std::fs::metadata(path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+    let stamp = crate::platform::stat(path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
     if let Some(k) = KEPT.lock().iter().find(|k| k.0 == path && k.1 == stamp) {
         return k.2.clone().map_err(|e| anyhow!(e));
     }

@@ -575,6 +575,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
         }
         "--video-test" => video_test(args),
         "--render" => render_cli(args),
+        "--video-bench" => video_bench(args),
         "--play-test" => {
             // play a project through the sound card for a few seconds (realtime path)
             let proj = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing PROJECT"))?);
@@ -734,6 +735,29 @@ fn write_png(img: &video::media::Image, path: &std::path::Path) -> anyhow::Resul
 /// `audio` (default) writes `<name>.flac`, `video` an MP4 with the project's video settings,
 /// `stems` one FLAC per track (each soloed in turn), `frames` a PNG of the picture at each
 /// time in seconds. Sampler keys are rendered first.
+/// `--video-bench PROJECT [PLACES] [FRAMES] [WIDTH] [OUTDIR]`
+fn video_bench(args: &[String]) -> anyhow::Result<()> {
+    let proj = PathBuf::from(args.get(1).ok_or_else(|| anyhow::anyhow!("missing PROJECT"))?);
+    let num = |i: usize, d: usize| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
+    let (parts, run) = (num(2, 24).max(1), num(3, 8).max(2));
+    let mut d = daw::DawState::new();
+    for w in daw::file::load(&mut d, &proj)? {
+        println!("warning: {w}");
+    }
+    let snap = video::snap::VideoSnap::build(&d.project);
+    let w = (num(4, snap.width as usize) as u32).clamp(32, 8192) & !1;
+    let h = (w * snap.height / snap.width.max(1)).max(2) & !1;
+    let dir = args.get(5).map(PathBuf::from);
+    if let Some(d) = &dir {
+        std::fs::create_dir_all(d)?;
+    }
+    println!("{w} × {h}, {}", if video::gpu_in_use() { "on the graphics card" } else { "on the CPU" });
+    video::export::bench(&snap, &video::media::VideoCache::default(), (w, h), parts, run, |t, img| match &dir {
+        Some(d) => write_png(img, &d.join(format!("{t:07.2}.png"))),
+        None => Ok(()),
+    })
+}
+
 fn render_cli(args: &[String]) -> anyhow::Result<()> {
     use anyhow::anyhow;
     let proj = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing PROJECT"))?);

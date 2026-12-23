@@ -82,6 +82,7 @@ karvus --midi-info FILE.mid                      # list a MIDI file's tracks, ch
 karvus --download-model small|medium|large      # download a MuScriptor model (as the Convert to MIDI window does)
 karvus --transcribe FILE [melody|small|medium|large] [OUT.mid]   # audio to MIDI, printing the notes per instrument
 karvus --nostr-test                              # sign / verify Nostr posts and the encrypted key (no network)
+karvus --video-bench PROJECT [PLACES] [FRAMES] [WIDTH] [OUTDIR]  # how fast a project's video draws, and where the time goes
 karvus --mcp [PROJECT.karvus]                    # MCP server on stdin / stdout for assistants (see below)
 ```
 
@@ -89,7 +90,8 @@ karvus --mcp [PROJECT.karvus]                    # MCP server on stdin / stdout 
 
 `karvus --mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server, so an assistant such as
 Claude Code or Claude Desktop can build and change projects: tracks, MIDI clips and notes, samples, instruments
-and effects (Karvus devices and installed plugins), device parameters, tempo, transport, undo, save and render.
+and effects (Karvus devices and installed plugins), device parameters, automation, sends, video, tempo, loop and
+markers, transport, freeze and bounce, undo, save and render.
 
 - With **Settings > Assistants (MCP) > Let assistants work on the open project** on, `karvus --mcp` works on the
   project open in the running Karvus window: changes show up live and each one is an undo step there.

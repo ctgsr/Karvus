@@ -4,6 +4,8 @@
 use super::model::Ease;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -265,19 +267,66 @@ fn soften(v: &mut Vec<f32>, w: usize, h: usize, r: f32) {
     }
 }
 
+/// `cover`'s answer for one box.
+pub struct Cover {
+    pub w: usize,
+    pub h: usize,
+    pub v: Vec<u8>,
+}
+
+/// `cover`, kept for as long as the masks don't move (most never do).
+pub fn cover_kept(masks: &[PathMask], beat: f64, w: usize, h: usize) -> Option<Arc<Cover>> {
+    use std::hash::{Hash, Hasher};
+    type Kept = VecDeque<(u64, Arc<Cover>)>;
+    static KEPT: parking_lot::Mutex<Kept> = parking_lot::Mutex::new(VecDeque::new());
+    const BYTES: usize = 192 << 20;
+    let mut key = std::collections::hash_map::DefaultHasher::new();
+    let mut any = false;
+    for m in masks.iter().filter(|m| m.enabled && m.mode != MaskMode::Path) {
+        any = true;
+        (m.mode as u8, m.invert, m.opacity.to_bits(), m.feather.to_bits()).hash(&mut key);
+        m.line(beat, w as f32, h as f32).iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>().hash(&mut key);
+    }
+    if !any {
+        return None;
+    }
+    (w, h).hash(&mut key);
+    let key = key.finish();
+    {
+        let mut kept = KEPT.lock();
+        if let Some(i) = kept.iter().position(|k| k.0 == key) {
+            let k = kept.remove(i)?;
+            kept.push_back(k.clone());
+            return Some(k.1);
+        }
+    }
+    let _p = crate::prof::scope("video: mask shapes");
+    let c = Arc::new(Cover { w, h, v: cover(masks, beat, w, h)?.par_iter().with_min_len(1 << 16).map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect() });
+    let mut kept = KEPT.lock();
+    kept.push_back((key, c.clone()));
+    while kept.len() > 1 && kept.iter().map(|k| k.1.v.len()).sum::<usize>() > BYTES {
+        kept.pop_front();
+    }
+    Some(c)
+}
+
 /// How much of each pixel of a `w` × `h` box is left by the masks; None: they hide nothing.
 pub fn cover(masks: &[PathMask], beat: f64, w: usize, h: usize) -> Option<Vec<f32>> {
     let mut acc: Option<Vec<f32>> = None;
     for m in masks.iter().filter(|m| m.enabled && m.mode != MaskMode::Path) {
         let mut c = fill(&m.line(beat, w as f32, h as f32), w, h);
         soften(&mut c, w, h, m.feather * h as f32);
-        c.par_iter_mut().for_each(|v| {
+        c.par_iter_mut().with_min_len(1 << 16).for_each(|v| {
             let x = v.clamp(0.0, 1.0);
             *v = if m.invert { 1.0 - x } else { x } * m.opacity;
         });
+        if acc.is_none() && m.mode == MaskMode::Add {
+            acc = Some(c);
+            continue;
+        }
         // the first one adds to nothing, or takes from everything
         let a = acc.get_or_insert_with(|| vec![if m.mode == MaskMode::Add { 0.0 } else { 1.0 }; w * h]);
-        a.par_iter_mut().zip(&c).for_each(|(a, b)| {
+        a.par_iter_mut().with_min_len(1 << 16).zip(&c).for_each(|(a, b)| {
             *a = match m.mode {
                 MaskMode::Add => *a + b - *a * b,
                 MaskMode::Subtract => *a * (1.0 - b),

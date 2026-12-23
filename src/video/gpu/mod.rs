@@ -1,10 +1,12 @@
 //! GPU compositor (wgpu): draws the same frames as the CPU compositor in `compose.rs`, from
-//! the same plan (`compose::plan`) and the same prepared cells (`compose::prepare_list`), with
+//! the same plan (`compose::plan`) and the same prepared cells (`compose::ready`), with
 //! the per-pixel work (`shade`, outline, shadow, transitions) in WGSL (`cell.wgsl`,
-//! `post.wgsl`). The CPU compositor stays the reference and the fallback: `video::render`
+//! `tools.wgsl`, `post.wgsl`). Pictures inside pictures (masked clips, comps, screens of a 3D
+//! scene) are made here too, when the frame needs them (`compose::Later`), and stay on the
+//! card. Several frames can be drawn at once. The CPU compositor stays the reference and the fallback: `video::render`
 //! picks this one when Settings allow it and a GPU adapter works.
 
-use super::compose::{self, Frames, Op, Plan, Prepared};
+use super::compose::{self, Cut, Far, Frames, How, Later, Op, Prepared, Ready};
 use super::fx::BlendMode;
 use super::media::Image;
 use super::model::Transition;
@@ -12,9 +14,16 @@ use super::snap::VideoSnap;
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+/// A picture made on the card.
+pub type Made = Arc<wgpu::Texture>;
+
 const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// See-through pictures, colours weighted by their opacity.
+const FINE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const NUMBER: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 /// Colour operations a cell can carry on the GPU (more are dropped; the effect table has far
 /// fewer kinds than this).
 const MAX_OPS: usize = 12;
@@ -114,7 +123,7 @@ fn op_u(op: &Op) -> OpU {
     o
 }
 
-fn cell_u(p: &Prepared, out_h: f32) -> CellU {
+fn cell_u(p: &Prepared, out_h: f32, blend: BlendMode) -> CellU {
     let r = |v: [i32; 4]| v.map(|x| x as f32);
     let z = [0.0; 4];
     let mut u = CellU {
@@ -159,7 +168,7 @@ fn cell_u(p: &Prepared, out_h: f32) -> CellU {
         u.cell = [ccx, ccy, c, s];
         u.cell2 = [hw, hh, 0.0, 0.0];
     }
-    u.cell2[2] = p.blend as u8 as f32;
+    u.cell2[2] = blend as u8 as f32;
     if let Some(tv) = &p.tv {
         u.tv = [tv.noise, tv.jitter, tv.bleed, tv.vignette];
         u.tv2 = [tv.roll, tv.frame as f32, tv.half[0], tv.half[1]];
@@ -189,19 +198,29 @@ fn cell_u(p: &Prepared, out_h: f32) -> CellU {
     u
 }
 
-/// A picture uploaded to the GPU, kept while its image is in use.
-struct Uploaded {
-    _img: Arc<Image>,
+/// Something uploaded to the GPU, kept while it is in use.
+struct Uploaded<T> {
+    _of: Arc<T>,
     view: wgpu::TextureView,
     used: u64,
 }
 
+type Kept<T> = Mutex<HashMap<usize, Uploaded<T>>>;
+
+/// Frames an uploaded picture stays after it was last drawn.
+const KEEP: u64 = 6;
+
 pub struct Gpu {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    pub(super) device: wgpu::Device,
+    pub(super) queue: wgpu::Queue,
     /// One per `BlendMode`, in its order.
     cell_pipelines: Vec<wgpu::RenderPipeline>,
+    /// A cell in a see-through picture.
+    fine_pipeline: wgpu::RenderPipeline,
+    /// How opaque a cell is, for its outline and shadow.
+    alpha_pipeline: wgpu::RenderPipeline,
     post_pipeline: wgpu::RenderPipeline,
+    tools: Tools,
     cell_bgl: wgpu::BindGroupLayout,
     vp_bgl: wgpu::BindGroupLayout,
     post_bgl: wgpu::BindGroupLayout,
@@ -211,21 +230,36 @@ pub struct Gpu {
     /// 1 × 1 × 1, for cells without a LUT.
     dummy_lut: wgpu::TextureView,
     /// LUTs uploaded as 3D textures, by table.
-    luts: HashMap<usize, (Arc<crate::video::lut::Lut>, wgpu::TextureView)>,
-    textures: HashMap<usize, Uploaded>,
+    luts: Mutex<HashMap<usize, (Arc<crate::video::lut::Lut>, wgpu::TextureView)>>,
+    textures: Kept<Image>,
+    covers: Kept<crate::video::mask::Cover>,
+    /// Buffers frames are read back through.
+    spare: Mutex<Vec<wgpu::Buffer>>,
     /// Render calls so far (texture cache ageing).
-    frame: u64,
+    frame: AtomicU64,
     align: u64,
     /// Adapter name and backend, for Settings.
     pub name: String,
 }
 
-static GPU: OnceLock<Option<Mutex<Gpu>>> = OnceLock::new();
+/// The passes of tools.wgsl.
+struct Tools {
+    dist: wgpu::RenderPipeline,
+    blur: wgpu::RenderPipeline,
+    fine: wgpu::RenderPipeline,
+    plain: wgpu::RenderPipeline,
+    merge: wgpu::RenderPipeline,
+    /// Adds a part (the blend constant) of a picture to another.
+    sum: wgpu::RenderPipeline,
+    copy: wgpu::RenderPipeline,
+}
+
+static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
 
 /// The GPU compositor, made on first use (None: no usable adapter).
-pub fn get() -> Option<&'static Mutex<Gpu>> {
+pub fn get() -> Option<&'static Gpu> {
     GPU.get_or_init(|| match Gpu::new() {
-        Ok(g) => Some(Mutex::new(g)),
+        Ok(g) => Some(g),
         Err(e) => {
             eprintln!("karvus: no GPU video compositor ({e:#}); using the CPU");
             None
@@ -236,7 +270,64 @@ pub fn get() -> Option<&'static Mutex<Gpu>> {
 
 /// The adapter in use, if the GPU compositor has started (or could).
 pub fn adapter_name() -> Option<String> {
-    get().map(|g| g.lock().name.clone())
+    get().map(|g| g.name.clone())
+}
+
+/// A picture made on the card and brought here, colours weighted by their opacity: for effects
+/// that work on pixels. Nothing (and the CPU from the next frame on) when the card fails.
+pub(super) fn read_fine(l: Later) -> effectcraft_effects::Image {
+    let (w, h) = (l.w, l.h);
+    let r = get().ok_or_else(|| anyhow!("no GPU")).and_then(|g| {
+        g.checked(|| {
+            let mut enc = g.device.create_command_encoder(&Default::default());
+            let t = g.recorder(&mut enc).fine(&Arc::new(l));
+            let mut out = effectcraft_effects::Image::new(w, h);
+            let small = t.format() == TARGET;
+            let table = halves();
+            g.read(enc, &t, |y, row| {
+                let to = &mut out.data[y * w as usize..(y + 1) * w as usize];
+                if small {
+                    to.iter_mut().zip(row.chunks_exact(4)).for_each(|(o, p)| *o = [0, 1, 2, 3].map(|c| p[c] as f32 / 255.0));
+                } else {
+                    to.iter_mut().zip(row.chunks_exact(8)).for_each(|(o, p)| *o = [0, 1, 2, 3].map(|c| table[u16::from_le_bytes([p[c * 2], p[c * 2 + 1]]) as usize]));
+                }
+            })?;
+            Ok(out)
+        })
+    });
+    r.unwrap_or_else(|e| {
+        super::gpu_failed(&e);
+        effectcraft_effects::Image::new(w, h)
+    })
+}
+
+/// A picture made on the card as an ordinary one.
+pub(super) fn read_plain(l: &Arc<Later>) -> Option<Image> {
+    let g = get()?;
+    let r = g.checked(|| {
+        let mut enc = g.device.create_command_encoder(&Default::default());
+        let t = g.recorder(&mut enc).plain(l);
+        read_texture(&g.device, &g.queue, enc, &t)
+    });
+    r.map_err(|e| super::gpu_failed(&e)).ok()
+}
+
+/// Every half-precision number.
+fn halves() -> &'static [f32] {
+    static T: OnceLock<Vec<f32>> = OnceLock::new();
+    T.get_or_init(|| {
+        (0..=u16::MAX)
+            .map(|v| {
+                let (e, m) = ((v >> 10) & 31, (v & 1023) as f32);
+                let x = match e {
+                    0 => m * 2f32.powi(-24),
+                    31 => 0.0,
+                    e => (1.0 + m / 1024.0) * 2f32.powi(e as i32 - 15),
+                };
+                if v >> 15 == 1 { -x } else { x }
+            })
+            .collect()
+    })
 }
 
 /// A LUT as an Rgba32Float 3D texture (read with exact trilinear maths in cell.wgsl).
@@ -344,6 +435,21 @@ impl Gpu {
                 })
             })
             .collect();
+        let single = |vs: &str, fs: &str, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>, topology: wgpu::PrimitiveTopology| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(fs),
+                layout: Some(&cell_layout),
+                vertex: wgpu::VertexState { module: &cell_shader, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[] },
+                primitive: wgpu::PrimitiveState { topology, ..Default::default() },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState { module: &cell_shader, entry_point: Some(fs), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })] }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let fine_pipeline = single("vs", "fs", FINE, Some(blend_state(BlendMode::Normal)), wgpu::PrimitiveTopology::TriangleStrip);
+        let alpha_pipeline = single("vs_all", "fs_alpha", NUMBER, None, wgpu::PrimitiveTopology::TriangleList);
         let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("post"), bind_group_layouts: &[Some(&post_bgl)], immediate_size: 0 });
         let post_targets = target(None);
         let post_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -357,6 +463,30 @@ impl Gpu {
             multiview_mask: None,
             cache: None,
         });
+        let tools_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("karvus-tools"), source: wgpu::ShaderSource::Wgsl(include_str!("tools.wgsl").into()) });
+        let tool = |fs: &str, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(fs),
+                layout: Some(&post_layout),
+                vertex: wgpu::VertexState { module: &tools_shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState { module: &tools_shader, entry_point: Some(fs), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })] }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let part = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Constant, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+        let tools = Tools {
+            dist: tool("dist", NUMBER, None),
+            blur: tool("blur", NUMBER, None),
+            fine: tool("fine", FINE, None),
+            plain: tool("plain", TARGET, None),
+            merge: tool("merge", FINE, None),
+            sum: tool("copy", FINE, Some(wgpu::BlendState { color: part, alpha: part })),
+            copy: tool("copy", TARGET, None),
+        };
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("picture"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -378,213 +508,367 @@ impl Gpu {
         let dummy_lut = lut_texture(&device, &queue, 1, &[[0.0; 3]]);
         let align = device.limits().min_uniform_buffer_offset_alignment.max(256) as u64;
         let name = format!("{} ({:?})", info.name, info.backend);
-        Ok(Self { dummy_mask: dummy.create_view(&Default::default()), dummy_lut, luts: HashMap::new(), device, queue, cell_pipelines, post_pipeline, cell_bgl, vp_bgl, post_bgl, sampler, textures: HashMap::new(), frame: 0, align, name })
-    }
-
-    fn target(&self, w: u32, h: u32) -> wgpu::Texture {
-        self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("frame"),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: TARGET,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
+        Ok(Self {
+            dummy_mask: dummy.create_view(&Default::default()),
+            dummy_lut,
+            luts: Default::default(),
+            device,
+            queue,
+            cell_pipelines,
+            fine_pipeline,
+            alpha_pipeline,
+            post_pipeline,
+            tools,
+            cell_bgl,
+            vp_bgl,
+            post_bgl,
+            sampler,
+            textures: Default::default(),
+            covers: Default::default(),
+            spare: Default::default(),
+            frame: AtomicU64::new(0),
+            align,
+            name,
         })
     }
 
-    fn picture(&mut self, img: &Arc<Image>) -> wgpu::TextureView {
-        let key = Arc::as_ptr(img) as usize;
-        if let Some(u) = self.textures.get_mut(&key) {
-            u.used = self.frame;
-            return u.view.clone();
-        }
-        let (w, h) = (img.w.max(1), img.h.max(1));
-        let t = self.device.create_texture(&wgpu::TextureDescriptor {
+    fn texture(&self, format: wgpu::TextureFormat, w: u32, h: u32, usage: wgpu::TextureUsages) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("picture"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            format,
+            usage: usage | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
-        });
+        })
+    }
+
+    /// One to draw into, then to read.
+    fn target(&self, format: wgpu::TextureFormat, w: u32, h: u32) -> wgpu::Texture {
+        self.texture(format, w.max(1), h.max(1), wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC)
+    }
+
+    /// `of` as a texture, uploaded unless it is there already.
+    fn uploaded<T>(&self, kept: &Kept<T>, of: &Arc<T>, format: wgpu::TextureFormat, (w, h): (u32, u32), bytes: &[u8]) -> wgpu::TextureView {
+        let key = Arc::as_ptr(of) as usize;
+        let now = self.frame.load(Ordering::Relaxed);
+        if let Some(u) = kept.lock().get_mut(&key) {
+            u.used = now;
+            return u.view.clone();
+        }
+        let _p = crate::prof::scope("video: upload");
+        let (w, h) = (w.max(1), h.max(1));
+        let t = self.texture(format, w, h, wgpu::TextureUsages::COPY_DST);
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &t, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            &img.px,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+            bytes,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * format.block_copy_size(None).unwrap_or(4)), rows_per_image: Some(h) },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         let view = t.create_view(&Default::default());
-        self.textures.insert(key, Uploaded { _img: img.clone(), view: view.clone(), used: self.frame });
+        kept.lock().insert(key, Uploaded { _of: of.clone(), view: view.clone(), used: now });
         view
     }
 
-    fn mask_tex(&self, v: &[f32], w: usize, h: usize) -> wgpu::TextureView {
-        if v.len() != w * h || v.is_empty() {
-            return self.dummy_mask.clone();
-        }
-        let t = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("mask"),
-            size: wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &t, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            bytemuck::cast_slice(v),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w as u32 * 4), rows_per_image: Some(h as u32) },
-            wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 },
-        );
-        t.create_view(&Default::default())
+    fn uniform(&self, bytes: &[u8]) -> wgpu::Buffer {
+        let b = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("video"), size: bytes.len() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        self.queue.write_buffer(&b, 0, bytes);
+        b
     }
 
-    /// Draw `cells` over `target`, cleared first to `bg` (None: over what is there).
-    fn draw(&mut self, enc: &mut wgpu::CommandEncoder, target: &wgpu::Texture, bg: Option<[u8; 3]>, cells: &[Prepared]) {
+    pub(super) fn recorder<'a>(&'a self, enc: &'a mut wgpu::CommandEncoder) -> Recorder<'a> {
+        Recorder { g: self, enc, plain: HashMap::new(), fine: HashMap::new() }
+    }
+
+    /// `f`, with what the card complains about as an error.
+    fn checked<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let r = f();
+        let memory = pollster::block_on(memory.pop());
+        match memory.or(pollster::block_on(scope.pop())) {
+            Some(e) => Err(anyhow!("GPU: {e}")),
+            None => r,
+        }
+    }
+
+    /// Run `enc` and hand over the rows of a texture.
+    fn read(&self, enc: wgpu::CommandEncoder, tex: &wgpu::Texture, row: impl FnMut(usize, &[u8])) -> Result<()> {
+        let need = read_size(tex);
+        let buf = {
+            let mut spare = self.spare.lock();
+            spare.iter().position(|b| b.size() == need).map(|i| spare.swap_remove(i))
+        };
+        let buf = buf.unwrap_or_else(|| read_buffer(&self.device, need));
+        read_rows(&self.device, &self.queue, enc, tex, &buf, row)?;
+        let mut spare = self.spare.lock();
+        spare.push(buf);
+        if spare.len() > 6 {
+            spare.remove(0);
+        }
+        Ok(())
+    }
+
+    /// `compose::render` on the GPU: the frame at song time `t` into `out` (its size).
+    pub fn render<'a>(&self, snap: &VideoSnap, t: f64, out: &mut Image, frames: impl Into<Frames<'a>>) -> Result<()> {
+        let frames = frames.into().on_card();
+        let now = self.frame.fetch_add(1, Ordering::Relaxed) + 1;
+        let r = self.checked(|| self.render_inner(snap, t, out, frames));
+        // pictures not drawn for a while are dropped
+        let keep = now.saturating_sub(KEEP);
+        self.textures.lock().retain(|_, u| u.used >= keep);
+        self.covers.lock().retain(|_, u| u.used >= keep);
+        // tables the loader dropped (their file changed)
+        self.luts.lock().retain(|_, (l, _)| Arc::strong_count(l) > 1);
+        r
+    }
+
+    fn render_inner(&self, snap: &VideoSnap, t: f64, out: &mut Image, frames: Frames) -> Result<()> {
+        let (w, h) = (out.w.max(1), out.h.max(1));
+        if out.px.len() != (w * h * 4) as usize {
+            *out = Image::new(w, h);
+        }
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let one = |t: f64, enc: &mut wgpu::CommandEncoder| {
+            let p = crate::prof::scope("video: all pictures and cells");
+            let (main, over) = compose::ready(snap, t, w, h, frames);
+            drop(p);
+            let _p = crate::prof::scope("video: record");
+            let mut rec = self.recorder(enc);
+            let target = rec.frame(&main, w, h);
+            if !over.is_empty() {
+                rec.draw(&target, wgpu::LoadOp::Load, &over);
+            }
+            target
+        };
+        let (n, span) = snap.blur;
+        let tex = if n < 2 || span <= 0.0 {
+            one(t, &mut enc)
+        } else {
+            // motion blur: the average of several moments, as the CPU makes it
+            let sum = self.target(FINE, w, h);
+            for i in 0..n {
+                let ti = t - span * (n - 1 - i) as f64 / (n - 1) as f64;
+                let tex = one(ti.max(0.0), &mut enc);
+                let load = if i == 0 { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load };
+                self.recorder(&mut enc).pass(&self.tools.sum, &sum, load, [1.0 / n as f32, 0.0, 0.0, 0.0], &tex, None);
+            }
+            self.recorder(&mut enc).tool(&self.tools.copy, TARGET, (w, h), [0.0; 4], &sum, None)
+        };
+        let _p = crate::prof::scope("video: card and readback");
+        let rw = (w * 4) as usize;
+        self.read(enc, &tex, |y, row| out.px[y * rw..(y + 1) * rw].copy_from_slice(row))
+    }
+}
+
+/// Draws into textures; what is asked for twice is made once.
+pub(super) struct Recorder<'a> {
+    g: &'a Gpu,
+    enc: &'a mut wgpu::CommandEncoder,
+    plain: HashMap<usize, (Arc<Later>, wgpu::Texture)>,
+    fine: HashMap<usize, (Arc<Later>, wgpu::Texture)>,
+}
+
+impl Recorder<'_> {
+    /// A picture as cells take it: plain colours beside their opacity.
+    pub(super) fn plain(&mut self, l: &Arc<Later>) -> wgpu::Texture {
+        let key = Arc::as_ptr(l) as usize;
+        if let Some(t) = self.plain.get(&key) {
+            return t.1.clone();
+        }
+        let t = match &l.how {
+            How::Cells(None, cells) => {
+                let from = self.cells(cells, l.w, l.h);
+                self.cut(&self.g.tools.plain, TARGET, l, &from)
+            }
+            _ => self.fine(l),
+        };
+        self.plain.insert(key, (l.clone(), t.clone()));
+        t
+    }
+
+    /// A picture with colours weighted by their opacity (one that hides all is the same).
+    fn fine(&mut self, l: &Arc<Later>) -> wgpu::Texture {
+        let key = Arc::as_ptr(l) as usize;
+        if let Some(t) = self.fine.get(&key) {
+            return t.1.clone();
+        }
+        let t = match &l.how {
+            How::Frame(f) => self.frame(f, l.w, l.h),
+            How::Cells(Some(bg), cells) => {
+                let t = self.g.target(TARGET, l.w, l.h);
+                self.draw(&t, clear(*bg), cells);
+                t
+            }
+            How::Cells(None, cells) => {
+                let t = self.cells(cells, l.w, l.h);
+                if l.cut.is_some() { self.cut(&self.g.tools.fine, FINE, l, &t) } else { t }
+            }
+        };
+        self.fine.insert(key, (l.clone(), t.clone()));
+        t
+    }
+
+    fn cut(&mut self, pipe: &wgpu::RenderPipeline, format: wgpu::TextureFormat, l: &Later, from: &wgpu::Texture) -> wgpu::Texture {
+        let (p, by) = match &l.cut {
+            None => ([0.0; 4], None),
+            Some(Cut::Cover(c)) => ([1.0, 0.0, 0.0, 0.0], Some(self.g.uploaded(&self.g.covers, c, wgpu::TextureFormat::R8Unorm, (c.w as u32, c.h as u32), &c.v))),
+            Some(Cut::Matte { by, luma, invert }) => ([2.0 + *luma as u8 as f32, *invert as u8 as f32, 0.0, 0.0], Some(self.fine(by).create_view(&Default::default()))),
+        };
+        self.tool(pipe, format, (l.w, l.h), p, from, by.as_ref())
+    }
+
+    /// Cells over nothing.
+    fn cells(&mut self, cells: &[Prepared], w: u32, h: u32) -> wgpu::Texture {
+        let mut t = self.g.target(FINE, w, h);
+        let empty = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+        let mut from = 0;
+        let mut load = empty;
+        // (the first one has nothing to mix with)
+        for (i, p) in cells.iter().enumerate().filter(|(i, p)| *i > 0 && p.blend != BlendMode::Normal) {
+            self.draw(&t, load, &cells[from..i]);
+            load = wgpu::LoadOp::Load;
+            from = i + 1;
+            let alone = self.g.target(FINE, w, h);
+            self.draw(&alone, empty, std::slice::from_ref(p));
+            t = self.tool(&self.g.tools.merge, FINE, (w, h), [p.blend as u8 as f32, 0.0, 0.0, 0.0], &t, Some(&alone.create_view(&Default::default())));
+        }
+        self.draw(&t, load, &cells[from..]);
+        t
+    }
+
+    /// A pass of tools.wgsl into a new texture.
+    fn tool(&mut self, pipe: &wgpu::RenderPipeline, format: wgpu::TextureFormat, (w, h): (u32, u32), p: [f32; 4], a: &wgpu::Texture, b: Option<&wgpu::TextureView>) -> wgpu::Texture {
+        let to = self.g.target(format, w, h);
+        self.pass(pipe, &to, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), p, a, b);
+        to
+    }
+
+    fn pass(&mut self, pipe: &wgpu::RenderPipeline, to: &wgpu::Texture, load: wgpu::LoadOp<wgpu::Color>, p: [f32; 4], a: &wgpu::Texture, b: Option<&wgpu::TextureView>) {
+        let ub = self.g.uniform(bytemuck::cast_slice(&p));
+        let bg = self.g.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("post"),
+            layout: &self.g.post_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&a.create_view(&Default::default())) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(b.unwrap_or(&self.g.dummy_mask)) },
+            ],
+        });
+        let mut pass = begin(self.enc, to, load);
+        pass.set_pipeline(pipe);
+        // (for `Tools::sum`)
+        pass.set_blend_constant(wgpu::Color { r: p[0] as f64, g: p[0] as f64, b: p[0] as f64, a: p[0] as f64 });
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// The distance field and the blurred shape of a cell's outline and shadow
+    /// (`compose::build_mask`).
+    fn mask(&mut self, m: &compose::Mask, u: &wgpu::Buffer, offset: u64, pic: &wgpu::TextureView, lut: &wgpu::TextureView) -> [wgpu::TextureView; 2] {
+        let g = self.g;
+        let size = (m.w as u32, m.h as u32);
+        let base = g.target(NUMBER, size.0, size.1);
+        let none = &g.dummy_mask;
+        let bind = g.bind_cell(u, offset, pic, none, none, lut);
+        let vp = g.viewport(size.0, size.1);
+        {
+            let mut pass = begin(self.enc, &base, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+            pass.set_pipeline(&g.alpha_pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.set_bind_group(1, &vp, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        let (mut dist, mut soft) = (none.clone(), none.clone());
+        if let Some((_, thick, _, _)) = m.outline {
+            let mut t = self.tool(&g.tools.dist, NUMBER, size, [0.0; 4], &base, None);
+            // as far as the line reaches (further out only has to be far); each step twice, so
+            // a way can go both straight and across
+            let reach = (((thick + 0.5) / m.f).ceil() as u32 + 3).min(size.0.max(size.1));
+            let mut step = reach.next_power_of_two();
+            while step > 0 {
+                for _ in 0..2 {
+                    t = self.tool(&g.tools.dist, NUMBER, size, [1.0, step as f32, 0.0, 0.0], &t, None);
+                }
+                step /= 2;
+            }
+            dist = self.tool(&g.tools.dist, NUMBER, size, [2.0, m.f, 0.0, 0.0], &t, None).create_view(&Default::default());
+        }
+        if m.shadow.is_some() {
+            let mut t = base;
+            for i in 0..if m.blur > 0 { 6 } else { 0 } {
+                t = self.tool(&g.tools.blur, NUMBER, size, [m.blur as f32, (i % 2) as f32, 0.0, 0.0], &t, None);
+            }
+            soft = t.create_view(&Default::default());
+        }
+        [dist, soft]
+    }
+
+    /// Draw `cells` over `target`.
+    fn draw(&mut self, target: &wgpu::Texture, load: wgpu::LoadOp<wgpu::Color>, cells: &[Prepared]) {
+        let g = self.g;
         let (w, h) = (target.width(), target.height());
-        let stride = (std::mem::size_of::<CellU>() as u64).div_ceil(self.align) * self.align;
-        let ubuf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("cells"), size: (stride * cells.len().max(1) as u64).max(stride), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let vp = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("viewport"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        self.queue.write_buffer(&vp, 0, bytemuck::cast_slice(&[w as f32, h as f32, 0.0, 0.0]));
-        let vp_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("viewport"), layout: &self.vp_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: vp.as_entire_binding() }] });
+        let fine = target.format() == FINE;
+        let stride = (std::mem::size_of::<CellU>() as u64).div_ceil(g.align) * g.align;
+        // nothing to draw on screen
+        let seen = |p: &&Prepared| p.clip[2] > p.clip[0] && p.clip[3] > p.clip[1] && p.clip[0] < w as i32 && p.clip[1] < h as i32;
+        let cells: Vec<&Prepared> = cells.iter().filter(seen).collect();
+        let mut all = vec![0u8; stride as usize * cells.len().max(1)];
+        for (p, to) in cells.iter().zip(all.chunks_exact_mut(stride as usize)) {
+            let u = cell_u(p, h as f32, if fine { BlendMode::Normal } else { p.blend });
+            to[..std::mem::size_of::<CellU>()].copy_from_slice(bytemuck::bytes_of(&u));
+        }
+        let ubuf = g.uniform(&all);
+        let vp = g.viewport(w, h);
         let mut groups = Vec::with_capacity(cells.len());
         for (i, p) in cells.iter().enumerate() {
-            // nothing to draw on screen
-            if p.clip[2] <= p.clip[0] || p.clip[3] <= p.clip[1] || p.clip[0] >= w as i32 || p.clip[1] >= h as i32 {
-                continue;
-            }
-            let u = cell_u(p, h as f32);
-            self.queue.write_buffer(&ubuf, i as u64 * stride, bytemuck::bytes_of(&u));
-            let pic = self.picture(&p.img);
-            let (dist, soft) = match &p.mask {
-                Some(m) => (self.mask_tex(&m.dist, m.w, m.h), self.mask_tex(&m.soft, m.w, m.h)),
-                None => (self.dummy_mask.clone(), self.dummy_mask.clone()),
+            let offset = i as u64 * stride;
+            let pic = match &p.far {
+                Some(Far::Later(l)) => self.plain(l).create_view(&Default::default()),
+                Some(Far::Made(t)) => t.create_view(&Default::default()),
+                None => g.uploaded(&g.textures, &p.img, TARGET, (p.img.w, p.img.h), &p.img.px),
             };
-            let lut = match &p.lut {
-                Some(l) => {
-                    let key = Arc::as_ptr(l) as usize;
-                    if !self.luts.contains_key(&key) {
-                        let v = lut_texture(&self.device, &self.queue, l.size as u32, &l.data);
-                        self.luts.insert(key, (l.clone(), v));
-                    }
-                    self.luts[&key].1.clone()
-                }
-                None => self.dummy_lut.clone(),
+            let lut = p.lut.as_ref().map_or_else(|| g.dummy_lut.clone(), |l| {
+                let new = || (l.clone(), lut_texture(&g.device, &g.queue, l.size as u32, &l.data));
+                g.luts.lock().entry(Arc::as_ptr(l) as usize).or_insert_with(new).1.clone()
+            });
+            let [dist, soft] = match &p.mask {
+                Some(m) => self.mask(m, &ubuf, offset, &pic, &lut),
+                None => [g.dummy_mask.clone(), g.dummy_mask.clone()],
             };
-            let size = std::num::NonZeroU64::new(std::mem::size_of::<CellU>() as u64);
-            groups.push((self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("cell"),
-                layout: &self.cell_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &ubuf, offset: i as u64 * stride, size }) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&pic) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&dist) },
-                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&soft) },
-                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&lut) },
-                ],
-            }), p.blend));
+            groups.push((g.bind_cell(&ubuf, offset, &pic, &dist, &soft, &lut), p.blend));
         }
-        let view = target.create_view(&Default::default());
-        let load = match bg {
-            Some(bg) => wgpu::LoadOp::Clear(wgpu::Color { r: bg[0] as f64 / 255.0, g: bg[1] as f64 / 255.0, b: bg[2] as f64 / 255.0, a: 1.0 }),
-            None => wgpu::LoadOp::Load,
-        };
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("cells"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_bind_group(1, &vp_bg, &[]);
+        let mut pass = begin(self.enc, target, load);
+        pass.set_bind_group(1, &vp, &[]);
         let mut mode = None;
-        for (g, m) in &groups {
-            if mode != Some(*m) {
-                pass.set_pipeline(&self.cell_pipelines[*m as usize]);
-                mode = Some(*m);
+        for (b, m) in &groups {
+            if fine && mode.is_none() {
+                pass.set_pipeline(&g.fine_pipeline);
+            } else if !fine && mode != Some(*m) {
+                pass.set_pipeline(&g.cell_pipelines[*m as usize]);
             }
-            pass.set_bind_group(0, g, &[]);
+            mode = Some(*m);
+            pass.set_bind_group(0, b, &[]);
             pass.draw(0..4, 0..1);
         }
     }
 
-    fn scene(&mut self, enc: &mut wgpu::CommandEncoder, snap: &VideoSnap, sc: usize, t: f64, w: u32, h: u32, k: f32, frames: Frames) -> wgpu::Texture {
-        let (bg, list) = compose::scene_list(snap, sc, t, w as f32, h as f32, k, frames);
-        let cells = compose::prepare_list(&list, t, k, frames);
-        let target = self.target(w, h);
-        self.draw(enc, &target, Some(bg), &cells);
-        target
-    }
-
-    /// A post pass: `mode` as in post.wgsl.
-    fn post(&self, enc: &mut wgpu::CommandEncoder, mode: f32, amount: f32, shift: f32, prev: &wgpu::Texture, cur: &wgpu::Texture) -> wgpu::Texture {
-        let out = self.target(cur.width(), cur.height());
-        let ub = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("post"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        self.queue.write_buffer(&ub, 0, bytemuck::cast_slice(&[mode, amount, shift, 0.0]));
-        let (pv, cv) = (prev.create_view(&Default::default()), cur.create_view(&Default::default()));
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("post"),
-            layout: &self.post_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&pv) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&cv) },
-            ],
-        });
-        let view = out.create_view(&Default::default());
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("post"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.post_pipeline);
-        pass.set_bind_group(0, &bg, &[]);
-        pass.draw(0..3, 0..1);
-        drop(pass);
-        out
-    }
-
-    /// One moment (no motion blur), into a texture.
-    fn render_at(&mut self, enc: &mut wgpu::CommandEncoder, snap: &VideoSnap, t: f64, w: u32, h: u32, frames: Frames) -> wgpu::Texture {
-        let snap = &*snap.at(t);
-        let k = h as f32 / snap.height.max(1) as f32;
-        let target = self.draw_plan(enc, snap, t, w, h, k, frames);
-        let over = compose::over_scene(snap, t, w as f32, h as f32, k, frames);
-        if !over.is_empty() {
-            let cells = compose::prepare_list(&over, t, k, frames);
-            self.draw(enc, &target, None, &cells);
-        }
-        target
-    }
-
-    fn draw_plan(&mut self, enc: &mut wgpu::CommandEncoder, snap: &VideoSnap, t: f64, w: u32, h: u32, k: f32, frames: Frames) -> wgpu::Texture {
-        match compose::plan(snap, t, w as f32, h as f32, k, frames) {
-            Plan::Scene(sc) => self.scene(enc, snap, sc, t, w, h, k, frames),
-            Plan::Flash(sc, a) => {
-                let s = self.scene(enc, snap, sc, t, w, h, k, frames);
-                self.post(enc, 4.0, a, 0.0, &s, &s)
+    /// What a plan shows.
+    fn frame(&mut self, r: &Ready, w: u32, h: u32) -> wgpu::Texture {
+        let mut scene = |(bg, cells): &compose::Drawn| {
+            let t = self.g.target(TARGET, w, h);
+            self.draw(&t, clear(*bg), cells);
+            t
+        };
+        match r {
+            Ready::One(d, flash) => {
+                let t = scene(d);
+                if *flash > 0.0 { self.post(4.0, *flash, 0.0, &t, &t) } else { t }
             }
-            Plan::Cells(bg, list) => {
-                let cells = compose::prepare_list(&list, t, k, frames);
-                let target = self.target(w, h);
-                self.draw(enc, &target, Some(bg), &cells);
-                target
-            }
-            Plan::Two(prev, cur, tr, e) => {
-                let a = self.scene(enc, snap, prev, t, w, h, k, frames);
-                let b = self.scene(enc, snap, cur, t, w, h, k, frames);
-                let e = e as f32;
+            Ready::Two(a, b, tr, e) => {
+                let (a, b, e) = (scene(a), scene(b), *e);
                 let (mode, shift) = match tr {
                     Transition::Crossfade => (0.0, 0.0),
                     Transition::Wipe => (1.0, (e * w as f32) as usize as f32),
@@ -598,68 +882,77 @@ impl Gpu {
                     Transition::Glitch => (10.0, 0.0),
                     _ => (11.0, 0.0),
                 };
-                self.post(enc, mode, e, shift, &a, &b)
+                self.post(mode, e, shift, &a, &b)
             }
         }
     }
 
-    fn read(&self, enc: wgpu::CommandEncoder, tex: &wgpu::Texture, out: &mut Image) -> Result<()> {
-        read_into(&self.device, &self.queue, enc, tex, out)
-    }
-
-    /// `compose::render` on the GPU: the frame at song time `t` into `out` (its size).
-    pub fn render(&mut self, snap: &VideoSnap, t: f64, out: &mut Image, frames: Frames) -> Result<()> {
-        self.frame += 1;
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let r = self.render_inner(snap, t, out, frames);
-        let err = pollster::block_on(scope.pop());
-        // pictures not drawn for a while are dropped
-        let keep = self.frame.saturating_sub(4);
-        self.textures.retain(|_, u| u.used >= keep);
-        // tables the loader dropped (their file changed)
-        self.luts.retain(|_, (l, _)| Arc::strong_count(l) > 1);
-        if let Some(e) = err {
-            return Err(anyhow!("GPU: {e}"));
-        }
-        r
-    }
-
-    fn render_inner(&mut self, snap: &VideoSnap, t: f64, out: &mut Image, frames: Frames) -> Result<()> {
-        let (w, h) = (out.w.max(1), out.h.max(1));
-        let (n, span) = snap.blur;
-        if n < 2 || span <= 0.0 {
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            let tex = self.render_at(&mut enc, snap, t, w, h, frames);
-            return self.read(enc, &tex, out);
-        }
-        // motion blur: the moments are averaged as the CPU does
-        let mut acc = vec![0u32; out.px.len()];
-        let mut tmp = Image::new(w, h);
-        for i in 0..n {
-            let ti = t - span * (n - 1 - i) as f64 / (n - 1) as f64;
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            let tex = self.render_at(&mut enc, snap, ti.max(0.0), w, h, frames);
-            self.read(enc, &tex, &mut tmp)?;
-            for (a, p) in acc.iter_mut().zip(&tmp.px) {
-                *a += *p as u32;
-            }
-        }
-        for (o, a) in out.px.iter_mut().zip(&acc) {
-            *o = ((*a + n / 2) / n) as u8;
-        }
-        Ok(())
+    /// A post pass: `mode` as in post.wgsl.
+    fn post(&mut self, mode: f32, amount: f32, shift: f32, prev: &wgpu::Texture, cur: &wgpu::Texture) -> wgpu::Texture {
+        let view = cur.create_view(&Default::default());
+        self.tool(&self.g.post_pipeline, TARGET, (cur.width(), cur.height()), [mode, amount, shift, 0.0], prev, Some(&view))
     }
 }
 
-/// Run `enc` and copy a frame texture into `out`.
-fn read_into(device: &wgpu::Device, queue: &wgpu::Queue, enc: wgpu::CommandEncoder, tex: &wgpu::Texture, out: &mut Image) -> Result<()> {
-    let mut enc = enc;
+impl Gpu {
+    fn viewport(&self, w: u32, h: u32) -> wgpu::BindGroup {
+        let vp = self.uniform(bytemuck::cast_slice(&[w as f32, h as f32, 0.0, 0.0]));
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("viewport"), layout: &self.vp_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: vp.as_entire_binding() }] })
+    }
+
+    fn bind_cell(&self, u: &wgpu::Buffer, offset: u64, pic: &wgpu::TextureView, dist: &wgpu::TextureView, soft: &wgpu::TextureView, lut: &wgpu::TextureView) -> wgpu::BindGroup {
+        let size = std::num::NonZeroU64::new(std::mem::size_of::<CellU>() as u64);
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cell"),
+            layout: &self.cell_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: u, offset, size }) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(pic) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(dist) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(soft) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(lut) },
+            ],
+        })
+    }
+}
+
+fn clear(bg: [u8; 3]) -> wgpu::LoadOp<wgpu::Color> {
+    wgpu::LoadOp::Clear(wgpu::Color { r: bg[0] as f64 / 255.0, g: bg[1] as f64 / 255.0, b: bg[2] as f64 / 255.0, a: 1.0 })
+}
+
+fn begin<'a>(enc: &'a mut wgpu::CommandEncoder, to: &wgpu::Texture, load: wgpu::LoadOp<wgpu::Color>) -> wgpu::RenderPass<'a> {
+    enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("video"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &to.create_view(&Default::default()), depth_slice: None, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
+}
+
+/// Bytes a row of a texture takes, and with the room buffers need after it.
+fn row_bytes(tex: &wgpu::Texture) -> (u32, u32) {
+    let row = tex.width() * tex.format().block_copy_size(None).unwrap_or(4);
+    (row, row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+}
+
+fn read_size(tex: &wgpu::Texture) -> u64 {
+    row_bytes(tex).1 as u64 * tex.height() as u64
+}
+
+fn read_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor { label: Some("readback"), size, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false })
+}
+
+/// Run `enc` and hand over the rows of a texture, copied through `buf`.
+fn read_rows(device: &wgpu::Device, queue: &wgpu::Queue, mut enc: wgpu::CommandEncoder, tex: &wgpu::Texture, buf: &wgpu::Buffer, mut each: impl FnMut(usize, &[u8])) -> Result<()> {
     let (w, h) = (tex.width(), tex.height());
-    let row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("readback"), size: row as u64 * h as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    let (rw, row) = row_bytes(tex);
     enc.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
+        wgpu::TexelCopyBufferInfo { buffer: buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
         wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
     let sub = queue.submit([enc.finish()]);
@@ -673,13 +966,7 @@ fn read_into(device: &wgpu::Device, queue: &wgpu::Queue, enc: wgpu::CommandEncod
     rx.recv_timeout(timeout).map_err(|_| anyhow!("GPU readback timed out"))?.map_err(|e| anyhow!("GPU readback: {e}"))?;
     {
         let data = slice.get_mapped_range().map_err(|e| anyhow!("GPU readback: {e:?}"))?;
-        let rw = (w * 4) as usize;
-        if out.w != w || out.h != h {
-            *out = Image::new(w, h);
-        }
-        for y in 0..h as usize {
-            out.px[y * rw..(y + 1) * rw].copy_from_slice(&data[y * row as usize..y * row as usize + rw]);
-        }
+        data.chunks_exact(row as usize).enumerate().for_each(|(y, r)| each(y, &r[..rw as usize]));
     }
     buf.unmap();
     Ok(())
@@ -688,7 +975,8 @@ fn read_into(device: &wgpu::Device, queue: &wgpu::Queue, enc: wgpu::CommandEncod
 /// Run `enc` and copy a texture out of it.
 pub(super) fn read_texture(device: &wgpu::Device, queue: &wgpu::Queue, enc: wgpu::CommandEncoder, tex: &wgpu::Texture) -> Result<Image> {
     let mut out = Image::new(tex.width(), tex.height());
-    read_into(device, queue, enc, tex, &mut out)?;
+    let rw = tex.width() as usize * 4;
+    read_rows(device, queue, enc, tex, &read_buffer(device, read_size(tex)), |y, row| out.px[y * rw..(y + 1) * rw].copy_from_slice(row))?;
     Ok(out)
 }
 
@@ -780,7 +1068,7 @@ mod tests {
         let mut cpu = Image::new(s.width, s.height);
         compose::render(s, t, &mut cpu, &frames);
         let mut gpu = Image::new(s.width, s.height);
-        g.lock().render(s, t, &mut gpu, &frames).expect("GPU render");
+        g.render(s, t, &mut gpu, &frames).expect("GPU render");
         Some((cpu, gpu))
     }
 
@@ -894,6 +1182,39 @@ mod tests {
             assert!(seen.len() > 200, "only {} colours", seen.len());
             assert!(mean < 1.5 && far < 0.01, "whole pictures: mean {mean:.3}, far {:.2}%", far * 100.0);
         }
+        // what the card makes by itself: masked clips between pixels, blended, turned, with
+        // outlines and shadows (also of a clip inside the film's film), brightness as a matte
+        for (k, scale) in [0.613f32, 0.47, 0.35].into_iter().enumerate() {
+            use crate::video::film::{FilmClip, FilmItem, FilmSnap, Matte, Pic};
+            use crate::video::mask::PathMask;
+            use crate::video::motion::Motion;
+            let item = |track: u64, pic: Pic, scale: f32, rotate: f32| {
+                let c = FilmClip { scale, rotate, ..Default::default() };
+                FilmItem { clip: 0, start: 0.0, end: 10.0, pic, fit: Fit::Cover, flip: (false, false), roam: Default::default(), motion: Motion::of(&c, Default::default(), &mut |_| None), fade: (0.0, 0.0), track, shown: true, fx: vec![], formulas: vec![], masks: vec![], matte: None, needs: vec![] }
+            };
+            let bare = |i: usize| Pic::Own(crate::video::snap::Layer { fx: vec![], ..layers[i].clone() });
+            let edge = || vec![fx(VideoFxType::Outline, &[]), fx(VideoFxType::Shadow, &[])];
+            let soft = |m: PathMask| PathMask { feather: 0.02, ..m };
+            let screen = fx(VideoFxType::Blend, &[(0, BlendMode::Screen as u8 as f32)]);
+            let inner = FilmSnap { bg: [0; 3], items: vec![FilmItem { masks: vec![PathMask::rect()], fx: edge(), ..item(9, bare(2), 0.8, 5.0) }, FilmItem { fx: vec![screen.clone()], ..item(10, bare(1), scale, 0.0) }] };
+            let items = vec![
+                item(1, bare(0), 1.0, 0.0),
+                FilmItem { masks: vec![soft(PathMask::ellipse(1.7))], fx: edge(), ..item(2, bare(1), scale, 0.0) },
+                FilmItem { masks: vec![soft(PathMask::rect())], fx: vec![screen], ..item(3, bare(2), scale, 20.0) },
+                FilmItem { shown: false, ..item(4, bare(3), 0.7, 0.0) },
+                FilmItem { matte: Some(Matte { track: 4, luma: true, invert: k == 1, show: false }), ..item(5, bare(2), 1.0, 0.0) },
+                FilmItem { fx: edge(), ..item(6, Pic::Comp(layers[0].clone(), Arc::new(inner), 0.0), scale, -15.0) },
+            ];
+            let mut s = snap(scenes.clone(), layers.clone(), vec![CueSnap { start: 0.0, len: 0.0, scene: 0, transition: Transition::Cut, ease: Default::default() }]);
+            s.film = Some(Arc::new(FilmSnap { bg: [10, 20, 30], items }));
+            if k == 2 {
+                s.blur = (4, 0.1);
+            }
+            let (cpu, gpu) = both(&s, 1.7).unwrap();
+            let (mean, far) = diff(&cpu, &gpu);
+            eprintln!("on the card {scale}: mean {mean:.3}, far {:.3}%", far * 100.0);
+            assert!(mean < 1.0 && far < 0.01, "on the card {scale}: mean {mean:.3}, far {:.2}%", far * 100.0);
+        }
         // the look effects, on a cell each, turned and zoomed too
         let look: [&[VideoFx]; 4] = [
             &[fx(VideoFxType::Blur, &[(0, 8.0)]), fx(VideoFxType::Vignette, &[]), fx(VideoFxType::Mask, &[(0, 1.0), (3, 1.4), (5, 0.3)])],
@@ -995,7 +1316,7 @@ mod tests {
             let mut cpu = Image::new(s.width, s.height);
             compose::render(&s, 1.0, &mut cpu, &frames);
             let mut gpu = Image::new(s.width, s.height);
-            get().unwrap().lock().render(&s, 1.0, &mut gpu, &frames).unwrap();
+            get().unwrap().render(&s, 1.0, &mut gpu, &frames).unwrap();
             let (mean, far) = diff(&cpu, &gpu);
             eprintln!("text: mean {mean:.3}, far {:.3}%", far * 100.0);
             assert!(mean < 1.5 && far < 0.01, "text: mean {mean:.3}, far {:.2}%", far * 100.0);
@@ -1025,10 +1346,10 @@ mod tests {
             compose::render(&s, 1.0 + i as f64 / 30.0, &mut img, &frames);
         }
         let cpu = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
-        g.lock().render(&s, 1.0, &mut img, &frames).unwrap();
+        g.render(&s, 1.0, &mut img, &frames).unwrap();
         let t0 = std::time::Instant::now();
         for i in 0..n {
-            g.lock().render(&s, 1.0 + i as f64 / 30.0, &mut img, &frames).unwrap();
+            g.render(&s, 1.0 + i as f64 / 30.0, &mut img, &frames).unwrap();
         }
         let gpu = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
         eprintln!("1080p busy scene: CPU {cpu:.1} ms, GPU {gpu:.1} ms per frame ({:.1}x)", cpu / gpu);

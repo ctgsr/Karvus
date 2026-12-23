@@ -11,15 +11,13 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Decode height of the live preview by default (Settings > Video preview changes it).
 pub const PREVIEW_H: u32 = 360;
 /// Frame-rate cap of the live preview by default.
 pub const PREVIEW_FPS: f64 = 30.0;
-/// Decoded RGBA frames kept per source.
-const LRU_FRAMES: usize = 48;
 
 #[derive(Clone, Debug, Default)]
 pub struct Info {
@@ -112,9 +110,16 @@ pub fn probe(path: &Path) -> Result<Info> {
 
 /// The audio of a video file, at 48 kHz stereo. A file without audio gives silence of the
 /// video's length, so a silent clip can still be played as a (visual-only) sample.
-pub fn extract_audio(path: &Path) -> Result<AudioBuf> {
+pub fn extract_audio(path: &Path, budget: Option<&mut crate::audio::Budget>) -> Result<AudioBuf> {
     const SR: u32 = 48_000;
     let info = probe(path)?;
+    let mut limit = Vec::new();
+    if let Some(b) = budget {
+        // no more than the length it says it has (an hour, if it doesn't): stereo, held twice
+        let secs = if info.duration > 0.0 { info.duration + 1.0 } else { 3600.0 };
+        b.take((secs * SR as f64 * 16.0) as u64)?;
+        limit = vec!["-t".to_string(), format!("{secs:.3}")];
+    }
     if !info.has_audio {
         let n = ((info.duration.max(0.1)) * SR as f64) as usize;
         return Ok(AudioBuf { channels: vec![vec![0.0; n]], sample_rate: SR });
@@ -123,6 +128,7 @@ pub fn extract_audio(path: &Path) -> Result<AudioBuf> {
     let out = Command::new(super::tool("ffmpeg"))
         .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i"])
         .arg(&input)
+        .args(&limit)
         .args(["-vn", "-ac", "2", "-ar", &SR.to_string(), "-f", "f32le", "-"])
         .stdin(Stdio::null())
         .output()
@@ -230,7 +236,7 @@ pub fn proxy_dir() -> PathBuf {
 /// Where the proxy of `path` at height `h` and `fps` lives: named by a hash of the file's
 /// path, size and date and the decode settings, so an edited file gets a new one.
 fn proxy_path(path: &Path, h: u32, fps: f64) -> Option<PathBuf> {
-    let m = std::fs::metadata(path).ok()?;
+    let m = crate::platform::stat(path).ok()?;
     let mtime = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
     // FNV-1a: stable across runs and builds
     let mut x: u64 = 0xcbf2_9ce4_8422_2325;
@@ -341,13 +347,102 @@ struct State {
     error: Option<String>,
 }
 
+/// Frames taken out of their JPEGs lately, of all files together: a project with a hundred files
+/// takes no more memory than one with a few.
+#[derive(Default)]
+struct Unpacked {
+    map: HashMap<(u64, usize), (Slot, u64, usize)>,
+    bytes: usize,
+    tick: u64,
+}
+
+type Slot = Arc<OnceLock<Option<Arc<Image>>>>;
+
+const UNPACKED_BYTES: usize = 640 << 20;
+
+fn unpacked() -> &'static Mutex<Unpacked> {
+    static U: OnceLock<Mutex<Unpacked>> = OnceLock::new();
+    U.get_or_init(Default::default)
+}
+
+fn next_id() -> u64 {
+    static N: AtomicU64 = AtomicU64::new(0);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
+impl Unpacked {
+    fn slot(&mut self, key: (u64, usize)) -> Slot {
+        self.tick += 1;
+        let e = self.map.entry(key).or_default();
+        e.1 = self.tick;
+        e.0.clone()
+    }
+    /// A frame is there: the ones not used for longest make room for it.
+    fn filled(&mut self, key: (u64, usize), bytes: usize) {
+        let Some(e) = self.map.get_mut(&key) else { return };
+        self.bytes += bytes - std::mem::replace(&mut e.2, bytes);
+        while self.bytes > UNPACKED_BYTES {
+            let Some(old) = self.map.iter().filter(|(k, e)| e.2 > 0 && **k != key).min_by_key(|(_, e)| e.1).map(|(k, _)| *k) else { break };
+            self.bytes -= self.map.remove(&old).map_or(0, |e| e.2);
+        }
+    }
+    fn forget(&mut self, id: u64) {
+        let bytes = &mut self.bytes;
+        self.map.retain(|k, e| {
+            if k.0 == id {
+                *bytes -= e.2;
+            }
+            k.0 != id
+        });
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        if self.still.is_none() {
+            unpacked().lock().forget(self.id);
+        }
+    }
+}
+
+/// Files decoded whole at the same time: each is an ffmpeg with threads and memory of its own.
+struct Turn;
+
+static BUSY: (Mutex<usize>, parking_lot::Condvar) = (Mutex::new(0), parking_lot::Condvar::new());
+
+impl Turn {
+    /// Waits for a turn; None: cancelled meanwhile.
+    fn wait(cancel: &AtomicBool) -> Option<Self> {
+        let most = std::thread::available_parallelism().map_or(4, |n| n.get()).div_ceil(2).max(2);
+        let mut n = BUSY.0.lock();
+        while *n >= most {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            BUSY.1.wait_for(&mut n, std::time::Duration::from_millis(100));
+        }
+        *n += 1;
+        Some(Self)
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *BUSY.0.lock() -= 1;
+        BUSY.1.notify_one();
+    }
+}
+
 /// One video file decoded at one size.
 pub struct Source {
     pub path: PathBuf,
     pub max_h: u32,
     pub fps_cap: f64,
     state: RwLock<State>,
-    lru: Mutex<(HashMap<usize, (Arc<Image>, u64)>, u64)>,
+    /// Names its frames in `Unpacked`.
+    id: u64,
+    /// The one picture of a source without a file.
+    still: Option<Arc<Image>>,
     cancel: AtomicBool,
     /// Decoded in pieces (`film::stream_path`), not whole.
     stream: Option<super::stream::Stream>,
@@ -367,14 +462,13 @@ impl Source {
     /// A one-frame source showing `img` (colour sources, tests).
     pub fn image(img: Image, path: PathBuf) -> Arc<Self> {
         let h = img.h;
-        let mut lru = HashMap::new();
-        lru.insert(0, (Arc::new(img), 0));
         Arc::new(Self {
             path,
             max_h: h,
             fps_cap: 1.0,
             state: RwLock::new(State { fps: 1.0, duration: f64::INFINITY, frames: vec![Arc::from(&[0u8][..])], done: true, error: None }),
-            lru: Mutex::new((lru, 0)),
+            id: next_id(),
+            still: Some(Arc::new(img)),
             cancel: AtomicBool::new(false),
             stream: None,
         })
@@ -401,6 +495,9 @@ impl Source {
     /// The frame shown at `secs` into the file (clamped to the file). While the file is
     /// still decoding, the newest decoded frame stands in for frames not there yet.
     pub fn frame_at(&self, secs: f64) -> Option<Arc<Image>> {
+        if let Some(i) = &self.still {
+            return Some(i.clone());
+        }
         let (idx, data) = if let Some(st) = &self.stream {
             let s = self.state.read();
             let (fps, dur) = (s.fps, s.duration);
@@ -415,23 +512,21 @@ impl Source {
             let i = i.min(s.frames.len() - 1);
             (i, s.frames[i].clone())
         };
-        let mut lru = self.lru.lock();
-        lru.1 += 1;
-        let tick = lru.1;
-        if let Some(e) = lru.0.get_mut(&idx) {
-            e.1 = tick;
-            return Some(e.0.clone());
+        let slot = unpacked().lock().slot((self.id, idx));
+        // (whoever is first decodes, the others wait for it)
+        if let Some(i) = slot.get() {
+            return i.clone();
         }
-        drop(lru);
-        let img = Arc::new(decode_jpeg(&data)?);
-        let mut lru = self.lru.lock();
-        if lru.0.len() >= LRU_FRAMES {
-            if let Some(old) = lru.0.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| *k) {
-                lru.0.remove(&old);
-            }
+        let mut fresh = false;
+        let img = slot.get_or_init(|| {
+            let _p = crate::prof::scope("video: jpeg");
+            fresh = true;
+            decode_jpeg(&data).map(Arc::new)
+        });
+        if let Some(i) = img.as_ref().filter(|_| fresh) {
+            unpacked().lock().filled((self.id, idx), i.px.len());
         }
-        lru.0.insert(idx, (img.clone(), tick));
-        Some(img)
+        img.clone()
     }
 
     fn decode(self: Arc<Self>) {
@@ -440,6 +535,7 @@ impl Source {
             st.error = Some(e);
             st.done = true;
         };
+        let Some(_turn) = Turn::wait(&self.cancel) else { return fail(&self, "cancelled".into()) };
         let info = match probe(&self.path) {
             Ok(i) if i.has_video => i,
             Ok(_) => return fail(&self, "no video stream".into()),
@@ -611,7 +707,8 @@ impl VideoCache {
             max_h,
             fps_cap,
             state: RwLock::new(State::default()),
-            lru: Mutex::new((HashMap::new(), 0)),
+            id: next_id(),
+            still: None,
             cancel: AtomicBool::new(false),
             stream: None,
         });
@@ -627,7 +724,8 @@ impl VideoCache {
             max_h,
             fps_cap,
             state: RwLock::new(State::default()),
-            lru: Mutex::new((HashMap::new(), 0)),
+            id: next_id(),
+            still: None,
             cancel: AtomicBool::new(false),
             stream: Some(super::stream::Stream::new(exact)),
         });
@@ -643,6 +741,23 @@ impl VideoCache {
             Some(file) => Self::open_stream(file, max_h, fps_cap, true),
             None => self.get(path, max_h, fps_cap),
         }
+    }
+
+    /// Whether a file is better read in pieces than kept whole (as JPEGs) by a render at height
+    /// `h`: an hour of footage a sampler takes a few notes from.
+    pub fn is_long(path: &Path, h: u32, fps_cap: f64) -> bool {
+        const MOST: f64 = (512 << 20) as f64;
+        super::is_video(path) && super::film::streamed(path).is_none() && probe(path).is_ok_and(|i| {
+            let h = i.height.min(h) as f64;
+            let shape = i.width as f64 / i.height.max(1) as f64;
+            // (about a bit and a half a pixel)
+            i.has_video && i.duration * i.fps.min(fps_cap).max(1.0) * h * h * shape * 0.18 > MOST
+        })
+    }
+
+    /// `get_exact`, in pieces whatever the path says.
+    pub fn get_long(path: &Path, max_h: u32, fps_cap: f64) -> Arc<Source> {
+        Self::open_stream(path, max_h, fps_cap, true)
     }
 
     /// Preview-size source.
@@ -703,6 +818,25 @@ impl VideoCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Frames of all files share one budget: the ones not used for longest go, and a closed file's.
+    #[test]
+    fn unpacked_frames_stay_in_bounds() {
+        let mut u = Unpacked::default();
+        let part = UNPACKED_BYTES / 10;
+        for i in 0..30 {
+            u.slot((i % 3, i as usize));
+            u.filled((i % 3, i as usize), part);
+            u.slot((0, 0));
+            assert!(u.bytes <= UNPACKED_BYTES);
+        }
+        assert_eq!(u.map.len(), 10);
+        assert!(u.map.contains_key(&(0, 0)) && u.map.contains_key(&(2, 29)) && !u.map.contains_key(&(1, 1)));
+        for id in 0..3 {
+            u.forget(id);
+        }
+        assert_eq!((u.bytes, u.map.len()), (0, 0));
+    }
 
     #[test]
     fn only_local_files_reach_ffmpeg() {

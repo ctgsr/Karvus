@@ -1408,10 +1408,21 @@ impl DawState {
     }
 
     pub fn load_audio(path: &Path, sr: u32) -> Result<(Arc<AudioBuf>, crate::audio::SampleMeta), String> {
-        let (buf, meta) = crate::audio::load_file(path).map_err(|e| format!("{e:#}"))?;
+        Self::load_audio_within(path, sr, None)
+    }
+
+    /// `load_audio` for files of a project: no more than `budget`, and only real sample rates.
+    pub fn load_audio_within(path: &Path, sr: u32, mut budget: Option<&mut crate::audio::Budget>) -> Result<(Arc<AudioBuf>, crate::audio::SampleMeta), String> {
+        let (buf, meta) = crate::audio::load_file_within(path, budget.as_deref_mut()).map_err(|e| format!("{e:#}"))?;
+        if budget.is_some() && buf.sample_rate < 1000 {
+            return Err(format!("a sample rate of {} Hz", buf.sample_rate));
+        }
         let buf = if buf.sample_rate != sr && buf.sample_rate > 0 {
             let ratio = sr as f64 / buf.sample_rate as f64;
             let n = (buf.len() as f64 * ratio).round() as usize;
+            if let Some(b) = budget {
+                b.take(n as u64 * buf.num_channels() as u64 * 4).map_err(|e| format!("{e:#}"))?;
+            }
             let chans = buf.channels.iter().map(|c| crate::dsp::resample::resample_to_len(c, n, crate::dsp::resample::Interp::Sinc)).collect();
             AudioBuf::from_channels(chans, sr)
         } else {
@@ -2450,6 +2461,19 @@ impl DawState {
                     }
                 }
             }
+        }
+    }
+
+    /// Wait until every sampler is ready to play as it is set, for renders without a window
+    /// (which has them ready long before): a project just opened has none yet.
+    pub fn settle(&mut self) {
+        loop {
+            self.update(false);
+            let samplers = self.project.tracks.iter().flat_map(|t| &t.instruments).filter_map(|s| s.sampler());
+            if !samplers.flat_map(|s| (0..=s.subs.len()).filter_map(|i| s.unit(i))).any(|u| u.building.is_some()) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 

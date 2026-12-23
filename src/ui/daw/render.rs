@@ -225,7 +225,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         });
         let s = &d.project.render;
         let (out, what) = if s.stem_render() { (s.stem_dir(&project_name, project_path.as_deref()), "A folder with this name exists: stems in it with the same names will be replaced.") } else { (s.out_path(&project_name, project_path.as_deref()), "A file with this name exists and will be replaced.") };
-        if !running && out.exists() {
+        if !running && crate::platform::stat(&out).is_ok() {
             row(ui, "", |ui| {
                 ui.label(RichText::new(what).small().color(pal::warn()));
             });

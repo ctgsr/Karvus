@@ -53,7 +53,7 @@ fn project_media(app: &App) -> Vec<PathBuf> {
     }
     out.sort();
     out.dedup();
-    out.retain(|p| p.is_file());
+    out.retain(|p| crate::platform::is_project_file(p));
     out
 }
 
@@ -174,10 +174,12 @@ pub fn view(app: &mut App, ui: &mut Ui) {
 
 fn item(ui: &mut Ui, b: &BinItem, folders: &[String], has_sampler: bool, act: &mut Option<Act>) {
     let video = crate::video::is_video(&b.path) || crate::video::is_image(&b.path);
-    let missing = !b.path.is_file();
+    let missing = !crate::platform::is_project_file(&b.path);
     let col = if missing { pal::warn() } else if video { pal::target() } else { pal::wave() };
     let id = ui.scope_id().with(("bin_item", b.id));
-    let r = crate::ui::widgets::drag_source(ui, id, b.path.clone(), |ui| {
+    // (nothing opens a file that isn't there, or that is on another machine)
+    let carried = if missing { PathBuf::new() } else { b.path.clone() };
+    let r = crate::ui::widgets::drag_source(ui, id, carried, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(if video { "V" } else { "A" }).small().monospace().color(col));
                 ui.add(egui::Label::new(RichText::new(&b.name).color(col)).selectable(false).truncate());
@@ -198,7 +200,7 @@ fn item(ui: &mut Ui, b: &BinItem, folders: &[String], has_sampler: bool, act: &m
             }
         });
         ui.data_mut(|d| d.insert_temp(name_id, name));
-        if is_audio(&b.path) {
+        if is_audio(&b.path) && !missing {
             if ui.button("Put on the selected track at the playhead").clicked() {
                 *act = Some(Act::ToTrack(b.path.clone()));
                 ui.close();

@@ -86,6 +86,7 @@ impl Rate {
 
 /// Run library effects that are next to each other.
 pub fn run(steps: &[Step], buf: Buf) -> Buf {
+    let _p = crate::prof::scope("video: library effects");
     let kept = steps.iter().all(|s| still(s)).then(|| key(steps, &buf));
     if let Some(b) = kept.and_then(|k| cache().lock().get(k)) {
         return b;
@@ -165,7 +166,7 @@ fn key(steps: &[Step], buf: &Buf) -> u64 {
         s.id.hash(&mut h);
         (s.fx.id, s.fx.params.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), &s.fx.texts, &s.fx.file, &s.fx.files, s.at.size.map(f64::to_bits), s.at.index).hash(&mut h);
         for f in s.fx.file.iter().chain(s.fx.files.values()) {
-            f.metadata().ok().and_then(|m| m.modified().ok()).hash(&mut h);
+            crate::platform::stat(f).ok().and_then(|m| m.modified().ok()).hash(&mut h);
         }
         if !s.fx.marks.is_empty() {
             format!("{:?}", s.fx.marks).hash(&mut h);

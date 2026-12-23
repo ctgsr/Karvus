@@ -26,7 +26,7 @@ pub fn probe(p: &Path) -> Result<Media> {
     if crate::video::is_generated(p) {
         return Ok(Media::default());
     }
-    if !p.is_file() {
+    if !crate::platform::is_project_file(p) {
         bail!("{} is not a file", p.display());
     }
     let i = media::probe(p)?;
@@ -70,7 +70,7 @@ fn render_sound(c: &FilmClip, src_out: f64, sr: u32) -> Result<(Arc<AudioBuf>, S
 fn file_sound(p: &Path, lo: f64, hi: f64) -> Result<Arc<AudioBuf>> {
     type Kept = Vec<((std::path::PathBuf, u64, u64, Option<std::time::SystemTime>), Arc<AudioBuf>)>;
     static LAST: parking_lot::Mutex<Kept> = parking_lot::Mutex::new(Vec::new());
-    let key = (p.to_path_buf(), lo.to_bits(), hi.to_bits(), p.metadata().and_then(|m| m.modified()).ok());
+    let key = (p.to_path_buf(), lo.to_bits(), hi.to_bits(), crate::platform::stat(p).and_then(|m| m.modified()).ok());
     if let Some(x) = LAST.lock().iter().find(|x| x.0 == key) {
         return Ok(x.1.clone());
     }
@@ -667,7 +667,7 @@ impl DawState {
         }
         let mut img = Image::new(w, h);
         if late.is_empty() {
-            crate::video::render(&snap, secs, &mut img, &|p| sources.get(p).cloned());
+            crate::video::render(&snap, secs, &mut img, &|p: &std::path::Path| sources.get(p).cloned());
         }
         for s in streams {
             s.stop();
