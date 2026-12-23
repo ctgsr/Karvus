@@ -466,6 +466,14 @@ mod tests {
         assert_eq!((&n[1]["parent"], &n[2]["parent"], &n[2]["color"][0], &n[0]["move"]["hits"][0]["track"], &n[1]["skin"]["screens"]["tracks"][0]), (&n[0]["id"], &n[1]["id"], &json!(255), &t["track"], &t["track"]), "{c}");
         let (err, _) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [{ "op": "set_node", "clip": clip, "node": "Arm", "set": { "parent": "Lamp" } }] }));
         assert!(err, "a loop");
+        // one keyframe at a time, by name
+        let key = |at: f64, v: f64| json!({ "op": "set_scene_key", "clip": clip, "node": "arm", "prop": "yaw", "at": at, "value": v });
+        let (err, v) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [key(0.0, 0.0), key(2.0, 90.0), { "op": "remove_scene_key", "clip": clip, "node": "Arm", "prop": "yaw", "at": 0 }] }));
+        assert!(!err, "{v}");
+        let keys = |daw: &crate::daw::DawState| daw.project.video.film.clip(clip).unwrap().space().unwrap().nodes[0].place.keys.values().flatten().map(|k| (k.at, k.v)).collect::<Vec<_>>();
+        assert_eq!(keys(&daw), [(2.0, 90.0)]);
+        let (err, _) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [{ "op": "set_scene_key", "clip": clip, "shot": 7, "prop": "yaw", "at": 0 }] }));
+        assert!(err, "no such shot");
     }
 
     #[test]

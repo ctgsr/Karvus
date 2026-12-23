@@ -5,7 +5,7 @@
 use super::project::{AudioClip, Clip, ClipData, TrackKind};
 use super::DawState;
 use crate::audio::AudioBuf;
-use crate::video::film::{Cx, Film, FilmClip, Media, Op, Sound};
+use crate::video::film::{Cx, Film, FilmClip, Media, Op, Showing, Sound};
 use crate::video::media::{self, Image};
 use crate::video::sound::SongSound;
 use crate::video::track;
@@ -258,6 +258,13 @@ impl DawState {
     /// Make the sound clips follow the film clips changed since `before`.
     fn sync_film_sounds(&mut self, before: &Film) {
         let mut film = std::mem::take(&mut self.project.video.film);
+        let inside = film.inside;
+        film.enter(None);
+        let mut was = before.clone();
+        was.enter(None);
+        let before = &was;
+        let (shown, shown_before) = (film.showings(), before.showings());
+        let none = Vec::new();
         let tempo = self.project.tempo();
         let sr = self.engine.sample_rate();
         let timing = |c: &FilmClip| (c.start, c.len, c.src_in, c.speed, c.reverse, c.sound_on, c.enabled);
@@ -270,14 +277,20 @@ impl DawState {
                 let old = before.all_clips().find(|x| x.id == c.id);
                 if !(c.sound_on && c.has_audio && c.path().is_some()) {
                     c.sound = None;
+                    c.sounds.clear();
                     continue;
                 }
-                if old.is_some_and(|o| timing(o) == timing(c)) {
+                let (shows, shows_before) = (shown.get(&c.id).unwrap_or(&none), shown_before.get(&c.id).unwrap_or(&none));
+                if old.is_some_and(|o| timing(o) == timing(c)) && shows == shows_before {
                     used.extend(c.sound.map(|s| s.clip));
+                    used.extend(&c.sounds);
                     continue;
                 }
                 dirty = true;
                 let own = c.sound.is_some() && old.and_then(|o| o.sound).map(|s| s.clip) == c.sound.map(|s| s.clip);
+                if !own {
+                    c.sounds.clear();
+                }
                 let there = c.sound.and_then(|s| self.audio_clip_mut(s.clip).map(|c| c.clone()));
                 match (own, there) {
                     // its audio clip was deleted in the arrangement: it stays silent
@@ -346,19 +359,43 @@ impl DawState {
                 let Some(s) = c.sound else { continue };
                 used.insert(s.clip);
                 let first = c.src_first(&tempo);
-                let mute = old.is_none_or(|o| o.enabled != c.enabled || !o.sound_on).then_some(!c.enabled);
-                if let Some(a) = self.audio_clip_mut(s.clip) {
-                    a.start = c.start;
-                    a.len = c.len;
-                    a.muted = mute.unwrap_or(a.muted);
+                // one audio clip for each time it is shown
+                c.sounds.truncate(shows.len().saturating_sub(1));
+                c.sounds.retain(|id| self.project.clip(*id).is_some());
+                while c.sounds.len() + 1 < shows.len() {
+                    let Some(a) = self.audio_clip_mut(s.clip).cloned() else { break };
+                    let mut a = self.fresh_clip(&a);
+                    a.id = self.project.new_id();
+                    c.sounds.push(a.id);
+                    if let Some(tr) = self.project.tracks.iter_mut().find(|t| t.clips.iter().any(|x| x.id == s.clip)) {
+                        tr.clips.push(a);
+                    }
+                }
+                let main = self.audio_clip_mut(s.clip).and_then(|a| if let ClipData::Audio(a) = &a.data { Some(a.buf.clone()) } else { None });
+                let part = |c: &FilmClip, w: Option<&Showing>| w.map(|w| ((c.start + w.by).max(w.from), (c.end() + w.by).min(w.to), w.by)).filter(|p| c.enabled && w.is_some_and(|w| w.on) && p.1 - p.0 > 1e-6);
+                for (k, id) in std::iter::once(s.clip).chain(c.sounds.iter().copied()).enumerate() {
+                    used.insert(id);
+                    let now = part(c, shows.get(k));
+                    let heard = old.filter(|o| o.sound_on && (k == 0 || o.sounds.get(k - 1) == Some(&id))).map(|o| part(o, shows_before.get(k)).is_some());
+                    let Some(a) = self.audio_clip_mut(id) else { continue };
+                    // (muting it in the arrangement stays, unless the film turns it on or off)
+                    if heard != Some(now.is_some()) {
+                        a.muted = now.is_none();
+                    }
+                    let (from, to, by) = now.unwrap_or((c.start, c.end(), 0.0));
+                    (a.start, a.len) = (from, to - from);
                     if let ClipData::Audio(a) = &mut a.data {
+                        let first = first + s.rate * tempo.dur(c.start + by, from);
                         a.offset = ((first - s.at) / s.rate * sr as f64).round().max(0.0) as usize;
+                        if let Some(m) = &main {
+                            a.buf = m.clone();
+                        }
                     }
                 }
             }
         }
         // sounds whose film clip went away
-        let gone: HashSet<u64> = before.all_clips().filter_map(|c| c.sound).map(|s| s.clip).filter(|id| !used.contains(id)).collect();
+        let gone: HashSet<u64> = before.all_clips().flat_map(|c| c.sound.map(|s| s.clip).into_iter().chain(c.sounds.iter().copied())).filter(|id| !used.contains(id)).collect();
         if !gone.is_empty() {
             dirty = true;
             let mut dead = Vec::new();
@@ -376,6 +413,7 @@ impl DawState {
                 self.selected_clip = None;
             }
         }
+        film.enter(inside);
         self.project.video.film = film;
         self.snap_dirty |= dirty;
     }
@@ -660,6 +698,47 @@ mod tests {
         let shown = |d: &mut DawState, beat: f64| d.video_still(beat, 320, true).unwrap().px;
         assert!(shown(&mut d, 2.0) != shown(&mut d, 6.0), "the tone, then silence");
         assert!(d.song_sound.is_some());
+    }
+
+    /// The sound of a clip in a group goes where the group goes, plays as often as it is shown,
+    /// and is silent when the group is gone.
+    #[test]
+    fn sound_follows_the_group() {
+        let Some(f) = footage() else { return };
+        let mut d = DawState::new();
+        d.project.bpm = 120.0;
+        let id = d.film_edit(&[add(&f.0, 0.0)]).unwrap()[0][0];
+        let r = d.film_edit(&[Op::Group { clips: vec![id], name: None }]).unwrap();
+        let (g, comp) = (r[0][0], r[0][1]);
+        assert_eq!((audio(&d).len(), audio(&d)[0].0), (1, 0.0));
+        let start = |clip: u64, to: f64| Op::Move { moves: vec![MoveTo { clip, start: to, track: None }], insert: false };
+        d.film_edit(&[start(g, 20.0)]).unwrap();
+        assert_eq!(audio(&d)[0].0, 20.0);
+        // trimmed at its start by 4 s: the tone at once
+        d.film_edit(&[Op::Trim { clip: g, edge: Edge::Start, to: 28.0, ripple: false }]).unwrap();
+        let a = audio(&d);
+        assert!(a[0].0 == 28.0 && (a[0].1 - 8.0).abs() < 0.2 && a[0].2 == 4.0 && a[0].3, "{a:?}");
+        // shown again
+        let again = d.film_edit(&[serde_json::from_value(serde_json::json!({ "op": "add", "comp": comp, "start": 50.0 })).unwrap()]).unwrap()[0][0];
+        let a = audio(&d);
+        assert_eq!((a.len(), a[0].0, a[1].0, a[1].2), (2, 28.0, 50.0, 0.0), "{a:?}");
+        // saved and loaded, both still follow
+        let dir = std::env::temp_dir().join(format!("karvus-groupsound-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::daw::file::save(&mut d, &dir.join("a.karvus")).unwrap();
+        let mut d = DawState::new();
+        crate::daw::file::load(&mut d, &dir.join("a.karvus")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        d.film_edit(&[start(again, 60.0)]).unwrap();
+        assert_eq!(audio(&d).iter().map(|a| a.0).collect::<Vec<_>>(), [28.0, 60.0]);
+        let muted = |d: &DawState| d.project.tracks.iter().flat_map(|t| &t.clips).map(|c| c.muted).collect::<Vec<_>>();
+        assert_eq!(muted(&d), [false, false]);
+        d.film_edit(&[Op::Delete { clips: vec![again], ripple: false }]).unwrap();
+        assert_eq!(muted(&d), [false]);
+        d.film_edit(&[Op::Delete { clips: vec![g], ripple: false }]).unwrap();
+        assert_eq!(muted(&d), [true], "kept for when the group is used again");
+        d.film_edit(&[serde_json::from_value(serde_json::json!({ "op": "add", "comp": comp, "start": 4.0 })).unwrap()]).unwrap();
+        assert_eq!((muted(&d), audio(&d)[0].0), (vec![false], 4.0));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use super::film::{change_key, key_lanes, raw_keys, set_key_op, KeyChange, KeyOf};
 use super::fxpanel::note;
 use super::theme::*;
+use super::space::SceneKey;
 use super::HintExt;
 use crate::daw::DawState;
 use crate::ui::daw::{drag_snap, free, snap_beat};
@@ -39,6 +40,7 @@ pub fn unit(of: KeyOf) -> (f32, &'static str) {
         KeyOf::Clip(Prop::Time) => (1.0, " s"),
         KeyOf::Clip(p) if p.is_angle() => (1.0, "°"),
         KeyOf::Clip(_) => (100.0, " %"),
+        KeyOf::Scene(SceneKey::Node(_, p) | SceneKey::Shot(_, p)) if p.is_angle() => (1.0, "°"),
         _ => (1.0, ""),
     }
 }
@@ -211,13 +213,13 @@ fn curves(d: &mut DawState, ui: &mut Ui, now: &FilmClip, g: &mut GraphUi, area: 
     if g.drag.is_none() {
         let mut r = (f32::INFINITY, f32::NEG_INFINITY);
         for of in &g.show {
-            let keys = raw_keys(now, *of).unwrap_or(&[]);
-            for k in keys {
+            let keys = raw_keys(now, *of).unwrap_or_default();
+            for k in keys.iter() {
                 r = (r.0.min(k.v), r.1.max(k.v));
             }
             for w in keys.windows(2) {
                 for s in 1..16 {
-                    let v = value(keys, w[0].at + (w[1].at - w[0].at) * s as f64 / 16.0).unwrap_or(w[0].v);
+                    let v = value(&keys, w[0].at + (w[1].at - w[0].at) * s as f64 / 16.0).unwrap_or(w[0].v);
                     r = (r.0.min(v), r.1.max(v));
                 }
             }
@@ -262,7 +264,7 @@ fn curves(d: &mut DawState, ui: &mut Ui, now: &FilmClip, g: &mut GraphUi, area: 
             l.push(pos2(xa, y(w[0].v)));
             l.extend((1..steps).map(|s| {
                 let k = s as f64 / steps as f64;
-                pos2(xa + (xb - xa) * k as f32, y(value(keys, w[0].at + (w[1].at - w[0].at) * k).unwrap_or(w[0].v)))
+                pos2(xa + (xb - xa) * k as f32, y(value(&keys, w[0].at + (w[1].at - w[0].at) * k).unwrap_or(w[0].v)))
             }));
         }
         l.push(pos2(x(c.start + b.at), y(b.v)));
@@ -337,7 +339,7 @@ fn curves(d: &mut DawState, ui: &mut Ui, now: &FilmClip, g: &mut GraphUi, area: 
         if let Some(x) = g.drag.take().filter(|_| !ops.is_empty()) {
             if let Some(r) = tried.as_ref().and_then(|c| raw_keys(c, x.of)).filter(|_| x.hand.is_none()) {
                 // stay on the point: the one that wasn't there before
-                let old = raw_keys(now, x.of).unwrap_or(&[]);
+                let old = raw_keys(now, x.of).unwrap_or_default();
                 let to = r.iter().find(|k| !old.iter().any(|o| (o.at - k.at).abs() <= KEY_EPS)).map_or(x.at, |k| k.at);
                 g.sel = Some((x.of, to));
             }

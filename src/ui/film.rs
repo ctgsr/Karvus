@@ -8,6 +8,7 @@ use crate::daw::{DawState, Win};
 use crate::ui::daw::{arrange, drag_snap, snap_beat, track_color};
 use crate::ui::shortcuts::{self, on, with_key, Cmd};
 use super::space::SceneKey;
+use crate::video::space::P3;
 use crate::ui::theme::*;
 use crate::ui::fxpanel::{self, FxCx};
 use crate::ui::icons::{self, Icon};
@@ -19,6 +20,7 @@ use crate::video::media::Image;
 use crate::video::model::{Ease, Fit, TrackVideo};
 use crate::video::text::{source_text, text_source};
 use egui::{pos2, vec2, Align2, Color32, CursorIcon, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
@@ -911,11 +913,30 @@ pub fn key_lanes(c: &FilmClip) -> Vec<KeyLane> {
 }
 
 /// The keyframes of one number (None: it isn't one).
-pub fn raw_keys(c: &FilmClip, of: KeyOf) -> Option<&[Key]> {
+pub fn raw_keys(c: &FilmClip, of: KeyOf) -> Option<Cow<'_, [Key]>> {
     match of {
-        KeyOf::Clip(p) => c.keys.get(&p).map(|v| v.as_slice()),
-        KeyOf::Fx(id, i) => c.fx.iter().find(|f| f.id == id)?.keys.get(&i).map(|v| v.as_slice()),
-        KeyOf::Scene(_) | KeyOf::Mask(_) => None,
+        KeyOf::Clip(p) => c.keys.get(&p).map(|v| v.as_slice().into()),
+        KeyOf::Fx(id, i) => c.fx.iter().find(|f| f.id == id)?.keys.get(&i).map(|v| v.as_slice().into()),
+        // (their beats are the scene's, or their shot's)
+        KeyOf::Scene(k) => {
+            let s = c.space()?;
+            let (m, p, on) = match k {
+                SceneKey::Node(id, p) => (&s.node(id)?.place, p, 0.0),
+                SceneKey::Shot(i, p) => s.shots.get(i).map(|x| (&x.place, p, x.at))?,
+                SceneKey::Shots | SceneKey::World => return None,
+            };
+            Some(m.keys.get(&p)?.iter().map(|k| Key { at: k.at + on - s.from, ..*k }).collect())
+        }
+        KeyOf::Mask(_) => None,
+    }
+}
+
+/// The object or the shot, and what of it, a row of a 3D scene is.
+fn scene_part(k: SceneKey) -> Option<(Option<u64>, Option<usize>, P3)> {
+    match k {
+        SceneKey::Node(id, p) => Some((Some(id), None, p)),
+        SceneKey::Shot(i, p) => Some((None, Some(i), p)),
+        SceneKey::Shots | SceneKey::World => None,
     }
 }
 
@@ -928,6 +949,10 @@ pub fn set_key_op(c: &FilmClip, of: KeyOf, at: f64, value: Option<f32>, ease: Op
     match of {
         KeyOf::Fx(fx, i) => Op::SetFxKey { clip: c.id, fx, param: param_name(c, fx, i), at, value, ease },
         KeyOf::Clip(prop) => Op::SetKey { clip: c.id, prop, at, value, ease },
+        KeyOf::Scene(k) if scene_part(k).is_some() => {
+            let (node, shot, prop) = scene_part(k).unwrap_or((None, None, P3::X));
+            Op::SetSceneKey { clip: c.id, node, shot, prop, at, value, ease }
+        }
         KeyOf::Scene(_) | KeyOf::Mask(_) => Op::Set { clip: c.id, set: Patch::default() },
     }
 }
@@ -937,7 +962,10 @@ pub fn drop_key_op(c: &FilmClip, of: KeyOf, at: f64) -> Option<Op> {
         KeyOf::Fx(fx, i) => Op::RemoveFxKey { clip: c.id, fx, param: param_name(c, fx, i), at: Some(at) },
         KeyOf::Clip(prop) => Op::RemoveKey { clip: c.id, prop, at: Some(at) },
         KeyOf::Mask(mask) => Op::MoveMaskKey { clip: c.id, mask, at, to: None, ease: None },
-        KeyOf::Scene(_) => return None,
+        KeyOf::Scene(k) => {
+            let (node, shot, prop) = scene_part(k)?;
+            Op::RemoveSceneKey { clip: c.id, node, shot, prop, at: Some(at) }
+        }
     })
 }
 
@@ -1657,7 +1685,7 @@ pub fn change_key(d: &mut DawState, c: &FilmClip, of: KeyOf, at: f64, what: KeyC
             }]);
         }
         KeyOf::Fx(..) => {
-            let Some(k) = raw_keys(c, of).and_then(|v| v.iter().find(|k| (c.start + k.at - at).abs() <= KEY_EPS)) else { return };
+            let Some(k) = raw_keys(c, of).and_then(|v| v.iter().find(|k| (c.start + k.at - at).abs() <= KEY_EPS).copied()) else { return };
             let ops: Vec<Op> = match what {
                 KeyChange::Move(to) => std::iter::once(set_key_op(c, of, to, Some(k.v), Some(k.ease))).chain(drop_key_op(c, of, at).filter(|_| (to - at).abs() > KEY_EPS)).collect(),
                 KeyChange::Ease(e) => vec![set_key_op(c, of, at, None, Some(e))],
@@ -2668,6 +2696,30 @@ mod tests {
         let h = c.iter().find(|c| c.1 == 4.0).expect("a handle").0;
         drag(&mut u, h, h + vec2(-10.0, -30.0));
         assert!(matches!(keys(&u)[0].ease, Ease::Curve(c) if c[2] < 667 && c[3] > 700), "{:?}", keys(&u));
+    }
+
+    /// Keyframes of a 3D scene's objects and shots are numbers for the graph too, in the clip's beats.
+    #[test]
+    fn scene_keys_in_the_graph() {
+        let mut u = Ui1::new();
+        let id = u.d.film_edit(&[serde_json::from_value(serde_json::json!({ "op": "add", "start": 8.0, "len": 8.0, "space": {
+            "nodes": [{ "id": 5, "name": "Box", "what": "cube", "move": { "keys": { "yaw": [{ "at": 1.0, "v": 10.0 }, { "at": 3.0, "v": 50.0 }] } } }],
+            "shots": [{ "at": 0.0 }, { "at": 4.0, "move": { "keys": { "dist": [{ "at": 1.0, "v": 8.0 }] } } }] } })).unwrap()]).unwrap()[0][0];
+        let clip = |u: &Ui1| u.d.project.video.film.clip(id).unwrap().clone();
+        let at = |u: &Ui1, of| raw_keys(&clip(u), of).unwrap().iter().map(|k| (k.at, k.v)).collect::<Vec<_>>();
+        let (yaw, dist) = (KeyOf::Scene(SceneKey::Node(clip(&u).space().unwrap().nodes[0].id, P3::Yaw)), KeyOf::Scene(SceneKey::Shot(1, P3::Dist)));
+        assert_eq!((at(&u, yaw), at(&u, dist)), (vec![(1.0, 10.0), (3.0, 50.0)], vec![(5.0, 8.0)]));
+        // moved as the graph does it, also after the clip's start was cut away
+        for (of, from) in [(yaw, 3.0), (dist, 5.0)] {
+            let c = clip(&u);
+            u.d.film_edit(&[set_key_op(&c, of, c.start + from + 0.5, Some(20.0), None), drop_key_op(&c, of, c.start + from).unwrap()]).unwrap();
+        }
+        assert_eq!((at(&u, yaw), at(&u, dist)), (vec![(1.0, 10.0), (3.5, 20.0)], vec![(5.5, 20.0)]));
+        u.d.film_edit(&[Op::Trim { clip: id, edge: Edge::Start, to: 9.0, ripple: false }]).unwrap();
+        assert_eq!(at(&u, yaw), [(0.0, 10.0), (2.5, 20.0)]);
+        let c = clip(&u);
+        u.d.film_edit(&[set_key_op(&c, yaw, 11.5, Some(30.0), None)]).unwrap();
+        assert_eq!(at(&u, yaw), [(0.0, 10.0), (2.5, 30.0)]);
     }
 
     /// A mask drawn and changed in the picture: pen, a point, a new one on the line, a round

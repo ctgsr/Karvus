@@ -25,7 +25,7 @@
 //!   OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 //!   DEALINGS IN THE SOFTWARE.
 
-use super::space::{Node, Space, SpaceSnap};
+use super::space::{Moves, Node, Space, SpaceSnap, P3};
 use super::fx::{BlendMode, VideoFx, VideoFxType};
 use super::model::{Ease, Fit, NoteEnd, Roam};
 use super::motion::{set_key, Hit, Key, Keys, Motion, Onsets, Place, Prop, KEY_EPS};
@@ -213,6 +213,20 @@ pub struct FilmClip {
     /// Play the media's own sound.
     pub sound_on: bool,
     pub sound: Option<Sound>,
+    /// In a comp shown more than once: the audio clips of its other showings.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sounds: Vec<u64>,
+}
+
+/// One time a clip is shown: itself, or through a comp (`Film::showings`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Showing {
+    /// Song beats after its own.
+    pub by: f64,
+    /// The part of the song it can be seen (and heard) in.
+    pub from: f64,
+    pub to: f64,
+    pub on: bool,
 }
 
 impl Default for FilmClip {
@@ -251,6 +265,7 @@ impl Default for FilmClip {
             animate: Vec::new(),
             sound_on: true,
             sound: None,
+            sounds: Vec::new(),
         }
     }
 }
@@ -604,6 +619,31 @@ pub enum Op {
         #[serde(default)]
         ease: Option<Ease>,
     },
+    /// A keyframe of a 3D scene's object, or of a camera shot (from 0), as `SetKey`.
+    SetSceneKey {
+        clip: u64,
+        #[serde(default)]
+        node: Option<u64>,
+        #[serde(default)]
+        shot: Option<usize>,
+        prop: P3,
+        at: f64,
+        #[serde(default)]
+        value: Option<f32>,
+        #[serde(default)]
+        ease: Option<Ease>,
+    },
+    /// Without `at`, all of the property's.
+    RemoveSceneKey {
+        clip: u64,
+        #[serde(default)]
+        node: Option<u64>,
+        #[serde(default)]
+        shot: Option<usize>,
+        prop: P3,
+        #[serde(default)]
+        at: Option<f64>,
+    },
     /// Without `at`, all of the parameter's.
     RemoveFxKey {
         clip: u64,
@@ -694,6 +734,8 @@ pub enum Op {
 /// tracks can have together, each counted every time it is shown.
 const MAX_DEEP: usize = 16;
 const MAX_ALL: usize = 20_000;
+/// How many times a clip of a comp is heard.
+const MAX_SHOWN: usize = 64;
 
 /// Counts the clips a film unfolds into, each comp worked out once.
 struct Tally<'a> {
@@ -803,6 +845,26 @@ impl Film {
         }
         t.bad
     }
+    /// When each clip is shown in the song, in order: those of comps every time their comp is
+    /// (at most `MAX_SHOWN` times), or not at all.
+    pub fn showings(&self) -> HashMap<u64, Vec<Showing>> {
+        fn go(f: &Film, tracks: &[FilmTrack], s: Showing, deep: usize, out: &mut HashMap<u64, Vec<Showing>>) {
+            for c in tracks.iter().flat_map(|t| &t.clips) {
+                let v = out.entry(c.id).or_default();
+                if v.len() < MAX_SHOWN && (deep == 0 || (c.start + s.by).max(s.from) + EPS < (c.end() + s.by).min(s.to)) {
+                    v.push(s);
+                }
+                let FilmKind::Comp { comp, from } = c.kind else { continue };
+                let inner = Showing { by: s.by + c.start - from, from: s.from.max(c.start + s.by), to: s.to.min(c.end() + s.by), on: s.on && c.enabled };
+                if let Some(x) = f.comp(comp).filter(|_| deep < MAX_DEEP && inner.from < inner.to) {
+                    go(f, &x.tracks, inner, deep + 1, out);
+                }
+            }
+        }
+        let mut out = HashMap::new();
+        go(self, &self.tracks, Showing { by: 0.0, from: 0.0, to: f64::INFINITY, on: true }, 0, &mut out);
+        out
+    }
     /// Refuse a film that grew too big (see `too_much`).
     pub fn check_size(&mut self) -> Result<()> {
         if self.comps.is_empty() {
@@ -840,6 +902,7 @@ impl Film {
     /// Change each sound link's clip (saving: id -> position, loading: back).
     pub fn map_sounds(&mut self, f: impl Fn(u64) -> Option<u64>) {
         for c in self.all_tracks_mut().flat_map(|t| t.clips.iter_mut()) {
+            c.sounds = c.sounds.iter().filter_map(|x| f(*x)).collect();
             if let Some(s) = c.sound {
                 c.sound = f(s.clip).map(|clip| Sound { clip, ..s });
                 // (its audio is missing: it doesn't come back by itself)
@@ -1778,6 +1841,31 @@ impl Film {
                 checked(c, cx)?;
                 vec![*node]
             }
+            Op::SetSceneKey { clip, node, shot, prop, at, value, ease } => {
+                let (ti, i) = self.at(*clip)?;
+                let c = &mut self.tracks[ti].clips[i];
+                let at = ok(*at)? - c.start;
+                let (m, on) = moves_of(c, *node, *shot)?;
+                let at = at - on;
+                let now = || m.keys.get(prop).and_then(|k| super::motion::value(k, at)).or(m.at.get(prop).copied()).unwrap_or(prop.home());
+                let v = value.unwrap_or_else(now);
+                m.key(*prop, at, v, *ease);
+                checked(c, cx)?;
+                vec![*clip]
+            }
+            Op::RemoveSceneKey { clip, node, shot, prop, at } => {
+                let (ti, i) = self.at(*clip)?;
+                let c = &mut self.tracks[ti].clips[i];
+                let start = c.start;
+                let (m, on) = moves_of(c, *node, *shot)?;
+                let n = |m: &Moves| m.keys.get(prop).map_or(0, |k| k.len());
+                let was = n(m);
+                m.unkey(*prop, at.map(|b| b - start - on));
+                if n(m) == was {
+                    bail!("no keyframe there");
+                }
+                vec![*clip]
+            }
             Op::RemoveNode { clip, node } => {
                 let (ti, i) = self.at(*clip)?;
                 let s = space_of(&mut self.tracks[ti].clips[i])?;
@@ -1904,7 +1992,7 @@ impl Op {
             Trim { clip, .. } | Roll { clip, .. } | Slip { clip, .. } | Slide { clip, .. } | Speed { clip, .. } | Set { clip, .. } => Some(*clip),
             AddFx { clip, .. } | SetFx { clip, .. } | RemoveFx { clip, .. } | MoveFx { clip, .. } | SetFxKey { clip, .. } | RemoveFxKey { clip, .. } => Some(*clip),
             AddMask { clip, .. } | SetMask { clip, .. } | RemoveMask { clip, .. } | MoveMaskKey { clip, .. } | SetMatte { clip, .. } | Ungroup { clip } => Some(*clip),
-            SetSpace { clip, .. } | AddNode { clip, .. } | SetNode { clip, .. } | RemoveNode { clip, .. } | Unpack { clip } => Some(*clip),
+            SetSpace { clip, .. } | AddNode { clip, .. } | SetNode { clip, .. } | RemoveNode { clip, .. } | SetSceneKey { clip, .. } | RemoveSceneKey { clip, .. } | Unpack { clip } => Some(*clip),
             SetKey { clip, .. } | RemoveKey { clip, .. } | MoveKeys { clip, .. } => Some(*clip),
         }
     }
@@ -1918,6 +2006,18 @@ fn space_of(c: &mut FilmClip) -> Result<&mut Space> {
     match &mut c.kind {
         FilmKind::Space(s) => Ok(s),
         _ => bail!("clip {} isn't a 3D scene", c.id),
+    }
+}
+
+/// What moves an object or a shot of a clip's scene, and where its time begins, in beats from
+/// the clip's start.
+fn moves_of(c: &mut FilmClip, node: Option<u64>, shot: Option<usize>) -> Result<(&mut Moves, f64)> {
+    let s = space_of(c)?;
+    let from = s.from;
+    match (node, shot) {
+        (Some(id), None) => s.nodes.iter_mut().find(|n| n.id == id).map(|n| (&mut n.place, -from)).ok_or_else(|| anyhow!("the scene has no object {id}")),
+        (None, Some(i)) => s.shots.get_mut(i).map(|x| (x.at - from, &mut x.place)).map(|(at, m)| (m, at)).ok_or_else(|| anyhow!("the scene has no shot {i}")),
+        _ => bail!("give a node or a shot"),
     }
 }
 
