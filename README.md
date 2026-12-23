@@ -75,6 +75,8 @@ karvus --make-demo OUT.karvus SAMPLE.wav [PLUGIN]   # build and save a small dem
 karvus --play-test PROJECT.karvus [SECONDS]      # play a project through the sound card
 karvus --flp-info FILE.flp                        # list the channels, patterns and playlist of an FL Studio project
 karvus --flp-import FILE.flp OUT.karvus          # import an FL Studio project and save it as a Karvus project
+karvus --import FILE.als|FILE.dawproject [OUT.karvus]   # import an Ableton Live set or a DAWproject: list its tracks, save it
+karvus --export-dawproject PROJECT.karvus OUT.dawproject   # write a project for other DAWs
 karvus --video-test OUTDIR [VIDEO]               # video: flips, effects, scenes, every render format, project round trip
 karvus --midi-info FILE.mid                      # list a MIDI file's tracks, channels, instruments, tempos
 karvus --download-model small|medium|large      # download a MuScriptor model (as the Convert to MIDI window does)
@@ -113,6 +115,7 @@ The link to a running window is a socket on 127.0.0.1 guarded by a random token 
 
 - Recording is audio only (no MIDI input yet), one take at a time. Audio clips aren't stretched by tempo changes: they play at their own speed from where they start.
 - Audio to MIDI: NeuralNote's older Basic Pitch model isn't included (NeuralNote itself moved to MuScriptor); the built-in Melody engine covers single lines. MuScriptor models are for non-commercial use.
+- Ableton Live import: Live's own synths, MIDI effects and Max for Live devices aren't converted, and its effects become the nearest Karvus device.
 - FL Studio import: FL's own instruments and effects and automation clips aren't converted, and audio clip offsets ignore FL's time-stretching.
 - Undo doesn't cover a plugin's internal state, changed in its own window.
 - Sidechain inputs are for Karvus's own devices; VST3 / CLAP sidechain buses aren't connected yet.
@@ -121,4 +124,4 @@ The link to a running window is a socket on 127.0.0.1 guarded by a random token 
 
 ## License
 
-Karvus is free software under the GNU Affero General Public License, version 3 or (at your option) any later version. See [LICENSE](LICENSE). Parts of the DAW interface (theme, mixer strips, faders, meters, clip colours, monitor section) are ported from [Zrythm](https://www.zrythm.org) by Alexandros Theodotou (AGPL-3.0-or-later); the ported files say so in their headers. Zrythm is a trademark of Alexandros Theodotou; Karvus is not affiliated with it. The FL Studio project reader in `src/daw/flp/parse.rs` is ported from [DawVert](https://github.com/DawVert/DawVert) (GPL-3.0-or-later). Many video effects and the motion tracking come from [EffectCraft](https://github.com/storytold/effectcraft) (MIT or Apache-2.0), built from pinned sources by cargo; Karvus is not affiliated with it. The vocoder tuning uses [WORLD](https://github.com/mmorise/World) by Masanori Morise (modified BSD licence), built from source by the `rsworld-sys` crate (MIT).
+Karvus is free software under the GNU Affero General Public License, version 3 or (at your option) any later version. See [LICENSE](LICENSE). Parts of the DAW interface (theme, mixer strips, faders, meters, clip colours, monitor section) are ported from [Zrythm](https://www.zrythm.org) by Alexandros Theodotou (AGPL-3.0-or-later); the ported files say so in their headers. Zrythm is a trademark of Alexandros Theodotou; Karvus is not affiliated with it. The FL Studio project reader in `src/daw/flp/parse.rs` is ported from [DawVert](https://github.com/DawVert/DawVert) (GPL-3.0-or-later); the Ableton Live reader in `src/daw/exchange/` follows DawVert and LYNX (AGPL-3.0-or-later). Many video effects and the motion tracking come from [EffectCraft](https://github.com/storytold/effectcraft) (MIT or Apache-2.0), built from pinned sources by cargo; Karvus is not affiliated with it. The vocoder tuning uses [WORLD](https://github.com/mmorise/World) by Masanori Morise (modified BSD licence), built from source by the `rsworld-sys` crate (MIT).

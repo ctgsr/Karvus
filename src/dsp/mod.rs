@@ -1,4 +1,5 @@
 #![allow(dead_code)] // small helper APIs kept for the CLI / future use
+pub mod bend;
 pub mod clean;
 pub mod effects;
 pub mod fft;

@@ -587,17 +587,26 @@ pub struct VideoFx {
     /// A file the effect reads (the LUT's .cube).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<std::path::PathBuf>,
+    /// Its other files, by the id of what they are for.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, std::path::PathBuf>,
     /// Parameters over time (by index), in beats from the clip's start.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub keys: BTreeMap<u16, Vec<Key>>,
+    /// Parameters worked out by a formula (by index), on clips of the film.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub formulas: BTreeMap<u16, super::formula::Formula>,
     /// Text and curves of a library effect, by parameter id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub texts: BTreeMap<String, String>,
+    /// What is drawn in the picture for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<super::marks::Mark>,
 }
 
 impl VideoFx {
     pub fn new(kind: VideoFxType) -> Self {
-        Self { id: 0, kind, enabled: true, params: kind.defaults(), file: None, keys: BTreeMap::new(), texts: BTreeMap::new() }
+        Self { id: 0, kind, enabled: true, params: kind.defaults(), file: None, files: BTreeMap::new(), keys: BTreeMap::new(), formulas: BTreeMap::new(), texts: BTreeMap::new(), marks: Vec::new() }
     }
     /// Set parameters by name: numbers, booleans for switches, or a choice's label.
     pub fn set_named(&mut self, ps: &serde_json::Map<String, serde_json::Value>) -> anyhow::Result<()> {
@@ -632,6 +641,32 @@ impl VideoFx {
         Ok(())
     }
 
+    /// The file for one of a library effect's parameters: the first one's is `file`.
+    pub fn file_for(&self, id: &str) -> Option<&std::path::PathBuf> {
+        if self.first_file() == Some(id) { self.file.as_ref() } else { self.files.get(id) }
+    }
+    pub fn set_file(&mut self, id: &str, f: Option<std::path::PathBuf>) {
+        match f {
+            f if self.first_file() == Some(id) => self.file = f,
+            Some(f) => drop(self.files.insert(id.into(), f)),
+            None => drop(self.files.remove(id)),
+        }
+    }
+    fn first_file(&self) -> Option<&'static str> {
+        let VideoFxType::Lib(l) = self.kind else { return None };
+        l.get()?.params.iter().find(|p| matches!(p.show, super::fxlib::Show::File(_))).map(|p| p.id)
+    }
+    /// Files by the names of their parameters.
+    pub fn set_files(&mut self, v: &BTreeMap<String, std::path::PathBuf>) -> anyhow::Result<()> {
+        for (name, f) in v {
+            let VideoFxType::Lib(l) = self.kind else { anyhow::bail!("give the effect's file as file") };
+            let all: Vec<_> = l.get().into_iter().flat_map(|l| &l.params).filter(|p| matches!(p.show, super::fxlib::Show::File(_))).collect();
+            let p = all.iter().find(|p| p.name.eq_ignore_ascii_case(name)).ok_or_else(|| anyhow::anyhow!("{} takes these files: {}", self.kind.name(), all.iter().map(|p| p.name).collect::<Vec<_>>().join(", ")))?;
+            self.set_file(p.id, (!f.as_os_str().is_empty()).then(|| f.clone()));
+        }
+        Ok(())
+    }
+
     /// Parameter `i` within what the effect takes.
     pub fn limit(&self, i: usize, x: f32) -> f32 {
         let (lo, hi) = match self.kind {
@@ -656,6 +691,7 @@ impl VideoFx {
 
     /// Change the song's tracks it listens to; `None` drops them.
     pub fn map_tracks(&mut self, f: &impl Fn(u64) -> Option<u64>) {
+        self.formulas.values_mut().for_each(|x| x.map_tracks(f));
         for i in self.refs(super::fxlib::Show::Sound) {
             // (-1 is the whole song, -2 the track with id 1)
             let v = self.p(i).round();
@@ -673,11 +709,23 @@ impl VideoFx {
             v.sort_by(|a, b| a.at.total_cmp(&b.at));
             (*i as usize) < n && !v.is_empty()
         });
+        self.formulas.retain(|i, f| (*i as usize) < n && f.is_sane());
         self.texts.retain(|_, v| v.len() <= 20_000);
+        if super::marks::check(self.lib_id(), &mut self.marks).is_err() {
+            self.marks.clear();
+        }
         for i in 0..self.params.len().min(n) {
             if !self.params[i].is_finite() {
                 self.params[i] = self.kind.params()[i].default;
             }
+        }
+    }
+
+    /// The library's name for it ("": one of Karvus's own).
+    pub fn lib_id(&self) -> &'static str {
+        match self.kind {
+            VideoFxType::Lib(l) => l.get().map_or("", |l| l.spec.id),
+            _ => "",
         }
     }
 

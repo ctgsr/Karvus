@@ -1380,6 +1380,10 @@ impl eframe::App for App {
         }
         ui::dialog::set_parent(frame);
         self.poll_job();
+        ui::daw::poll_open(self);
+        if self.daw.exchange_open.is_some() || self.daw.exchange_save.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         self.midi_input();
         self.mcp_requests(ctx);
         // Shift+F11: fullscreen on / off (F11 alone shows the Video window)

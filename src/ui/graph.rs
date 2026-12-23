@@ -1,7 +1,7 @@
 //! The graph editor: the values of the selected clip over time as curves, above the timeline and
 //! in line with it. Points are dragged in time and value, handles bend the way between them.
 
-use super::film::{change_key, key_lanes, raw_keys, set_key_op, KeyChange, KeyOf};
+use super::film::{change_key, key_lanes, move_key_ops, raw_keys, set_key_op, KeyChange, KeyOf};
 use super::fxpanel::note;
 use super::theme::*;
 use super::space::SceneKey;
@@ -10,6 +10,7 @@ use crate::daw::DawState;
 use crate::ui::daw::{drag_snap, free, snap_beat};
 use crate::video::film::{FilmClip, Op};
 use crate::video::model::Ease;
+use crate::video::space::World;
 use crate::video::motion::{value, Key, Prop, KEY_EPS};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Pos2, Rect, RichText, Sense, Stroke, Ui};
 
@@ -41,6 +42,8 @@ pub fn unit(of: KeyOf) -> (f32, &'static str) {
         KeyOf::Clip(p) if p.is_angle() => (1.0, "°"),
         KeyOf::Clip(_) => (100.0, " %"),
         KeyOf::Scene(SceneKey::Node(_, p) | SceneKey::Shot(_, p)) if p.is_angle() => (1.0, "°"),
+        KeyOf::Scene(SceneKey::WorldNum(2 | 3)) => (1.0, "°"),
+        KeyOf::Scene(SceneKey::Shots) => (1.0, " beats"),
         _ => (1.0, ""),
     }
 }
@@ -76,10 +79,10 @@ pub fn view(d: &mut DawState, ui: &mut Ui, head: f32) {
     if g.clip != c.id {
         g = GraphUi { open: true, clip: c.id, ..Default::default() };
     }
-    let lanes: Vec<_> = key_lanes(&c).into_iter().filter(|l| raw_keys(&c, l.of).is_some()).collect();
-    g.show.retain(|o| lanes.iter().any(|l| l.of == *o));
+    let lanes = lanes(&c);
+    g.show.retain(|o| lanes.iter().any(|l| l.0 == *o));
     if let (true, Some(l)) = (g.show.is_empty(), lanes.first()) {
-        g.show.push(l.of);
+        g.show.push(l.0);
         g.range = (0.0, 0.0);
     }
     header(d, ui, &c, &mut g);
@@ -89,16 +92,16 @@ pub fn view(d: &mut DawState, ui: &mut Ui, head: f32) {
     ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
         egui::ScrollArea::vertical().id_salt("graph_list").auto_shrink([false, false]).show(ui, |ui| {
             for l in &lanes {
-                let i = g.show.iter().position(|o| *o == l.of);
+                let i = g.show.iter().position(|o| *o == l.0);
                 let col = i.map_or(pal::text_dim(), color);
-                if ui.add(egui::Button::new(RichText::new(&l.label).color(col)).selected(i.is_some()).truncate().min_size(vec2(left.width() - 10.0, 0.0))).hint("Show this curve (Ctrl: together with the others)").clicked() {
+                if ui.add(egui::Button::new(RichText::new(&l.1).color(col)).selected(i.is_some()).truncate().min_size(vec2(left.width() - 10.0, 0.0))).hint("Show this curve (Ctrl: together with the others)").clicked() {
                     if !ui.input(|i| i.modifiers.command) {
                         g.show.clear();
-                        g.show.push(l.of);
+                        g.show.push(l.0);
                     } else if let Some(i) = i {
                         g.show.remove(i);
                     } else {
-                        g.show.push(l.of);
+                        g.show.push(l.0);
                     }
                     g.range = (0.0, 0.0);
                 }
@@ -112,6 +115,16 @@ pub fn view(d: &mut DawState, ui: &mut Ui, head: f32) {
         curves(d, ui, &c, &mut g, area);
     }
     d.film_ui.graph = g;
+}
+
+/// What can be shown as a curve: everything with keyframes, a scene's shots (as high as they
+/// glide long) and each number of its world.
+fn lanes(c: &FilmClip) -> Vec<(KeyOf, String)> {
+    let mut v: Vec<_> = key_lanes(c).into_iter().map(|l| (l.of, l.label)).collect();
+    v.extend(World::NUMBERS.iter().enumerate().map(|(i, n)| (KeyOf::Scene(SceneKey::WorldNum(i)), format!("World: {n}"))));
+    v.iter_mut().filter(|l| l.0 == KeyOf::Scene(SceneKey::Shots)).for_each(|l| l.1 = "Camera shots: glide".into());
+    v.retain(|l| raw_keys(c, l.0).is_some());
+    v
 }
 
 fn header(d: &mut DawState, ui: &mut Ui, c: &FilmClip, g: &mut GraphUi) {
@@ -176,8 +189,7 @@ fn dragged(d: &DawState, ui: &Ui, c: &FilmClip, g: &GDrag, p: Pos2, area: Rect, 
             let v = if my { k.v - way.y / area.height() * (hi - lo) } else { k.v };
             let mut ops = Vec::new();
             if (to - c.start - k.at).abs() > KEY_EPS {
-                ops.push(set_key_op(c, g.of, to, Some(v), Some(k.ease)));
-                ops.extend(super::film::drop_key_op(c, g.of, c.start + k.at));
+                ops = move_key_ops(c, g.of, c.start + k.at, to, v, k.ease);
             } else {
                 ops.push(set_key_op(c, g.of, to, Some(v), None));
             }
@@ -273,7 +285,8 @@ fn curves(d: &mut DawState, ui: &mut Ui, now: &FilmClip, g: &mut GraphUi, area: 
         for (i, k) in keys.iter().enumerate() {
             let m = pos2(x(c.start + k.at), y(k.v));
             if g.sel.is_some_and(|s| s.0 == *of && (s.1 - k.at).abs() <= KEY_EPS) {
-                for h in [0, 1] {
+                // (shots are cuts: there is no way between them to bend)
+                for h in if *of == KeyOf::Scene(SceneKey::Shots) { 0..0 } else { 0..2 } {
                     let Some((a, b)) = (if h == 0 { keys.get(i + 1).map(|b| (k, b)) } else { i.checked_sub(1).map(|j| (&keys[j], k)) }) else { continue };
                     let e = bend(a.ease);
                     let q = pos2(x(c.start + a.at + (b.at - a.at) * e[h * 2] as f64), y(a.v + (b.v - a.v) * e[h * 2 + 1]));

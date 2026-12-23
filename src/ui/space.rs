@@ -10,9 +10,10 @@ use super::HintExt;
 use crate::daw::DawState;
 use crate::video::film::FilmKind;
 use crate::video::model::{Ease, Fit};
-use crate::video::motion::KEY_EPS;
+use crate::video::motion::{Key, KEY_EPS};
 use crate::video::film::Pic as FilmPic;
 use crate::video::snap::VideoSnap;
+use crate::video::space::carve::{self, Carve};
 use crate::video::space::{self, mesh, Copies, Layout, Moves, Node, Now, Push, Shot, Side, Space, SpaceSnap, View, What, World, WorldKey, M34, P3, V3};
 use egui::{pos2, vec2, Align2, Color32, Pos2, Rect, RichText, Sense, Stroke, Ui};
 use std::collections::{HashMap, HashSet};
@@ -58,10 +59,14 @@ pub enum Tool {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SceneKey {
     Node(u64, P3),
+    /// Of one side of an object: its place in the object's list.
+    Side(u64, usize, P3),
     Shot(usize, P3),
     /// Where the shots begin.
     Shots,
     World,
+    /// One of the world's numbers (`World::NUMBERS`), in the graph.
+    WorldNum(usize),
 }
 
 pub struct SpaceUi {
@@ -83,11 +88,81 @@ pub struct SpaceUi {
     folded: HashSet<u64>,
     find: String,
     rename: Option<(u64, String)>,
+    /// The chosen side of the selected object.
+    pub side: String,
+    /// The faces of the last shape that was looked at, by side, and the outline of a side.
+    solid: Option<(What, Arc<(mesh::Mesh, Vec<usize>)>)>,
+    mark: Option<(What, String, Vec<[V3; 2]>)>,
+    /// What to do with the selected object's shape, once its settings are drawn.
+    carve: Option<Carve>,
+    bevel: (f32, u32),
+}
+
+impl SpaceUi {
+    fn solid(&mut self, w: &What) -> Option<Arc<(mesh::Mesh, Vec<usize>)>> {
+        if self.solid.as_ref().is_none_or(|s| s.0 != *w) {
+            self.solid = Some((w.clone(), Arc::new(mesh::with_sides(w).unwrap_or_default())));
+        }
+        self.solid.as_ref().map(|s| s.1.clone()).filter(|m| !m.0.is_empty())
+    }
+
+    /// The side of a shape at `m` that a ray meets first.
+    fn side_at(&mut self, w: &What, m: &M34, eye: V3, ray: V3) -> Option<String> {
+        if !w.has_sides() {
+            return None;
+        }
+        let solid = self.solid(w)?;
+        let i = m.inverse()?;
+        let o = i.point(eye);
+        let to = mesh::sub(i.point([0, 1, 2].map(|k| eye[k] + ray[k])), o);
+        let dot = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let hit = |t: &[mesh::Vertex]| -> Option<f32> {
+            let (a, b) = (mesh::sub(t[1].pos, t[0].pos), mesh::sub(t[2].pos, t[0].pos));
+            let p = mesh::cross(to, b);
+            let d = dot(a, p);
+            if d.abs() < 1e-12 {
+                return None;
+            }
+            let s = mesh::sub(o, t[0].pos);
+            let u = dot(s, p) / d;
+            let q = mesh::cross(s, a);
+            let v = dot(to, q) / d;
+            let at = dot(b, q) / d;
+            (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && at > 0.0).then_some(at)
+        };
+        let k = solid.0.chunks_exact(3).zip(&solid.1).filter_map(|(t, k)| Some((hit(t)?, *k))).min_by(|a, b| a.0.total_cmp(&b.0))?.1;
+        w.side_names().get(k).cloned()
+    }
+
+    /// The lines round the chosen side.
+    fn outline(&mut self, w: &What) -> Vec<[V3; 2]> {
+        let Some(k) = w.side(&self.side).filter(|_| w.has_sides()) else { return Vec::new() };
+        if let Some(m) = self.mark.as_ref().filter(|m| m.0 == *w && m.1 == self.side) {
+            return m.2.clone();
+        }
+        let mut lines = Vec::new();
+        if let Some(solid) = self.solid(w) {
+            let id = |p: V3| p.map(|v| (v * 20_000.0).round() as i64);
+            let mut n: HashMap<[[i64; 3]; 2], ([V3; 2], usize)> = HashMap::new();
+            for (t, _) in solid.0.chunks_exact(3).zip(&solid.1).filter(|x| *x.1 == k) {
+                for i in 0..3 {
+                    let (a, b) = (t[i].pos, t[(i + 1) % 3].pos);
+                    let mut e = [id(a), id(b)];
+                    e.sort_unstable();
+                    n.entry(e).or_insert(([a, b], 0)).1 += 1;
+                }
+            }
+            // (edges between two of its triangles are inside it)
+            lines = n.into_values().filter(|x| x.1 == 1).map(|x| x.0).take(4000).collect();
+        }
+        self.mark = Some((w.clone(), self.side.clone(), lines.clone()));
+        lines
+    }
 }
 
 impl Default for SpaceUi {
     fn default() -> Self {
-        Self { sel: None, tab: Tab::Objects, inside: true, points: Vec::new(), drag: None, bounds: HashMap::new(), tool: Tool::Move, free: None, plain: false, grid: true, folded: HashSet::new(), find: String::new(), rename: None }
+        Self { sel: None, tab: Tab::Objects, inside: true, points: Vec::new(), drag: None, bounds: HashMap::new(), tool: Tool::Move, free: None, plain: false, grid: true, folded: HashSet::new(), find: String::new(), rename: None, side: String::new(), solid: None, mark: None, carve: None, bevel: (0.05, 1) }
     }
 }
 
@@ -157,6 +232,9 @@ pub fn lanes(s: &Space) -> Vec<Lane> {
     }
     for n in &s.nodes {
         v.extend(n.place.keys.iter().map(|(p, k)| (SceneKey::Node(n.id, *p), format!("{}: {}", title(n), p.label()), k.iter().map(|k| (k.at, Some(k.ease))).collect())));
+        for (i, side) in n.sides.iter().enumerate() {
+            v.extend(side.place.keys.iter().map(|(p, k)| (SceneKey::Side(n.id, i, *p), format!("{}, {}: {}", title(n), side.side, p.label()), k.iter().map(|k| (k.at, Some(k.ease))).collect())));
+        }
     }
     v
 }
@@ -165,12 +243,55 @@ pub fn lanes(s: &Space) -> Vec<Lane> {
 fn row_of(s: &mut Space, k: SceneKey) -> Option<(&mut Moves, P3, f64)> {
     match k {
         SceneKey::Node(id, p) => s.nodes.iter_mut().find(|n| n.id == id).map(|n| (&mut n.place, p, 0.0)),
+        SceneKey::Side(id, i, p) => s.nodes.iter_mut().find(|n| n.id == id)?.sides.get_mut(i).map(|x| (&mut x.place, p, 0.0)),
         SceneKey::Shot(i, p) => s.shots.get_mut(i).map(|x| (x.at, &mut x.place)).map(|(at, m)| (m, p, at)),
         _ => None,
     }
 }
 
 const NEAR: f64 = 1e-3;
+
+/// The world's numbers and the shots as keyframes, in beats of the scene.
+pub fn number_keys(s: &Space, k: SceneKey) -> Option<Vec<Key>> {
+    match k {
+        SceneKey::WorldNum(i) if !s.worlds.is_empty() && i < World::NUMBERS.len() => Some(s.worlds.iter().map(|k| { let mut w = k.world; Key { at: k.at, v: *w.numbers()[i], ease: k.ease } }).collect()),
+        // (a shot's height in the graph is how long it glides)
+        SceneKey::Shots if !s.shots.is_empty() => Some(s.shots.iter().map(|x| Key { at: x.at, v: x.glide as f32, ease: Ease::Hold }).collect()),
+        _ => None,
+    }
+}
+
+/// Set one of those: at `at`, what was at `from` when it is moved.
+pub fn set_number(s: &mut Space, k: SceneKey, from: Option<f64>, at: f64, v: Option<f32>, ease: Option<Ease>) {
+    let at = if k == SceneKey::Shots { at.max(0.0) } else { at };
+    if let Some(from) = from.filter(|f| (f - at).abs() > NEAR) {
+        move_key(s, k, from, at);
+    }
+    match k {
+        SceneKey::Shots => {
+            if !s.shots.iter().any(|x| (x.at - at).abs() < NEAR) {
+                add_shot(s, at, at);
+            }
+            if let (Some(x), Some(v)) = (s.shots.iter_mut().find(|x| (x.at - at).abs() < NEAR), v) {
+                x.glide = v.clamp(0.0, 1024.0) as f64;
+            }
+        }
+        SceneKey::WorldNum(i) => {
+            if !s.worlds.iter().any(|x| (x.at - at).abs() < NEAR) {
+                let w = s.world_at(at);
+                world_key(s, at, w);
+            }
+            if let Some(x) = s.worlds.iter_mut().find(|x| (x.at - at).abs() < NEAR) {
+                if let (Some(v), Some(n)) = (v, x.world.numbers().into_iter().nth(i)) {
+                    // (light can come from below; nothing else goes under 0 but the floor)
+                    *n = if matches!(i, 2 | 3 | 6) { v } else { v.max(0.0) };
+                }
+                x.ease = ease.unwrap_or(x.ease);
+            }
+        }
+        _ => {}
+    }
+}
 
 pub fn move_key(s: &mut Space, k: SceneKey, from: f64, to: f64) {
     match k {
@@ -180,7 +301,7 @@ pub fn move_key(s: &mut Space, k: SceneKey, from: f64, to: f64) {
             }
             s.shots.sort_by(|a, b| a.at.total_cmp(&b.at));
         }
-        SceneKey::World => {
+        SceneKey::World | SceneKey::WorldNum(_) => {
             if let Some(i) = s.worlds.iter().position(|x| (x.at - from).abs() < NEAR) {
                 let x = s.worlds.remove(i);
                 s.worlds.retain(|y| (y.at - to).abs() > NEAR);
@@ -200,7 +321,7 @@ pub fn move_key(s: &mut Space, k: SceneKey, from: f64, to: f64) {
 }
 
 pub fn ease_key(s: &mut Space, k: SceneKey, at: f64, e: Ease) {
-    if k == SceneKey::World {
+    if matches!(k, SceneKey::World | SceneKey::WorldNum(_)) {
         s.worlds.iter_mut().filter(|x| (x.at - at).abs() < NEAR).for_each(|x| x.ease = e);
     } else if let Some((m, p, on)) = row_of(s, k) {
         m.keys.get_mut(&p).into_iter().flatten().filter(|x| (x.at + on - at).abs() < NEAR).for_each(|x| x.ease = e);
@@ -210,7 +331,7 @@ pub fn ease_key(s: &mut Space, k: SceneKey, at: f64, e: Ease) {
 pub fn delete_key(s: &mut Space, k: SceneKey, at: f64) {
     match k {
         SceneKey::Shots => s.shots.retain(|x| (x.at - at).abs() > NEAR),
-        SceneKey::World => {
+        SceneKey::World | SceneKey::WorldNum(_) => {
             if s.worlds.len() == 1 {
                 s.world = s.worlds[0].world;
             }
@@ -624,10 +745,10 @@ fn moves(ui: &mut Ui, m: &mut Moves, props: &[P3], beat: f64, tracks: &[(u64, St
     let groups: [(&str, &[P3]); 7] = [
         ("Position", &[P3::X, P3::Y, P3::Z]),
         ("Turn", &[P3::Yaw, P3::Pitch, P3::Roll]),
-        ("View", &[P3::Dist, P3::Fov]),
+        ("View", &[P3::Dist, P3::Fov, P3::Focus, P3::Blur]),
         ("Size", &[P3::Size, P3::W, P3::H, P3::D]),
         ("Copies", &[P3::Spin, P3::Tilt, P3::Spread, P3::Show]),
-        ("Look", &[P3::Opacity, P3::Glow, P3::Edge]),
+        ("Look", &[P3::Opacity, P3::Bright, P3::Glow, P3::Edge]),
         ("", &[]),
     ];
     let mut go = None;
@@ -771,7 +892,7 @@ fn what_menu(ui: &mut Ui, d: &DawState) -> Option<What> {
     let mut out = None;
     let video: Vec<u64> = d.picture_tracks().iter().map(|t| t.0).collect();
     let square = vec![[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
-    let tetra = What::Mesh { points: vec![[-0.5, 0.0, 0.4], [0.5, 0.0, 0.4], [0.0, 0.0, -0.5], [0.0, 0.8, 0.0]], faces: vec![vec![0, 1, 3], vec![1, 2, 3], vec![2, 0, 3], vec![2, 1, 0]], smooth: false };
+    let tetra = What::Mesh { points: vec![[-0.5, 0.0, 0.4], [0.5, 0.0, 0.4], [0.0, 0.0, -0.5], [0.0, 0.8, 0.0]], faces: vec![vec![0, 1, 3], vec![1, 2, 3], vec![2, 0, 3], vec![2, 1, 0]], smooth: false, mirror: false };
     let list = [
         ("Screens that play tracks", What::Screens { tracks: Vec::new(), voice: 0, dim: 0.4 }),
         ("Text", What::Text(crate::video::text::TextSpec { text: "Text".into(), size: 0.3, ..Default::default() })),
@@ -797,11 +918,16 @@ fn what_menu(ui: &mut Ui, d: &DawState) -> Option<What> {
         out = pick_picture();
         ui.close();
     }
-    if ui.button("Model (.obj)…").clicked() {
-        out = rfd::FileDialog::new().add_filter("Model", &["obj", "OBJ"]).pick_file().map(|path| What::Model { path });
+    if ui.button("Model (.obj, .gltf, .glb)…").clicked() {
+        out = pick_model().map(|path| What::Model { path });
         ui.close();
     }
     out
+}
+
+fn pick_model() -> Option<std::path::PathBuf> {
+    let ext: Vec<String> = space::model::EXT.iter().flat_map(|e| [e.to_string(), e.to_uppercase()]).collect();
+    rfd::FileDialog::new().add_filter("Model", &ext).pick_file()
 }
 
 fn pick_picture() -> Option<What> {
@@ -846,13 +972,19 @@ fn object(d: &mut DawState, ui: &mut Ui, s: &mut Space, beat: f64, tracks: &[(u6
         ui.label(RichText::new("Click an object in the picture or in the Scene list on the left, or add one there with + Object.").color(pal::text_dim()));
         return None;
     };
-    let others: Vec<(u64, String)> = s.nodes.iter().filter(|n| n.id != id).map(|n| (n.id, title(n).to_string())).collect();
+    let others: Vec<(u64, String, bool)> = s.nodes.iter().filter(|n| n.id != id).map(|n| (n.id, title(n).to_string(), n.what.is_solid())).collect();
     let i = s.nodes.iter().position(|n| n.id == id)?;
     let before = s.nodes[i].parent;
     let go = ui.push_id(("node", id), |ui| node(d, ui, &mut s.nodes[i], beat, tracks, &others)).inner;
     if s.nodes[i].parent != before && s.check().is_err() {
         s.nodes[i].parent = before;
         d.status = Some("That object belongs to this one already".into());
+    }
+    if let Some(c) = d.film_ui.space.carve.take() {
+        match carve::apply(s, id, &c) {
+            Ok(new) => d.film_ui.space.points = new.into_iter().map(|i| i as usize).collect(),
+            Err(e) => d.status = Some(format!("{e:#}")),
+        }
     }
     go
 }
@@ -945,10 +1077,15 @@ fn made_of(ui: &mut Ui, w: &mut What, video: &[(u64, String)], points: &mut Vec<
             });
         }
         What::Extrude { points: p } => outline(ui, p, false),
-        What::Mesh { points: p, faces, smooth } => own_shape(ui, p, faces, smooth, points),
+        What::Mesh { points: p, faces, smooth, mirror } => {
+            own_shape(ui, p, faces, smooth, points);
+            if *mirror {
+                p.iter_mut().for_each(|p| p[0] = p[0].max(0.0));
+            }
+        }
         What::Model { path } => {
             if ui.button("Other file…").hint(path.display().to_string()).clicked() {
-                if let Some(p) = rfd::FileDialog::new().add_filter("Model", &["obj", "OBJ"]).pick_file() {
+                if let Some(p) = pick_model() {
                     *path = p;
                 }
             }
@@ -1133,7 +1270,7 @@ fn pull_out(pts: &mut Vec<V3>, faces: &mut Vec<Vec<u32>>, sel: &mut Vec<usize>, 
     sel.sort_unstable();
 }
 
-fn node(d: &mut DawState, ui: &mut Ui, n: &mut Node, beat: f64, tracks: &[(u64, String)], others: &[(u64, String)]) -> Option<f64> {
+fn node(d: &mut DawState, ui: &mut Ui, n: &mut Node, beat: f64, tracks: &[(u64, String)], others: &[(u64, String, bool)]) -> Option<f64> {
     let video = d.picture_tracks();
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(18.0, 20.0), Sense::hover());
@@ -1148,23 +1285,12 @@ fn node(d: &mut DawState, ui: &mut Ui, n: &mut Node, beat: f64, tracks: &[(u64, 
             }
         });
         if n.what.is_solid() && !matches!(n.what, What::Mesh { .. }) && ui.button("To own shape").hint("Points and faces to change by hand").clicked() {
-            match mesh::to_own(&n.what) {
-                Ok(w) => {
-                    // (its faces are in the order of a cube's sides; other shapes' are cut up)
-                    if n.what == What::Cube {
-                        n.sides.iter_mut().for_each(|s| s.side = What::Cube.side(&s.side).unwrap_or(0).to_string());
-                    } else {
-                        n.sides.clear();
-                    }
-                    n.what = w;
-                }
-                Err(e) => d.status = Some(format!("{e:#}")),
-            }
+            d.film_ui.space.carve = Some(Carve::Own);
         }
         let name = n.parent.and_then(|p| others.iter().find(|o| o.0 == p)).map(|o| o.1.as_str());
         egui::ComboBox::from_id_salt("parent").width(90.0).selected_text(name.map_or("On its own".into(), |n| format!("In {n}"))).show_ui(ui, |ui| {
             ui.selectable_value(&mut n.parent, None, "On its own");
-            for (id, o) in others {
+            for (id, o, _) in others {
                 ui.selectable_value(&mut n.parent, Some(*id), o);
             }
         })
@@ -1178,18 +1304,21 @@ fn node(d: &mut DawState, ui: &mut Ui, n: &mut Node, beat: f64, tracks: &[(u64, 
             follow_faces(&was, &n.what, &mut n.sides);
         }
     }
-    if n.what.is_screen() || !n.what.sides().is_empty() || matches!(n.what, What::Mesh { .. }) {
-        let open = !n.sides.is_empty() || n.what == What::Cube;
-        icons::section(ui, "sides", Icon::Cube, "Sides", open, |ui| sides(ui, n, &video, &d.film_ui.space.points));
+    if n.what.is_solid() {
+        icons::section(ui, "work", Icon::Shape, "Work on the shape", false, |ui| work(ui, n, &mut d.film_ui.space, others));
     }
     let own = matches!(n.shows(), What::Screens { .. });
     let mut go = None;
-    icons::section(ui, "place", Icon::Move, "Place and motion", true, |ui| go = moves(ui, &mut n.place, &P3::OBJECT, beat, tracks, own));
+    if n.what.has_sides() {
+        let open = !n.sides.is_empty() || n.what == What::Cube;
+        icons::section(ui, "sides", Icon::Cube, "Sides", open, |ui| go = sides(ui, n, &video, &mut d.film_ui.space, beat, tracks));
+    }
+    icons::section(ui, "place", Icon::Move, "Place and motion", true, |ui| go = moves(ui, &mut n.place, &P3::OBJECT, beat, tracks, own).or(go));
     if n.what != What::Group {
         icons::section(ui, "look", Icon::Effects, "Colour and surface", true, |ui| {
         ui.horizontal(|ui| {
             ui.label("Colour");
-            color(ui, &mut n.color);
+            go = color_keys(ui, &mut n.place, &mut n.color, beat).or(go);
             if n.what.is_solid() {
                 ui.label("Shine");
                 ui.add(egui::Slider::new(&mut n.shine, 0.0..=1.0).show_value(false));
@@ -1227,6 +1356,82 @@ fn node(d: &mut DawState, ui: &mut Ui, n: &mut Node, beat: f64, tracks: &[(u64, 
     go
 }
 
+/// A colour that can change over time.
+fn color_keys(ui: &mut Ui, m: &mut Moves, base: &mut [u8; 3], beat: f64) -> Option<f64> {
+    let moved = P3::COLOR.iter().any(|p| m.has(*p));
+    let mut c = [0, 1, 2].map(|i| if m.has(P3::COLOR[i]) { (m.value(P3::COLOR[i], beat) * 255.0).round() as u8 } else { base[i] });
+    let was = c;
+    color(ui, &mut c);
+    let set = |m: &mut Moves, c: [u8; 3]| P3::COLOR.iter().zip(c).for_each(|(p, v)| m.key(*p, beat, v as f32 / 255.0, None));
+    if c != was {
+        if moved { set(m, c) } else { *base = c }
+    }
+    let mut keys: Vec<f64> = P3::COLOR.iter().filter_map(|p| m.keys.get(p)).flatten().map(|k| k.at).collect();
+    keys.sort_by(f64::total_cmp);
+    keys.dedup_by(|a, b| (*a - *b).abs() <= KEY_EPS);
+    let clear = |m: &mut Moves| P3::COLOR.iter().for_each(|p| {
+        m.unkey(*p, None);
+        m.at.remove(p);
+    });
+    match key_nav(ui, &keys, beat) {
+        KeyClick::Toggle if keys.iter().any(|k| (k - beat).abs() <= KEY_EPS) => {
+            if keys.len() == 1 {
+                *base = c;
+                clear(m);
+            } else {
+                P3::COLOR.iter().for_each(|p| m.unkey(*p, Some(beat)));
+            }
+        }
+        KeyClick::Toggle => set(m, c),
+        KeyClick::Clear => {
+            *base = c;
+            clear(m);
+        }
+        KeyClick::Go(b) => return Some(b - beat),
+        KeyClick::None => {}
+    }
+    None
+}
+
+/// Round edges, cuts, mirrored halves, and other shapes joined on or cut out.
+fn work(ui: &mut Ui, n: &Node, u: &mut SpaceUi, others: &[(u64, String, bool)]) {
+    let own = matches!(n.what, What::Mesh { .. });
+    let sel: Vec<u32> = if own { u.points.iter().map(|i| *i as u32).collect() } else { Vec::new() };
+    ui.horizontal(|ui| {
+        if ui.button("Bevel").hint("Take the edges off: those between the selected points, or all of them when none is selected").clicked() {
+            u.carve = Some(Carve::Bevel { points: sel.clone(), width: u.bevel.0, steps: u.bevel.1 });
+        }
+        num(ui, &mut u.bevel.0, 0.002, 0.001..=2.0).hint("How wide");
+        ui.add(egui::DragValue::new(&mut u.bevel.1).range(1..=4).speed(0.03).prefix("round ")).hint("1: flat, more: rounder");
+    });
+    ui.horizontal(|ui| {
+        if ui.add_enabled(sel.len() == 2, egui::Button::new("Cut round")).hint("Select the two points of an edge: a cut goes through its middle and on round the shape. Its new points are selected, to be moved").clicked() {
+            u.carve = Some(Carve::Loop { edge: [sel[0], sel[1]], at: 0.5 });
+        }
+        let on = matches!(n.what, What::Mesh { mirror: true, .. });
+        if ui.add(egui::Button::new("Mirror halves").selected(on)).hint("The left half is the mirror image of the right one while you work on it. Off: both halves are the shape's own again").clicked() {
+            u.carve = Some(Carve::Mirror(!on));
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(others.iter().any(|o| o.2), |ui| {
+            type Make = fn(u64) -> Carve;
+            for (name, make, hint) in [("Join with", Carve::Join as Make, "One shape of both"), ("Cut out", Carve::CutOut as Make, "Take the other shape, where it is now, out of this one"), ("Keep common", Carve::Common as Make, "Only where both are")] {
+                ui.menu_button(name, |ui| {
+                    for (id, o, _) in others.iter().filter(|o| o.2) {
+                        if ui.button(o).clicked() {
+                            u.carve = Some(make(*id));
+                            ui.close();
+                        }
+                    }
+                })
+                .response
+                .hint(hint);
+            }
+        });
+    });
+}
+
 /// Sides set by themselves stay on their faces when an own shape was changed.
 fn follow_faces(was: &What, now: &What, sides: &mut Vec<Side>) {
     let (What::Mesh { points: p0, faces: f0, .. }, What::Mesh { points: p1, faces: f1, .. }) = (was, now) else {
@@ -1247,10 +1452,15 @@ fn follow_faces(was: &What, now: &What, sides: &mut Vec<Side>) {
 }
 
 /// What each side of an object shows.
-fn sides(ui: &mut Ui, n: &mut Node, video: &[(u64, String)], points: &[usize]) {
+fn sides(ui: &mut Ui, n: &mut Node, video: &[(u64, String)], u: &mut SpaceUi, beat: f64, tracks_all: &[(u64, String)]) -> Option<f64> {
+    let names = n.what.side_names();
+    if names.is_empty() {
+        ui.label(RichText::new("The model can't be read").color(pal::accent()));
+        return None;
+    }
+    let mut go = None;
     let same = |w: &What, a: &str, b: &str| w.side(a).is_some() && w.side(a) == w.side(b);
-    let id = ui.scope_id().with("side");
-    let mut pick: String = ui.data(|m| m.get_temp(id)).unwrap_or_default();
+    let mut pick = std::mem::take(&mut u.side);
     if n.what.is_screen() {
         ui.horizontal(|ui| {
             ui.label("Shows on");
@@ -1268,13 +1478,19 @@ fn sides(ui: &mut Ui, n: &mut Node, video: &[(u64, String)], points: &[usize]) {
         });
     }
     ui.horizontal_wrapped(|ui| {
-        if let What::Mesh { faces, .. } = &n.what {
-            let mut i: usize = pick.parse().unwrap_or(0).min(faces.len().saturating_sub(1));
-            ui.label("Face");
-            ui.add(egui::DragValue::new(&mut i).range(0..=faces.len().saturating_sub(1)).speed(0.05));
-            let here = faces.iter().position(|f| f.iter().all(|p| points.contains(&(*p as usize))));
-            if ui.add_enabled(here.is_some(), egui::Button::new("The selected one").small()).hint("The face whose points are selected").clicked() {
-                i = here.unwrap_or(i);
+        if let What::Mesh { .. } | What::Lathe { .. } = &n.what {
+            let mut i: usize = pick.parse().unwrap_or(0).min(names.len() - 1);
+            let face = matches!(n.what, What::Mesh { .. });
+            ui.label(if face { "Face" } else { "Band" });
+            ui.add(egui::DragValue::new(&mut i).range(0..=names.len() - 1).speed(0.05)).hint(if face { "Or click it in the picture" } else { "From the lowest up. Or click it in the picture" });
+            if let What::Mesh { faces, .. } = &n.what {
+                let here = faces.iter().position(|f| f.iter().all(|p| u.points.contains(&(*p as usize))));
+                if ui.add_enabled(here.is_some(), egui::Button::new("The selected one").small()).hint("The face whose points are selected").clicked() {
+                    i = here.unwrap_or(i);
+                }
+                if ui.add(egui::Button::new("Select its points").small()).clicked() {
+                    u.points = faces[i].iter().map(|p| *p as usize).collect();
+                }
             }
             pick = i.to_string();
             for s in &n.sides {
@@ -1284,11 +1500,12 @@ fn sides(ui: &mut Ui, n: &mut Node, video: &[(u64, String)], points: &[usize]) {
             }
         } else {
             if n.what.side(&pick).is_none() {
-                pick = if n.what == What::Cube { "front" } else { n.what.sides()[1] }.into();
+                pick = if n.what == What::Cube { "front".into() } else { names.get(1).unwrap_or(&names[0]).clone() };
             }
-            for name in n.what.sides() {
+            for name in names.iter().take(200) {
                 let own = n.sides.iter().any(|s| s.side.eq_ignore_ascii_case(name));
-                let label = name[..1].to_uppercase() + &name[1..];
+                let mut c = name.chars();
+                let label: String = c.next().into_iter().flat_map(char::to_uppercase).chain(c).collect();
                 let label = RichText::new(label).small();
                 if ui.add(egui::Button::new(if own { label.color(pal::accent()) } else { label }).selected(pick.eq_ignore_ascii_case(name))).clicked() {
                     pick = name.to_string();
@@ -1296,7 +1513,7 @@ fn sides(ui: &mut Ui, n: &mut Node, video: &[(u64, String)], points: &[usize]) {
             }
         }
     });
-    ui.data_mut(|m| m.insert_temp(id, pick.clone()));
+    u.side = pick.clone();
     let at = n.sides.iter().position(|s| same(&n.what, &s.side, &pick));
     let now = at.map(|i| &n.sides[i]);
     let plain = now.is_some_and(|s| s.skin.is_none() && !s.hide);
@@ -1339,11 +1556,19 @@ fn sides(ui: &mut Ui, n: &mut Node, video: &[(u64, String)], points: &[usize]) {
                 let mut own = s.color.is_some();
                 if ui.checkbox(&mut own, "Own colour").changed() {
                     s.color = own.then_some(body);
+                    P3::COLOR.iter().for_each(|p| s.place.unkey(*p, None));
                 }
                 if let Some(c) = &mut s.color {
-                    color(ui, c);
+                    go = color_keys(ui, &mut s.place, c, beat).or(go);
                 }
             });
+            let more = egui::CollapsingHeader::new("Over time").default_open(!s.place.is_empty());
+            more.show(ui, |ui| {
+                let list: &[P3] = if s.skin.is_some() { &P3::SIDE } else { &P3::SIDE[3..] };
+                go = moves(ui, &mut s.place, list, beat, tracks_all, false).or(go);
+            })
+            .header_response
+            .hint("Where the picture is on the side and its zoom, how open the side is (opacity), its brightness and glow, with keyframes and notes");
             let Some(skin) = &mut s.skin else { return };
             made_of(ui, skin, video, &mut Vec::new());
             ui.horizontal(|ui| {
@@ -1364,14 +1589,15 @@ fn sides(ui: &mut Ui, n: &mut Node, video: &[(u64, String)], points: &[usize]) {
         });
     }
     ui.horizontal(|ui| {
-        let many = !n.what.is_screen() && !n.what.sides().is_empty() && !video.is_empty();
+        let many = !n.what.is_screen() && names.len() <= 200 && !video.is_empty();
         if many && ui.button("A track on each side").hint("Every side a screen of its own, sharing out the tracks that have video").clicked() {
-            n.sides = n.what.sides().iter().enumerate().map(|(i, name)| Side { side: name.to_string(), skin: Some(What::Screens { tracks: vec![video[i % video.len()].0], voice: 0, dim: 0.4 }), ..Default::default() }).collect();
+            n.sides = names.iter().enumerate().map(|(i, name)| Side { side: name.to_string(), skin: Some(What::Screens { tracks: vec![video[i % video.len()].0], voice: 0, dim: 0.4 }), ..Default::default() }).collect();
         }
         if !n.sides.is_empty() && ui.button("All as the rest").clicked() {
             n.sides.clear();
         }
     });
+    go
 }
 
 fn copies(ui: &mut Ui, c: &mut Copies) {
@@ -1512,6 +1738,7 @@ fn world(ui: &mut Ui, s: &mut Space, beat: f64) {
             ui.checkbox(&mut w.floor, "");
             color(ui, &mut w.floor_color);
             ui.add(egui::DragValue::new(&mut w.floor_y).speed(0.02).prefix("height "));
+            ui.checkbox(&mut w.floor_clear, "Only shadows").hint("The floor can't be seen, only the shadows on it: for objects put into footage");
         });
         ui.end_row();
         ui.label("Mirror");
@@ -1523,6 +1750,15 @@ fn world(ui: &mut Ui, s: &mut Space, beat: f64) {
             color(ui, &mut w.grid_color);
         });
         ui.end_row();
+        for (n, h, v, hi) in [
+            ("Shadows", "Of the light from the sky, on everything", &mut w.shadows, 1.0f32),
+            ("Light of screens", "Screens light what is around them in the colours of their picture", &mut w.screen_light, 4.0),
+            ("Motion blur", "What moves is smeared: how long the shutter is open, up to a whole frame. Slower to draw", &mut w.motion_blur, 1.0),
+        ] {
+            ui.label(n);
+            ui.add(egui::Slider::new(v, 0.0..=hi).show_value(false)).hint(h);
+            ui.end_row();
+        }
     });
     if w != was {
         if s.worlds.is_empty() {
@@ -1665,6 +1901,12 @@ pub fn on_picture(d: &mut DawState, ui: &mut Ui, clip: u64, pic: Rect, resp: &eg
                 }
             } else if handles.as_ref().is_none_or(|h| h.hit(p).is_none()) {
                 u.sel = pick(u, p);
+                // and which of its sides
+                if let Some(i) = u.sel.and_then(first) {
+                    if let Some(side) = u.side_at(&s.nodes[i.node].what, &i.m, view.v.eye, view.ray(p)) {
+                        u.side = side;
+                    }
+                }
                 u.points.clear();
                 if u.sel.is_some() {
                     u.tab = Tab::Objects;
@@ -1740,6 +1982,15 @@ pub fn on_picture(d: &mut DawState, ui: &mut Ui, clip: u64, pic: Rect, resp: &eg
             for (a, b) in (0..8usize).flat_map(|a| [1, 2, 4].map(|x| (a, a ^ x))).filter(|(a, b)| a < b) {
                 if let (Some(a), Some(b)) = (c[a], c[b]) {
                     p.line_segment([a, b], Stroke::new(lw(1.2), pal::accent()));
+                }
+            }
+        }
+    }
+    if let (Some(n), Tab::Objects) = (d.film_ui.space.sel.and_then(|id| s.node(id)), d.film_ui.space.tab) {
+        for i in list.iter().filter(|i| s.nodes[i.node].id == n.id).take(1) {
+            for [a, b] in d.film_ui.space.outline(&n.what) {
+                if let (Some(a), Some(b)) = (view.at(i.m.point(a)), view.at(i.m.point(b))) {
+                    p.line_segment([a, b], Stroke::new(lw(2.4), pal::warn()));
                 }
             }
         }
@@ -2058,10 +2309,15 @@ fn drag_object(s: &mut Space, now: &Now, view: &Pic, id: u64, by: egui::Vec2, de
     let turned = |m: &M34| m.inverse().map(|i| mesh::sub(i.point(way), i.point([0.0; 3])));
     match points {
         Some(sel) => {
-            if let (What::Mesh { points, .. }, Some(w)) = (&mut n.what, item.as_ref().and_then(turned)) {
+            if let (What::Mesh { points, mirror, .. }, Some(w)) = (&mut n.what, item.as_ref().and_then(turned)) {
                 for i in sel {
                     if let Some(p) = points.get_mut(*i) {
+                        // (the middle of a mirrored shape stays in the middle)
+                        let edge = *mirror && p[0] == 0.0;
                         *p = [0, 1, 2].map(|c| p[c] + w[c]);
+                        if *mirror {
+                            p[0] = if edge { 0.0 } else { p[0].max(0.0) };
+                        }
                     }
                 }
             }
@@ -2346,6 +2602,47 @@ mod tests {
         w.press("Delete faces");
         assert_eq!(sides(&w).iter().filter(|s| !s.2).count(), 0);
         w.s().check().unwrap();
+    }
+
+    /// A click picks the side it falls on; its colour gets keyframes; shapes are worked on with
+    /// the buttons.
+    #[test]
+    fn sides_and_shapes_by_click() {
+        let mut w = W::new(vec![
+            Node { id: 1, ..Node::new("c", What::Cube, Moves::default()) },
+            Node { id: 2, ..Node::new("ball", What::Ball { sides: 12 }, Moves::of(&[(P3::X, 0.6), (P3::Size, 0.6)])) },
+        ]);
+        let mut s = w.s();
+        s.shots[0].place = Moves::of(&[(P3::Dist, 5.0), (P3::Yaw, 45.0), (P3::Pitch, 35.0)]);
+        put(&mut w.d, w.clip, s);
+        let mid = PIC.center();
+        for (at, side) in [(mid + vec2(0.0, -40.0), "top"), (mid + vec2(-20.0, 45.0), "front")] {
+            w.click(at);
+            assert_eq!((w.d.film_ui.space.sel, w.d.film_ui.space.side.as_str()), (Some(1), side));
+        }
+        assert_eq!(w.d.film_ui.space.outline(&What::Cube).len(), 4, "its four edges");
+        w.press("Plain");
+        let mut s = w.s();
+        s.nodes[0].sides[0].place.key(P3::Opacity, 1.0, 0.5, None);
+        s.check().unwrap();
+        assert!(lanes(&s).iter().any(|l| l.0 == SceneKey::Side(1, 0, P3::Opacity) && l.1 == "c, front: Opacity"));
+        w.press("Work on the shape");
+        for _ in 0..30 {
+            w.frame(vec![]);
+        }
+        let faces = |w: &W| if let What::Mesh { faces, mirror, .. } = &w.s().nodes[0].what { (faces.len(), *mirror) } else { (0, false) };
+        w.press("Bevel");
+        assert_eq!(faces(&w), (26, false));
+        assert_eq!(w.s().nodes[0].sides[0].side, What::Cube.side("front").unwrap().to_string(), "the side kept its place");
+        w.press("Mirror halves");
+        assert!(faces(&w).1);
+        w.press("Mirror halves");
+        assert_eq!(faces(&w).1, false);
+        w.press("Cut out");
+        let p = w.frame(vec![]).into_iter().filter(|l| l.0 == "ball").max_by(|a, b| a.1.x.total_cmp(&b.1.x)).unwrap().1;
+        w.click(p);
+        assert_eq!((w.s().nodes.len(), w.d.status.clone()), (1, None));
+        assert!(faces(&w).0 > 26);
     }
 
     #[test]

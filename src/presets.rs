@@ -215,7 +215,7 @@ pub fn chains() -> Vec<VideoChain> {
 pub fn save_chain(name: &str, fx: &[VideoFx]) -> Result<()> {
     std::fs::create_dir_all(chain_dir())?;
     // ids belong to a track: the chain gets fresh ones when it's used
-    let fx: Vec<VideoFx> = fx.iter().map(|f| VideoFx { id: 0, ..f.clone() }).collect();
+    let fx: Vec<VideoFx> = fx.iter().map(|f| VideoFx { id: 0, formulas: Default::default(), ..f.clone() }).collect();
     let c = VideoChain { name: name.trim().into(), fx, user: true };
     std::fs::write(chain_dir().join(file_name(name)?), serde_json::to_string_pretty(&c)?)?;
     Ok(())

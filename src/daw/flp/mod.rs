@@ -55,14 +55,14 @@ fn file_name(fl_path: &str) -> String {
     clean_sample_path(fl_path).rsplit('/').next().unwrap_or_default().to_string()
 }
 
-/// Finds samples by file name under the project's folder (FL saves Windows paths).
-struct SampleFinder {
+/// Finds samples by file name under the project's folder (projects save Windows paths).
+pub(in crate::daw) struct SampleFinder {
     dir: PathBuf,
     index: Option<HashMap<String, PathBuf>>,
 }
 
 impl SampleFinder {
-    fn new(dir: &Path) -> Self {
+    pub(in crate::daw) fn new(dir: &Path) -> Self {
         Self { dir: dir.to_path_buf(), index: None }
     }
 
@@ -92,9 +92,14 @@ impl SampleFinder {
         })
     }
 
-    fn find(&mut self, fl_path: &str) -> Option<PathBuf> {
+    pub(in crate::daw) fn find(&mut self, fl_path: &str) -> Option<PathBuf> {
         let clean = clean_sample_path(fl_path);
         let as_is = PathBuf::from(&clean);
+        // (a path from a project may not make us reach for another machine)
+        if crate::platform::is_network_path(&as_is) {
+            let name = clean.rsplit('/').next()?.to_lowercase();
+            return self.index().get(&name).cloned();
+        }
         if as_is.is_absolute() && as_is.is_file() {
             return Some(as_is);
         }

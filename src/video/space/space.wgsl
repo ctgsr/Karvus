@@ -4,6 +4,8 @@ struct Globals {
     vp: mat4x4<f32>,
     // clip space back to the world, for the sky
     inv: mat4x4<f32>,
+    // the world as the light from the sky sees it
+    sun_vp: mat4x4<f32>,
     eye: vec4<f32>,       // xyz, seconds
     top: vec4<f32>,       // rgb, stars
     bottom: vec4<f32>,    // rgb, fog
@@ -13,12 +15,15 @@ struct Globals {
     floor_c: vec4<f32>,   // rgb, opacity
     grid_c: vec4<f32>,    // rgb, cell size (0: none)
     // lamps: place and reach, colour and strength; how many
-    lamp_at: array<vec4<f32>, 16>,
-    lamp_c: array<vec4<f32>, 16>,
+    lamp_at: array<vec4<f32>, 32>,
+    lamp_c: array<vec4<f32>, 32>,
     lamps: vec4<f32>,
     misc: vec4<f32>,      // floor height, mirrored (1), brightness of the mirrored, sky shown (1)
+    shadow: vec4<f32>,    // how dark, size of one of its points in the world and in its picture, floor only shows shadows (1)
 };
 @group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(1) var dark: texture_depth_2d;
+@group(0) @binding(2) var dark_smp: sampler_comparison;
 @group(1) @binding(0) var pic: texture_2d<f32>;
 @group(1) @binding(1) var smp: sampler;
 
@@ -51,6 +56,21 @@ fn fogged(c: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     let f = length(v) * g.bottom.w;
     let d = normalize(v);
     return mix(sky(normalize(vec3<f32>(d.x, max(d.y, 0.0), d.z))), c, exp(-f * f));
+}
+
+// How much of the light from the sky gets to a place (n: the way its surface looks).
+fn sunlit(w: vec3<f32>, n: vec3<f32>) -> f32 {
+    if (g.shadow.x <= 0.0) { return 1.0; }
+    let p = g.sun_vp * vec4<f32>(w + n * g.shadow.y * 2.0, 1.0);
+    let at = vec2<f32>(p.x, -p.y) * 0.5 + 0.5;
+    if (any(at < vec2<f32>(0.0)) || any(at > vec2<f32>(1.0)) || p.z > 1.0) { return 1.0; }
+    var s = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            s += textureSampleCompareLevel(dark, dark_smp, at + vec2<f32>(f32(x), f32(y)) * g.shadow.z * 1.3, p.z - 0.0004);
+        }
+    }
+    return mix(1.0, s / 9.0, g.shadow.x);
 }
 
 // Light of the lamps on a surface (n: 0 for one that is lit from every side alike).
@@ -103,6 +123,10 @@ struct FloorOut { @builtin(position) pos: vec4<f32>, @location(0) world: vec3<f3
         c = mix(c, g.grid_c.rgb, line);
         a = max(a, line * 0.9);
     }
+    let sh = sunlit(i.world, vec3<f32>(0.0, 1.0, 0.0));
+    c *= mix(sh, 1.0, g.light.w * 0.6);
+    a = max(a, (1.0 - sh) * (1.0 - g.light.w * 0.6) * 0.8);
+    if (g.shadow.w > 0.5) { return vec4<f32>(0.0, 0.0, 0.0, a); }
     c += (c * 0.8 + 0.06) * lamps(i.world, vec3<f32>(0.0, 1.0, 0.0), normalize(g.eye.xyz - i.world), 0.5);
     let f = length(i.world - g.eye.xyz) * max(g.bottom.w, 0.004);
     let k = exp(-f * f);
@@ -123,6 +147,7 @@ struct In {
     @location(8) edge: vec4<f32>,    // rgb, width
     @location(9) misc: vec4<f32>,    // glow, edge light, kind (0 solid, 1 screen, 2 picture on a solid, 3 on one side of it: its colour is edge) + shine / 2, picture's width / height
     @location(10) fit: vec4<f32>,    // picture's shape against its side's, whole of it (1) or filling it (0), from behind: shows (0) / plain (1) / nothing (2), shines by itself (1)
+    @location(11) pan: vec4<f32>,    // where the picture is on its side, its zoom, placed by hand (1)
 };
 struct Out {
     @builtin(position) pos: vec4<f32>,
@@ -134,7 +159,17 @@ struct Out {
     @location(5) @interpolate(flat) edge: vec4<f32>,
     @location(6) @interpolate(flat) misc: vec4<f32>,
     @location(7) @interpolate(flat) fit: vec4<f32>,
+    @location(8) @interpolate(flat) pan: vec4<f32>,
 };
+
+@vertex fn shadow_vs(v: In) -> @builtin(position) vec4<f32> {
+    let p = vec4<f32>(v.pos, 1.0);
+    return g.sun_vp * vec4<f32>(dot(v.m0, p), dot(v.m1, p), dot(v.m2, p), 1.0);
+}
+
+@fragment fn copy_fs(i: SkyOut) -> @location(0) vec4<f32> {
+    return textureLoad(pic, vec2<i32>(i.pos.xy), 0);
+}
 
 @vertex fn vs(v: In) -> Out {
     var o: Out;
@@ -156,15 +191,16 @@ struct Out {
     o.edge = v.edge;
     o.misc = v.misc;
     o.fit = v.fit;
+    o.pan = v.pan;
     return o;
 }
 
 @fragment fn fs(i: Out) -> @location(0) vec4<f32> {
     // (sampled before anything can leave: derivatives need every pixel)
-    var uv = i.uv - 0.5;
+    var uv = (i.uv - 0.5 - vec2<f32>(i.pan.x, -i.pan.y)) / i.pan.z;
     if ((i.fit.x > 1.0) == (i.fit.y < 0.5)) { uv.x /= i.fit.x; } else { uv.y *= i.fit.x; }
     var t = textureSample(pic, smp, uv + 0.5);
-    if (i.fit.y > 0.5 && max(abs(uv.x), abs(uv.y)) > 0.5001) { t = vec4<f32>(0.0, 0.0, 0.0, i.color.a); }
+    if ((i.fit.y > 0.5 || i.pan.w > 0.5) && max(abs(uv.x), abs(uv.y)) > 0.5001) { t = vec4<f32>(0.0, 0.0, 0.0, i.color.a); }
     var eye = g.eye.xyz;
     if (g.misc.y > 0.5) { eye.y = 2.0 * g.misc.x - eye.y; }
     let behind = dot(i.normal, eye - i.world) < 0.0;
@@ -185,7 +221,8 @@ struct Out {
     } else {
         let n = normalize(i.normal);
         let l = g.light.xyz;
-        let k = g.light.w + (1.0 - g.light.w) * (0.75 * max(dot(n, l), 0.0) + 0.25 * (0.5 + 0.5 * n.y));
+        let sh = sunlit(i.world, n);
+        let k = g.light.w + (1.0 - g.light.w) * (0.75 * max(dot(n, l), 0.0) * sh + 0.25 * (0.5 + 0.5 * n.y));
         let v = normalize(g.eye.xyz - i.world);
         let rim = pow(1.0 - abs(dot(n, v)), 4.0) * 0.12;
         var base = select(i.color.rgb * i.tint.rgb, i.edge.rgb * (0.45 + i.misc.y), kind == 1.0);
@@ -206,7 +243,7 @@ struct Out {
         c = skin * (k + i.misc.x + lamps(i.world, m, v, 0.0)) + rim * k;
         c = mix(c, t.rgb * i.tint.rgb * (1.0 + i.misc.x), screen);
         let r = reflect(-v, m);
-        c += shine * (pow(max(dot(r, l), 0.0), 40.0) * 0.9 + sky(r) * (0.15 + 0.5 * pow(1.0 - abs(dot(n, v)), 3.0)));
+        c += shine * (pow(max(dot(r, l), 0.0), 40.0) * 0.9 * sh + sky(r) * (0.15 + 0.5 * pow(1.0 - abs(dot(n, v)), 3.0)));
         c += shine * lamps(i.world, m, v, 1.0) * 0.4;
     }
     if (a < 0.004) { discard; }

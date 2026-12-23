@@ -638,6 +638,10 @@ impl Project {
         out
     }
 
+    /// Every track's id and name.
+    pub fn names(&self) -> crate::video::formula::Names {
+        crate::video::formula::Names { tracks: self.tracks.iter().map(|t| (t.id, t.name.clone())).collect(), clips: self.video.film.clip_names() }
+    }
     pub fn track(&self, id: u64) -> Option<&Track> {
         self.tracks.iter().find(|t| t.id == id)
     }

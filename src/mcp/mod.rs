@@ -480,6 +480,19 @@ mod tests {
         assert_eq!(keys(&daw), [(2.0, 90.0)]);
         let (err, _) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [{ "op": "set_scene_key", "clip": clip, "shot": 7, "prop": "yaw", "at": 0 }] }));
         assert!(err, "no such shot");
+        // a side over time, and shapes worked on, with others by name
+        let (err, v) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [
+            { "op": "set_scene_key", "clip": clip, "node": "Box", "side": "Top", "prop": "opacity", "at": 1, "value": 0 },
+            { "op": "add_node", "clip": clip, "node": { "name": "Peg", "what": { "cylinder": { "top": 1, "sides": 12 } }, "move": { "at": { "y": -1, "size": 0.5, "h": 4 } } } },
+            { "op": "shape", "clip": clip, "node": "Box", "edit": { "bevel": { "width": 0.1 } } },
+        ] }));
+        assert!(!err, "{v}");
+        let (err, v) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [{ "op": "shape", "clip": clip, "node": "box", "edit": { "cut_out": "peg" } }] }));
+        assert!(!err, "{v}");
+        let s = daw.project.video.film.clip(clip).unwrap().space().unwrap();
+        assert!(s.nodes.iter().all(|n| n.name != "Peg") && s.nodes.iter().any(|n| n.name == "Box" && matches!(&n.what, crate::video::space::What::Mesh { faces, .. } if faces.len() > 26)));
+        let (err, v) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [{ "op": "shape", "clip": clip, "node": "Lamp", "edit": "own" }] }));
+        assert!(err && v.to_string().contains("solid"), "{v}");
     }
 
     #[test]
@@ -516,6 +529,13 @@ mod tests {
         assert!(r["result"]["structuredContent"].get("_image").is_none());
         tool(&mut daw, &mut db, "undo", json!({}));
         assert_eq!(daw.project.video.film.clips().count(), 2);
+        let (err, v) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [{ "op": "set_formula", "clip": red, "prop": "x", "formula": "value + p" }] }));
+        assert!(!err, "{v}");
+        let (_, f) = tool(&mut daw, &mut db, "get_film", json!({}));
+        assert_eq!(f["tracks"][0]["clips"][0]["formulas"]["x"], json!("value + p"), "{f}");
+        let (err, v) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [{ "op": "set_formula", "clip": red, "prop": "x", "formula": "hit(\"Nope\")" }] }));
+        assert!(err && v.to_string().contains("no track"), "{v}");
+        tool(&mut daw, &mut db, "undo", json!({}));
         tool(&mut daw, &mut db, "undo", json!({}));
         assert_eq!((daw.project.video.film.clips().count(), daw.project.video.film.tracks.len()), (0, 1));
         // a track of the song as a layer, by its name, moving to its own notes

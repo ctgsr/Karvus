@@ -250,12 +250,32 @@ pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
 /// Windows connect to that host (and offer the user's credentials), so paths from untrusted
 /// files are refused before any file call. Always false outside Windows.
 pub fn is_network_path(path: &Path) -> bool {
-    if !cfg!(windows) {
-        return false;
+    cfg!(windows) && names_network(&path.to_string_lossy())
+}
+
+/// `is_network_path` by the text alone. Of the device paths (`\\?\`, `\\.\`, `\??\`) only those of
+/// a drive or volume are local for certain: `\\?\GLOBALROOT\Device\Mup\host` is a share too.
+fn names_network(path: &str) -> bool {
+    let s = path.replace('/', "\\");
+    if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        let b = rest.as_bytes();
+        let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+        return !drive && !rest.to_ascii_lowercase().starts_with("volume{");
     }
-    let s = path.to_string_lossy();
-    let s = s.replace('/', "\\");
-    s.starts_with("\\\\") && !(s.starts_with("\\\\?\\") && !s[4..].to_ascii_uppercase().starts_with("UNC\\"))
+    s.starts_with("\\\\") || s.starts_with("\\??\\")
+}
+
+#[cfg(test)]
+mod network_tests {
+    #[test]
+    fn network_paths_by_their_text() {
+        for p in [r"\\host\share\a.wav", "//host/share/a.wav", r"\/host\a", r"\\?\UNC\host\a", "//?/unc/host/a", r"\\.\UNC\host\a", r"\\?\GLOBALROOT\Device\Mup\host\a", r"\??\UNC\host\a"] {
+            assert!(super::names_network(p), "{p}");
+        }
+        for p in [r"C:\a.wav", "C:/a.wav", r"\\?\C:\a.wav", r"\\?\Volume{12}\a.wav", "a/b.wav", "/a.wav", ""] {
+            assert!(!super::names_network(p), "{p}");
+        }
+    }
 }
 
 /// Is this directory entry hidden by the system (Windows' hidden / system attributes,

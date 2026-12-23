@@ -23,7 +23,7 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Recording: arm an audio track (R in the inspector) and press Rec (Ctrl+R): the audio input becomes a clip where recording started. Arm instrument tracks to record MIDI inputs: the notes (with the sustain pedal applied) become a clip on each armed track, from the bar where recording started to the bar line after the last note, through tempo and signature changes. One undo step per take.
 - Themes (Settings > Customise…, Ctrl+Shift+T): 43 built-in ones (dark, pure black, light, retro, neon, pastel, and easy to see: high contrast, colour-blind-friendly, large print) in a gallery with pictures and a search. Every colour can be set by itself (about 100: buttons, arrangement, piano roll, keys, meters, faders, knobs, waveforms, graphs, video, plus the 12 track colours); the ones you don't set follow 11 main colours. Fonts (also your own .ttf / .otf), text sizes, spacing, corners, line width, outlines, shadows, grid strength, and the shape of knobs, faders, meters, notes and clips. A picture behind the arrangement and piano roll, with dim and blur. Save, rename, duplicate and delete your own themes, undo, a random theme ("Surprise me"), a warning when text is hard to read, and export / import as one file with its font and picture. Themes don't change projects or rendered videos, and plugins' own windows keep their look.
 - Settings window (Ctrl+,): theme (see Themes below), interface size, how the window opens (maximized by default, fullscreen or a window; Shift+F11 switches fullscreen at any time), VST2 / VST3 / CLAP plugin folders, an opt-out of the installed-plugins check for projects, model folder and downloads, GPU / CPU default, MuScriptor helper path, autosave on / off and interval, Follow at start, note naming, computer keyboard, audio devices (backend: ALSA, JACK or WASAPI; output and input device; sample rate; buffer size; applied without restarting, a new sample rate at the next start), sample-editor export options.
-- Recent projects: the last 20 `.karvus` and `.flp` files, with missing ones greyed out and removable.
+- Recent projects: the last 20 projects (`.karvus`, `.flp`, `.als`, `.dawproject`), with missing ones greyed out and removable.
 - About window (click KARVUS in the top-left corner): version, the commit it was built from, a "Copy build info" button for bug reports, and the licence.
 - Metronome, with bar accents and clicks on the time signature's beat unit.
 - The computer keyboard plays the selected track (Z–M and Q–I rows); a number key with a clip on it places that clip instead.
@@ -186,6 +186,14 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
   - Melody engine (built in) for single lines.
   - MuScriptor for whole mixes, many instruments plus drums, one track per instrument or all in one. Runs on the GPU (Vulkan) or the CPU. Models download inside the app (Small / Medium / Large) with resume and checksum checks.
 
+### DAWproject and Ableton Live
+- **DAWproject** (`.dawproject`, the open format of Bitwig Studio, Studio One, Cubase and others): opens and exports. Tracks, groups, sends, mixer settings, note and audio clips (loops, warping, clips inside clips), fades, session clips and scenes, automation, tempo and signature changes, markers, and VST2 / VST3 / CLAP plugins with their settings, when they are installed.
+- Export: project menu > *Export as DAWproject*. Karvus's own instruments don't exist in other programs, so a track that plays one is rendered to audio, with its notes on a muted track beside it. The equalizer, compressor, gate and limiter become the format's own; other Karvus effects, LFOs, slide notes and the video are left out, and a message says what was.
+- **Ableton Live sets** (`.als`, Live 9 and later): import only. Tracks, groups, returns, mixer, arrangement and session clips with their launch settings, warped audio, tempo changes, automation with its curves, locators; Simpler, Sampler and Drum Racks become Karvus Samplers (keys, envelopes, loops, slices); VST2 / VST3 plugins keep their settings.
+- Live's EQ Eight, Channel EQ, Compressor, Glue Compressor, Limiter, Gate, Utility, Reverb, Delay, Auto Filter, Saturator, Overdrive, Chorus, Redux and Auto Pan become the nearest Karvus device: close, not the same sound.
+- Not brought over, and listed after the import: Live's synths (Operator, Wavetable…), MIDI effects, Max for Live devices, effect racks with several chains, envelopes inside clips.
+- Samples are looked for where the set says, then by file name in its folder.
+
 ### FL Studio import
 - Opens `.flp` projects from FL Studio 12 and later.
 - Keeps tempo, time signature and channel names.
@@ -279,6 +287,10 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - **3D scenes** (under *+ Add*): a clip that is a world of its own, empty or from a starting point (wall of screens, tunnel, temple, forest, planet), drawn on the graphics card. Everything in it can be made and changed by hand:
   - Objects: screens that play tracks' note-driven video, any video or picture, text, cubes, balls, cylinders, cones, rings, shapes turned or cut out from an outline you draw, .obj models, lights, and groups that move what belongs to them. Video, pictures or text can go on any solid, and each side can be different (*Sides*): a cube with a screen on every side or on one, a video that only shows on the front of a screen, a plain or see-through back, open boxes, any face of an own shape, the ends of a cylinder. A side's picture can fill it, fit in, turn, mirror, shine by itself or be lit by the scene.
   - *To own shape* turns a solid into points and faces: pick points in the picture, drag them, join them into faces, pull faces out, divide, flip or delete them.
+  - Click a side in the picture to pick it. A side's picture can be moved and zoomed; its opacity, brightness and glow have keyframes and move with notes.
+  - More modelling: round edges, cuts that go round the shape, mirrored editing, and shapes joined with, cut out of or kept where they meet another.
+  - Models from `.obj` (with the colours and pictures of its `.mtl`) and glTF (`.gltf`, `.glb`); their materials are sides, to be changed one by one.
+  - Light: shadows, screens that light what is around them, depth of field (focus and blur of each camera shot), motion blur, and a floor that only shows shadows, for objects in footage.
   - Copies of an object in a row, grid, curved wall, ring, tunnel or scattered, each a bit later than the one before if you like.
   - Every place, turn, size and glow has keyframes, a steady change per beat, and movement from any track's notes (or the notes the screen itself plays).
   - Cameras: shots with cuts or glides, each with its own movement; they can repeat. The world (sky, stars, sun, light, fog, a mirroring floor with squares) has keyframes too, for a day that turns to night.
@@ -287,16 +299,21 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
   - **Free view** (O): look around and work from anywhere, or from the front, side or top, while the scene's own camera stays as it is; *Put the camera here* makes the view the shot. The clip's effects can be switched off while you work.
   - In the picture: drag objects (Shift: nearer / farther), drag beside them to turn the camera, right-drag to slide it, wheel to go nearer.
   - The clip's effects, blending, masks, fades and place on screen work on top. *Posterize* has a dither, for old-computer looks.
-- **Over 230 more video effects**, for clips, tracks and notes alike, from the [EffectCraft](https://github.com/storytold/effectcraft) library: blurs, colour correction, curves and levels, keying and spill, distortions and warps, generators (lightning, beams, lens flare, fractals, light rays), particles, rain, snow, shatter, water, stylize, transitions, time effects, audio spectrum and waveform. The effect menu is one window with groups, a search and what you used lately. Effects that look at a track, a mask or a sound have a list for it; the ones that draw the sound listen to the song first (*Listen to the song*; renders do it by themselves). They run on the CPU: most take 1–100 ms for a full HD frame, a few (big radial blurs) up to a second.
+- **Over 230 more video effects**, for clips, tracks and notes alike, from the [EffectCraft](https://github.com/storytold/effectcraft) library: blurs, colour correction, curves and levels, keying and spill, distortions and warps, generators (lightning, beams, lens flare, fractals, light rays), particles, rain, snow, shatter, water, stylize, transitions, time effects, audio spectrum and waveform. The effect menu is one window with groups, a search and what you used lately. Effects that look at a track, a mask or a sound have a list for it; the ones that draw the sound listen to the song first (*Listen to the song*; renders do it by themselves). Many run on the graphics card when that is faster; the CPU does the rest, and what doesn't change between frames is kept.
 - **Keyframes on every effect parameter**, with the same buttons as the clip's own values, and rows on the timeline.
-- **Graph editor** (*Graph* over the timeline): the values of the selected clip, its effects, and the objects and cameras of a 3D scene as curves over time. Drag points in time and value (Shift: one way only), bend the way between them with handles, double-click for a new point, right-click to take one away; Smooth, Snap, Overshoot and the other easings by a click.
-- **Time** is a value with keyframes too: speed ramps, freezes, back and forth (picture only).
+- **Formulas** (the `=` button beside a value of a clip or effect): `value + hit("Kick") * 0.2` jumps with every kick, `value + wiggle(2, 0.05)` shakes, `clip("Title", x)` follows another clip. They know the time, the notes of any track (`hit`, `count`, `since`, `next`), where the clip is in its length, and the usual maths. Renamed tracks keep working; a mistake is explained and changes nothing.
+- **Graph editor** (*Graph* over the timeline): the values of the selected clip, its effects, and the objects, cameras and world of a 3D scene as curves over time. Drag points in time and value (Shift: one way only), bend the way between them with handles, double-click for a new point, right-click to take one away; Smooth, Snap, Overshoot and the other easings by a click.
+- **Time** is a value with keyframes too: speed ramps, freezes, back and forth. The clip's sound follows it at its own pitch or like a tape, or plays on as it was.
 - **Masks**, as many as you like per clip: rectangle, ellipse, star or drawn with a pen in the picture, with curve handles; add, subtract, intersect, difference; soft edge, opacity, invert; the shape can have keyframes. A path can also hide nothing and only lead effects such as Stroke, Scribble or Vegas.
 - **Mattes**: a clip only shows where another track does, or where that is bright (video inside letters, and so on).
 - **Adjustment layers**: their effects work on everything under them, with their own masks, blending and opacity.
 - **Groups**: several clips as one, to move, mask, colour and cut together. Open one (double-click) to work inside it, use it several times, put groups in groups, or take it apart again. The sound of its clips goes with it: moved, trimmed, and heard every time the group is shown.
 - **Text that moves** by letters, words or lines: comes in, goes out, keeps moving, or follows the notes of a track (each note brings the next letter, or makes it jump). Eleven ready-made movements, each with everything to change: place, size, turn, opacity, colour, order, timing, easing; several add up.
 - **Motion tracking**: put a mask around something and *Follow what is in it*. Then the mask moves with it, the picture is held still (stabilizing), another clip moves, turns and grows with it, or another clip's corners are pinned to it (screens and signs). It makes ordinary keyframes.
+- **Faces and cameras:** tracking can follow a face, its eyes or its mouth, and *find the camera* of a moving shot: a 3D scene over the footage is then seen by the same camera, so its objects stand in the picture.
+- **Drawing in the picture** for effects: Paint strokes, Roto Brush (mark what to keep and what to drop), the pins of Puppet and the grid of Mesh Warp.
+- **Effects that look at the whole clip first:** Warp Stabilizer, Object Matte and Roto Brush study it in the background; the clip shows without them until they are done, and renders wait.
+- **Effects with two files** (Lumetri's camera table and look), and OpenColorIO configurations.
 - **Subtitles** (.srt, .vtt) come in as text clips on a track of their own.
 - Frame by frame with Left / Right, cut to cut with Up / Down. Render (F5) includes the film.
 
@@ -344,6 +361,7 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Audio: `--audio-devices` lists the backends and their devices.
 - DAW checks: `--daw-test`, `--rack-test`, `--make-demo`, `--play-test`.
 - FL Studio: `--flp-info`, `--flp-import`.
+- Other DAWs: `--import` (`.als`, `.dawproject`), `--export-dawproject`.
 - MIDI: `--midi-info`, `--download-model`, `--transcribe`.
 - Video: `--video-test`.
 - Assistants: `--mcp [PROJECT]` (MCP server on stdin / stdout).

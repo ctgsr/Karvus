@@ -530,6 +530,9 @@ impl Plugin for ClapPlugin {
     fn param_count(&mut self) -> usize {
         self.param_cache.len()
     }
+    fn param_id(&mut self, index: usize) -> Option<u32> {
+        self.param_cache.get(index).map(|p| p.id)
+    }
     fn param_info(&mut self, index: usize) -> Option<ParamInfo> {
         let info = *self.param_cache.get(index)?;
         let name = cstr(info.name.as_ptr());

@@ -39,9 +39,9 @@ pub fn track_color(i: usize) -> Color32 {
 /// Audio files and videos (whose sound is used, and whose picture shows in the video).
 pub const MEDIA_EXT: [&str; 18] = ["wav", "mp3", "flac", "ogg", "aiff", "aif", "m4a", "opus", "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "mpg", "mpeg"];
 
-/// A Karvus project, or an FL Studio project to import.
+/// A Karvus project, or one of another DAW to import.
 pub fn is_project(p: &std::path::Path) -> bool {
-    p.extension().map(|e| e == "karvus").unwrap_or(false) || crate::daw::flp::is_flp(p)
+    p.extension().map(|e| e == "karvus").unwrap_or(false) || crate::daw::flp::is_flp(p) || crate::daw::exchange::kind(p).is_some()
 }
 
 /// Import a MIDI file: onto `track` as one clip, or as new tracks.
@@ -360,6 +360,16 @@ pub fn project_menu(app: &mut App, ui: &mut Ui) {
         ui.separator();
         if ui.button("Render audio / video…  F5").hint("Choose formats and render the song to a file").clicked() {
             app.daw.show(Win::Render);
+            ui.close();
+        }
+        if ui.button("Export as DAWproject (.dawproject)…").hint("Write the song for other DAWs (Bitwig Studio, Studio One, Cubase…): tracks, clips, notes, sounds, plugins with their settings, automation. Tracks that play Karvus's own instruments are rendered to audio.").clicked() {
+            let name = if app.daw.project.name.is_empty() { "song" } else { &app.daw.project.name };
+            if let Some(mut f) = rfd::FileDialog::new().add_filter("DAWproject", &["dawproject"]).set_file_name(format!("{name}.dawproject")).save_file() {
+                if crate::daw::exchange::kind(&f) != Some(crate::daw::exchange::Kind::DawProject) {
+                    f.as_mut_os_string().push(".dawproject");
+                }
+                app.daw.save_dawproject(&f);
+            }
             ui.close();
         }
         if ui.button("Mixdown -> sample editor").hint("Render the song and open it in the sample editor").clicked() {
@@ -1280,13 +1290,38 @@ pub fn save_project(app: &mut App, save_as: bool) -> bool {
 }
 
 fn open_project_dialog(app: &mut App) {
-    if let Some(p) = rfd::FileDialog::new().add_filter("Karvus or FL Studio project", &["karvus", "flp"]).add_filter("Karvus project", &["karvus"]).pick_file() {
+    if let Some(p) = rfd::FileDialog::new().add_filter("Any project", &["karvus", "flp", "als", "dawproject"]).add_filter("Karvus project", &["karvus"]).pick_file() {
         open_project_path(app, &p);
     }
 }
 
-/// Open a .karvus project, or import an FL Studio .flp as a new project.
+/// Finish opening another DAW's project once its file is unpacked (called every frame).
+pub fn poll_open(app: &mut App) {
+    let Some(job) = &app.daw.exchange_open else { return };
+    let name = job.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let Some(r) = job.poll() else {
+        app.daw.status = Some(format!("Opening {name}… {} %", job.progress.load(std::sync::atomic::Ordering::Relaxed) / 10));
+        return;
+    };
+    let path = job.path.clone();
+    app.daw.exchange_open = None;
+    match r.and_then(|l| crate::daw::exchange::import(&mut app.daw, l, Some(&mut app.browser.db))) {
+        Ok(w) => {
+            app.daw.saved = 0; // an import is not a saved project yet
+            app.daw.status = Some(if w.is_empty() { format!("Imported {name}") } else { format!("Imported {name}. {}", w.join(". ")) });
+            crate::recent::add(&path);
+        }
+        Err(e) => app.daw.status = Some(format!("Import failed: {e:#}")),
+    }
+}
+
+/// Open a .karvus project, or import one of another DAW (.flp, .als, .dawproject) as a new
+/// project.
 pub fn open_project_path(app: &mut App, p: &std::path::Path) {
+    if crate::daw::exchange::kind(p).is_some() {
+        app.daw.exchange_open = Some(crate::daw::exchange::OpenJob::start(p, app.daw.engine.sample_rate()));
+        return;
+    }
     if crate::daw::flp::is_flp(p) {
         // FL's plugins are matched against the plugin list: let a running scan finish
         let t0 = std::time::Instant::now();

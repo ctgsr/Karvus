@@ -14,7 +14,7 @@ use crate::ui::fxpanel::{self, FxCx};
 use crate::ui::icons::{self, Icon};
 use crate::ui::HintExt as _;
 use crate::video::motion::{Hit, Key, Prop, KEY_EPS};
-use crate::video::film::{Edge, Film, FilmClip, FilmKind, MoveTo, Op, Patch, MAX_SPEED, MIN_SPEED};
+use crate::video::film::{BendSound, Edge, Film, FilmClip, FilmKind, MoveTo, Op, Patch, MAX_SPEED, MIN_SPEED};
 use crate::video::fx::{BlendMode, VideoFx, VideoFxType};
 use crate::video::media::Image;
 use crate::video::model::{Ease, Fit, TrackVideo};
@@ -188,6 +188,8 @@ pub struct FilmUi {
     fx_find: String,
     chains: Option<Vec<crate::presets::VideoChain>>,
     pub layers: super::filmlayers::LayerUi,
+    /// The tool that draws in the picture for an effect.
+    pub draw: Option<super::filmdraw::Draw>,
     pub graph: super::graph::GraphUi,
     /// The group worked in, and where the playhead was before.
     pub comp: Option<u64>,
@@ -196,7 +198,7 @@ pub struct FilmUi {
 
 impl Default for FilmUi {
     fn default() -> Self {
-        Self { sel: Vec::new(), tool: Tool::Select, drag: None, clipboard: Vec::new(), thumbs: HashMap::new(), thumb_job: None, rename: None, scroll: 0.0, song: None, song_keys: false, pic_drag: None, space: Default::default(), left: Left::Media, props: PropTab::Clip, open: HashSet::new(), key_drag: None, head_drag: None, was_space: None, fx_find: String::new(), chains: None, layers: Default::default(), graph: Default::default(), comp: None, comp_back: None }
+        Self { sel: Vec::new(), tool: Tool::Select, drag: None, clipboard: Vec::new(), thumbs: HashMap::new(), thumb_job: None, rename: None, scroll: 0.0, song: None, song_keys: false, pic_drag: None, space: Default::default(), left: Left::Media, props: PropTab::Clip, open: HashSet::new(), key_drag: None, head_drag: None, was_space: None, fx_find: String::new(), chains: None, layers: Default::default(), draw: None, graph: Default::default(), comp: None, comp_back: None }
     }
 }
 
@@ -923,7 +925,9 @@ pub fn raw_keys(c: &FilmClip, of: KeyOf) -> Option<Cow<'_, [Key]>> {
             let (m, p, on) = match k {
                 SceneKey::Node(id, p) => (&s.node(id)?.place, p, 0.0),
                 SceneKey::Shot(i, p) => s.shots.get(i).map(|x| (&x.place, p, x.at))?,
-                SceneKey::Shots | SceneKey::World => return None,
+                SceneKey::Side(id, i, p) => (&s.node(id)?.sides.get(i)?.place, p, 0.0),
+                SceneKey::Shots | SceneKey::WorldNum(_) => return Some(super::space::number_keys(s, k)?.into_iter().map(|k| Key { at: k.at - s.from, ..k }).collect()),
+                SceneKey::World => return None,
             };
             Some(m.keys.get(&p)?.iter().map(|k| Key { at: k.at + on - s.from, ..*k }).collect())
         }
@@ -931,12 +935,13 @@ pub fn raw_keys(c: &FilmClip, of: KeyOf) -> Option<Cow<'_, [Key]>> {
     }
 }
 
-/// The object or the shot, and what of it, a row of a 3D scene is.
-fn scene_part(k: SceneKey) -> Option<(Option<u64>, Option<usize>, P3)> {
+/// The object, its side or the shot, and what of it, a row of a 3D scene is.
+fn scene_part(c: &FilmClip, k: SceneKey) -> Option<(Option<u64>, Option<String>, Option<usize>, P3)> {
     match k {
-        SceneKey::Node(id, p) => Some((Some(id), None, p)),
-        SceneKey::Shot(i, p) => Some((None, Some(i), p)),
-        SceneKey::Shots | SceneKey::World => None,
+        SceneKey::Node(id, p) => Some((Some(id), None, None, p)),
+        SceneKey::Side(id, i, p) => Some((Some(id), Some(c.space()?.node(id)?.sides.get(i)?.side.clone()), None, p)),
+        SceneKey::Shot(i, p) => Some((None, None, Some(i), p)),
+        SceneKey::Shots | SceneKey::World | SceneKey::WorldNum(_) => None,
     }
 }
 
@@ -949,11 +954,28 @@ pub fn set_key_op(c: &FilmClip, of: KeyOf, at: f64, value: Option<f32>, ease: Op
     match of {
         KeyOf::Fx(fx, i) => Op::SetFxKey { clip: c.id, fx, param: param_name(c, fx, i), at, value, ease },
         KeyOf::Clip(prop) => Op::SetKey { clip: c.id, prop, at, value, ease },
-        KeyOf::Scene(k) if scene_part(k).is_some() => {
-            let (node, shot, prop) = scene_part(k).unwrap_or((None, None, P3::X));
-            Op::SetSceneKey { clip: c.id, node, shot, prop, at, value, ease }
-        }
-        KeyOf::Scene(_) | KeyOf::Mask(_) => Op::Set { clip: c.id, set: Patch::default() },
+        KeyOf::Scene(k) => match scene_part(c, k) {
+            Some((node, side, shot, prop)) => Op::SetSceneKey { clip: c.id, node, side, shot, prop, at, value, ease },
+            None => scene_op(c, |s, on| super::space::set_number(s, k, None, at - on, value, ease)),
+        },
+        KeyOf::Mask(_) => Op::Set { clip: c.id, set: Patch::default() },
+    }
+}
+
+/// A change of a scene's shots and worlds, as an edit. (`f` gets where the scene's time begins.)
+fn scene_op(c: &FilmClip, f: impl FnOnce(&mut crate::video::space::Space, f64)) -> Op {
+    let Some(mut s) = c.space().cloned() else { return Op::Set { clip: c.id, set: Patch::default() } };
+    let on = c.start - s.from;
+    f(&mut s, on);
+    Op::SetSpace { clip: c.id, set: serde_json::json!({ "worlds": s.worlds, "world": s.world, "shots": s.shots }) }
+}
+
+/// Move a keyframe and give it a value, as edits.
+pub fn move_key_ops(c: &FilmClip, of: KeyOf, from: f64, to: f64, v: f32, ease: Ease) -> Vec<Op> {
+    match of {
+        // (these are lists of their own, changed in one go)
+        KeyOf::Scene(k @ (SceneKey::Shots | SceneKey::WorldNum(_))) => vec![scene_op(c, |s, on| super::space::set_number(s, k, Some(from - on), to - on, Some(v), None))],
+        _ => std::iter::once(set_key_op(c, of, to, Some(v), Some(ease))).chain(drop_key_op(c, of, from)).collect(),
     }
 }
 
@@ -963,8 +985,8 @@ pub fn drop_key_op(c: &FilmClip, of: KeyOf, at: f64) -> Option<Op> {
         KeyOf::Clip(prop) => Op::RemoveKey { clip: c.id, prop, at: Some(at) },
         KeyOf::Mask(mask) => Op::MoveMaskKey { clip: c.id, mask, at, to: None, ease: None },
         KeyOf::Scene(k) => {
-            let (node, shot, prop) = scene_part(k)?;
-            Op::RemoveSceneKey { clip: c.id, node, shot, prop, at: Some(at) }
+            let (node, side, shot, prop) = scene_part(c, k)?;
+            Op::RemoveSceneKey { clip: c.id, node, side, shot, prop, at: Some(at) }
         }
     })
 }
@@ -1207,7 +1229,7 @@ fn clip(d: &mut DawState, ui: &Ui, p: &egui::Painter, v: &View, c: &FilmClip, r:
 /// Beats (of the song) with keyframes, each once.
 fn key_beats(c: &FilmClip) -> Vec<f64> {
     let fx = c.fx.iter().flat_map(|f| f.keys.values()).flatten();
-    let mut v: Vec<f64> = c.keys.values().flatten().chain(fx).map(|k| k.at).chain(c.masks.iter().flat_map(|m| m.keys.iter().map(|k| k.at))).map(|at| c.start + at).collect();
+    let mut v: Vec<f64> = c.keys.values().flatten().chain(fx).map(|k| k.at).chain(c.masks.iter().flat_map(|m| m.keys.iter().map(|k| k.at))).chain(c.fx.iter().flat_map(|f| &f.marks).filter(|m| m.keys.len() > 1).flat_map(|m| m.keys.iter().map(|k| k.at))).map(|at| c.start + at).collect();
     v.sort_by(f64::total_cmp);
     v.dedup_by(|b, a| (*b - *a).abs() <= KEY_EPS);
     v
@@ -2100,6 +2122,17 @@ fn clip_props_body(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
             if ui.checkbox(&mut s, "Its sound").hint("The clip's own sound, on an audio track of the DAW (mix it and add effects there)").changed() {
                 p.sound = Some(s);
             }
+            if c.sound_on && c.keys.contains_key(&Prop::Time) {
+                egui::ComboBox::from_id_salt("film_bend_sound").width(90.0).selected_text(c.bend_sound.label()).show_ui(ui, |ui| {
+                    for b in BendSound::ALL {
+                        if ui.selectable_label(c.bend_sound == b, b.label()).clicked() {
+                            p.bend_sound = Some(b);
+                        }
+                    }
+                })
+                .response
+                .hint("What the keyframes of its time do to its sound: it follows them at its own pitch, or like a tape (slower is lower), or plays on");
+            }
         }
     }
     icons::section(ui, "place", Icon::Move, "Place and size", true, |ui| {
@@ -2223,7 +2256,7 @@ fn clip_effects(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
     let own = film.find(c.id).map(|(t, _)| film.tracks[t].id);
     let cx = FxCx {
         tracks: film.tracks.iter().filter(|t| Some(t.id) != own).map(|t| (t.id, t.name.clone())).collect(),
-        song: d.project.tracks.iter().map(|t| (t.id, t.name.clone())).collect(),
+        song: d.project.names(),
         masks: c.masks.iter().map(|m| m.name.clone()).collect(),
         at: Some(key_beat(d, c) - c.start),
     };
@@ -2251,9 +2284,16 @@ fn clip_effects(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
     }
     let v = &mut d.project.video;
     if let Some(x) = v.film.clip_mut(c.id).filter(|x| x.fx != fx) {
+        // (as Op::SetFormula does)
+        if !x.has_formulas() {
+            x.since = 0.0;
+        }
         x.fx = fx;
         v.next_id = v.next_id.max(v.film.max_id() + 1);
         d.invalidate_video();
+    }
+    if let Some(c) = d.project.video.film.clip(c.id).cloned() {
+        super::filmdraw::tools(d, ui, &c);
     }
 }
 
@@ -2271,12 +2311,18 @@ fn has_key(c: &FilmClip, p: Prop, beat: f64) -> bool {
     c.keys.get(&p).is_some_and(|k| k.iter().any(|k| (c.start + k.at - beat).abs() <= KEY_EPS))
 }
 
+/// Whether the line for a value's formula is open is kept by this.
+fn formula_id(clip: u64, q: Prop) -> egui::Id {
+    egui::Id::NULL.with(("film_formula", clip, q))
+}
+
 /// One value of a clip, with its keyframe buttons and a reset.
 fn prop_row(d: &mut DawState, ui: &mut Ui, c: &FilmClip, q: Prop, ops: &mut Vec<Op>) {
     let at = key_beat(d, c);
+    let line = formula_id(c.id, q);
     let l = ui.label(q.label());
     if q == Prop::Time {
-        l.hint("The moment of the file that shows here. With keyframes it is bent: speed ramps, freezes, back and forth (the sound isn't)");
+        l.hint("The moment of the file that shows here. With keyframes it is bent: speed ramps, freezes, back and forth ");
     }
     ui.horizontal(|ui| {
         let (mul, unit) = super::graph::unit(KeyOf::Clip(q));
@@ -2292,6 +2338,9 @@ fn prop_row(d: &mut DawState, ui: &mut Ui, c: &FilmClip, q: Prop, ops: &mut Vec<
             KeyClick::Clear => ops.push(Op::RemoveKey { clip: c.id, prop: q, at: None }),
             KeyClick::Go(b) => d.seek_beat(b.max(0.0)),
             KeyClick::None => {}
+        }
+        if !time {
+            fxpanel::formula_button(ui, line, c.formulas.contains_key(&q));
         }
         if !keys.is_empty() || (!time && (c.value(q, at) - q.home()).abs() > 1e-6) {
             let (r, resp) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::click());
@@ -2309,6 +2358,13 @@ fn prop_row(d: &mut DawState, ui: &mut Ui, c: &FilmClip, q: Prop, ops: &mut Vec<
         }
     });
     ui.end_row();
+    if ui.data(|d| d.get_temp::<bool>(line)).unwrap_or(false) {
+        ui.label("");
+        if let Some(s) = fxpanel::formula_line(ui, line, "", c.formulas.get(&q), &d.project.names()) {
+            ops.push(Op::SetFormula { clip: c.id, prop: Some(q), fx: None, param: None, formula: s });
+        }
+        ui.end_row();
+    }
 }
 
 pub enum KeyClick {
@@ -2445,6 +2501,21 @@ fn corners(c: &FilmClip, beat: f64, pic: Rect) -> [egui::Pos2; 4] {
     [vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0)].map(|k| m + rot * (k * half))
 }
 
+/// Where a clip's box ends up, with everything that moves it.
+fn real_corners(d: &mut DawState, clip: u64, beat: f64, pic: Rect) -> Option<[egui::Pos2; 4]> {
+    let snap = d.video_snap();
+    let mut out = None;
+    snap.film.as_ref()?.each(false, &mut |i, _| {
+        if i.clip == clip {
+            let (r, _, _, turn) = i.motion.place(snap.tempo.secs(beat), beat, pic.width(), pic.height());
+            let r = Rect::from_min_max(pos2(r[0], r[1]), pos2(r[2], r[3])).translate(pic.min.to_vec2());
+            let rot = egui::emath::Rot2::from_angle(turn.to_radians());
+            out = Some([r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()].map(|k| r.center() + rot * (k - r.center())));
+        }
+    });
+    out
+}
+
 fn inside(q: &[egui::Pos2; 4], p: egui::Pos2) -> bool {
     (0..4).all(|i| {
         let (a, b) = (q[i], q[(i + 1) % 4]);
@@ -2476,6 +2547,9 @@ fn on_picture(d: &mut DawState, ui: &mut Ui, pic: Rect) {
         }
     }
     if let Some(c) = sel.as_ref() {
+        if super::filmdraw::on_picture(d, ui, c, corners(c, beat, pic), &resp) {
+            return;
+        }
         if super::filmlayers::on_picture(d, ui, c, corners(c, beat, pic), &resp) {
             return;
         }
@@ -2526,8 +2600,13 @@ fn on_picture(d: &mut DawState, ui: &mut Ui, pic: Rect) {
         }
     }
     if let Some(c) = sel.and_then(|c| d.project.video.film.clip(c.id)) {
+        let (id, moves) = (c.id, c.formulas.keys().any(|q| !matches!(q, Prop::Opacity | Prop::Zoom | Prop::InnerX | Prop::InnerY | Prop::InnerRotate)));
         let q = corners(c, beat, pic);
         let p = ui.painter_at(area);
+        // the handles are where it is without its formulas: this is where they put it
+        if let Some(r) = moves.then(|| real_corners(d, id, beat, pic)).flatten() {
+            p.extend(egui::Shape::dashed_line(&[r[0], r[1], r[2], r[3], r[0]], Stroke::new(lw(1.0), pal::text()), 5.0, 4.0));
+        }
         p.add(egui::Shape::closed_line(q.to_vec(), Stroke::new(lw(1.5), pal::accent())));
         for k in q {
             p.rect(Rect::from_center_size(k, vec2(8.0, 8.0)), 0.0, pal::accent(), Stroke::new(lw(1.0), pal::bg_deep()), StrokeKind::Outside);
@@ -2720,6 +2799,73 @@ mod tests {
         let c = clip(&u);
         u.d.film_edit(&[set_key_op(&c, yaw, 11.5, Some(30.0), None)]).unwrap();
         assert_eq!(at(&u, yaw), [(0.0, 10.0), (2.5, 30.0)]);
+        // the world's numbers and the shots, moved in time and value in one edit
+        let (fog, shots) = (KeyOf::Scene(SceneKey::WorldNum(5)), KeyOf::Scene(SceneKey::Shots));
+        let c = clip(&u);
+        assert!(raw_keys(&c, fog).is_none(), "the world doesn't change yet");
+        let on = c.space().unwrap().from;
+        for (b, v) in [(10.0, 0.5), (12.0, 1.0)] {
+            let c = clip(&u);
+            u.d.film_edit(&[set_key_op(&c, fog, b, Some(v), None)]).unwrap();
+        }
+        assert_eq!(at(&u, fog), [(1.0, 0.5), (3.0, 1.0)]);
+        let c = clip(&u);
+        u.d.film_edit(&move_key_ops(&c, fog, 12.0, 13.0, 2.0, Ease::Linear)).unwrap();
+        assert_eq!(at(&u, fog), [(1.0, 0.5), (4.0, 2.0)]);
+        let (c, was) = (clip(&u), at(&u, shots));
+        let last = *was.last().unwrap();
+        u.d.film_edit(&move_key_ops(&c, shots, c.start + last.0, c.start + last.0 + 1.0, 0.75, Ease::Hold)).unwrap();
+        assert_eq!(at(&u, shots).last(), Some(&(last.0 + 1.0, 0.75)), "{was:?} {on}");
+        assert_eq!(at(&u, shots).len(), was.len());
+    }
+
+    /// Strokes and pins are drawn in the picture: lines where the pointer went, a pin put down,
+    /// moved, moved again later with keyframes, and taken away.
+    #[test]
+    fn drawing_for_effects() {
+        let mut u = Ui1::new();
+        let id = u.d.project.video.film.tracks[0].clips[0].id;
+        let add = |u: &mut Ui1, lib: &str| u.d.film_edit(&[Op::AddFx { clip: id, kind: VideoFxType::Lib(crate::video::fxlib::LibId::find(lib).unwrap()), params: Default::default(), file: None, files: Default::default() }]).unwrap()[0][0];
+        let (paint, puppet) = (add(&mut u, "ec.paint.paint"), add(&mut u, "ec.distort.puppet"));
+        u.d.film_ui.sel = vec![id];
+        let pic = Rect::from_min_size(pos2(100.0, 50.0), vec2(400.0, 200.0));
+        let frame = |u: &mut Ui1, events: Vec<Event>| {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 340.0))), events, ..Default::default() };
+            let d = &mut u.d;
+            let _ = u.ctx.run_ui(input, |ui| on_picture(d, ui, pic));
+        };
+        let at = |x: f32, y: f32| pic.min + vec2(x * 400.0, y * 200.0);
+        let drag = |u: &mut Ui1, a: egui::Pos2, b: egui::Pos2, button| {
+            let ev = |pos, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+            frame(u, vec![Event::PointerMoved(a)]);
+            frame(u, vec![ev(a, true)]);
+            frame(u, vec![Event::PointerMoved(a + (b - a) * 0.5)]);
+            frame(u, vec![Event::PointerMoved(b)]);
+            frame(u, vec![ev(b, false)]);
+            frame(u, vec![]);
+        };
+        let marks = |u: &Ui1, fx: u64| u.d.project.video.film.clip(id).unwrap().fx.iter().find(|f| f.id == fx).unwrap().marks.clone();
+        use crate::video::marks::MarkKind;
+        u.d.film_ui.draw = Some(super::super::filmdraw::Draw::new(id, paint, MarkKind::Paint));
+        drag(&mut u, at(0.2, 0.2), at(0.6, 0.4), PointerButton::Primary);
+        let m = marks(&u, paint);
+        assert!(m.len() == 1 && m[0].points.len() == 3 && (m[0].points[2][0] - 0.6).abs() < 0.01, "{m:?}");
+        assert_eq!(u.d.project.video.film.clip(id).unwrap().x, 0.0);
+        u.d.film_ui.draw = Some(super::super::filmdraw::Draw::new(id, puppet, MarkKind::Pin));
+        drag(&mut u, at(0.5, 0.5), at(0.5, 0.5), PointerButton::Primary);
+        drag(&mut u, at(0.5, 0.5), at(0.7, 0.5), PointerButton::Primary);
+        let m = marks(&u, puppet);
+        assert!(m.len() == 1 && m[0].points == [[0.5, 0.5]] && (m[0].shape(0.0)[0][0] - 0.7).abs() < 0.01, "{m:?}");
+        // later, somewhere else
+        u.d.film_ui.draw.as_mut().unwrap().animate = true;
+        u.d.seek_beat(u.d.project.video.film.clip(id).unwrap().start + 2.0);
+        drag(&mut u, at(0.7, 0.5), at(0.3, 0.5), PointerButton::Primary);
+        let m = marks(&u, puppet);
+        assert!(m[0].keys.len() == 2 && (m[0].shape(0.0)[0][0] - 0.7).abs() < 0.01 && (m[0].shape(2.0)[0][0] - 0.3).abs() < 0.01, "{m:?}");
+        drag(&mut u, at(0.3, 0.5), at(0.3, 0.5), PointerButton::Secondary);
+        assert!(marks(&u, puppet).is_empty());
+        frame(&mut u, vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        assert!(u.d.film_ui.draw.is_none());
     }
 
     /// A mask drawn and changed in the picture: pen, a point, a new one on the line, a round
@@ -2902,5 +3048,40 @@ mod tests {
         u.drag(a, b);
         assert!((c(&u).keys[&Prop::X][1].at - 4.0).abs() < 1e-3, "{:?}", c(&u).keys);
         assert_eq!(c(&u).start, 8.0);
+    }
+
+    /// A formula typed in the page: a mistake says so and leaves the one before it.
+    #[test]
+    fn typing_a_formula() {
+        let mut u = Ui1::new();
+        let kick = u.d.project.add_track(crate::daw::project::TrackKind::Instrument, "Kick");
+        let id = u.d.project.video.film.clips().next().unwrap().id;
+        let line = formula_id(id, Prop::X);
+        let edit = line.with(("formula", ""));
+        let step = |u: &mut Ui1, events: Vec<Event>| -> Vec<String> {
+            u.t += 1.0 / 60.0;
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 1200.0))), time: Some(u.t), events, ..Default::default() };
+            let c = u.d.project.video.film.clip(id).unwrap().clone();
+            let d = &mut u.d;
+            let out = u.ctx.run_ui(input, |ui| clip_props(d, ui, &c));
+            assert!(out.shapes.iter().all(|s| s.shape.visual_bounding_rect().right() < 330.0 || !s.shape.visual_bounding_rect().is_finite()), "it fits");
+            out.shapes.iter().filter_map(|cs| if let egui::Shape::Text(ts) = &cs.shape { Some(ts.galley.text().to_string()) } else { None }).collect()
+        };
+        step(&mut u, vec![]);
+        u.ctx.data_mut(|d| d.insert_temp(line, true));
+        step(&mut u, vec![]);
+        u.ctx.memory_mut(|m| m.request_focus(edit));
+        step(&mut u, vec![]);
+        step(&mut u, vec![Event::Text("value + hit(\"Kick\")".into())]);
+        let now = |u: &Ui1| u.d.project.video.film.clip(id).unwrap().formulas.get(&Prop::X).map(|f| f.show(&u.d.project.names()));
+        assert_eq!(now(&u).as_deref(), Some("value + hit(\"Kick\")"));
+        step(&mut u, vec![Event::Text(" * oops".into())]);
+        let l = step(&mut u, vec![]);
+        assert!(l.iter().any(|t| t.contains("no value oops")), "{l:?}");
+        assert_eq!(now(&u).as_deref(), Some("value + hit(\"Kick\")"));
+        // the track gets another name, the formula too
+        u.d.project.track_mut(kick).unwrap().name = "Boom".into();
+        assert_eq!(now(&u).as_deref(), Some("value + hit(\"Boom\")"));
+        assert!(real_corners(&mut u.d, id, 1.0, Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 180.0))).is_some());
     }
 }

@@ -2,6 +2,7 @@
 //! notes of a track push a value that then settles back.
 
 use super::film::FilmClip;
+use super::formula::{Bound, Find, Formula, Span};
 use super::model::{Ease, Lens, Roam};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -141,6 +142,7 @@ pub struct Key {
 }
 
 pub type Keys = BTreeMap<Prop, Vec<Key>>;
+pub type Formulas = BTreeMap<Prop, Formula>;
 
 /// Keyframes nearer than this (beats) are the same one.
 pub const KEY_EPS: f64 = 1e-3;
@@ -201,13 +203,25 @@ pub struct Motion {
     pub base: [f32; 12],
     pub keys: Keys,
     pub hits: Vec<(Hit, Onsets)>,
+    /// Worked out last, over the rest.
+    pub formulas: Vec<(Prop, Bound)>,
     /// The clip's start.
     pub beat: f64,
 }
 
 impl Motion {
-    pub fn of(c: &FilmClip, onsets: &mut dyn FnMut(u64) -> Option<Onsets>) -> Self {
-        Self { base: Prop::ALL.map(|p| p.of(c)), keys: c.keys.clone(), hits: c.hits.iter().filter_map(|h| Some((*h, onsets(h.track)?))).collect(), beat: c.start }
+    pub fn of(c: &FilmClip, span: Span, find: &mut dyn Find) -> Self {
+        let formulas = c.formulas.iter().filter_map(|(p, f)| Some((*p, f.bind(span, *p as u32, find)?))).collect();
+        Self { formulas, base: Prop::ALL.map(|p| p.of(c)), keys: c.keys.clone(), hits: c.hits.iter().filter_map(|h| Some((*h, find.onsets(h.track)?))).collect(), beat: c.start }
+    }
+
+    /// How much work a value is for a formula that looks at it.
+    pub fn steps(&self, p: Prop) -> usize {
+        1 + self.hits.len() + self.formulas.iter().filter(|f| f.0 == p).map(|f| f.1.steps).sum::<usize>()
+    }
+    /// Seconds at which something may be at its largest: notes it listens to.
+    pub fn moments(&self) -> Box<dyn Iterator<Item = f64> + '_> {
+        Box::new(self.hits.iter().flat_map(|h| h.1.iter().map(|n| n.0)).chain(self.formulas.iter().flat_map(|f| f.1.notes())))
     }
 
     /// The value of `p` at `t` seconds, which is `beat`.
@@ -219,7 +233,10 @@ impl Motion {
             let by = h.amount * on[i].1 * left * left * if h.alternate && i % 2 == 1 { -1.0 } else { 1.0 };
             v = if p.home() == 1.0 && p != Prop::Opacity { v * (1.0 + by) } else { v + by };
         }
-        p.clamp(v)
+        p.clamp(match self.formulas.iter().find(|f| f.0 == p) {
+            Some((_, f)) => f.at(p.clamp(v), t, beat),
+            None => v,
+        })
     }
 
     /// The media second shown at a beat, when keyframes say so.
@@ -237,8 +254,11 @@ impl Motion {
         ([cx - hw, cy - hh, cx + hw, cy + hh], v(Prop::Opacity), lens, v(Prop::Rotate))
     }
 
-    /// The most `p` gets to.
-    pub fn most(&self, p: Prop) -> f32 {
+    /// The most `p` gets to; with a formula, at these moments (seconds, beat).
+    pub fn most(&self, p: Prop, at: &[(f64, f64)]) -> f32 {
+        if self.formulas.iter().any(|f| f.0 == p) {
+            return at.iter().map(|(t, beat)| self.at(p, *t, *beat)).fold(p.range().0, f32::max);
+        }
         let top = self.keys.get(&p).filter(|k| !k.is_empty()).map(|k| k.iter().map(|k| k.v).fold(f32::MIN, f32::max)).unwrap_or(self.base[p as usize]);
         top * self.hits.iter().filter(|h| h.0.prop == p).map(|h| 1.0 + h.0.amount.abs()).product::<f32>()
     }

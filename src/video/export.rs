@@ -56,11 +56,14 @@ fn source_heights(snap: &VideoSnap) -> HashMap<PathBuf, u32> {
             whole(l);
         }
         let c = i.roam.crop_rect();
-        let size = i.motion.most(Prop::Scale) * i.motion.most(Prop::Zoom).max(1.0);
+        let at = i.moments(&snap.tempo, snap.end_secs);
+        let size = i.motion.most(Prop::Scale, &at) * i.motion.most(Prop::Zoom, &at).max(1.0);
+        // (Transform's size is its first parameter)
+        let worked = |n: usize| i.formulas.iter().any(|f| (f.0, f.1) == (n, 0)).then(|| at.iter().map(|(t, b)| i.effects(*t, *b)[n].p(0)).fold(1.0, f32::max));
         let bigger = |f: &super::fx::VideoFx| f.keys.get(&0).map_or(f.p(0), |k| k.iter().map(|k| k.v).fold(1.0, f32::max));
-        let zoom = size.max(0.1) / (c[2] - c[0]).min(c[3] - c[1]) * l.fx.iter().chain(&i.fx).filter(|f| f.enabled && f.kind == super::fx::VideoFxType::Transform).map(bigger).fold(1.0f32, |a, z| a * z.max(1.0));
+        let zoom = size.max(0.1) / (c[2] - c[0]).min(c[3] - c[1]) * l.fx.iter().map(|f| (f, None)).chain(i.fx.iter().enumerate().map(|(n, f)| (f, worked(n)))).filter(|(f, _)| f.enabled && f.kind == super::fx::VideoFxType::Transform).map(|(f, w)| w.unwrap_or_else(|| bigger(f))).fold(1.0f32, |a, z| a * z.max(1.0));
         // (a tall picture filling a wide box needs more lines than the box has)
-        let (bw, bh) = (w * i.motion.most(Prop::W), h * i.motion.most(Prop::H));
+        let (bw, bh) = (w * i.motion.most(Prop::W, &at), h * i.motion.most(Prop::H, &at));
         let need = if i.fit == super::model::Fit::Cover { bh.max(bw) } else { bh };
         for p in &l.sources {
             let e = m.entry(p.clone()).or_insert(0);
@@ -91,6 +94,7 @@ pub fn render_to_file(snap: &VideoSnap, audio: &AudioBuf, out: &Path, cache: &Vi
     let fps = snap.fps as f64;
     let secs = secs.max(0.1);
     let frames_total = (secs * fps).ceil() as u64;
+    super::study::all(snap, progress, cancel)?;
     // 1. decode every file at the size it's needed
     progress(0.0, "Decoding video");
     let heights = source_heights(snap);

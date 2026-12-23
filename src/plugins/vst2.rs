@@ -254,6 +254,18 @@ pub fn describe(path: &Path) -> Result<Vec<super::db::Entry>> {
 
 const EFF_GET_VENDOR_STRING: i32 = 47;
 
+impl Vst2Plugin {
+    /// Give the plugin a chunk: the whole bank (`program` 0) or the current program (1).
+    fn set_chunk(&mut self, data: &[u8], program: i32) -> bool {
+        if unsafe { (*self.effect).flags } & EFF_FLAGS_PROGRAM_CHUNKS == 0 || data.is_empty() {
+            return false;
+        }
+        let mut v = data.to_vec();
+        self.dispatch(EFF_SET_CHUNK, program, v.len() as isize, v.as_mut_ptr() as *mut c_void, 0.0);
+        true
+    }
+}
+
 impl Plugin for Vst2Plugin {
     fn name(&self) -> String {
         self.name.clone()
@@ -393,12 +405,14 @@ impl Plugin for Vst2Plugin {
     }
 
     fn load_state(&mut self, data: &[u8]) -> bool {
-        if unsafe { (*self.effect).flags } & EFF_FLAGS_PROGRAM_CHUNKS == 0 || data.is_empty() {
-            return false;
-        }
-        let mut v = data.to_vec();
-        self.dispatch(EFF_SET_CHUNK, 0, v.len() as isize, v.as_mut_ptr() as *mut c_void, 0.0);
-        true
+        self.set_chunk(data, 0)
+    }
+    fn load_program(&mut self, data: &[u8]) -> bool {
+        self.set_chunk(data, 1)
+    }
+    fn vst2_id(&self) -> Option<(i32, i32)> {
+        let e = unsafe { &*self.effect };
+        Some((e.unique_id, e.version))
     }
 
     fn has_editor(&mut self) -> bool {

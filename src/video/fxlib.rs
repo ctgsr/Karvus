@@ -67,10 +67,21 @@ pub struct LibFx {
 /// Left out: what needs strokes, meshes or an analysis made in an editor of its own, what only
 /// changes sound or holds a number, and what needs 3D renders' extra channels.
 fn usable(s: &EffectSpec) -> bool {
-    !matches!(s.category, "3D Channel" | "Audio" | "Expression Controls" | "Paint")
-        && !["puppet", "meshwarp", "reshape", "warpstabilizer", "objectmatte", "rotobrush", "mochashape", "cameratracker", "facemeasurements", "facetrackpoints", "growbounds", "psarbitrarymap", "ociocdl", "ociofile", "ociolook", "ociodisplay", "ociocolorspace", "innerouter", "colorprofileconverter", "upscale", "twirllegacy", "gaussianlegacy", "medianlegacy", "camerashakedeblur", "rollingshutterrepair", "obsolete.lightning", "vr.converter", "vr.spheretoplane"]
+    !matches!(s.category, "3D Channel" | "Audio" | "Expression Controls")
+        && !["mochashape", "cameratracker", "facemeasurements", "facetrackpoints", "growbounds", "psarbitrarymap", "innerouter", "colorprofileconverter", "twirllegacy", "gaussianlegacy", "medianlegacy", "obsolete.lightning", "vr.converter", "vr.spheretoplane"]
             .iter()
             .any(|x| s.id.ends_with(x))
+}
+
+/// What has no use here: other layers' analyses, what the whole clip is looked at for anyway,
+/// settings of parts that are done differently.
+fn unused(fx: &str, p: &str) -> bool {
+    match fx {
+        "ec.distort.warpstabilizer" => ["advanced/objective", "advanced/targetLayer", "advanced/hideWarningBanner", "advanced/fastAnalysis", "advanced/autoDeletePoints"].contains(&p),
+        "ec.matte.objectmatte" => ["objectTracking/framesBefore", "objectTracking/framesAfter"].contains(&p),
+        "ec.matte.rotobrush" => p == "version" || p.contains("econtaminat") || p.contains("otionBlur") || ["rotoBrushPropagation/viewSearchRegion", "rotoBrushMatte/object"].contains(&p),
+        _ => false,
+    }
 }
 
 fn group_name(path: &str) -> String {
@@ -109,11 +120,7 @@ fn make(spec: &'static EffectSpec) -> LibFx {
     for p in &spec.params {
         let (path, _) = p.id.rsplit_once('/').unwrap_or(("", p.id));
         let curve = matches!(&p.default, Value::Str(s) if s == "0,0 1,1");
-        if matches!(p.ui, ParamUi::Hidden) && !curve {
-            continue;
-        }
-        // (an effect here has one file)
-        if matches!(p.ui, ParamUi::File { .. }) && f.params.iter().any(|q| matches!(q.show, Show::File(_))) {
+        if matches!(p.ui, ParamUi::Hidden) && !curve || unused(spec.id, p.id) {
             continue;
         }
         let at = f.descs.len();
@@ -126,6 +133,8 @@ fn make(spec: &'static EffectSpec) -> LibFx {
                 text = s.clone();
                 match &p.ui {
                     ParamUi::File { filters } => Show::File(filters.clone()),
+                    // (typed in there; here it is a file like any other)
+                    _ if p.id.ends_with("LutFile") || p.id.ends_with("lookFile") => Show::File(["cube", "3dl", "csp", "spi1d", "spi3d"].map(String::from).to_vec()),
                     _ if curve => Show::Curve,
                     _ => Show::Text,
                 }
@@ -260,7 +269,7 @@ pub fn params(fx: &VideoFx, id: LibId, size: [f64; 2]) -> Params {
                 n if n < 0 => Some(SONG | (-n) as u64),
                 n => Some(n as u64),
             }),
-            (Show::File(_), _) => Value::Str(fx.file.as_ref().and_then(|f| super::media::local_file(f, super::lut::MAX_FILE).ok()).map(|f| f.display().to_string()).unwrap_or_default()),
+            (Show::File(_), _) => Value::Str(fx.file_for(p.id).and_then(|f| super::media::local_file(f, super::lut::MAX_FILE).ok()).map(|f| f.display().to_string()).unwrap_or_default()),
             (Show::Text | Show::Curve, _) => Value::Str(fx.texts.get(p.id).cloned().unwrap_or_else(|| p.text.clone())),
             (_, Value::Vec2(_)) => Value::Vec2([v(0), v(1)]),
             (_, Value::Vec3(_)) => Value::Vec3([v(0), v(1), v(2)]),
@@ -287,23 +296,41 @@ pub struct At<'a> {
     pub masks: &'a [MaskShape],
     pub host: &'a dyn EffectHost,
     pub index: usize,
+    /// Beats into the clip.
+    pub beat: f64,
 }
 
-pub fn run(fx: &VideoFx, id: LibId, buf: Buf, at: &At) -> Buf {
-    let Some(l) = id.get() else { return buf };
-    let ps = params(fx, id, at.size);
-    let ctx = EffectCtx {
-        params: &ps,
+/// The effect's values where it works, with what is drawn for it.
+pub fn values(fx: &VideoFx, id: LibId, at: &At) -> Params {
+    let mut p = params(fx, id, at.size);
+    if let Some(l) = id.get().filter(|_| !fx.marks.is_empty()) {
+        super::marks::put(l.spec.id, &fx.marks, &mut p, at.size, at.beat);
+    }
+    p
+}
+
+pub fn context<'x>(fx: &VideoFx, params: &'x Params, at: &At<'x>) -> EffectCtx<'x> {
+    EffectCtx {
+        params,
         time: at.time,
         layer_size: at.size,
         seed: fx.id as u32,
         adjustment: false,
         env: EffectEnv { masks: at.masks, host: Some(at.host), comp_time: at.song, frame_rate: at.fps, effect_index: at.index, ..Default::default() },
-    };
+    }
+}
+
+pub fn run(fx: &VideoFx, id: LibId, buf: Buf, at: &At) -> Buf {
+    let ps = values(fx, id, at);
+    render(id, &context(fx, &ps, at), buf)
+}
+
+pub fn render(id: LibId, ctx: &EffectCtx, buf: Buf) -> Buf {
+    let Some(l) = id.get() else { return buf };
     let was = (buf.offset, buf.scale);
     let (w, h) = (buf.img.width, buf.img.height);
     // (a bug in one effect takes that effect away, not Karvus)
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (l.spec.render)(&ctx, buf)));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (l.spec.render)(ctx, buf)));
     match r {
         Ok(b) if b.img.width > 0 && b.img.height > 0 && b.img.width <= 16_384 && b.img.height <= 16_384 => b,
         _ => Buf { img: ec::Image::new(w, h), offset: was.0, scale: was.1 },
@@ -323,6 +350,41 @@ mod tests {
         fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
             None
         }
+    }
+
+    /// Lumetri takes a camera's table and a look; colours can be managed by an OpenColorIO
+    /// config's own tables.
+    #[test]
+    fn effects_with_two_files() {
+        let table = |name: &str, rgb: [f32; 3]| {
+            let f = crate::video::TempFile::new(name, "cube").unwrap();
+            let rows: String = (0..8).map(|i| [i & 1, i >> 1 & 1, i >> 2 & 1].iter().zip(rgb).map(|(v, k)| format!("{} ", *v as f32 * k)).collect::<String>() + "\n").collect();
+            std::fs::write(&f.0, format!("LUT_3D_SIZE 2\n{rows}")).unwrap();
+            f
+        };
+        let (a, b) = (table("karvus_a", [1.0, 0.5, 1.0]), table("karvus_b", [1.0, 1.0, 0.25]));
+        let draw = |fx: &VideoFx| {
+            let mut img = ec::Image::new(4, 4);
+            img.data.fill([0.8, 0.8, 0.8, 1.0]);
+            let VideoFxType::Lib(id) = fx.kind else { panic!() };
+            run(fx, id, Buf { img, offset: [0.0; 2], scale: 1.0 }, &At { time: 0.0, song: 0.0, size: [4.0, 4.0], fps: 30.0, masks: &[], host: &Alone, index: 0, beat: 0.0 }).img.data[5]
+        };
+        let mut fx = VideoFx::new(VideoFxType::Lib(LibId::find("ec.color.lumetri").unwrap()));
+        fx.set_files(&[("Input LUT File".to_string(), a.0.clone()), ("Look File".to_string(), b.0.clone())].into()).unwrap();
+        assert!(fx.set_files(&[("Nothing".to_string(), a.0.clone())].into()).is_err());
+        let l = fx.kind.params().iter().map(|d| (d.name, d.kind)).filter(|d| matches!(d.0, "Input LUT" | "Look")).filter_map(|d| if let PK::Choice(o) = d.1 { Some((d.0.to_string(), serde_json::json!(o[1]))) } else { None }).collect();
+        fx.set_named(&l).unwrap();
+        let p = draw(&fx);
+        assert!(p[1] < p[0] * 0.75 && p[2] < p[0] * 0.5, "{p:?}");
+        let saved: VideoFx = serde_json::from_str(&serde_json::to_string(&fx).unwrap()).unwrap();
+        assert_eq!(saved, fx);
+        for f in list().iter().filter(|f| f.spec.id.contains("ocio")) {
+            println!("{} {:?}", f.spec.id, f.params.iter().map(|p| (p.id, p.name, &p.show, &p.text)).collect::<Vec<_>>());
+        }
+        let mut fx = VideoFx::new(VideoFxType::Lib(LibId::find("ec.color.ociofile").unwrap()));
+        fx.file = Some(a.0.clone());
+        let p = draw(&fx);
+        assert!((p[1] / p[0] - 0.5).abs() < 0.02, "{p:?}");
     }
 
     /// Every effect: parameters by unique names, saved by id, and drawn at its defaults and at
@@ -352,7 +414,7 @@ mod tests {
                             }
                             let mut img = ec::Image::new(64, 36);
                             img.data.iter_mut().enumerate().for_each(|(i, p)| *p = if i % 64 > 12 { [(i % 7) as f32 / 7.0, 0.3, 0.8, 1.0] } else { [0.0; 4] });
-                            let b = run(&fx, id, Buf { img, offset: [0.0; 2], scale: 0.05 }, &At { time: 0.5, song: 3.0, size: [1280.0, 720.0], fps: 30.0, masks: &[], host: &Alone, index: 0 });
+                            let b = run(&fx, id, Buf { img, offset: [0.0; 2], scale: 0.05 }, &At { time: 0.5, song: 3.0, size: [1280.0, 720.0], fps: 30.0, masks: &[], host: &Alone, index: 0, beat: 0.0 });
                             if b.img.width == 0 || b.scale != 0.05 {
                                 bad.lock().unwrap().push(id);
                             }

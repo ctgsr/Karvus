@@ -28,7 +28,8 @@
 use super::space::{Moves, Node, Space, SpaceSnap, P3};
 use super::fx::{BlendMode, VideoFx, VideoFxType};
 use super::model::{Ease, Fit, NoteEnd, Roam};
-use super::motion::{set_key, Hit, Key, Keys, Motion, Onsets, Place, Prop, KEY_EPS};
+use super::formula::{Bound, Find, Formula, Names, Span};
+use super::motion::{set_key, Formulas, Hit, Key, Keys, Motion, Onsets, Place, Prop, KEY_EPS};
 use super::snap::{Event, Layer};
 use crate::daw::project::Project;
 use crate::daw::tempo::Tempo;
@@ -155,6 +156,37 @@ pub struct Sound {
     pub rate: f64,
     /// The audio is the whole file (it never needs more of it).
     pub full: bool,
+    /// It was made for keyframes on the clip's time (their fingerprint): it starts with the clip.
+    #[serde(default, skip_serializing_if = "is_none")]
+    pub bent: u64,
+}
+
+fn is_none(v: &u64) -> bool {
+    *v == 0
+}
+
+/// What keyframes on a clip's time do to its sound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BendSound {
+    /// Nothing: it plays on. (Projects from before there was a choice.)
+    #[default]
+    Plain,
+    /// It follows the picture at its own pitch.
+    Keep,
+    /// It follows like a tape: slower is lower.
+    Tape,
+}
+
+impl BendSound {
+    pub const ALL: [BendSound; 3] = [BendSound::Keep, BendSound::Tape, BendSound::Plain];
+    pub fn label(self) -> &'static str {
+        match self {
+            BendSound::Plain => "Plays on",
+            BendSound::Keep => "Same pitch",
+            BendSound::Tape => "Like a tape",
+        }
+    }
 }
 
 pub const SOUND_POS: u64 = 1_000_000;
@@ -203,6 +235,12 @@ pub struct FilmClip {
     pub keys: Keys,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hits: Vec<Hit>,
+    #[serde(skip_serializing_if = "Formulas::is_empty")]
+    pub formulas: Formulas,
+    /// Beats from where the time of its formulas starts to the clip's start: cuts and trims
+    /// don't change what they see.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub since: f64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub masks: Vec<PathMask>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -213,6 +251,7 @@ pub struct FilmClip {
     /// Play the media's own sound.
     pub sound_on: bool,
     pub sound: Option<Sound>,
+    pub bend_sound: BendSound,
     /// In a comp shown more than once: the audio clips of its other showings.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sounds: Vec<u64>,
@@ -260,11 +299,14 @@ impl Default for FilmClip {
             place: Place::default(),
             keys: Keys::new(),
             hits: Vec::new(),
+            formulas: Formulas::new(),
+            since: 0.0,
             masks: Vec::new(),
             matte: None,
             animate: Vec::new(),
             sound_on: true,
             sound: None,
+            bend_sound: BendSound::Plain,
             sounds: Vec::new(),
         }
     }
@@ -309,6 +351,14 @@ impl FilmClip {
         self.keys.values_mut().flatten().for_each(|k| f(&mut k.at));
         self.fx.iter_mut().flat_map(|x| x.keys.values_mut()).flatten().for_each(|k| f(&mut k.at));
         self.masks.iter_mut().flat_map(|m| m.keys.iter_mut()).for_each(|k| f(&mut k.at));
+        self.fx.iter_mut().flat_map(|x| x.marks.iter_mut()).for_each(|m| m.each_time(&mut f));
+    }
+    /// Other clips its formulas look at.
+    fn sees(&self) -> Vec<u64> {
+        self.formulas.values().chain(self.fx.iter().flat_map(|f| f.formulas.values())).flat_map(|f| f.clips().iter().copied()).collect()
+    }
+    pub fn has_formulas(&self) -> bool {
+        !self.formulas.is_empty() || self.fx.iter().any(|f| !f.formulas.is_empty())
     }
     /// The film tracks it looks at.
     fn looks_at(&self) -> Vec<u64> {
@@ -321,6 +371,7 @@ impl FilmClip {
     /// The keyframes later by `by` beats from the clip's start.
     fn shift_keys(&mut self, by: f64) {
         self.each_key(|at| *at += by);
+        self.since -= by;
         if let FilmKind::Comp { from, .. } = &mut self.kind {
             *from -= by;
         }
@@ -339,6 +390,10 @@ impl FilmClip {
     /// Media time shown at the clip's start.
     pub fn src_first(&self, t: &Tempo) -> f64 {
         if self.reverse { self.src_out(t) } else { self.src_in }
+    }
+    /// Its sound follows keyframes on its time.
+    pub fn bends_sound(&self) -> bool {
+        self.bend_sound != BendSound::Plain && self.keys.contains_key(&Prop::Time)
     }
     /// Media seconds per second of song (negative backwards).
     pub fn rate(&self) -> f64 {
@@ -426,6 +481,8 @@ pub struct Patch {
     pub fade_in: Option<f64>,
     pub fade_out: Option<f64>,
     pub sound: Option<bool>,
+    /// What keyframes on its time do to its sound.
+    pub bend_sound: Option<BendSound>,
     /// New text of a text clip (its style stays), or a colour clip's colour.
     pub text: Option<String>,
     /// Fields of a text clip's style: size, color, outline_w, outline, align, font, bg.
@@ -594,6 +651,9 @@ pub enum Op {
         params: serde_json::Map<String, serde_json::Value>,
         #[serde(default)]
         file: Option<PathBuf>,
+        /// More files, by the names of their parameters.
+        #[serde(default)]
+        files: std::collections::BTreeMap<String, PathBuf>,
     },
     SetFx {
         clip: u64,
@@ -604,8 +664,19 @@ pub enum Op {
         enabled: Option<bool>,
         #[serde(default)]
         file: Option<PathBuf>,
+        /// An empty path takes one away.
+        #[serde(default)]
+        files: std::collections::BTreeMap<String, PathBuf>,
     },
     RemoveFx { clip: u64, fx: u64 },
+    /// What is drawn in the picture for an effect: all of it, or `add`ed to what is there.
+    SetMarks {
+        clip: u64,
+        fx: u64,
+        marks: Vec<super::marks::Mark>,
+        #[serde(default)]
+        add: bool,
+    },
     /// Put an effect at place `to` of the clip's chain (0: first).
     MoveFx { clip: u64, fx: u64, to: usize },
     /// A keyframe of an effect's parameter, as `SetKey`.
@@ -624,6 +695,9 @@ pub enum Op {
         clip: u64,
         #[serde(default)]
         node: Option<u64>,
+        /// One of the object's sides.
+        #[serde(default)]
+        side: Option<String>,
         #[serde(default)]
         shot: Option<usize>,
         prop: P3,
@@ -638,6 +712,9 @@ pub enum Op {
         clip: u64,
         #[serde(default)]
         node: Option<u64>,
+        /// One of the object's sides.
+        #[serde(default)]
+        side: Option<String>,
         #[serde(default)]
         shot: Option<usize>,
         prop: P3,
@@ -699,6 +776,8 @@ pub enum Op {
     SetSpace { clip: u64, set: serde_json::Value },
     AddNode { clip: u64, node: Box<Node> },
     SetNode { clip: u64, node: u64, set: serde_json::Value },
+    /// Work on a solid object's shape.
+    Shape { clip: u64, node: u64, edit: super::space::carve::Carve },
     RemoveNode { clip: u64, node: u64 },
     /// The song's picture as one clip for each of its cells.
     Unpack { clip: u64 },
@@ -719,6 +798,18 @@ pub enum Op {
         prop: Prop,
         #[serde(default)]
         at: Option<f64>,
+    },
+    /// A formula for a value of the clip (`prop`) or of an effect (`fx` and `param`); an empty
+    /// one takes it away.
+    SetFormula {
+        clip: u64,
+        #[serde(default)]
+        prop: Option<Prop>,
+        #[serde(default)]
+        fx: Option<u64>,
+        #[serde(default)]
+        param: Option<String>,
+        formula: String,
     },
     /// Move the keyframes at one beat to another (without `prop`: of every property).
     MoveKeys {
@@ -801,6 +892,10 @@ impl Film {
     }
     pub fn all_clips(&self) -> impl Iterator<Item = &FilmClip> {
         self.all_tracks().flat_map(|t| t.clips.iter())
+    }
+    /// What clips go by in formulas.
+    pub fn clip_names(&self) -> Vec<(u64, String)> {
+        self.all_clips().map(|c| (c.id, c.name.clone())).collect()
     }
     pub fn comp(&self, id: u64) -> Option<&Comp> {
         self.comps.iter().find(|c| c.id == id)
@@ -916,6 +1011,7 @@ impl Film {
         for t in self.all_tracks_mut() {
             t.clips.retain_mut(|c| {
                 c.hits.retain_mut(|h| f(h.track).map(|t| h.track = t).is_some());
+                c.formulas.values_mut().for_each(|x| x.map_tracks(&f));
                 c.animate.retain_mut(|a| match a.track {
                     Some(t) => {
                         a.track = f(t);
@@ -969,6 +1065,8 @@ impl Film {
                     (c.place.drift, c.place.drift_beats) = (0.0, Place::default().drift_beats);
                 }
                 c.hits.retain(Hit::is_sane);
+                c.formulas.retain(|p, f| *p != Prop::Time && f.is_sane());
+                c.since = if c.since.is_finite() { c.since } else { 0.0 };
                 for (p, v) in c.keys.iter_mut() {
                     v.retain(|k| k.at.is_finite() && k.v.is_finite());
                     v.iter_mut().for_each(|k| k.v = Prop::clamp(*p, k.v));
@@ -1553,17 +1651,18 @@ impl Film {
                 patch(&mut self.tracks[ti].clips[i], set)?;
                 vec![*clip]
             }
-            Op::AddFx { clip, kind, params, file } => {
+            Op::AddFx { clip, kind, params, file, files } => {
                 let (ti, i) = self.at(*clip)?;
                 let mut fx = VideoFx::new(*kind);
                 fx.set_named(params)?;
                 fx.file = file.clone();
+                fx.set_files(files)?;
                 fx.id = (cx.new_id)();
                 let id = fx.id;
                 self.tracks[ti].clips[i].fx.push(fx);
                 vec![id]
             }
-            Op::SetFx { clip, fx, params, enabled, file } => {
+            Op::SetFx { clip, fx, params, enabled, file, files } => {
                 let (ti, i) = self.at(*clip)?;
                 let f = fx_of(&mut self.tracks[ti].clips[i], *fx)?;
                 f.set_named(params)?;
@@ -1571,6 +1670,16 @@ impl Film {
                 if file.is_some() {
                     f.file = file.clone();
                 }
+                f.set_files(files)?;
+                vec![*fx]
+            }
+            Op::SetMarks { clip, fx, marks, add } => {
+                let (ti, i) = self.at(*clip)?;
+                let f = fx_of(&mut self.tracks[ti].clips[i], *fx)?;
+                let mut v = if *add { f.marks.clone() } else { vec![] };
+                v.extend(marks.iter().cloned());
+                super::marks::check(f.lib_id(), &mut v)?;
+                f.marks = v;
                 vec![*fx]
             }
             Op::RemoveFx { clip, fx } => {
@@ -1841,11 +1950,18 @@ impl Film {
                 checked(c, cx)?;
                 vec![*node]
             }
-            Op::SetSceneKey { clip, node, shot, prop, at, value, ease } => {
+            Op::Shape { clip, node, edit } => {
+                let (ti, i) = self.at(*clip)?;
+                let c = &mut self.tracks[ti].clips[i];
+                super::space::carve::apply(space_of(c)?, *node, edit)?;
+                checked(c, cx)?;
+                vec![*node]
+            }
+            Op::SetSceneKey { clip, node, side, shot, prop, at, value, ease } => {
                 let (ti, i) = self.at(*clip)?;
                 let c = &mut self.tracks[ti].clips[i];
                 let at = ok(*at)? - c.start;
-                let (m, on) = moves_of(c, *node, *shot)?;
+                let (m, on) = moves_of(c, *node, side.as_deref(), *shot)?;
                 let at = at - on;
                 let now = || m.keys.get(prop).and_then(|k| super::motion::value(k, at)).or(m.at.get(prop).copied()).unwrap_or(prop.home());
                 let v = value.unwrap_or_else(now);
@@ -1853,11 +1969,11 @@ impl Film {
                 checked(c, cx)?;
                 vec![*clip]
             }
-            Op::RemoveSceneKey { clip, node, shot, prop, at } => {
+            Op::RemoveSceneKey { clip, node, side, shot, prop, at } => {
                 let (ti, i) = self.at(*clip)?;
                 let c = &mut self.tracks[ti].clips[i];
                 let start = c.start;
-                let (m, on) = moves_of(c, *node, *shot)?;
+                let (m, on) = moves_of(c, *node, side.as_deref(), *shot)?;
                 let n = |m: &Moves| m.keys.get(prop).map_or(0, |k| k.len());
                 let was = n(m);
                 m.unkey(*prop, at.map(|b| b - start - on));
@@ -1893,6 +2009,9 @@ impl Film {
                     let k = |at: f64, v: f64| Key { at, v: v.clamp(0.0, m) as f32, ease: Ease::Linear };
                     let (a, b) = (c.src_first(cx.tempo), if c.reverse { c.src_in } else { c.src_out(cx.tempo) });
                     c.keys.insert(*prop, vec![k(0.0, a), k(c.len, b)]);
+                    if c.bend_sound == BendSound::Plain {
+                        c.bend_sound = BendSound::Keep;
+                    }
                 }
                 let v = value.unwrap_or_else(|| c.value(*prop, at));
                 if !v.is_finite() {
@@ -1922,6 +2041,44 @@ impl Film {
                 if v.is_empty() {
                     c.keys.remove(prop);
                     prop.set(c, first);
+                }
+                vec![*clip]
+            }
+            Op::SetFormula { clip, prop, fx, param, formula } => {
+                let names = Names { clips: self.clip_names(), ..cx.project.map(|p| p.names()).unwrap_or_default() };
+                let sees: std::collections::HashMap<u64, Vec<u64>> = self.all_clips().map(|c| (c.id, c.sees())).collect();
+                let (ti, i) = self.at(*clip)?;
+                let c = &mut self.tracks[ti].clips[i];
+                // (its time starts with the clip as it is now)
+                if !c.has_formulas() {
+                    c.since = 0.0;
+                }
+                match (prop, fx, param) {
+                    (Some(p), None, None) => {
+                        if c.kind == FilmKind::Song {
+                            bail!("the song's picture has no place of its own: unpack it to move its parts");
+                        }
+                        if *p == Prop::Time {
+                            bail!("time takes keyframes, not a formula");
+                        }
+                        put_formula(&mut c.formulas, *p, formula, &names)?;
+                    }
+                    (None, Some(fx), Some(param)) => {
+                        let f = fx_of(c, *fx)?;
+                        let p = f.index(param)? as u16;
+                        put_formula(&mut f.formulas, p, formula, &names)?;
+                    }
+                    _ => bail!("a formula is for a prop of the clip, or for a param of an fx"),
+                }
+                // round and round would never end
+                let (mut next, mut seen) = (c.sees(), std::collections::HashSet::new());
+                while let Some(id) = next.pop() {
+                    if id == *clip {
+                        bail!("the clip would look at itself (or at one that looks at it)");
+                    }
+                    if seen.insert(id) {
+                        next.extend(sees.get(&id).into_iter().flatten());
+                    }
                 }
                 vec![*clip]
             }
@@ -1990,12 +2147,27 @@ impl Op {
             Duplicate { clips, .. } | Split { clips, .. } | Delete { clips, .. } | Group { clips, .. } => clips.first().copied(),
             DeleteRange { tracks, .. } => tracks.first().copied(),
             Trim { clip, .. } | Roll { clip, .. } | Slip { clip, .. } | Slide { clip, .. } | Speed { clip, .. } | Set { clip, .. } => Some(*clip),
-            AddFx { clip, .. } | SetFx { clip, .. } | RemoveFx { clip, .. } | MoveFx { clip, .. } | SetFxKey { clip, .. } | RemoveFxKey { clip, .. } => Some(*clip),
+            AddFx { clip, .. } | SetFx { clip, .. } | RemoveFx { clip, .. } | SetMarks { clip, .. } | MoveFx { clip, .. } | SetFxKey { clip, .. } | RemoveFxKey { clip, .. } => Some(*clip),
             AddMask { clip, .. } | SetMask { clip, .. } | RemoveMask { clip, .. } | MoveMaskKey { clip, .. } | SetMatte { clip, .. } | Ungroup { clip } => Some(*clip),
-            SetSpace { clip, .. } | AddNode { clip, .. } | SetNode { clip, .. } | RemoveNode { clip, .. } | SetSceneKey { clip, .. } | RemoveSceneKey { clip, .. } | Unpack { clip } => Some(*clip),
-            SetKey { clip, .. } | RemoveKey { clip, .. } | MoveKeys { clip, .. } => Some(*clip),
+            SetSpace { clip, .. } | AddNode { clip, .. } | SetNode { clip, .. } | Shape { clip, .. } | RemoveNode { clip, .. } | SetSceneKey { clip, .. } | RemoveSceneKey { clip, .. } | Unpack { clip } => Some(*clip),
+            SetKey { clip, .. } | RemoveKey { clip, .. } | MoveKeys { clip, .. } | SetFormula { clip, .. } => Some(*clip),
         }
     }
+}
+
+/// Put in what was typed for one value; nothing typed takes its formula away.
+pub fn put_formula<K: Ord>(all: &mut std::collections::BTreeMap<K, Formula>, k: K, typed: &str, names: &Names) -> Result<()> {
+    if typed.trim().is_empty() {
+        all.remove(&k);
+    } else {
+        let f = Formula::new(typed, names, all.get(&k))?;
+        all.insert(k, f);
+    }
+    Ok(())
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 fn fx_of(c: &mut FilmClip, id: u64) -> Result<&mut VideoFx> {
@@ -2011,10 +2183,23 @@ fn space_of(c: &mut FilmClip) -> Result<&mut Space> {
 
 /// What moves an object or a shot of a clip's scene, and where its time begins, in beats from
 /// the clip's start.
-fn moves_of(c: &mut FilmClip, node: Option<u64>, shot: Option<usize>) -> Result<(&mut Moves, f64)> {
+fn moves_of<'a>(c: &'a mut FilmClip, node: Option<u64>, side: Option<&str>, shot: Option<usize>) -> Result<(&'a mut Moves, f64)> {
     let s = space_of(c)?;
     let from = s.from;
     match (node, shot) {
+        (Some(id), None) if side.is_some() => {
+            let name = side.unwrap_or_default();
+            let n = s.nodes.iter_mut().find(|n| n.id == id).ok_or_else(|| anyhow!("the scene has no object {id}"))?;
+            let i = match n.sides.iter().position(|x| x.side.eq_ignore_ascii_case(name.trim())) {
+                Some(i) => i,
+                // (so far like the rest)
+                None => {
+                    n.sides.push(super::space::Side { side: name.trim().into(), ..Default::default() });
+                    n.sides.len() - 1
+                }
+            };
+            Ok((&mut n.sides[i].place, -from))
+        }
         (Some(id), None) => s.nodes.iter_mut().find(|n| n.id == id).map(|n| (&mut n.place, -from)).ok_or_else(|| anyhow!("the scene has no object {id}")),
         (None, Some(i)) => s.shots.get_mut(i).map(|x| (x.at - from, &mut x.place)).map(|(at, m)| (m, at)).ok_or_else(|| anyhow!("the scene has no shot {i}")),
         _ => bail!("give a node or a shot"),
@@ -2061,7 +2246,7 @@ fn patch(c: &mut FilmClip, p: &Patch) -> Result<()> {
     if moves.iter().filter_map(|m| m.1.as_ref()).chain([&p.drift, &p.drift_beats].into_iter().flatten()).chain(p.crop.iter().flatten()).any(|v| !v.is_finite()) || [p.fade_in, p.fade_out, p.delay].iter().flatten().any(|v| !v.is_finite()) {
         bail!("not a number");
     }
-    take!(name, enabled, fit, crop, flip_h, flip_v, fade_in, fade_out, hits);
+    take!(bend_sound, name, enabled, fit, crop, flip_h, flip_v, fade_in, fade_out, hits);
     for (prop, v) in moves {
         if let Some(v) = v {
             if prop == Prop::Time && c.media_len.is_none_or(|m| v < 0.0 || v as f64 >= m) {
@@ -2191,17 +2376,38 @@ pub struct FilmItem {
     pub shown: bool,
     /// Its effects, after those of its layer.
     pub fx: Vec<VideoFx>,
+    /// Formulas of the effects: (place in `fx`, parameter).
+    pub formulas: Vec<(usize, u16, Bound)>,
     pub masks: Vec<PathMask>,
     pub matte: Option<Matte>,
+    /// What has to be known about all of it.
+    pub needs: Vec<super::study::Need>,
 }
 
 impl FilmItem {
-    /// Its effects at a beat of the song.
-    pub fn effects(&self, beat: f64) -> std::borrow::Cow<'_, [VideoFx]> {
-        if self.fx.iter().all(|f| f.keys.is_empty()) {
+    /// Its effects at a moment of the song (seconds, and the beat that is).
+    pub fn effects(&self, t: f64, beat: f64) -> std::borrow::Cow<'_, [VideoFx]> {
+        if self.fx.iter().all(|f| f.keys.is_empty()) && self.formulas.is_empty() {
             return (&self.fx[..]).into();
         }
-        self.fx.iter().map(|f| f.at(beat - self.motion.beat)).collect::<Vec<_>>().into()
+        let mut v: Vec<VideoFx> = self.fx.iter().map(|f| f.at(beat - self.motion.beat)).collect();
+        for (i, p, f) in &self.formulas {
+            let (x, p) = (&mut v[*i], *p as usize);
+            let now = x.limit(p, f.at(x.p(p), t, beat));
+            x.set(p, now);
+        }
+        v.into()
+    }
+    /// Moments (seconds, beat) to look at for the largest its formulas get to; none without any.
+    pub fn moments(&self, t: &Tempo, song_end: f64) -> Vec<(f64, f64)> {
+        let all = || self.motion.formulas.iter().map(|f| &f.1).chain(self.formulas.iter().map(|f| &f.2));
+        if all().next().is_none() {
+            return Vec::new();
+        }
+        let end = self.end.min(song_end.max(self.start));
+        let even = (0..=512).map(|i| self.start + (end - self.start) * i as f64 / 512.0);
+        let notes = all().flat_map(Bound::notes).filter(|x| *x >= self.start && *x < end).take(20_000);
+        even.chain(notes).map(|x| (x, t.beat(x))).collect()
     }
     /// How much of it the fades leave at `t`.
     pub fn faded(&self, t: f64) -> f32 {
@@ -2223,7 +2429,7 @@ impl FilmSnap {
         if f.is_empty() {
             return None;
         }
-        let mut b = Builder { f, t, p, onsets: Default::default(), comps: Default::default(), open: Vec::new() };
+        let mut b = Builder { f, t, p, onsets: Default::default(), comps: Default::default(), open: Vec::new(), motions: Default::default(), looking: Vec::new() };
         Some(b.film(&f.tracks, f.bg))
     }
 
@@ -2259,11 +2465,44 @@ struct Builder<'a> {
     comps: std::collections::HashMap<u64, Arc<FilmSnap>>,
     /// The comps being made (none can hold itself).
     open: Vec<u64>,
+    /// How clips move that formulas look at, and the ones being worked out (none can look at itself).
+    motions: std::collections::HashMap<u64, Option<Arc<Motion>>>,
+    looking: Vec<u64>,
 }
 
-impl Builder<'_> {
+impl super::formula::Find for Builder<'_> {
     fn onsets(&mut self, id: u64) -> Option<Onsets> {
         self.onsets.entry(id).or_insert_with(|| note_starts(self.p, id, self.t)).clone()
+    }
+    fn motion(&mut self, id: u64) -> Option<Arc<Motion>> {
+        if let Some(m) = self.motions.get(&id) {
+            return m.clone();
+        }
+        if self.looking.contains(&id) || self.looking.len() >= MAX_LOOKS {
+            return None;
+        }
+        let f = self.f;
+        let m = f.all_tracks().find_map(|t| t.clips.iter().position(|c| c.id == id).map(|i| (t, i))).map(|(t, i)| {
+            self.looking.push(id);
+            let m = Motion::of(&t.clips[i], self.span(t, i), self);
+            self.looking.pop();
+            Arc::new(m)
+        });
+        self.motions.insert(id, m.clone());
+        m
+    }
+}
+
+/// Clips that look at clips that look at clips…
+const MAX_LOOKS: usize = 32;
+
+impl Builder<'_> {
+    /// When a clip of a track is.
+    fn span(&self, tr: &FilmTrack, i: usize) -> Span {
+        let c = &tr.clips[i];
+        let from = c.start - c.since;
+        let stop = if c.until_end { self.p.song_end().min(tr.clips.get(i + 1).map_or(f64::INFINITY, |n| n.start)).max(c.start) } else { c.end() };
+        Span { start: c.start, len: stop - c.start, from, from_secs: self.t.secs(from) }
     }
 
     fn comp(&mut self, id: u64) -> Option<Arc<FilmSnap>> {
@@ -2296,7 +2535,14 @@ impl Builder<'_> {
                 let next = tr.clips.get(i + 1).map(|n| t.secs(n.start)).unwrap_or(f64::INFINITY);
                 let end = if c.until_end { next } else { t.secs(c.end()) };
                 let roam = Roam { crop: c.crop, drift: c.place.drift, drift_beats: c.place.drift_beats, ..Default::default() };
-                let motion = Motion::of(c, &mut |id| self.onsets(id));
+                let span = self.span(tr, i);
+                self.looking.push(c.id);
+                let motion = Motion::of(c, span, self);
+                self.looking.pop();
+                let mut formulas = Vec::new();
+                for (k, x) in c.fx.iter().enumerate() {
+                    formulas.extend(x.formulas.iter().filter_map(|(p, f)| Some((k, *p, f.bind(span, 100 + k as u32 * 512 + *p as u32, self)?))));
+                }
                 let mut fx = c.fx.clone();
                 if c.blend > 0 {
                     let mut b = VideoFx::new(VideoFxType::Blend);
@@ -2334,7 +2580,7 @@ impl Builder<'_> {
                 if c.until_end {
                     fade.1 = 0.0;
                 }
-                items.push(FilmItem { clip: c.id, start, end, pic, fit: c.fit, flip: (c.flip_h, c.flip_v), roam, motion, fade, track: tr.id, shown, fx, masks: c.masks.clone(), matte: c.matte });
+                items.push(FilmItem { clip: c.id, start, end, pic, fit: c.fit, flip: (c.flip_h, c.flip_v), roam, motion, fade, track: tr.id, shown, fx, formulas, masks: c.masks.clone(), matte: c.matte, needs: super::study::needs(c, t, self.p) });
             }
         }
         Arc::new(FilmSnap { bg, items })
@@ -2697,5 +2943,49 @@ mod tests {
         t.json(serde_json::json!({ "op": "remove_key", "clip": b, "prop": "x" })).unwrap();
         assert!(t.c(b).keys.is_empty() && t.json(serde_json::json!({ "op": "set", "clip": b, "set": { "x": 0.3 } })).is_ok());
         assert!(t.json(serde_json::json!({ "op": "add", "notes": 5, "start": 0 })).is_err(), "no such track");
+    }
+
+    /// Formulas: over keyframes, the same pictures after a cut, a trim and a move.
+    #[test]
+    fn formulas_follow_edits() {
+        let mut t = T::new();
+        let a = t.add(None, 4.0, 8.0, 0.0);
+        let set = |c: u64, f: &str| serde_json::json!({ "op": "set_formula", "clip": c, "prop": "x", "formula": f });
+        for bad in ["b +", "hit(\"Kick\")"] {
+            assert!(t.json(set(a, bad)).is_err());
+        }
+        assert!(t.json(serde_json::json!({ "op": "set_formula", "clip": a, "prop": "time", "formula": "1" })).is_err());
+        assert!(t.json(serde_json::json!({ "op": "set_formula", "clip": a, "formula": "1" })).is_err());
+        t.json(serde_json::json!({ "op": "set", "clip": a, "set": { "x": 0.5 } })).unwrap();
+        t.json(set(a, "value + b * 0.1 + t * 0.01")).unwrap();
+        t.json(serde_json::json!({ "op": "add_fx", "clip": a, "kind": "Blur" })).unwrap();
+        let fx = t.c(a).fx[0].id;
+        let name = t.c(a).fx[0].kind.params()[0].name;
+        t.json(serde_json::json!({ "op": "set_formula", "clip": a, "fx": fx, "param": name, "formula": "b" })).unwrap();
+        let p = Project::default();
+        let see = |t: &T, id: u64, beat: f64| {
+            let s = FilmSnap::build(&t.film, &t.tempo, &p).unwrap();
+            let i = s.items.iter().find(|i| i.clip == id).unwrap();
+            let secs = t.tempo.secs(beat);
+            let r = |v: f32| (v * 1e3).round() / 1e3;
+            (r(i.motion.at(Prop::X, secs, beat)), r(i.effects(secs, beat)[0].p(0)))
+        };
+        assert_eq!((see(&t, a, 4.0), see(&t, a, 8.0)), ((0.5, 0.0), (0.92, 4.0)));
+        let b = t.json(serde_json::json!({ "op": "split", "at": 6.0 })).unwrap()[0];
+        assert_eq!((see(&t, b, 8.0), see(&t, a, 5.0)), ((0.92, 4.0), (0.605, 1.0)));
+        t.json(serde_json::json!({ "op": "trim", "clip": b, "edge": "start", "to": 7.0 })).unwrap();
+        assert_eq!(see(&t, b, 8.0), (0.92, 4.0));
+        t.json(serde_json::json!({ "op": "move", "moves": [{ "clip": b, "start": 17.0 }] })).unwrap();
+        assert_eq!(see(&t, b, 18.0), (0.92, 4.0));
+        // the largest it gets to, between even steps too
+        let s = FilmSnap::build(&t.film, &t.tempo, &p).unwrap();
+        let i = s.items.iter().find(|i| i.clip == b).unwrap();
+        assert!((i.motion.most(Prop::X, &i.moments(&t.tempo, 99.0)) - 0.5 - 8.0 * 0.105).abs() < 0.01);
+        // taken away, then a new one: its time starts with the clip as it is now
+        t.json(set(b, "")).unwrap();
+        t.json(serde_json::json!({ "op": "set_formula", "clip": b, "fx": t.c(b).fx[0].id, "param": name, "formula": " " })).unwrap();
+        assert!(!t.c(b).has_formulas());
+        t.json(set(b, "b")).unwrap();
+        assert_eq!(see(&t, b, 18.0).0, 1.0);
     }
 }

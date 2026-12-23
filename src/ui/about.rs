@@ -120,7 +120,8 @@ fn body(app: &mut App, ui: &mut Ui) {
             "Parts of the DAW interface (theme, mixer strips, faders, meters, clip colours, the monitor \
              section) are ported from Zrythm by Alexandros Theodotou (AGPL-3.0-or-later; Zrythm is a \
              trademark of Alexandros Theodotou, and Karvus is not affiliated with it). \
-             The FL Studio project reader is ported from DawVert (GPL-3.0-or-later). MuScriptor models, \
+             The FL Studio project reader is ported from DawVert (GPL-3.0-or-later); the Ableton Live reader \
+             follows DawVert and LYNX (AGPL-3.0-or-later). MuScriptor models, \
              downloaded separately, are CC BY-NC 4.0 (Kyutai and Mirelo). The vocoder uses WORLD \
              (Masanori Morise, modified BSD licence) through rsworld-sys (MIT). Many video effects and the \
              motion tracking come from EffectCraft (MIT or Apache-2.0).",

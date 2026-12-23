@@ -11,6 +11,7 @@ use super::motion::Prop;
 use crate::daw::tempo::Tempo;
 use anyhow::{anyhow, bail, Context, Result};
 use effectcraft_raster::Image;
+use effectcraft_track::face::{landmark, FaceFit, FaceTracker};
 use effectcraft_track::{fit::Model, mask::MaskTracker, Frame, Homography};
 use serde::Deserialize;
 use std::io::Read;
@@ -28,6 +29,16 @@ pub enum How {
     Turn,
     /// A flat thing seen from the side (a screen, a wall).
     Flat,
+    /// The face in the mask, its eyes, or its mouth.
+    Face,
+    Eyes,
+    Mouth,
+}
+
+impl How {
+    fn is_face(self) -> bool {
+        matches!(self, How::Face | How::Eyes | How::Mouth)
+    }
 }
 
 /// What to do with the way it went.
@@ -48,9 +59,8 @@ pub enum Use {
 /// A piece of work for a thread.
 pub struct Ask {
     path: PathBuf,
-    /// Seconds of the file, from where it starts (`to` may be before `from`).
-    from: f64,
-    to: f64,
+    /// Beats, and the second of the file at each (there and back, when its time is bent).
+    when: Vec<(f64, f64)>,
     fps: f64,
     size: (usize, usize),
     /// The outline, in fractions of the file's picture.
@@ -64,37 +74,60 @@ pub struct Ask {
     frame: [f64; 2],
 }
 
-/// Where the outline went: seconds of the file, and the way from the start in fractions of the
-/// file's picture.
+/// Where the outline went: beats, and the way from the start in fractions of the file's picture.
 pub type Path = Vec<(f64, Homography)>;
 
 const SIDE: u32 = 640;
 const PIECE: f64 = 2.0;
 
-/// A fraction of a clip's box as one of its file's picture: scale and shift, each way.
-fn fit(c: &FilmClip, aspect: f64, frame: [f64; 2]) -> [[f64; 2]; 2] {
-    let bx = frame[0] * c.place.w as f64 / (frame[1] * c.place.h as f64);
-    // the picture's size in boxes
-    let (w, h) = match c.fit {
-        Fit::Contain if aspect > bx => (1.0, bx / aspect),
-        Fit::Contain => (aspect / bx, 1.0),
-        Fit::Cover if aspect > bx => (aspect / bx, 1.0),
-        Fit::Cover => (1.0, bx / aspect),
-        Fit::Stretch => (1.0, 1.0),
-    };
-    let one = |size: f64, flip: bool| {
-        let (k, o) = (1.0 / size, 0.5 - 0.5 / size);
-        if flip { [-k, 1.0 - o] } else { [k, o] }
-    };
-    [one(w, c.flip_h), one(h, c.flip_v)]
+/// How a clip's picture sits in its box at one moment.
+struct Fits {
+    /// The box, and the shown part of the picture in it (pixels of the frame).
+    bx: [f64; 2],
+    pic: [f64; 2],
+    zoom: f64,
+    /// From the box's middle, and turned.
+    mid: [f64; 2],
+    turn: (f64, f64),
+    flip: [bool; 2],
+    /// The part shown: left, top, width, height.
+    part: [f64; 4],
 }
 
-fn to_pic(f: &[[f64; 2]; 2], p: [f64; 2]) -> [f64; 2] {
-    [p[0] * f[0][0] + f[0][1], p[1] * f[1][0] + f[1][1]]
-}
-
-fn to_box(f: &[[f64; 2]; 2], p: [f64; 2]) -> [f64; 2] {
-    [(p[0] - f[0][1]) / f[0][0], (p[1] - f[1][1]) / f[1][0]]
+impl Fits {
+    fn at(c: &FilmClip, beat: f64, aspect: f64, frame: [f64; 2]) -> Self {
+        let v = |p: Prop| c.value(p, beat) as f64;
+        let bx = [frame[0] * v(Prop::W), frame[1] * v(Prop::H)];
+        let r = super::model::Roam { crop: c.crop, ..Default::default() }.crop_rect().map(|v| v as f64);
+        let part = [r[0], r[1], r[2] - r[0], r[3] - r[1]];
+        let a = aspect * part[2] / part[3];
+        let (by_w, by_h) = ([bx[0], bx[0] / a], [bx[1] * a, bx[1]]);
+        let wide = a > bx[0] / bx[1];
+        let pic = match c.fit {
+            Fit::Contain => if wide { by_w } else { by_h },
+            Fit::Cover => if wide { by_h } else { by_w },
+            Fit::Stretch => bx,
+        };
+        Self { bx, pic, zoom: v(Prop::Zoom).max(0.01), mid: [v(Prop::InnerX) * bx[0], v(Prop::InnerY) * bx[1]], turn: v(Prop::InnerRotate).to_radians().sin_cos(), flip: [c.flip_h, c.flip_v], part }
+    }
+    /// A fraction of the box as one of the file's picture.
+    fn to_pic(&self, p: [f64; 2]) -> [f64; 2] {
+        let d = [(p[0] - 0.5) * self.bx[0] - self.mid[0], (p[1] - 0.5) * self.bx[1] - self.mid[1]];
+        let (s, c) = self.turn;
+        let q = [d[0] * c + d[1] * s, d[1] * c - d[0] * s];
+        [0, 1].map(|k| {
+            let v = q[k] / (self.pic[k] * self.zoom);
+            self.part[k] + (0.5 + if self.flip[k] { -v } else { v }) * self.part[k + 2]
+        })
+    }
+    fn to_box(&self, p: [f64; 2]) -> [f64; 2] {
+        let q = [0, 1].map(|k| {
+            let v = (p[k] - self.part[k]) / self.part[k + 2] - 0.5;
+            (if self.flip[k] { -v } else { v }) * self.pic[k] * self.zoom
+        });
+        let (s, c) = self.turn;
+        [(q[0] * c - q[1] * s + self.mid[0]) / self.bx[0] + 0.5, (q[0] * s + q[1] * c + self.mid[1]) / self.bx[1] + 0.5]
+    }
 }
 
 impl Ask {
@@ -106,30 +139,36 @@ impl Ask {
             FilmKind::Media(p) if c.media_len.is_some() => p.clone(),
             _ => bail!("only a video can be followed"),
         };
-        let p = &c.place;
-        let plain = c.crop == [0.0; 4] && p.zoom == 1.0 && p.inner_x == 0.0 && p.inner_y == 0.0 && p.inner_rotate == 0.0 && p.drift == 0.0;
-        if !plain || [Prop::Zoom, Prop::InnerX, Prop::InnerY, Prop::InnerRotate, Prop::Time, Prop::W, Prop::H].iter().any(|p| c.keys.contains_key(p)) {
-            bail!("take its crop, what is set inside its box, and keyframes of its time and box size away first (or group it afterwards and do them there)");
+        if c.place.drift != 0.0 {
+            bail!("take its wandering away first (or group it afterwards and do that there)");
         }
         let info = super::media::probe(&path)?;
         let (w, h) = (info.width.max(1) as f64, info.height.max(1) as f64);
         let k = (SIDE as f64 / w.max(h)).min(1.0);
         let size = (((w * k / 2.0).round() * 2.0).max(16.0) as usize, ((h * k / 2.0).round() * 2.0).max(16.0) as usize);
         let at = at.clamp(c.start, c.end());
-        let src = |beat: f64| c.src_first(t) + t.dur(c.start, beat) * c.rate();
-        let f = fit(c, w / h, frame);
-        let outline: Vec<[f64; 2]> = flatten(&m.shape(at - c.start), true, 1.0, 1.0).iter().map(|p| to_pic(&f, [p[0] as f64, p[1] as f64])).collect();
+        let f = Fits::at(c, at, w / h, frame);
+        let outline: Vec<[f64; 2]> = flatten(&m.shape(at - c.start), true, 1.0, 1.0).iter().map(|p| f.to_pic([p[0] as f64, p[1] as f64])).collect();
         if outline.len() < 3 {
             bail!("the mask needs at least three points");
         }
         let fps = if info.fps > 0.0 { info.fps } else { 30.0 }.min(30.0 * c.speed.max(1.0)).min(60.0);
-        let frame = [frame[0], frame[1]];
-        Ok(Self { path, from: src(at), to: src(if back { c.start } else { c.end() }), fps, size, outline, how, clip: c.clone(), mask, beat: at, aspect: w / h, frame })
+        // the moments of the song, and which one of the file shows there
+        let (a, b) = (t.secs(at), t.secs(if back { c.start } else { c.end() }));
+        let n = ((b - a).abs() * fps / c.speed.max(1.0)).floor().max(1.0) as usize;
+        let when: Vec<(f64, f64)> = (0..=n)
+            .map(|i| {
+                let beat = t.beat(a + (b - a) * i as f64 / n as f64).clamp(c.start, c.end() - 1e-6);
+                let bent = c.keys.get(&Prop::Time).and_then(|k| super::motion::value(k, beat - c.start)).map(|v| v as f64);
+                (beat, bent.unwrap_or_else(|| c.src_first(t) + t.dur(c.start, beat) * c.rate()))
+            })
+            .collect();
+        Ok(Self { path, when, fps, size, outline, how, clip: c.clone(), mask, beat: at, aspect: w / h, frame })
     }
 
     /// Whether it got to the end.
     pub fn whole(&self, path: &Path) -> bool {
-        path.last().is_some_and(|p| (p.0 - self.to).abs() < 2.5 / self.fps)
+        path.len() >= self.when.len()
     }
 
     /// Do it (on a thread). Stops where it loses it.
@@ -137,13 +176,10 @@ impl Ask {
         let (w, h) = (self.size.0 as f64, self.size.1 as f64);
         let model = match self.how {
             How::Move => Model::Translation,
-            How::Turn => Model::Similarity,
+            How::Turn | How::Face | How::Eyes | How::Mouth => Model::Similarity,
             How::Flat => Model::Homography,
         };
         let outline = self.outline.iter().map(|p| [p[0] * w, p[1] * h]).collect::<Vec<_>>();
-        let mut tr: Option<MaskTracker> = None;
-        let mut all = Homography::IDENTITY;
-        let mut out: Path = Vec::new();
         // pixels to fractions and back, around a motion in pixels
         let frac = |m: &Homography| {
             let s = [w, h, 1.0];
@@ -151,28 +187,93 @@ impl Ask {
             r.iter_mut().enumerate().for_each(|(i, row)| row.iter_mut().enumerate().for_each(|(j, v)| *v *= s[j] / s[i]));
             Homography(r)
         };
-        let total = (self.to - self.from).abs().max(1e-6);
+        let from = self.when[0].1;
+        let (lo, hi) = self.when.iter().fold((from, from), |a, w| (a.0.min(w.1), a.1.max(w.1)));
+        let total = (hi - lo).max(1e-6);
+        let mut far = 0.0;
+        // each frame of the file once: later ones, then earlier ones, from where it starts
+        let mut seen: Path = Vec::new();
+        for to in [hi, lo] {
+            if (to - from).abs() < 0.5 / self.fps {
+                continue;
+            }
+            let there = self.way(from, to, model, &outline, &frac, &mut |s| {
+                progress.store(((far + (s - from).abs()) / total * 1000.0) as u32, Ordering::Relaxed);
+                !cancel.load(Ordering::Relaxed)
+            })?;
+            far += (to - from).abs();
+            seen.extend(there);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
+        seen.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out: Path = Vec::new();
+        for (beat, secs) in &self.when {
+            let i = seen.partition_point(|x| x.0 < *secs);
+            let near = [i.checked_sub(1), Some(i)].into_iter().flatten().filter_map(|i| seen.get(i)).min_by(|a, b| (a.0 - secs).abs().total_cmp(&(b.0 - secs).abs()));
+            match near.filter(|x| (x.0 - secs).abs() < 2.5 / self.fps) {
+                Some(x) => out.push((*beat, x.1)),
+                None => break,
+            }
+        }
+        if out.len() < 2 || seen.len() < 2 {
+            if self.how.is_face() {
+                bail!("no face in the mask: draw it around one that looks at the camera");
+            }
+            bail!("nothing in the mask to hold on to: put it around something with corners or a pattern");
+        }
+        Ok(out)
+    }
+
+    /// Follow it from one second of the file to another, as long as it can be: seconds, and the
+    /// way there.
+    fn way(&self, from: f64, to: f64, model: Model, outline: &[[f64; 2]], frac: &dyn Fn(&Homography) -> Homography, go_on: &mut dyn FnMut(f64) -> bool) -> Result<Path> {
+        let mut tr: Option<MaskTracker> = None;
+        let mut all = Homography::IDENTITY;
+        let mut out: Path = Vec::new();
+        let mut face: Option<(FaceTracker, [f64; 4])> = None;
         let mut each = |secs: f64, img: Image| {
             let f = Frame::new(&img);
+            if self.how.is_face() {
+                let at = match &mut face {
+                    None => {
+                        let (lo, hi) = outline.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |a, p| ([a.0[0].min(p[0]), a.0[1].min(p[1])], [a.1[0].max(p[0]), a.1[1].max(p[1])]));
+                        let Some((t, fit)) = FaceTracker::new(&f, [lo[0], lo[1], hi[0], hi[1]]) else { return false };
+                        let p = self.part(&fit);
+                        face = Some((t, p));
+                        p
+                    }
+                    Some((t, _)) => match t.step(&f) {
+                        Some(fit) => self.part(&fit),
+                        None => return false,
+                    },
+                };
+                // from where it was at first
+                let was = face.as_ref().map_or(at, |f| f.1);
+                let (k, (s, c)) = (at[2] / was[2].max(1e-6), (at[3] - was[3]).to_radians().sin_cos());
+                let m = Homography([[k * c, -k * s, at[0] - k * (c * was[0] - s * was[1])], [k * s, k * c, at[1] - k * (s * was[0] + c * was[1])], [0.0, 0.0, 1.0]]);
+                out.push((secs, frac(&m)));
+                return go_on(secs);
+            }
             match &mut tr {
-                None => tr = Some(MaskTracker::new(model, outline.clone(), &f)),
+                None => tr = Some(MaskTracker::new(model, outline.to_vec(), &f)),
                 Some(t) => match t.step(&f) {
                     Some(s) => all = s.motion.then_after(&all),
                     None => return false,
                 },
             }
             out.push((secs, frac(&all)));
-            progress.store(((secs - self.from).abs() / total * 1000.0) as u32, Ordering::Relaxed);
-            !cancel.load(Ordering::Relaxed)
+            go_on(secs)
         };
-        if self.to >= self.from {
-            self.frames(self.from, self.to, &mut each)?;
+        if to >= from {
+            self.frames(from, to, &mut each)?;
         } else {
             // backwards: a piece at a time, each turned round
-            let mut hi = self.from + 0.5 / self.fps;
+            let mut hi = from + 0.5 / self.fps;
             let mut go = true;
-            while go && hi > self.to {
-                let lo = (hi - PIECE).max(self.to);
+            while go && hi > to {
+                let lo = (hi - PIECE).max(to);
                 let mut v = Vec::new();
                 self.frames(lo, hi, &mut |s, i| {
                     v.push((s, i));
@@ -182,36 +283,49 @@ impl Ask {
                 hi = lo;
             }
         }
-        if cancel.load(Ordering::Relaxed) {
-            bail!("stopped");
-        }
-        if out.len() < 2 {
-            bail!("nothing in the mask to hold on to: put it around something with corners or a pattern");
-        }
         Ok(out)
+    }
+
+    /// Where the part of a face is: its middle, how large the face is and how it leans.
+    fn part(&self, f: &FaceFit) -> [f64; 4] {
+        let ids: &[&str] = match self.how {
+            How::Eyes => &["leftPupil", "rightPupil"],
+            How::Mouth => &["mouthLeft", "mouthRight", "mouthTop", "mouthBottom"],
+            _ => &[],
+        };
+        let at: Vec<[f64; 2]> = ids.iter().filter_map(|i| Some(f.landmarks[landmark(i)?])).collect();
+        let n = at.len() as f64;
+        let mid = if at.is_empty() { f.center } else { [at.iter().map(|p| p[0]).sum::<f64>() / n, at.iter().map(|p| p[1]).sum::<f64>() / n] };
+        [mid[0], mid[1], f.height, f.roll]
     }
 
     /// The frames of a stretch, until `f` has enough.
     fn frames(&self, from: f64, to: f64, f: &mut dyn FnMut(f64, Image) -> bool) -> Result<()> {
         let (w, h) = self.size;
+        // (a face is told apart by its colour)
+        let color = self.how.is_face();
         let mut child = Command::new(super::tool("ffmpeg"))
             .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-ss", &format!("{:.4}", from.max(0.0)), "-t", &format!("{:.4}", (to - from).max(1.0 / self.fps)), "-i"])
             .arg(local_input(&self.path)?)
-            .args(["-an", "-vf", &format!("fps={:.4},scale={w}:{h}", self.fps), "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+            .args(["-an", "-vf", &format!("fps={:.4},scale={w}:{h}", self.fps), "-f", "rawvideo", "-pix_fmt", if color { "rgb24" } else { "gray" }, "-"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
             .context("running ffmpeg (is ffmpeg installed?)")?;
         let mut o = child.stdout.take().context("ffmpeg gives no picture")?;
-        let mut buf = vec![0u8; w * h];
+        let mut buf = vec![0u8; w * h * if color { 3 } else { 1 }];
         let mut n = 0;
         while o.read_exact(&mut buf).is_ok() {
             let mut i = Image::new(w as u32, h as u32);
-            i.data.iter_mut().zip(&buf).for_each(|(p, v)| {
-                let v = *v as f32 / 255.0;
-                *p = [v, v, v, 1.0];
-            });
+            if color {
+                i.data.iter_mut().zip(buf.chunks_exact(3)).for_each(|(p, v)| *p = [v[0] as f32 / 255.0, v[1] as f32 / 255.0, v[2] as f32 / 255.0, 1.0]);
+            } else {
+                i.data.iter_mut().zip(&buf).for_each(|(p, v)| {
+                    let v = *v as f32 / 255.0;
+                    *p = [v, v, v, 1.0];
+                });
+            }
             if !f(from + n as f64 / self.fps, i) {
                 break;
             }
@@ -223,11 +337,10 @@ impl Ask {
     }
 
     /// The edits that use it. `film` may have changed since: what is gone is an error.
-    pub fn ops(&self, film: &Film, path: &Path, what: Use, t: &Tempo) -> Result<Vec<Op>> {
+    pub fn ops(&self, film: &Film, path: &Path, what: Use) -> Result<Vec<Op>> {
         let c = film.all_clips().find(|c| c.id == self.clip.id).ok_or_else(|| anyhow!("the clip is gone"))?;
-        let f = fit(&self.clip, self.aspect, self.frame);
-        let (a, end) = (self.clip.start, self.clip.end());
-        let beat = |s: f64| t.add_secs(a, (s - self.clip.src_first(t)) / self.clip.rate()).clamp(a, end - 1e-6);
+        let first = Fits::at(&self.clip, self.beat, self.aspect, self.frame);
+        let a = self.clip.start;
         // a place in the frame (pixels), for a fraction of the clip's box, at a beat
         let place = |c: &FilmClip, b: f64| {
             let v = |p: Prop| c.value(p, b) as f64;
@@ -239,7 +352,8 @@ impl Ask {
                 [o[0] + q[0] * cs - q[1] * sn, o[1] + q[0] * sn + q[1] * cs]
             }
         };
-        let moved = |m: &Homography, p: [f64; 2]| to_box(&f, m.apply(to_pic(&f, p)));
+        // (what is set in the box may move, too)
+        let moved = |b: f64, m: &Homography, p: [f64; 2]| Fits::at(&self.clip, b, self.aspect, self.frame).to_box(m.apply(first.to_pic(p)));
         let key = |clip: u64, prop: Prop, at: f64, v: f64| Op::SetKey { clip, prop, at, value: Some(v as f32), ease: Some(Ease::Linear) };
         let shape = self.clip.masks[self.mask].shape(self.beat - a);
         let mid = {
@@ -249,13 +363,13 @@ impl Ask {
                     (lo[k], hi[k]) = (lo[k].min(p[k]), hi[k].max(p[k]));
                 }
             }
-            to_box(&f, [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0])
+            first.to_box([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0])
         };
         // where the middle is, and how far it turned and grew, in frame pixels
-        let turn = |c: &FilmClip, b: f64, m: &Homography| {
+        let turn = |c: &FilmClip, b: f64, now: f64, m: &Homography| {
             let to = place(c, b);
             let d = 0.02;
-            let at = |x: f64, y: f64| to(moved(m, [mid[0] + x, mid[1] + y]));
+            let at = |x: f64, y: f64| to(moved(now, m, [mid[0] + x, mid[1] + y]));
             let (l, r) = (at(-d, 0.0), at(d, 0.0));
             let (dx, dy) = (r[0] - l[0], r[1] - l[1]);
             (at(0.0, 0.0), dy.atan2(dx).to_degrees(), dx.hypot(dy))
@@ -267,16 +381,16 @@ impl Ask {
                 if c.masks.len() <= self.mask {
                     bail!("the mask is gone");
                 }
-                for (s, m) in path {
+                for (at, m) in path {
                     let points: Vec<Pt> = shape
                         .iter()
                         .map(|p| {
-                            let go = |x: f32, y: f32| moved(m, [x as f64, y as f64]);
+                            let go = |x: f32, y: f32| moved(*at, m, [x as f64, y as f64]);
                             let (q, i, o) = (go(p.x, p.y), go(p.x + p.ix, p.y + p.iy), go(p.x + p.ox, p.y + p.oy));
                             Pt { x: q[0] as f32, y: q[1] as f32, ix: (i[0] - q[0]) as f32, iy: (i[1] - q[1]) as f32, ox: (o[0] - q[0]) as f32, oy: (o[1] - q[1]) as f32 }
                         })
                         .collect();
-                    let at = beat(*s);
+                    let at = *at;
                     ops.push(Op::SetMask { clip: c.id, mask: self.mask, set: serde_json::Value::Null, points: Some(points), at: Some(at), key: true });
                     ops.push(Op::MoveMaskKey { clip: c.id, mask: self.mask, at, to: Some(at), ease: Some(Ease::Linear) });
                 }
@@ -289,12 +403,12 @@ impl Ask {
                     still.keys.remove(p);
                 });
                 (still.x, still.y, still.rotate, still.scale) = (x0 as f32, y0 as f32, r0 as f32, s0 as f32);
-                let (was, a0, l0) = turn(&still, self.beat, &Homography::IDENTITY);
+                let (was, a0, l0) = turn(&still, self.beat, self.beat, &Homography::IDENTITY);
                 let o = [x0 * self.frame[0], y0 * self.frame[1]];
                 let mut last = 0.0;
-                for (s, m) in path {
-                    let (p, an, l) = turn(&still, self.beat, m);
-                    let at = beat(*s);
+                for (at, m) in path {
+                    let at = *at;
+                    let (p, an, l) = turn(&still, self.beat, at, m);
                     last = near(an - a0, last);
                     let (sc, ro) = if self.how == How::Move { (1.0, 0.0) } else { (l0 / l.max(1e-9), -last) };
                     // its middle goes round the picture's, then back to where it was
@@ -316,11 +430,11 @@ impl Ask {
                 }
                 let here = |p: Prop| k.value(p, self.beat) as f64;
                 let (x0, y0, r0, s0) = (here(Prop::X) * self.frame[0], here(Prop::Y) * self.frame[1], here(Prop::Rotate), here(Prop::Scale));
-                let (was, a0, l0) = turn(c, self.beat, &Homography::IDENTITY);
+                let (was, a0, l0) = turn(c, self.beat, self.beat, &Homography::IDENTITY);
                 let mut last = 0.0;
-                for (s, m) in path {
-                    let at = beat(*s);
-                    let (p, an, l) = turn(c, at, m);
+                for (at, m) in path {
+                    let at = *at;
+                    let (p, an, l) = turn(c, at, at, m);
                     last = near(an - a0, last);
                     let (sc, ro) = if self.how == How::Move { (1.0, 0.0) } else { (l / l0.max(1e-9), last) };
                     let (sn, cs) = ro.to_radians().sin_cos();
@@ -350,13 +464,13 @@ impl Ask {
                 let lr = by(&|p| -p[0] - p[1], &mut left);
                 let ur = by(&|p| p[1] - p[0], &mut left);
                 let ll = by(&|_| 0.0, &mut left);
-                for (s, m) in path {
-                    let at = beat(*s);
+                for (at, m) in path {
+                    let at = *at;
                     let to = place(c, at);
                     let v = |p: Prop| k.value(p, at) as f64;
                     let (sn, cs) = (-v(Prop::Rotate)).to_radians().sin_cos();
                     for (name, p) in [("Upper Left", ul), ("Upper Right", ur), ("Lower Left", ll), ("Lower Right", lr)] {
-                        let q = to(moved(m, p));
+                        let q = to(moved(at, m, p));
                         // back into the other clip's box
                         let d = [q[0] - v(Prop::X) * self.frame[0], q[1] - v(Prop::Y) * self.frame[1]];
                         let r = [d[0] * cs - d[1] * sn, d[0] * sn + d[1] * cs];

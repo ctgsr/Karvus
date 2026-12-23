@@ -832,7 +832,7 @@ mod tests {
             let item = |pic: Pic, opacity: f32, scale: f32, rotate: f32| {
                 let c = FilmClip { opacity, scale, rotate, ..Default::default() };
                 let fit = if let Pic::Own(l) = &pic { l.fit } else { Fit::Cover };
-                FilmItem { clip: 0, start: 0.0, end: 10.0, pic, fit, flip: (false, false), roam: Default::default(), motion: Motion::of(&c, &mut |_| None), fade: (0.0, 0.0), track: 0, shown: true, fx: vec![], masks: vec![], matte: None }
+                FilmItem { clip: 0, start: 0.0, end: 10.0, pic, fit, flip: (false, false), roam: Default::default(), motion: Motion::of(&c, Default::default(), &mut |_| None), fade: (0.0, 0.0), track: 0, shown: true, fx: vec![], formulas: vec![], masks: vec![], matte: None, needs: vec![] }
             };
             let mut over = layers[1].clone();
             over.fx.push(fx(VideoFxType::Blend, &[(0, 2.0)]));
@@ -863,7 +863,7 @@ mod tests {
             let lib = |id: &str| VideoFx::new(VideoFxType::Lib(LibId::find(id).unwrap()));
             let item = |track: u64, pic: Pic, scale: f32, rotate: f32| {
                 let c = FilmClip { scale, rotate, ..Default::default() };
-                FilmItem { clip: 0, start: 0.0, end: 10.0, pic, fit: Fit::Cover, flip: (false, false), roam: Default::default(), motion: Motion::of(&c, &mut |_| None), fade: (0.0, 0.0), track, shown: true, fx: vec![], masks: vec![], matte: None }
+                FilmItem { clip: 0, start: 0.0, end: 10.0, pic, fit: Fit::Cover, flip: (false, false), roam: Default::default(), motion: Motion::of(&c, Default::default(), &mut |_| None), fade: (0.0, 0.0), track, shown: true, fx: vec![], formulas: vec![], masks: vec![], matte: None, needs: vec![] }
             };
             let bare = |i: usize| Pic::Own(crate::video::snap::Layer { fx: vec![], ..layers[i].clone() });
             let inner = FilmSnap { bg: [0; 3], items: vec![FilmItem { masks: vec![PathMask::ellipse(1.7)], ..item(9, bare(2), 0.8, 0.0) }] };
@@ -872,6 +872,12 @@ mod tests {
                 items.push(item(2, Pic::Song, 1.0, 0.0));
             }
             items.push(FilmItem { fx: vec![lib("ec.blur.gaussian"), fx(VideoFxType::Tint, &[(0, 30.0), (1, 0.5)]), fx(VideoFxType::Blend, &[(0, 2.0)])], ..item(3, bare(1), 0.6, 25.0) });
+            let mut moved = item(8, bare(1), 0.4, 10.0);
+            let f = |s: &str| crate::video::formula::Formula::new(s, &Default::default(), None).unwrap().bind(crate::video::formula::Span { len: 10.0, ..Default::default() }, 3, &mut |_: u64| None::<crate::video::motion::Onsets>).unwrap();
+            moved.motion.formulas = vec![(crate::video::motion::Prop::X, f("value + sin(t) * 0.2 + wiggle(2, 0.1)")), (crate::video::motion::Prop::Rotate, f("value + b * 30"))];
+            moved.fx = vec![fx(VideoFxType::Tint, &[(0, 30.0), (1, 0.5)])];
+            moved.formulas = vec![(0, 0, f("value + t * 90"))];
+            items.push(moved);
             items.push(FilmItem { shown: false, ..item(4, bare(3), 0.5, 0.0) });
             items.push(FilmItem { matte: Some(Matte { track: 4, luma: false, invert: false, show: false }), ..item(5, bare(2), 1.0, 0.0) });
             items.push(item(6, Pic::Comp(layers[0].clone(), Arc::new(inner), 0.0), 0.5, -15.0));

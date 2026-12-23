@@ -15,6 +15,7 @@ pub mod rawimport;
 pub mod sandbox;
 pub mod finder;
 pub mod film;
+pub mod filmdraw;
 pub mod filmlayers;
 pub mod graph;
 pub mod fxpanel;

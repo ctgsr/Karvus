@@ -4,6 +4,7 @@
 //! track in its cell, work out the cell's motion and colour effects for the active note,
 //! then rasterise all cells in horizontal bands on several threads.
 
+use super::fxgpu;
 use super::fx::{BlendMode, VideoFx, VideoFxType};
 use super::media::{Image, Source};
 use super::model::{Cell, Fit, Lens, Roam, Scene, Transition};
@@ -690,7 +691,7 @@ fn stack(p: &Placement, t: f64, k: f32, frames: Frames, upto: Option<usize>) -> 
     let plain = Placement { rect: [0.0, 0.0, iw, ih], alpha: 1.0, delay: 0.0, item: None, ..p.clone() };
     let q = Placement { roam: Roam { crop: p.roam.crop, ..Default::default() }, chain: Some(chain[..start].to_vec()), ..plain.clone() };
     let mut img = to_fine(&prepare_one(&q, t, k, frames)?, iw as u32, ih as u32);
-    let clip_beat = p.item.map_or(0.0, |i| p.snap.tempo.beat(t) - i.motion.beat);
+    let clip_beat = p.snap.tempo.beat(t) - p.item.map_or_else(|| p.snap.tempo.beat(ev.start), |i| i.motion.beat);
     if let Some(c) = super::mask::cover(masks, clip_beat, iw as usize, ih as usize) {
         img.data.par_iter_mut().zip(&c).for_each(|(p, c)| p.iter_mut().for_each(|v| *v *= c));
     }
@@ -703,10 +704,26 @@ fn stack(p: &Placement, t: f64, k: f32, frames: Frames, upto: Option<usize>) -> 
     let mut b = Buf { img, offset: [0.0; 2], scale: (iw / (w / k)) as f64 };
     let mut i = start;
     while i < end {
-        if let VideoFxType::Lib(id) = chain[i].kind {
-            let host = Host { p, t, k, frames, start: ev.start, index: i - start, fx: &chain[i], id };
-            b = super::fxlib::run(&chain[i], id, b, &super::fxlib::At { time: t - ev.start, song: t, size, fps: p.snap.fps.max(1) as f64, masks: &shapes, host: &host, index: i - start });
+        // those next to each other go together
+        let need = |f: &VideoFx| p.item.and_then(|x| x.needs.iter().find(|n| n.fx == f.id && f.id > 0));
+        let mut n = chain[i..end].iter().take_while(|f| lib(f)).count();
+        // one that has to know the whole clip works by itself (or not yet)
+        let alone = chain[i..i + n].iter().position(|f| super::study::kind(f).is_some());
+        if let (Some(0), VideoFxType::Lib(id)) = (alone, chain[i].kind) {
+            let fx = &chain[i];
+            if let Some(s) = need(fx).and_then(|n| super::study::get(n.key)) {
+                let h = Host { p, t, k, frames, start: ev.start, index: i - start, fx, id };
+                b = super::study::apply(&s, fx, id, b, &super::fxlib::At { time: t - ev.start, song: t, size, fps: p.snap.fps.max(1) as f64, masks: &shapes, host: &h, index: h.index, beat: clip_beat });
+            }
             i += 1;
+            continue;
+        }
+        n = alone.unwrap_or(n);
+        if n > 0 {
+            let hosts: Vec<Host> = (i..i + n).filter_map(|m| if let VideoFxType::Lib(id) = chain[m].kind { Some(Host { p, t, k, frames, start: ev.start, index: m - start, fx: &chain[m], id }) } else { None }).collect();
+            let steps: Vec<fxgpu::Step> = hosts.iter().map(|h| fxgpu::Step { fx: h.fx, id: h.id, at: super::fxlib::At { time: t - ev.start, song: t, size, fps: p.snap.fps.max(1) as f64, masks: &shapes, host: h, index: h.index, beat: clip_beat } }).collect();
+            b = fxgpu::run(&steps, b);
+            i += n;
             continue;
         }
         let j = chain[i..end].iter().position(lib).map(|n| i + n);
@@ -734,6 +751,20 @@ fn stack(p: &Placement, t: f64, k: f32, frames: Frames, upto: Option<usize>) -> 
     let mut rest: Vec<VideoFx> = chain[..i].iter().filter(|f| f.kind == VideoFxType::Blend).cloned().collect();
     rest.extend_from_slice(&chain[i..]);
     Some((b, rest))
+}
+
+/// A clip as it comes to one of its effects, alone, its box as large as `size`.
+pub(super) fn clip_input(snap: &VideoSnap, item: &FilmItem, fx: Option<u64>, t: f64, size: [f32; 2], frames: Frames) -> Option<Buf> {
+    let film = snap.film.as_ref()?;
+    let (w, h) = (snap.width as f32, snap.height as f32);
+    let mut p = film_placements(snap, film, vec![item], t, w, h, 1).pop()?;
+    let k = size[0] / (p.rect[2] - p.rect[0]).max(1e-3);
+    (p.rect, p.alpha) = ([0.0, 0.0, size[0], size[1]], 1.0);
+    let Some(fx) = fx else { return stack(&p, t, k, frames, Some(0)).map(|b| b.0) };
+    let (chain, _) = p.effects(p.layer?, p.layer?.active_voice(t, p.voice)?.0);
+    let at = chain.iter().position(|f| f.id == fx)?;
+    let first = chain.iter().position(|f| matches!(f.kind, VideoFxType::Lib(_)))?;
+    stack(&p, t, k, frames, Some(if item.masks.is_empty() { at - first } else { at })).map(|b| b.0)
 }
 
 /// What library effects can ask for.
@@ -782,7 +813,7 @@ impl EffectHost for Host<'_, '_> {
         let t = self.start + t;
         let mut p = Placement { depth: self.p.depth + 1, ..self.p.clone() };
         if let Some(i) = p.item {
-            p.fx = i.effects(self.p.snap.tempo.beat(t));
+            p.fx = i.effects(t, self.p.snap.tempo.beat(t));
         }
         stack(&p, t, self.k, self.frames, Some(n.min(self.index))).map(|b| b.0)
     }
@@ -2124,7 +2155,7 @@ fn film_placements<'a>(snap: &'a VideoSnap, film: &'a FilmSnap, items: Vec<&'a F
             };
             let (rect, alpha, lens, rotate) = i.motion.place(t, beat, w, h);
             let lens = Lens { flip_h: i.flip.0, flip_v: i.flip.1, ..lens };
-            Some(Placement { alpha: alpha * i.faded(t), voice, delay, lens, roam: Roam { rotate, ..i.roam }, fit: Some(i.fit), fx: i.effects(beat), pix, item: Some(i), film: Some(film), depth, ..Placement::new(snap, Some(layer), rect, (w, h)) })
+            Some(Placement { alpha: alpha * i.faded(t), voice, delay, lens, roam: Roam { rotate, ..i.roam }, fit: Some(i.fit), fx: i.effects(t, beat), pix, item: Some(i), film: Some(film), depth, ..Placement::new(snap, Some(layer), rect, (w, h)) })
         })
         .collect()
 }

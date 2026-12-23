@@ -7,6 +7,8 @@ use super::theme::*;
 use super::{widgets, HintExt};
 use crate::video::fx::{VideoFx, VideoFxType};
 use crate::video::fxlib::{LibFx, LibParam, Show};
+use crate::video::film::put_formula;
+use crate::video::formula::{Formula, Names};
 use crate::video::motion::{put_key, Key, KEY_EPS};
 use eframe::egui::{self, pos2, vec2, RichText, Sense, Stroke, Ui};
 
@@ -15,7 +17,7 @@ use eframe::egui::{self, pos2, vec2, RichText, Sense, Stroke, Ui};
 pub struct FxCx {
     /// Tracks of the film, and of the song.
     pub tracks: Vec<(u64, String)>,
-    pub song: Vec<(u64, String)>,
+    pub song: Names,
     pub masks: Vec<String>,
     /// The playhead, in beats from the clip's start (None: no keyframes here).
     pub at: Option<f64>,
@@ -230,6 +232,79 @@ impl Values<'_> {
     }
 }
 
+/// The `=` of a value: opens the line for its formula. `on`: it has one.
+pub fn formula_button(ui: &mut Ui, id: egui::Id, on: bool) {
+    let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let (r, resp) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::click());
+    let col = if on || resp.hovered() { pal::accent() } else if open { pal::text() } else { pal::text_dim() };
+    for y in [-2.5, 2.5] {
+        let m = r.center() + vec2(0.0, y);
+        ui.painter().line_segment([m - vec2(4.5, 0.0), m + vec2(4.5, 0.0)], Stroke::new(lw(if on { 2.2 } else { 1.4 }), col));
+    }
+    if resp.hint("Work this value out with a formula: value + hit(\"Kick\") * 0.2").clicked() {
+        ui.data_mut(|d| d.insert_temp(id, !open));
+    }
+}
+
+/// The line of text for a formula, while it is open. Returns what was typed when it makes
+/// sense (nothing: take it away); a mistake is shown and the formula before it stays.
+pub fn formula_line(ui: &mut Ui, id: egui::Id, label: &str, now: Option<&Formula>, names: &Names) -> Option<String> {
+    if !ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
+        return None;
+    }
+    let edit = id.with(("formula", label));
+    let wrong = |s: &str| if s.trim().is_empty() { None } else { Formula::new(s, names, now).err() };
+    let mut s = ui.data(|d| d.get_temp::<String>(edit)).filter(|s| ui.memory(|m| m.has_focus(edit)) || wrong(s).is_some()).unwrap_or_else(|| now.map(|f| f.show(names)).unwrap_or_default());
+    let mut out = None;
+    ui.vertical(|ui| {
+        let bad = wrong(&s).is_some();
+        let mut line = egui::TextEdit::singleline(&mut s).id(edit).font(egui::TextStyle::Monospace).desired_width(ui.available_width().clamp(120.0, 260.0)).hint_text(if label.is_empty() { "value + …" } else { label });
+        if bad {
+            line = line.text_color(pal::warn());
+        }
+        let r = ui.add(line).hint(FORMULA_HELP);
+        if r.changed() && wrong(&s).is_none() {
+            out = Some(s.clone());
+        }
+        if let Some(e) = wrong(&s) {
+            ui.label(RichText::new(format!("{e}")).small().color(pal::warn()));
+        } else if now.is_some_and(|f| f.is_lost() || f.clips().iter().any(|c| names.clips.iter().all(|n| n.0 != *c))) && out.is_none() {
+            ui.label(RichText::new("what it names is gone: the value is as without it").small().color(pal::warn()));
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(edit, s));
+    out
+}
+
+const FORMULA_HELP: &str = "Values: value (without the formula), beat, time, b and t (from the clip's start), len, p (0 to 1 through the clip), pi.\n\
+Notes of a track: hit(\"Kick\", secs), count(\"Kick\"), since(\"Kick\"), next(\"Kick\").\n\
+Another clip: clip(\"Title\", x) (or y, scale, rotate, opacity…) is where that one is.\n\
+Maths: + - * / % ^, < > <= >= == !=, && || !, if(a, b, c), sin cos tan abs floor ceil round fract sqrt exp log pow min max clamp mix step smooth tri saw square random noise wiggle.\n\
+Sizes, places and opacity: 1 is 100 %. Turns are in degrees.";
+
+/// The formula button and lines of parameters `i..`, one for each label.
+struct Lines<'a> {
+    id: egui::Id,
+    i: usize,
+    labels: &'a [&'a str],
+}
+
+impl Lines<'_> {
+    fn button(&self, ui: &mut Ui, fx: &VideoFx, cx: &FxCx) {
+        if cx.at.is_some() {
+            formula_button(ui, self.id, (self.i..self.i + self.labels.len()).any(|i| fx.formulas.contains_key(&(i as u16))));
+        }
+    }
+    fn show(&self, ui: &mut Ui, fx: &mut VideoFx, cx: &FxCx, did: &mut Did) {
+        for (k, l) in self.labels.iter().enumerate().filter(|_| cx.at.is_some()) {
+            let i = (self.i + k) as u16;
+            if let Some(s) = formula_line(ui, self.id, l, fx.formulas.get(&i), &cx.song) {
+                did.changed |= put_formula(&mut fx.formulas, i, &s, &cx.song).is_ok();
+            }
+        }
+    }
+}
+
 /// An effect's settings.
 pub fn settings(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, fx: &mut VideoFx, cx: &FxCx) -> Did {
     let mut did = Did::default();
@@ -272,6 +347,7 @@ pub fn settings(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, fx: &
 }
 
 fn number(ui: &mut Ui, fx: &mut VideoFx, cx: &FxCx, i: usize, did: &mut Did) {
+    let lines = Lines { id: ui.scope_id().with(("fx_formula", fx.id, i)), i, labels: &[""] };
     let mut vs = Values { fx, at: cx.at };
     ui.horizontal(|ui| {
         let mut v = vs.get(i);
@@ -283,7 +359,9 @@ fn number(ui: &mut Ui, fx: &mut VideoFx, cx: &FxCx, i: usize, did: &mut Did) {
             did.changed = true;
         }
         vs.keys(ui, i, 1, did);
+        lines.button(ui, vs.fx, cx);
     });
+    lines.show(ui, fx, cx, did);
 }
 
 fn name(ui: &mut Ui, n: &str) {
@@ -309,6 +387,7 @@ fn one(ui: &mut Ui, fx: &mut VideoFx, cx: &FxCx, l: &LibFx, p: &LibParam, did: &
     match &p.show {
         Show::Value => (p.at..p.at + p.n).for_each(|i| number(ui, fx, cx, i, did)),
         Show::Point => {
+            let lines = Lines { id: ui.scope_id().with(("fx_formula", fx.id, p.at)), i: p.at, labels: &["across", "down"] };
             let mut vs = Values { fx, at: cx.at };
             ui.horizontal(|ui| {
                 name(ui, p.name);
@@ -328,7 +407,9 @@ fn one(ui: &mut Ui, fx: &mut VideoFx, cx: &FxCx, l: &LibFx, p: &LibParam, did: &
                     });
                 }
                 vs.keys(ui, p.at, 2, did);
+                lines.button(ui, vs.fx, cx);
             });
+            lines.show(ui, vs.fx, cx, did);
             let open = ui.data(|d| d.get_temp::<bool>(egui::Id::NULL.with(("fx_point", vs.fx.id, p.at)))).unwrap_or(false);
             if open {
                 let (r, resp) = ui.allocate_exact_size(vec2(192.0, 108.0), Sense::click_and_drag());
@@ -347,6 +428,7 @@ fn one(ui: &mut Ui, fx: &mut VideoFx, cx: &FxCx, l: &LibFx, p: &LibParam, did: &
             }
         }
         Show::Color => {
+            let lines = Lines { id: ui.scope_id().with(("fx_formula", fx.id, p.at)), i: p.at, labels: &["red", "green", "blue"] };
             let mut vs = Values { fx, at: cx.at };
             ui.horizontal(|ui| {
                 name(ui, p.name);
@@ -358,7 +440,9 @@ fn one(ui: &mut Ui, fx: &mut VideoFx, cx: &FxCx, l: &LibFx, p: &LibParam, did: &
                     did.changed = true;
                 }
                 vs.keys(ui, p.at, 3, did);
+                lines.button(ui, vs.fx, cx);
             });
+            lines.show(ui, vs.fx, cx, did);
         }
         Show::Track => {
             let mut v = vec![(0.0, "Nothing".to_string())];
@@ -370,7 +454,7 @@ fn one(ui: &mut Ui, fx: &mut VideoFx, cx: &FxCx, l: &LibFx, p: &LibParam, did: &
         }
         Show::Sound => {
             let mut v = vec![(0.0, "Nothing".to_string()), (-1.0, "The whole song".to_string())];
-            v.extend(cx.song.iter().map(|t| (-(t.0 as f32) - 1.0, t.1.clone())));
+            v.extend(cx.song.tracks.iter().map(|t| (-(t.0 as f32) - 1.0, t.1.clone())));
             combo(ui, fx, &v, did);
         }
         Show::Mask => {
@@ -402,13 +486,17 @@ fn one(ui: &mut Ui, fx: &mut VideoFx, cx: &FxCx, l: &LibFx, p: &LibParam, did: &
         Show::File(ext) => {
             ui.horizontal(|ui| {
                 name(ui, p.name);
-                let n = fx.file.as_ref().and_then(|f| f.file_name()).map_or("Load…".into(), |n| n.to_string_lossy().to_string());
+                let n = fx.file_for(p.id).and_then(|f| f.file_name()).map_or("Load…".into(), |n| n.to_string_lossy().to_string());
                 if ui.button(n).clicked() {
                     let ext: Vec<&str> = ext.iter().map(|e| e.trim_start_matches(['*', '.'])).collect();
                     if let Some(f) = rfd::FileDialog::new().add_filter("File", &ext).pick_file() {
-                        fx.file = Some(f);
+                        fx.set_file(p.id, Some(f));
                         did.changed = true;
                     }
+                }
+                if fx.file_for(p.id).is_some() && ui.small_button("×").hint("Without the file").clicked() {
+                    fx.set_file(p.id, None);
+                    did.changed = true;
                 }
             });
         }

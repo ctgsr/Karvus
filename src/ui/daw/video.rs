@@ -454,7 +454,7 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
     let wide = ui.available_width() > 600.0;
     let v = &mut t.video;
     let kind = t.kind;
-    let fx_cx = fxpanel::FxCx { song, ..Default::default() };
+    let fx_cx = fxpanel::FxCx { song: crate::video::formula::Names { tracks: song, clips: Vec::new() }, ..Default::default() };
     let options = |ui: &mut Ui, v: &mut TrackVideo| {
         egui::Grid::new("vid_track_opts").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
             if kind == TrackKind::Instrument {

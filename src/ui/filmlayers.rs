@@ -197,7 +197,7 @@ fn follow(d: &mut DawState, ui: &mut Ui, c: &FilmClip, mask: usize, at: f64) {
         });
         ui.horizontal(|ui| {
             ui.label("It can");
-            pick(ui, "track_how", &mut l.how, &[(How::Move, "move"), (How::Turn, "move, turn, grow"), (How::Flat, "tilt (flat)")], "Less is steadier. Tilt: a flat thing seen from the side, like a screen; pin corners with this");
+            pick(ui, "track_how", &mut l.how, &[(How::Move, "move"), (How::Turn, "move, turn, grow"), (How::Flat, "tilt (flat)"), (How::Face, "is a face"), (How::Eyes, "is a face: its eyes"), (How::Mouth, "is a face: its mouth")], "Less is steadier. Tilt: a flat thing seen from the side, like a screen; pin corners with this. A face is found inside the mask");
         });
         ui.horizontal(|ui| {
             for (n, back, h) in [("< Back to the start", true, "From the playhead back to the clip's start"), ("On to the end >", false, "From the playhead to the clip's end")] {
@@ -286,7 +286,7 @@ pub fn text_moves(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
 
 fn pick<T: Copy + PartialEq>(ui: &mut Ui, id: &str, v: &mut T, list: &[(T, &str)], hint: &str) {
     let now = list.iter().find(|x| x.0 == *v).map_or("?", |x| x.1);
-    egui::ComboBox::from_id_salt(id).width(84.0).selected_text(now).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(id).width(96.0).selected_text(now).show_ui(ui, |ui| {
         for (x, n) in list {
             ui.selectable_value(v, *x, *n);
         }
@@ -413,17 +413,17 @@ pub fn comp_props(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
 // ---------------------------------------------------------------- in the picture
 
 /// The clip's box on screen: a fraction of it to a place, and back.
-struct Frame {
-    o: Pos2,
-    u: Vec2,
-    v: Vec2,
+pub struct Frame {
+    pub o: Pos2,
+    pub u: Vec2,
+    pub v: Vec2,
 }
 
 impl Frame {
-    fn to(&self, x: f32, y: f32) -> Pos2 {
+    pub fn to(&self, x: f32, y: f32) -> Pos2 {
         self.o + self.u * x + self.v * y
     }
-    fn back(&self, d: Vec2) -> (f32, f32) {
+    pub fn back(&self, d: Vec2) -> (f32, f32) {
         (d.dot(self.u) / self.u.length_sq().max(1e-6), d.dot(self.v) / self.v.length_sq().max(1e-6))
     }
 }
@@ -622,6 +622,30 @@ pub fn sections(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
     icons::section(ui, "masks", Icon::Focus, &name, !c.masks.is_empty(), |ui| masks(d, ui, c));
     if c.kind != FilmKind::Adjust {
         icons::section(ui, "matte", Icon::Eye, "Matte", c.matte.is_some(), |ui| matte(d, ui, c));
+    }
+    if c.media_len.is_some() {
+        icons::section(ui, "shot_camera", Icon::Focus, "3D objects in the shot", false, |ui| camera(d, ui, c));
+    }
+}
+
+/// A 3D scene seen by the camera that filmed the clip.
+fn camera(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
+    if let Some(j) = &d.tracking {
+        let mine = j.clip == c.id;
+        let k = j.progress();
+        ui.horizontal(|ui| {
+            ui.add(egui::ProgressBar::new(k).desired_width(150.0).text(if !mine { "Busy with another" } else if k < 0.8 { "Looking at the shot…" } else { "Working it out…" }));
+            if ui.small_button("Stop").clicked() {
+                d.stop_tracking();
+            }
+        });
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        return;
+    }
+    if ui.button("Find the camera").hint("Works out how the camera was moved and puts a 3D scene over the clip that is seen by the same one: what you put in it stands in the shot. For shots that move past things that stand still").clicked() {
+        if let Err(e) = d.match_camera(c.id) {
+            d.status = Some(format!("{e:#}"));
+        }
     }
 }
 

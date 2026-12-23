@@ -7,6 +7,7 @@ pub mod cleanup;
 pub mod session;
 pub mod edit;
 pub mod engine;
+pub mod exchange;
 pub mod file;
 pub mod filmedit;
 pub mod flp;
@@ -517,6 +518,10 @@ pub struct DawState {
     listen_job: Option<Receiver<crate::video::sound::SongSound>>,
     /// What is followed in a video now.
     pub tracking: Option<filmedit::TrackJob>,
+    /// A clip being looked at for its effects, what comes next (since when), and the last check.
+    pub study: Option<filmedit::StudyJob>,
+    pub(crate) study_next: Option<(u64, std::time::Instant)>,
+    pub(crate) study_checked: Option<std::time::Instant>,
     pub selected_track: Option<u64>,
     pub selected_clip: Option<u64>,
     pub windows: Windows,
@@ -545,6 +550,9 @@ pub struct DawState {
     pub sampler_tx: Sender<SamplerJob>,
     pub sampler_rx: Receiver<SamplerJob>,
     pub export: Option<ExportJob>,
+    /// A project of another DAW being opened (by the app, which has the plugin list) or written.
+    pub exchange_open: Option<exchange::OpenJob>,
+    pub exchange_save: Option<exchange::write::SaveJob>,
     pub freeze: Option<FreezeJob>,
     pub bounce: Option<BounceJob>,
     /// The bounce menu's choices: where from, and make the source video only.
@@ -740,6 +748,9 @@ impl DawState {
             song_sound: None,
             listen_job: None,
             tracking: None,
+            study: None,
+            study_next: None,
+            study_checked: None,
             selected_track: None,
             selected_clip: None,
             windows: Windows::new(),
@@ -784,6 +795,8 @@ impl DawState {
             sampler_tx,
             sampler_rx,
             export: None,
+            exchange_open: None,
+            exchange_save: None,
             freeze: None,
             bounce: None,
             bounce_opts: (BounceFrom::Inserts, true),
@@ -2613,9 +2626,35 @@ impl DawState {
         }
     }
 
+    /// Write the project as a .dawproject in the background.
+    pub fn save_dawproject(&mut self, path: &Path) {
+        if self.freeze.is_some() || self.bounce.is_some() || self.render.is_some() || self.export.is_some() || self.exchange_save.is_some() {
+            self.status = Some("Wait for the render that's running".into());
+            return;
+        }
+        self.exchange_save = Some(exchange::write::SaveJob::start(self, path));
+        self.status = Some(format!("Writing {}…", path.display()));
+    }
+
+    fn poll_exchange(&mut self) {
+        let Some(job) = &self.exchange_save else { return };
+        match job.poll() {
+            None => self.status = Some(format!("Writing {}… {} %", job.path.display(), job.progress.load(Ordering::Relaxed) / 10)),
+            Some(r) => {
+                let notes: String = job.warnings.iter().map(|w| format!(". {w}")).collect();
+                self.status = Some(match r {
+                    Ok(()) => format!("Wrote {}{notes}", job.path.display()),
+                    Err(e) => format!("Export failed: {e:#}"),
+                });
+                self.exchange_save = None;
+            }
+        }
+    }
+
     fn poll_freeze(&mut self) {
         self.poll_listen();
         self.poll_tracking();
+        self.poll_study();
         let Some(job) = &self.freeze else { return };
         if let Ok(audio) = job.rx.try_recv() {
             let (id, key) = (job.track, job.key);
@@ -2956,6 +2995,7 @@ impl DawState {
         let falling = self.peaks.values().any(|p| p.active());
         self.poll_render();
         self.poll_freeze();
+        self.poll_exchange();
         self.poll_bounce();
         if self.freeze.is_some() || self.bounce.is_some() {
             busy = true;

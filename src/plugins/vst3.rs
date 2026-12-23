@@ -687,6 +687,9 @@ impl Plugin for Vst3Plugin {
     fn param_count(&mut self) -> usize {
         self.params.len()
     }
+    fn param_id(&mut self, index: usize) -> Option<u32> {
+        self.params.get(index).map(|p| p.id)
+    }
     fn param_info(&mut self, index: usize) -> Option<ParamInfo> {
         let p = self.params.get(index)?;
         let value = self.controller.as_ref().map(|c| unsafe { c.getParamNormalized(p.id) }).unwrap_or(0.0);

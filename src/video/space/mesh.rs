@@ -1,9 +1,10 @@
-//! Meshes of the 3D scene: solids, turned and extruded outlines, and .obj models.
+//! Meshes of the 3D scene: solids, turned and extruded outlines, own shapes, and their sides.
 
-use super::{Side, What, V3};
-use anyhow::{anyhow, bail, Result};
+use super::{carve, model, Side, What, V3};
+use crate::video::media::Image;
+use anyhow::{bail, Result};
 use std::ops::Range;
-use std::path::Path;
+use std::sync::Arc;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -16,10 +17,6 @@ pub struct Vertex {
 }
 
 pub type Mesh = Vec<Vertex>;
-
-/// Triangles in one model at most, and its file's size.
-const MAX_TRIS: usize = 2_000_000;
-const MAX_OBJ: u64 = 200 << 20;
 
 pub fn sub(a: V3, b: V3) -> V3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
@@ -88,6 +85,11 @@ fn cube(m: &mut Mesh, s: V3, open: bool) {
 
 /// `[radius, height]` points turned round the upright axis.
 fn lathe(points: &[[f32; 2]], sides: u32, smooth: bool) -> Mesh {
+    bands(points, sides, smooth).0
+}
+
+/// And which part of the outline each triangle is of, from the bottom.
+fn bands(points: &[[f32; 2]], sides: u32, smooth: bool) -> (Mesh, Vec<usize>) {
     let n = sides.clamp(3, 128) as usize;
     let mut m = Mesh::new();
     // a picture goes round it once, from the bottom to the top of the outline
@@ -125,7 +127,12 @@ fn lathe(points: &[[f32; 2]], sides: u32, smooth: bool) -> Mesh {
         let c = cross(sub(t[1].pos, t[0].pos), sub(t[2].pos, t[0].pos));
         c.iter().all(|v| v.abs() < 1e-9)
     };
-    m.chunks_exact(3).filter(|t| !flat(t)).flatten().copied().collect()
+    let (mut out, mut of) = (Mesh::new(), Vec::new());
+    for (i, t) in m.chunks_exact(3).enumerate().filter(|(_, t)| !flat(t)) {
+        out.extend(t);
+        of.push(i / (n * 2));
+    }
+    (out, of)
 }
 
 fn ball(sides: u32) -> Mesh {
@@ -182,7 +189,7 @@ fn extrude(points: &[[f32; 2]]) -> Mesh {
 }
 
 /// A picture over the whole shape, seen from the front.
-fn flat_uv(m: &mut Mesh) {
+pub fn flat_uv(m: &mut Mesh) {
     let (lo, hi) = bounds(m);
     for v in m.iter_mut() {
         v.uv = [(v.pos[0] - lo[0]) / (hi[0] - lo[0]).max(1e-6), 1.0 - (v.pos[1] - lo[1]) / (hi[1] - lo[1]).max(1e-6)];
@@ -200,6 +207,27 @@ pub fn bounds(m: &Mesh) -> (V3, V3) {
     (lo, hi)
 }
 
+/// The way a face looks (longer for a bigger one), and its triangles.
+fn cut_face(p: &[V3]) -> (V3, Vec<[usize; 3]>) {
+    // seen along its normal it is flat, and may have any outline
+    let mut n = [0.0f32; 3];
+    for i in 0..p.len() {
+        let c = cross(p[i], p[(i + 1) % p.len()]);
+        n = [n[0] + c[0], n[1] + c[1], n[2] + c[2]];
+    }
+    let u = norm(sub(p[1], p[0]));
+    let v = cross(norm(n), u);
+    let dot = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let flat: Vec<[f32; 2]> = p.iter().map(|q| [dot(*q, u), dot(*q, v)]).collect();
+    (n, ears(&flat))
+}
+
+/// The triangles of a face, by its points' numbers.
+pub fn cut_up(points: &[V3], f: &[u32]) -> Vec<[u32; 3]> {
+    let p: Vec<V3> = f.iter().map(|i| points[*i as usize]).collect();
+    cut_face(&p).1.into_iter().map(|t| t.map(|i| f[i])).collect()
+}
+
 /// Points and faces of your own.
 fn own(points: &[V3], faces: &[Vec<u32>], smooth: bool) -> Mesh {
     let mut m = Mesh::new();
@@ -210,18 +238,8 @@ fn own(points: &[V3], faces: &[Vec<u32>], smooth: bool) -> Mesh {
         if p.len() != f.len() || p.len() < 3 {
             continue;
         }
-        // seen along its normal it is flat, and may have any outline
-        let mut n = [0.0f32; 3];
-        for i in 0..p.len() {
-            let c = cross(p[i], p[(i + 1) % p.len()]);
-            n = [n[0] + c[0], n[1] + c[1], n[2] + c[2]];
-        }
-        let u = norm(sub(p[1], p[0]));
-        let nn = norm(n);
-        let v = cross(nn, u);
-        let dot = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        let flat: Vec<[f32; 2]> = p.iter().map(|q| [dot(*q, u), dot(*q, v)]).collect();
-        for t in ears(&flat) {
+        let (n, tris) = cut_face(&p);
+        for t in tris {
             tri(&mut m, t.map(|i| p[i]), WHITE);
             of.extend(t.map(|i| f[i] as usize));
         }
@@ -241,6 +259,9 @@ fn own(points: &[V3], faces: &[Vec<u32>], smooth: bool) -> Mesh {
 
 /// `w` as points and faces of its own, to change by hand.
 pub fn to_own(w: &What) -> Result<What> {
+    if matches!(w, What::Mesh { .. }) {
+        return Ok(w.clone());
+    }
     let m = build(w)?;
     if m.is_empty() || m.len() > 60_000 {
         bail!("this can't be made into a shape of your own ({} triangles; at most 20000)", m.len() / 3);
@@ -277,7 +298,7 @@ pub fn to_own(w: &What) -> Result<What> {
         }
         faces.push((t, n));
     }
-    Ok(What::Mesh { points, faces: faces.into_iter().map(|f| f.0).collect(), smooth: matches!(w, What::Ball { .. } | What::Ring { .. }) })
+    Ok(What::Mesh { points, faces: faces.into_iter().map(|f| f.0).collect(), smooth: matches!(w, What::Ball { .. } | What::Ring { .. }), mirror: false })
 }
 
 /// Triangles of a simple polygon (counter-clockwise), by cutting ears off.
@@ -302,96 +323,6 @@ fn ears(p: &[[f32; 2]]) -> Vec<[usize; 3]> {
     out
 }
 
-/// A Wavefront .obj (with the plain colours of its .mtl), standing on 0 and 1 unit big.
-fn obj(path: &Path) -> Result<Mesh> {
-    let read = |p: &Path| -> Result<String> {
-        let md = std::fs::metadata(p)?;
-        if !md.is_file() || md.len() > MAX_OBJ {
-            bail!("{} isn't a file this can read", p.display());
-        }
-        Ok(String::from_utf8_lossy(&std::fs::read(p)?).into_owned())
-    };
-    let text = read(path)?;
-    let mut mats: std::collections::HashMap<String, [f32; 4]> = Default::default();
-    let (mut v, mut vn, mut vt): (Vec<V3>, Vec<V3>, Vec<[f32; 2]>) = (Vec::new(), Vec::new(), Vec::new());
-    let mut color = [0.8, 0.8, 0.8, 0.0];
-    let mut m = Mesh::new();
-    let three = |w: &mut std::str::SplitWhitespace| -> Option<V3> {
-        let mut n = || w.next()?.parse::<f32>().ok().filter(|x| x.is_finite());
-        Some([n()?, n()?, n()?])
-    };
-    for line in text.lines() {
-        let mut w = line.split_whitespace();
-        match w.next() {
-            Some("v") => v.push(three(&mut w).ok_or_else(|| anyhow!("a broken point"))?),
-            Some("vn") => vn.push(three(&mut w).unwrap_or([0.0, 1.0, 0.0])),
-            Some("vt") => {
-                let mut n = || w.next().and_then(|x| x.parse::<f32>().ok()).filter(|x| x.is_finite()).unwrap_or(0.0);
-                vt.push([n(), 1.0 - n()]);
-            }
-            Some("mtllib") => {
-                // next to the model only
-                let name = line.trim_start()[6..].trim();
-                let near = Path::new(name).file_name().map(|n| path.with_file_name(n));
-                let Some(t) = near.and_then(|p| read(&p).ok()) else { continue };
-                let mut cur = String::new();
-                for l in t.lines() {
-                    let mut w = l.split_whitespace();
-                    match w.next() {
-                        Some("newmtl") => cur = w.collect::<Vec<_>>().join(" "),
-                        Some("Kd") => {
-                            if let Some(c) = three(&mut w) {
-                                mats.insert(cur.clone(), [c[0], c[1], c[2], 0.0]);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Some("usemtl") => color = mats.get(&w.collect::<Vec<_>>().join(" ")).copied().unwrap_or([0.8, 0.8, 0.8, 0.0]),
-            Some("f") => {
-                let at = |s: Option<&str>, n: usize| -> Option<usize> {
-                    let i = s?.parse::<i64>().ok()?;
-                    let i = if i < 0 { n as i64 + i } else { i - 1 };
-                    (0..n as i64).contains(&i).then_some(i as usize)
-                };
-                let mut f: Vec<(V3, Option<V3>, [f32; 2])> = Vec::new();
-                for c in w {
-                    let mut s = c.split('/');
-                    let p = at(s.next(), v.len()).ok_or_else(|| anyhow!("a face without its points"))?;
-                    let uv = at(s.next(), vt.len()).map(|n| vt[n]).unwrap_or_default();
-                    f.push((v[p], at(s.next(), vn.len()).map(|n| vn[n]), uv));
-                }
-                if m.len() / 3 + f.len() > MAX_TRIS {
-                    bail!("more than {MAX_TRIS} triangles");
-                }
-                for i in 1..f.len().saturating_sub(1) {
-                    let t = [f[0], f[i], f[i + 1]];
-                    let start = m.len();
-                    tri(&mut m, t.map(|x| x.0), color);
-                    for (x, k) in m[start..].iter_mut().zip(t) {
-                        x.normal = k.1.map(norm).unwrap_or(x.normal);
-                        x.uv = k.2;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if m.is_empty() {
-        bail!("{} has no faces", path.display());
-    }
-    if vt.is_empty() {
-        flat_uv(&mut m);
-    }
-    let (lo, hi) = bounds(&m);
-    let size = (0..3).map(|k| hi[k] - lo[k]).fold(1e-6, f32::max);
-    for x in m.iter_mut() {
-        x.pos = [(x.pos[0] - (lo[0] + hi[0]) * 0.5) / size, (x.pos[1] - lo[1]) / size, (x.pos[2] - (lo[2] + hi[2]) * 0.5) / size];
-    }
-    Ok(m)
-}
-
 /// The mesh of `w` (a group has none).
 pub fn build(w: &What) -> Result<Mesh> {
     let mut m = Mesh::new();
@@ -410,8 +341,12 @@ pub fn build(w: &What) -> Result<Mesh> {
         What::Ring { thick } => ring(thick.clamp(0.002, 0.5), 64),
         What::Lathe { points, sides, smooth } => lathe(points, *sides, *smooth),
         What::Extrude { points } => extrude(points),
-        What::Mesh { points, faces, smooth } => own(points, faces, *smooth),
-        What::Model { path } => obj(path)?,
+        What::Mesh { points, faces, smooth, mirror: false } => own(points, faces, *smooth),
+        What::Mesh { points, faces, smooth, mirror: true } => {
+            let (points, faces) = carve::both_halves(points, faces);
+            own(&points, &faces, *smooth)
+        }
+        What::Model { path } => model::load(path)?.mesh.clone(),
         What::Group | What::Light => m,
     })
 }
@@ -422,6 +357,20 @@ pub struct Sided {
     pub parts: Vec<Range<u32>>,
     /// The ways across and up a side's picture, as long as the side (0: not known).
     pub spans: Vec<[V3; 2]>,
+    /// Where each part is, and the way it looks (0: every way).
+    pub mids: Vec<[V3; 2]>,
+    /// After the sides: parts of a model with pictures of their own.
+    pub pics: Vec<Arc<Image>>,
+}
+
+/// The mesh of `w` and the number of the side each triangle is of (`What::side`).
+pub fn with_sides(w: &What) -> Result<(Mesh, Vec<usize>)> {
+    let m = build(w)?;
+    let of = side_of(w, &m);
+    if of.len() * 3 != m.len() {
+        bail!("this shape's sides can't be told apart");
+    }
+    Ok((m, of))
 }
 
 /// Which side each triangle is of (as `What::side` numbers them).
@@ -432,31 +381,40 @@ fn side_of(w: &What, m: &Mesh) -> Vec<usize> {
         What::Screens { .. } | What::Picture { .. } => (0..n).map(|i| if i < 8 { 0 } else { 1 + (i - 8) / 2 }).collect(),
         What::Cylinder { .. } => m.chunks_exact(3).map(|t| if t.iter().all(|v| v.pos[1] > 1.0 - 1e-4) { 1 } else if t.iter().all(|v| v.pos[1] < 1e-4) { 2 } else { 0 }).collect(),
         What::Extrude { .. } => m.chunks_exact(3).map(|t| if t.iter().all(|v| v.pos[2] > 0.4999) { 1 } else if t.iter().all(|v| v.pos[2] < -0.4999) { 2 } else { 0 }).collect(),
-        What::Mesh { faces, .. } => faces.iter().enumerate().flat_map(|(i, f)| std::iter::repeat_n(i, f.len().saturating_sub(2))).collect(),
+        What::Mesh { faces, mirror, .. } => {
+            let one: Vec<usize> = faces.iter().enumerate().flat_map(|(i, f)| std::iter::repeat_n(i, f.len().saturating_sub(2))).collect();
+            // (a face and its mirror image are one side)
+            if *mirror { [&one[..], &one[..]].concat() } else { one }
+        }
+        What::Lathe { points, sides, smooth } => bands(points, *sides, *smooth).1,
+        What::Ball { .. } => m.chunks_exact(3).map(|t| (t.iter().map(|v| v.pos[2]).sum::<f32>() < 0.0) as usize).collect(),
+        // 12 strips round the tube, two triangles each
+        What::Ring { .. } => (0..n).map(|i| match i / 2 % 12 { 0 | 11 => 0, 1..=4 => 1, 5 | 6 => 2, _ => 3 }).collect(),
+        What::Model { path } => model::load(path).map(|m| m.of.clone()).unwrap_or_default(),
         _ => vec![usize::MAX; n],
     }
 }
 
 /// The mesh of `w` with `sides` apart, each filled by its own picture.
 pub fn sided(w: &What, sides: &[Side]) -> Result<Sided> {
-    let all = build(w)?;
-    let of = side_of(w, &all);
-    if of.len() * 3 != all.len() {
-        bail!("this shape's sides can't be told apart");
-    }
+    let (all, of) = with_sides(w)?;
     let screen = w.is_screen();
     let open = screen && sides.iter().any(|s| s.hide);
     let nums: Vec<Option<usize>> = sides.iter().map(|s| w.side(&s.side)).collect();
-    let mut out = Sided { mesh: Mesh::with_capacity(all.len()), parts: Vec::new(), spans: Vec::new() };
+    let mut out = Sided { mesh: Mesh::with_capacity(all.len()), parts: Vec::new(), spans: Vec::new(), mids: Vec::new(), pics: Vec::new() };
+    // a model's materials with a picture are drawn by themselves
+    let model = if let What::Model { path } = w { Some(model::load(path)?) } else { None };
+    let own_pic = |k: usize| model.as_ref().and_then(|m| m.mats.get(k)?.pic.clone());
     for (t, k) in all.chunks_exact(3).zip(&of) {
         // (a screen without its back is a thin one, without a rim)
-        if !nums.contains(&Some(*k)) && !(open && *k == 0) {
+        if !nums.contains(&Some(*k)) && !(open && *k == 0) && own_pic(*k).is_none() {
             out.mesh.extend(t);
         }
     }
     out.parts.push(0..out.mesh.len() as u32);
     out.spans.push([[0.0; 3]; 2]);
-    for (s, k) in sides.iter().zip(nums) {
+    out.mids.push(middle(&out.mesh));
+    for (s, k) in sides.iter().zip(nums.iter().copied()) {
         let from = out.mesh.len();
         let mut part: Mesh = all.chunks_exact(3).zip(&of).filter(|(_, x)| Some(**x) == k && !s.hide).flat_map(|(t, _)| t.iter().copied()).collect();
         let mut span = fill(w, k.unwrap_or(0), &mut part);
@@ -472,11 +430,37 @@ pub fn sided(w: &What, sides: &[Side]) -> Result<Sided> {
         if quarters % 2 != 0 {
             span.reverse();
         }
+        out.mids.push(middle(&part));
         out.mesh.append(&mut part);
         out.parts.push(from as u32..out.mesh.len() as u32);
         out.spans.push(span);
     }
+    for (k, pic) in model.iter().flat_map(|m| m.mats.iter().enumerate()).filter_map(|(k, m)| Some((k, m.pic.clone()?))).filter(|(k, _)| !nums.contains(&Some(*k))) {
+        let from = out.mesh.len() as u32;
+        out.mesh.extend(all.chunks_exact(3).zip(&of).filter(|(_, x)| **x == k).flat_map(|(t, _)| t.iter().copied()));
+        out.parts.push(from..out.mesh.len() as u32);
+        out.spans.push([[0.0; 3]; 2]);
+        out.mids.push([[0.0; 3]; 2]);
+        out.pics.push(pic);
+    }
     Ok(out)
+}
+
+/// The middle of some faces, and the way they look on the whole.
+fn middle(m: &[Vertex]) -> [V3; 2] {
+    let (mut at, mut n, mut all) = ([0.0f32; 3], [0.0f32; 3], 0.0);
+    for t in m.chunks_exact(3) {
+        let c = cross(sub(t[1].pos, t[0].pos), sub(t[2].pos, t[0].pos));
+        let a = len(c);
+        all += a;
+        for k in 0..3 {
+            at[k] += t.iter().map(|v| v.pos[k]).sum::<f32>() / 3.0 * a;
+            n[k] += c[k];
+        }
+    }
+    // (sides that go all the way round look nowhere)
+    let one = len(n) > all * 0.3;
+    [at.map(|v| v / all.max(1e-9)), if one { norm(n) } else { [0.0; 3] }]
 }
 
 /// Lay a picture over the whole of a side, upright as seen from outside.
@@ -486,6 +470,24 @@ fn fill(w: &What, side: usize, m: &mut Mesh) -> [V3; 2] {
             m.iter_mut().for_each(|v| v.uv[1] = 1.0 - v.pos[1]);
             return [[std::f32::consts::PI * (1.0 + top.clamp(0.0, 4.0)) * 0.5, 0.0, 0.0], [0.0, 1.0, 0.0]];
         }
+        // (round it once, from the bottom of the band to its top)
+        What::Lathe { points, .. } => {
+            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+            m.iter().for_each(|v| (lo, hi) = (lo.min(v.uv[1]), hi.max(v.uv[1])));
+            m.iter_mut().for_each(|v| v.uv[1] = (v.uv[1] - lo) / (hi - lo).max(1e-6));
+            let (a, b) = (points[side.min(points.len() - 1)], points[(side + 1).min(points.len() - 1)]);
+            return [[std::f32::consts::PI * (a[0] + b[0]).abs(), 0.0, 0.0], [0.0, (b[0] - a[0]).hypot(b[1] - a[1]), 0.0]];
+        }
+        What::Ring { .. } => {
+            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+            // (the outer strips are on both sides of where the tube's circle begins)
+            m.iter_mut().filter(|v| side == 0 && v.uv[1] > 0.5).for_each(|v| v.uv[1] -= 1.0);
+            m.iter().for_each(|v| (lo, hi) = (lo.min(v.uv[1]), hi.max(v.uv[1])));
+            m.iter_mut().for_each(|v| v.uv[1] = (v.uv[1] - lo) / (hi - lo).max(1e-6));
+            return [[0.0; 3]; 2];
+        }
+        // (as the model has it, if it lays pictures out at all)
+        What::Model { .. } if m.iter().any(|v| v.uv != [0.0; 2]) => return [[0.0; 3]; 2],
         // (each wall has the picture once)
         What::Extrude { .. } if side == 0 => return [[0.0; 3]; 2],
         What::Screens { .. } | What::Picture { .. } if side == 0 => return [[0.0; 3]; 2],
@@ -522,9 +524,9 @@ mod tests {
     #[test]
     fn sides_are_apart() {
         let l = What::Extrude { points: vec![[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [1.0, 1.0], [1.0, 2.0], [0.0, 2.0]] };
-        for w in [What::Cube, What::Cylinder { top: 1.0, sides: 24 }, What::Cylinder { top: 0.5, sides: 5 }, l, What::Picture { path: "x".into(), from: 0.0 }, to_own(&What::Cube).unwrap()] {
+        for w in [What::Cube, What::Cylinder { top: 1.0, sides: 24 }, What::Cylinder { top: 0.5, sides: 5 }, l, What::Picture { path: "x".into(), from: 0.0 }, to_own(&What::Cube).unwrap(), What::Ball { sides: 24 }, What::Ring { thick: 0.1 }, What::Lathe { points: vec![[0.0, 0.0], [0.5, 0.2], [0.3, 1.0], [0.0, 1.1]], sides: 9, smooth: true }] {
             let n = build(&w).unwrap().len();
-            let names: Vec<String> = if let What::Mesh { faces, .. } = &w { (0..faces.len()).map(|i| i.to_string()).collect() } else { w.sides().iter().map(|s| s.to_string()).collect() };
+            let names = w.side_names();
             let mut all = 0;
             for side in names {
                 let s = sided(&w, &[Side { side: side.clone(), ..Default::default() }]).unwrap();

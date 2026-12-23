@@ -510,6 +510,41 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             print!("{}", daw::midi_import::describe(&daw::midi_import::read(&path)?));
             Ok(())
         }
+        "--import" => {
+            // open another DAW's project (.als, .dawproject) and save it as a Karvus project
+            let path = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing FILE.als or FILE.dawproject"))?);
+            let mut db = plugins::db::PluginDb::new();
+            db.rescan(Vec::new(), false);
+            while db.progress().2 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let mut d = daw::DawState::new();
+            let w = daw::exchange::open(&mut d, &path, Some(&mut db))?;
+            print!("{}", daw::exchange::describe(&d));
+            for x in &w {
+                println!("warning: {x}");
+            }
+            if let Some(out) = args.get(2).map(PathBuf::from) {
+                daw::file::save(&d, &out)?;
+                println!("saved {}", out.display());
+            }
+            Ok(())
+        }
+        "--export-dawproject" => {
+            let path = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing PROJECT.karvus"))?);
+            let out = PathBuf::from(args.get(2).ok_or_else(|| anyhow!("missing OUT.dawproject"))?);
+            let mut d = daw::DawState::new();
+            for x in daw::file::load(&mut d, &path)? {
+                println!("warning: {x}");
+            }
+            let pack = daw::exchange::write::package(&d);
+            for x in &pack.warnings {
+                println!("note: {x}");
+            }
+            daw::exchange::write::write(pack, &out, &|_| {})?;
+            println!("wrote {}", out.display());
+            Ok(())
+        }
         "--flp-info" => {
             let path = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing FILE.flp"))?);
             print!("{}", daw::flp::describe(&daw::flp::read(&path)?));

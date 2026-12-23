@@ -1,10 +1,12 @@
 //! 3D scenes: a film clip that is a world of its own. Screens play the notes of the song's
-//! tracks (or any footage), next to solids, turned and extruded shapes, .obj models and text,
+//! tracks (or any footage), next to solids, turned and extruded shapes, models from files and text,
 //! each one or many copies laid out in rows, walls, rings, tunnels or scattered; cameras cut
 //! and glide between shots. Everything moves by keyframes, steadily per beat, or with notes.
 
+pub mod carve;
 pub mod draw;
 pub mod mesh;
+pub mod model;
 pub mod presets;
 
 use super::film::stream_path;
@@ -48,11 +50,23 @@ pub enum P3 {
     /// Camera: how far from what it looks at, and its angle of view.
     Dist,
     Fov,
+    /// How far behind what it looks at it is sharp, and how blurred it is where it isn't.
+    Focus,
+    Blur,
+    /// Brightness of the colours and pictures.
+    Bright,
+    /// The colour over time (0 to 1), instead of the plain one.
+    Red,
+    Green,
+    Blue,
 }
 
 impl P3 {
-    pub const OBJECT: [P3; 17] = [P3::X, P3::Y, P3::Z, P3::Yaw, P3::Pitch, P3::Roll, P3::Size, P3::W, P3::H, P3::D, P3::Spin, P3::Tilt, P3::Spread, P3::Show, P3::Opacity, P3::Glow, P3::Edge];
-    pub const CAMERA: [P3; 8] = [P3::Dist, P3::Yaw, P3::Pitch, P3::X, P3::Y, P3::Z, P3::Roll, P3::Fov];
+    pub const OBJECT: [P3; 18] = [P3::X, P3::Y, P3::Z, P3::Yaw, P3::Pitch, P3::Roll, P3::Size, P3::W, P3::H, P3::D, P3::Spin, P3::Tilt, P3::Spread, P3::Show, P3::Opacity, P3::Bright, P3::Glow, P3::Edge];
+    pub const COLOR: [P3; 3] = [P3::Red, P3::Green, P3::Blue];
+    /// Of one side: where its picture is, and how it looks.
+    pub const SIDE: [P3; 6] = [P3::X, P3::Y, P3::Size, P3::Opacity, P3::Bright, P3::Glow];
+    pub const CAMERA: [P3; 10] = [P3::Dist, P3::Yaw, P3::Pitch, P3::X, P3::Y, P3::Z, P3::Roll, P3::Fov, P3::Focus, P3::Blur];
     pub fn label(self) -> &'static str {
         match self {
             P3::X => "X",
@@ -74,6 +88,12 @@ impl P3 {
             P3::Edge => "Edge light",
             P3::Dist => "Distance",
             P3::Fov => "View angle",
+            P3::Focus => "Sharp at",
+            P3::Blur => "Blur",
+            P3::Bright => "Brightness",
+            P3::Red => "Red",
+            P3::Green => "Green",
+            P3::Blue => "Blue",
         }
     }
     pub fn is_angle(self) -> bool {
@@ -81,7 +101,7 @@ impl P3 {
     }
     pub fn home(self) -> f32 {
         match self {
-            P3::Size | P3::W | P3::H | P3::D | P3::Spread | P3::Show | P3::Opacity => 1.0,
+            P3::Size | P3::W | P3::H | P3::D | P3::Spread | P3::Show | P3::Opacity | P3::Bright | P3::Red | P3::Green | P3::Blue => 1.0,
             P3::Dist => 10.0,
             P3::Fov => 50.0,
             _ => 0.0,
@@ -89,14 +109,14 @@ impl P3 {
     }
     /// Hits on these are a share of the value.
     fn scales(self) -> bool {
-        matches!(self, P3::Size | P3::W | P3::H | P3::D | P3::Spread | P3::Dist)
+        matches!(self, P3::Size | P3::W | P3::H | P3::D | P3::Spread | P3::Dist | P3::Bright)
     }
     pub fn range(self) -> (f32, f32) {
         match self {
             P3::Size | P3::W | P3::H | P3::D => (0.0, 1000.0),
             P3::Spread => (0.0, 100.0),
-            P3::Show | P3::Opacity => (0.0, 1.0),
-            P3::Glow | P3::Edge => (0.0, 20.0),
+            P3::Show | P3::Opacity | P3::Blur | P3::Red | P3::Green | P3::Blue => (0.0, 1.0),
+            P3::Glow | P3::Edge | P3::Bright => (0.0, 20.0),
             P3::Dist => (0.01, 1000.0),
             P3::Fov => (5.0, 150.0),
             _ => (-100_000.0, 100_000.0),
@@ -180,6 +200,13 @@ impl Moves {
             self.at.insert(p, first);
         }
     }
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+    /// Whether it says anything about `p`.
+    pub fn has(&self, p: P3) -> bool {
+        self.at.contains_key(&p) || self.keys.contains_key(&p) || self.per_beat.contains_key(&p) || self.hits.iter().any(|h| h.prop == p)
+    }
     fn sane(&self) -> bool {
         self.at.values().chain(self.per_beat.values()).all(|v| v.is_finite()) && self.keys.values().flatten().all(|k| k.at.is_finite() && k.v.is_finite()) && self.keys.values().all(|k| !k.is_empty() && k.windows(2).all(|w| w[0].at <= w[1].at)) && self.hits.iter().all(|h| h.amount.is_finite() && h.secs.is_finite() && h.secs > 0.0)
     }
@@ -236,11 +263,14 @@ pub enum What {
         /// Rounded shading.
         #[serde(default)]
         smooth: bool,
+        /// Only its right half is given (x above 0): the left one is its mirror image.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mirror: bool,
     },
     /// Lights what is around it, in the object's colour: Glow is its strength (1: normal), Size
     /// how far it reaches.
     Light,
-    /// A .obj file, 1 unit big.
+    /// A .obj, .gltf or .glb file, 1 unit big.
     Model { path: PathBuf },
     /// Only holds the objects whose parent it is.
     Group,
@@ -312,11 +342,15 @@ pub struct Side {
     pub lit: bool,
     /// The picture shows from inside the shape too, the wrong way round.
     pub through: bool,
+    /// Where the picture is on the side (`x`, `y`: shares of the side; `size`: its zoom), how
+    /// open the side is (`opacity`: 0 is open), its `bright`, `glow` and colour, over time.
+    #[serde(rename = "move", skip_serializing_if = "Moves::is_empty")]
+    pub place: Moves,
 }
 
 impl Default for Side {
     fn default() -> Self {
-        Self { side: String::new(), skin: None, color: None, hide: false, fit: Fit::Cover, turn: 0, flip: false, lit: true, through: false }
+        Self { side: String::new(), skin: None, color: None, hide: false, fit: Fit::Cover, turn: 0, flip: false, lit: true, through: false, place: Moves::default() }
     }
 }
 
@@ -344,15 +378,36 @@ impl What {
             What::Screens { .. } | What::Picture { .. } => &["rim", "front", "back"],
             What::Cylinder { .. } => &["around", "top", "bottom"],
             What::Extrude { .. } => &["around", "front", "back"],
+            What::Ball { .. } => &["front", "back"],
+            What::Ring { .. } => &["outside", "front", "inside", "back"],
             _ => &[],
         }
+    }
+    /// All of them: faces and bands of the outline by number, a model's by its materials.
+    pub fn side_names(&self) -> Vec<String> {
+        match self {
+            What::Mesh { faces, .. } => (0..faces.len()).map(|i| i.to_string()).collect(),
+            What::Lathe { points, .. } => (0..points.len().saturating_sub(1)).map(|i| i.to_string()).collect(),
+            What::Model { path } => model::load(path).map(|m| m.mats.iter().map(|m| m.name.clone()).collect()).unwrap_or_default(),
+            w => w.sides().iter().map(|s| s.to_string()).collect(),
+        }
+    }
+    pub fn has_sides(&self) -> bool {
+        !self.sides().is_empty() || matches!(self, What::Mesh { .. } | What::Lathe { .. } | What::Model { .. })
     }
     /// The number of a side.
     pub fn side(&self, name: &str) -> Option<usize> {
         match self {
             What::Mesh { faces, .. } => name.trim().parse().ok().filter(|i| *i < faces.len()),
+            What::Lathe { points, .. } => name.trim().parse().ok().filter(|i| i + 1 < points.len()),
+            What::Model { path } => model::load(path).ok()?.mats.iter().position(|m| m.name.eq_ignore_ascii_case(name.trim())),
             w => w.sides().iter().position(|s| s.eq_ignore_ascii_case(name.trim())),
         }
+    }
+    /// The colour `m` gives `base` at a moment.
+    pub fn tint(m: &Moves, base: [u8; 3], now: &Now, late: f64, own: Option<u64>) -> [f32; 3] {
+        let k = if m.has(P3::Bright) { now.at(m, P3::Bright, late, own) } else { 1.0 };
+        [0, 1, 2].map(|i| if m.has(P3::COLOR[i]) { now.at(m, P3::COLOR[i], late, own) } else { base[i] as f32 / 255.0 } * k)
     }
     /// The track copy `i` plays.
     pub fn track(&self, i: u32) -> Option<u64> {
@@ -485,16 +540,24 @@ pub struct World {
     pub floor: bool,
     pub floor_y: f32,
     pub floor_color: [u8; 3],
+    /// The floor itself isn't there, only the shadows on it (on footage, say).
+    pub floor_clear: bool,
     /// How much of the scene the floor mirrors.
     pub mirror: f32,
     /// Size of the floor's squares (0: none).
     pub grid: f32,
     pub grid_color: [u8; 3],
+    /// How dark the shadows of the light from the sky are (0: none).
+    pub shadows: f32,
+    /// How much screens light what is around them.
+    pub screen_light: f32,
+    /// How long the camera's shutter is open, as a share of a frame: what moves is smeared.
+    pub motion_blur: f32,
 }
 
 impl Default for World {
     fn default() -> Self {
-        Self { sky: true, top: [6, 14, 24], bottom: [10, 40, 62], stars: 0.6, sun: 0.0, sun_color: [255, 150, 80], light_yaw: 30.0, light_pitch: 40.0, ambient: 0.35, fog: 0.02, floor: true, floor_y: 0.0, floor_color: [6, 16, 26], mirror: 0.35, grid: 2.0, grid_color: [20, 90, 130] }
+        Self { sky: true, top: [6, 14, 24], bottom: [10, 40, 62], stars: 0.6, sun: 0.0, sun_color: [255, 150, 80], light_yaw: 30.0, light_pitch: 40.0, ambient: 0.35, fog: 0.02, floor: true, floor_y: 0.0, floor_color: [6, 16, 26], floor_clear: false, mirror: 0.35, grid: 2.0, grid_color: [20, 90, 130], shadows: 0.0, screen_light: 0.0, motion_blur: 0.0 }
     }
 }
 
@@ -509,8 +572,10 @@ pub struct WorldKey {
 }
 
 impl World {
-    fn numbers(&mut self) -> [&mut f32; 9] {
-        [&mut self.stars, &mut self.sun, &mut self.light_yaw, &mut self.light_pitch, &mut self.ambient, &mut self.fog, &mut self.floor_y, &mut self.mirror, &mut self.grid]
+    /// What its numbers are called, in the order of `numbers`.
+    pub const NUMBERS: [&str; 12] = ["Stars", "Glow in the sky", "Light from (round)", "Light from (up)", "Light in the shade", "Fog", "Floor height", "Mirror", "Squares", "Shadows", "Light of screens", "Motion blur"];
+    pub fn numbers(&mut self) -> [&mut f32; 12] {
+        [&mut self.stars, &mut self.sun, &mut self.light_yaw, &mut self.light_pitch, &mut self.ambient, &mut self.fog, &mut self.floor_y, &mut self.mirror, &mut self.grid, &mut self.shadows, &mut self.screen_light, &mut self.motion_blur]
     }
     fn colors(&mut self) -> [&mut [u8; 3]; 5] {
         [&mut self.top, &mut self.bottom, &mut self.sun_color, &mut self.floor_color, &mut self.grid_color]
@@ -598,10 +663,21 @@ impl Space {
             if n.sides.len() > MAX_SIDES {
                 bail!("{}: at most {MAX_SIDES} sides can be different", n.name);
             }
+            if n.sides.iter().any(|s| !s.place.sane()) {
+                bail!("{}: a side has a value that isn't right (keyframes go in order, hits need secs above 0)", n.name);
+            }
             for (i, s) in n.sides.iter().enumerate() {
+                // (a model's are in its file, which may be somewhere else now)
+                if matches!(n.what, What::Model { .. }) {
+                    if s.side.trim().is_empty() || n.sides[..i].iter().any(|o| o.side.eq_ignore_ascii_case(&s.side)) {
+                        bail!("{}: side \"{}\" is there twice, or has no name", n.name, s.side);
+                    }
+                    continue;
+                }
                 let Some(k) = n.what.side(&s.side) else {
                     match &n.what {
                         What::Mesh { faces, .. } => bail!("{}: there is no face {} (they go from 0 to {})", n.name, s.side, faces.len().saturating_sub(1)),
+                        What::Lathe { points, .. } => bail!("{}: there is no band {} (they go from 0, the lowest, to {})", n.name, s.side, points.len().saturating_sub(2)),
                         w if w.sides().is_empty() => bail!("{}: this shape has no sides to set by themselves", n.name),
                         w => bail!("{}: no side {}: {}", n.name, s.side, w.sides().join(", ")),
                     }
@@ -676,7 +752,7 @@ impl Space {
         for id in gone {
             self.remove(id);
         }
-        for m in self.nodes.iter_mut().map(|n| &mut n.place).chain(self.shots.iter_mut().map(|s| &mut s.place)) {
+        for m in self.nodes.iter_mut().flat_map(|n| std::iter::once(&mut n.place).chain(n.sides.iter_mut().map(|s| &mut s.place))).chain(self.shots.iter_mut().map(|s| &mut s.place)) {
             m.hits.retain_mut(|h| match h.track {
                 Some(t) => {
                     h.track = f(t);
@@ -690,7 +766,7 @@ impl Space {
     /// Tracks whose notes it needs.
     pub fn tracks(&self) -> Vec<u64> {
         let mut v: Vec<u64> = self.nodes.iter().flat_map(|n| n.looks()).flat_map(|(_, w)| if let What::Screens { tracks, .. } = w { tracks.clone() } else { vec![] }).collect();
-        v.extend(self.nodes.iter().map(|n| &n.place).chain(self.shots.iter().map(|s| &s.place)).flat_map(|m| m.hits.iter().filter_map(|h| h.track)));
+        v.extend(self.nodes.iter().flat_map(|n| std::iter::once(&n.place).chain(n.sides.iter().map(|s| &s.place))).chain(self.shots.iter().map(|s| &s.place)).flat_map(|m| m.hits.iter().filter_map(|h| h.track)));
         v.sort_unstable();
         v.dedup();
         v
@@ -964,6 +1040,9 @@ pub struct View {
     pub up: V3,
     pub back: V3,
     pub fov: f32,
+    /// How far away it is sharp, and how large the blur far away gets (0 to 1).
+    pub focus: f32,
+    pub blur: f32,
 }
 
 impl View {
@@ -988,7 +1067,7 @@ impl View {
         let back = col(&m, 2);
         let d = v(P3::Dist);
         let m = m.mul(&M34::turn(0.0, 0.0, v(P3::Roll)));
-        View { eye: [0, 1, 2].map(|k| at[k] + back[k] * d), right: col(&m, 0), up: col(&m, 1), back, fov: v(P3::Fov) }
+        View { eye: [0, 1, 2].map(|k| at[k] + back[k] * d), right: col(&m, 0), up: col(&m, 1), back, fov: v(P3::Fov), focus: (d + v(P3::Focus)).max(0.05), blur: v(P3::Blur) }
     }
 }
 
@@ -1033,7 +1112,7 @@ mod tests {
     #[test]
     fn places_and_cameras() {
         // to the picture and back
-        let w = View { eye: [1.0, 2.0, 9.0], right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], back: [0.0, 0.0, 1.0], fov: 60.0 };
+        let w = View { eye: [1.0, 2.0, 9.0], right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], back: [0.0, 0.0, 1.0], fov: 60.0, focus: 1.0, blur: 0.0 };
         let (at, ahead) = w.project([2.0, 3.0, 1.0], 1.5).unwrap();
         let r = w.ray(at, 1.5);
         assert!([0, 1, 2].iter().all(|&i| (w.eye[i] + r[i] * ahead - [2.0, 3.0, 1.0][i]).abs() < 1e-3));

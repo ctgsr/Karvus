@@ -209,6 +209,18 @@ pub trait Plugin: Send {
     fn load_state(&mut self, _data: &[u8]) -> bool {
         false
     }
+    /// Load the state of one program (VST2 plugins tell it from the whole bank's).
+    fn load_program(&mut self, data: &[u8]) -> bool {
+        self.load_state(data)
+    }
+    /// The plugin's own number for a parameter, as other hosts save it.
+    fn param_id(&mut self, index: usize) -> Option<u32> {
+        (index < self.param_count()).then_some(index as u32)
+    }
+    /// A VST2 plugin's unique id and version.
+    fn vst2_id(&self) -> Option<(i32, i32)> {
+        None
+    }
     /// Audio thread, before `process_block`: tempo and song position.
     fn set_transport(&mut self, _t: &Transport) {}
     /// Whether the plugin listens to a sidechain (key) input.

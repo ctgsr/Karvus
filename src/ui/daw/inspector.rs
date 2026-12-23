@@ -360,7 +360,7 @@ fn clip(app: &mut App, ui: &mut Ui, cid: u64) {
     }
 
     // video effects on the clip's picture
-    let fx_cx = fxpanel::FxCx { song: d.project.tracks.iter().map(|t| (t.id, t.name.clone())).collect(), ..Default::default() };
+    let fx_cx = fxpanel::FxCx { song: d.project.names(), ..Default::default() };
     heading("CLIP VIDEO EFFECTS").show(ui, |ui| {
         let Some((t, i)) = d.project.find_clip_mut(cid) else { return };
         let fx = &mut t.clips[i].video_fx;

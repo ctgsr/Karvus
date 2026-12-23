@@ -20,19 +20,24 @@ pub mod compose;
 pub mod export;
 pub mod film;
 pub mod fx;
+pub mod fxgpu;
 pub mod fxlib;
 pub mod gpu;
 pub mod hwenc;
+pub mod marks;
 pub mod mask;
+pub mod matchmove;
 pub mod media;
 pub mod lut;
 pub mod model;
+pub mod formula;
 pub mod motion;
 pub mod scopes;
 pub mod snap;
 pub mod space;
 pub mod stream;
 pub mod sound;
+pub mod study;
 pub mod text;
 pub mod textfx;
 pub mod track;
@@ -57,7 +62,10 @@ pub fn render(snap: &snap::VideoSnap, t: f64, out: &mut media::Image, frames: co
     if gpu_in_use() {
         if let Some(g) = gpu::get() {
             match g.lock().render(snap, t, out, frames) {
-                Ok(()) => return,
+                Ok(()) => {
+                    fxgpu::frame_end();
+                    return;
+                }
                 Err(e) => {
                     eprintln!("karvus: GPU video failed ({e:#}); drawing on the CPU from now on");
                     GPU_FAILED.store(true, Ordering::Relaxed);
@@ -66,6 +74,7 @@ pub fn render(snap: &snap::VideoSnap, t: f64, out: &mut media::Image, frames: co
         }
     }
     compose::render(snap, t, out, frames);
+    fxgpu::frame_end();
 }
 
 pub const VIDEO_EXT: [&str; 10] = ["mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "mpg", "mpeg"];

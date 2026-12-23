@@ -20,6 +20,10 @@ eframe = "0.38.0"
 egui = "0.38.0"
 libloading = "0.9.1"
 miniz_oxide = "0.9.1"
+# projects of other DAWs (the versions the effect library already pulls in)
+flate2 = "1"
+roxmltree = "0.21"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 parking_lot = "0.13.0"
 realfft = "3.5.1"
 raw-window-handle = "0.6.2"
@@ -57,6 +61,8 @@ pollster = "1"
 rayon = "1"
 # the effect library of the video editor (MIT OR Apache-2.0), pinned
 effectcraft-effects = { git = "https://github.com/storytold/effectcraft", rev = "209f24eb7d8f9c735269ba8c1992654211c19e49" }
+effectcraft-gpu = { git = "https://github.com/storytold/effectcraft", rev = "209f24eb7d8f9c735269ba8c1992654211c19e49" }
+effectcraft-render = { git = "https://github.com/storytold/effectcraft", rev = "209f24eb7d8f9c735269ba8c1992654211c19e49" }
 effectcraft-keyframe = { git = "https://github.com/storytold/effectcraft", rev = "209f24eb7d8f9c735269ba8c1992654211c19e49" }
 effectcraft-project = { git = "https://github.com/storytold/effectcraft", rev = "209f24eb7d8f9c735269ba8c1992654211c19e49" }
 effectcraft-raster = { git = "https://github.com/storytold/effectcraft", rev = "209f24eb7d8f9c735269ba8c1992654211c19e49" }

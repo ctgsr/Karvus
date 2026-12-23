@@ -72,7 +72,7 @@ pub fn scan(project: Option<&Path>) -> Vec<Item> {
         }
     }
     let cache = crate::platform::cache_base().join("karvus");
-    for (dir, label) in [(crate::video::media::proxy_dir(), "Video proxies (preview copies)"), (cache.join("finder"), "Find sounds scans")] {
+    for (dir, label) in [(crate::video::media::proxy_dir(), "Video proxies (preview copies)"), (cache.join("finder"), "Find sounds scans"), (crate::video::study::dir(), "What effects learnt about clips")] {
         let b = size(&dir);
         if b > 0 {
             out.push(Item { path: dir, bytes: b, kind: Kind::Cache, label: label.into(), on: true });
