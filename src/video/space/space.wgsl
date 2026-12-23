@@ -121,7 +121,8 @@ struct In {
     @location(6) m2: vec4<f32>,
     @location(7) tint: vec4<f32>,    // rgb, opacity
     @location(8) edge: vec4<f32>,    // rgb, width
-    @location(9) misc: vec4<f32>,    // glow, edge light, kind (0 solid, 1 screen, 2 picture on a solid) + shine / 2, picture's width / height
+    @location(9) misc: vec4<f32>,    // glow, edge light, kind (0 solid, 1 screen, 2 picture on a solid, 3 on one side of it: its colour is edge) + shine / 2, picture's width / height
+    @location(10) fit: vec4<f32>,    // picture's shape against its side's, whole of it (1) or filling it (0), from behind: shows (0) / plain (1) / nothing (2), shines by itself (1)
 };
 struct Out {
     @builtin(position) pos: vec4<f32>,
@@ -132,6 +133,7 @@ struct Out {
     @location(4) @interpolate(flat) tint: vec4<f32>,
     @location(5) @interpolate(flat) edge: vec4<f32>,
     @location(6) @interpolate(flat) misc: vec4<f32>,
+    @location(7) @interpolate(flat) fit: vec4<f32>,
 };
 
 @vertex fn vs(v: In) -> Out {
@@ -153,12 +155,20 @@ struct Out {
     o.tint = v.tint;
     o.edge = v.edge;
     o.misc = v.misc;
+    o.fit = v.fit;
     return o;
 }
 
 @fragment fn fs(i: Out) -> @location(0) vec4<f32> {
     // (sampled before anything can leave: derivatives need every pixel)
-    let t = textureSample(pic, smp, i.uv);
+    var uv = i.uv - 0.5;
+    if ((i.fit.x > 1.0) == (i.fit.y < 0.5)) { uv.x /= i.fit.x; } else { uv.y *= i.fit.x; }
+    var t = textureSample(pic, smp, uv + 0.5);
+    if (i.fit.y > 0.5 && max(abs(uv.x), abs(uv.y)) > 0.5001) { t = vec4<f32>(0.0, 0.0, 0.0, i.color.a); }
+    var eye = g.eye.xyz;
+    if (g.misc.y > 0.5) { eye.y = 2.0 * g.misc.x - eye.y; }
+    let behind = dot(i.normal, eye - i.world) < 0.0;
+    if (behind && i.fit.z > 1.5) { discard; }
     if (g.misc.y > 0.5 && i.world.y < g.misc.x) { discard; }
     var c: vec3<f32>;
     var a = i.tint.a;
@@ -178,16 +188,23 @@ struct Out {
         let k = g.light.w + (1.0 - g.light.w) * (0.75 * max(dot(n, l), 0.0) + 0.25 * (0.5 + 0.5 * n.y));
         let v = normalize(g.eye.xyz - i.world);
         let rim = pow(1.0 - abs(dot(n, v)), 4.0) * 0.12;
-        let base = select(i.color.rgb * i.tint.rgb, i.edge.rgb * (0.45 + i.misc.y), kind == 1.0);
+        var base = select(i.color.rgb * i.tint.rgb, i.edge.rgb * (0.45 + i.misc.y), kind == 1.0);
+        if (kind == 3.0) { base = i.edge.rgb; }
         let shine = fract(i.misc.z) * 2.0;
         var skin = base;
         if (kind == 2.0) {
             // see-through parts of the picture show the solid's colour
             skin = mix(base, t.rgb * i.tint.rgb, t.a);
         }
+        var screen = 0.0;
+        if (kind == 3.0 && !(behind && i.fit.z > 0.5)) {
+            screen = t.a * i.fit.w;
+            skin = mix(base, t.rgb * i.tint.rgb, t.a);
+        }
         // turned to the eye, so thin shapes are lit from both sides
         let m = select(n, -n, dot(n, v) < 0.0);
         c = skin * (k + i.misc.x + lamps(i.world, m, v, 0.0)) + rim * k;
+        c = mix(c, t.rgb * i.tint.rgb * (1.0 + i.misc.x), screen);
         let r = reflect(-v, m);
         c += shine * (pow(max(dot(r, l), 0.0), 40.0) * 0.9 + sky(r) * (0.15 + 0.5 * pow(1.0 - abs(dot(n, v)), 3.0)));
         c += shine * lamps(i.world, m, v, 1.0) * 0.4;

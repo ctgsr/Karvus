@@ -2,14 +2,16 @@
 //! CPU version: without a graphics card the system's software adapter is tried (Windows has
 //! one, on Linux it is Mesa's), and with none at all the clip shows nothing.
 
-use super::mesh::{self, Mesh, Vertex};
-use super::{items, view, Item, Now, SpaceSnap, What, M34, V3};
+use super::mesh::{self, Vertex};
+use super::{items, view, Item, Node, Now, SpaceSnap, What, M34, V3};
+use crate::video::model::Fit;
 use crate::video::compose::{self, Frames};
 use crate::video::media::Image;
 use crate::video::snap::VideoSnap;
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -44,11 +46,14 @@ struct Inst {
     tint: [f32; 4],
     edge: [f32; 4],
     misc: [f32; 4],
+    fit: [f32; 4],
 }
 
 struct GpuMesh {
     buf: wgpu::Buffer,
-    n: u32,
+    /// All of it, or the rest and the sides that are different (`mesh::Sided`).
+    parts: Vec<Range<u32>>,
+    spans: Vec<[V3; 2]>,
     used: u64,
 }
 
@@ -120,7 +125,8 @@ struct Shown {
     lit: f32,
 }
 
-type PicKey = (usize, u64);
+/// Object, which of its pictures (`Node::looks`), track.
+type PicKey = (usize, usize, u64);
 
 fn dot(a: V3, b: V3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -133,33 +139,35 @@ fn pictures(snap: &VideoSnap, s: &SpaceSnap, list: &[Item], v: &super::View, t: 
     let zoom = h as f32 * 0.5 / (v.fov.to_radians() * 0.5).tan();
     for i in list {
         let n = &s.space.nodes[i.node];
-        if !n.shows().is_screen() && !matches!(n.shows(), What::Text(_)) {
-            continue;
-        }
         let d = mesh::sub(i.m.pos(), v.eye);
         let ahead = -dot(d, v.back);
-        let tall = dot([i.m.0[0][1], i.m.0[1][1], i.m.0[2][1]], [i.m.0[0][1], i.m.0[1][1], i.m.0[2][1]]).sqrt();
-        let px = if ahead < -tall * 2.0 { 0.0 } else { tall * zoom / ahead.max(tall * 0.4).max(0.05) };
-        let e = need.entry((i.node, i.track.unwrap_or(0))).or_default();
-        *e = e.max(px);
+        let long = |c: usize| (0..3).map(|r| i.m.0[r][c] * i.m.0[r][c]).sum::<f32>().sqrt();
+        for (slot, w) in n.looks().filter(|(_, w)| w.is_screen() || matches!(w, What::Text(_))) {
+            // (a side can be as high as the shape is deep)
+            let tall = if slot == 0 { long(1) } else { long(0).max(long(1)).max(long(2)) };
+            let px = if ahead < -tall * 2.0 { 0.0 } else { tall * zoom / ahead.max(tall * 0.4).max(0.05) };
+            let e = need.entry((i.node, slot, w.track(i.copy).unwrap_or(0))).or_default();
+            *e = e.max(px);
+        }
     }
     let sizes = [90u32, 180, 270, 360, 540, 720, 1080];
     let work: Vec<(PicKey, f32)> = need.into_iter().filter(|(_, px)| *px > 1.0).collect();
     let one = |&(key, px): &(PicKey, f32)| -> (PicKey, Shown) {
         let n = &s.space.nodes[key.0];
-        let shown = match n.shows() {
+        let Some((_, w)) = n.looks().find(|l| l.0 == key.1) else { return (key, Shown { img: None, lit: 1.0 }) };
+        let shown = match w {
             What::Screens { voice, dim, .. } => {
                 let ph = sizes.into_iter().find(|x| *x as f32 >= px).unwrap_or(1080);
                 let w = (ph as f32 * mesh::SCREEN_W).round() as u32;
-                let (img, lit) = snap.layer(key.1).and_then(|l| compose::cell_image(snap, l, *voice, t, (w, ph), frames)).map_or((None, 0.0), |(i, l)| (Some(i), l));
+                let (img, lit) = snap.layer(key.2).and_then(|l| compose::cell_image(snap, l, *voice, t, (w, ph), frames)).map_or((None, 0.0), |(i, l)| (Some(i), l));
                 Shown { img, lit: dim + (1.0 - dim) * lit }
             }
             What::Picture { from, .. } => {
                 let start = snap.tempo.secs(s.beat.max(0.0));
                 let at = if s.beat < 0.0 { t + snap.tempo.dur(0.0, -s.beat) } else { t - start } + from;
-                Shown { img: n.shows().source().and_then(|p| frames(&p)?.frame_at(at.max(0.0))), lit: 1.0 }
+                Shown { img: w.source().and_then(|p| frames(&p)?.frame_at(at.max(0.0))), lit: 1.0 }
             }
-            _ => Shown { img: n.shows().source().and_then(|p| frames(&p)?.frame_at(0.0)), lit: 1.0 },
+            _ => Shown { img: w.source().and_then(|p| frames(&p)?.frame_at(0.0)), lit: 1.0 },
         };
         (key, shown)
     };
@@ -207,6 +215,7 @@ fn rgb(c: [u8; 3], a: f32) -> [f32; 4] {
 struct Batch {
     mesh: String,
     pic: usize,
+    part: usize,
     from: u32,
     to: u32,
     solid: bool,
@@ -236,7 +245,7 @@ impl Space3d {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("3d"), bind_group_layouts: &[Some(&globals), Some(&pic)], immediate_size: 0 });
         const V: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4];
-        const I: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4];
+        const I: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4];
         let bufs = [
             Some(wgpu::VertexBufferLayout { array_stride: size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &V }),
             Some(wgpu::VertexBufferLayout { array_stride: size_of::<Inst>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &I }),
@@ -267,15 +276,20 @@ impl Space3d {
         Ok(Self { device, queue, sky, floor, solid, clear, globals, pic, sampler, white: Arc::new(white), meshes: HashMap::new(), pics: HashMap::new(), frame: 0 })
     }
 
-    fn mesh(&mut self, key: &str, what: &What) {
+    fn mesh(&mut self, key: &str, n: &Node) {
         if let Some(m) = self.meshes.get_mut(key) {
             if let Some(m) = m {
                 m.used = self.frame;
             }
             return;
         }
-        let built: Option<Mesh> = match mesh::build(what) {
-            Ok(m) if !m.is_empty() => Some(m),
+        let made = if n.sides.is_empty() {
+            mesh::build(&n.what).map(|m| mesh::Sided { parts: vec![0..m.len() as u32], spans: vec![[[0.0; 3]; 2]], mesh: m })
+        } else {
+            mesh::sided(&n.what, &n.sides)
+        };
+        let built = match made {
+            Ok(m) if !m.mesh.is_empty() => Some(m),
             Ok(_) => None,
             Err(e) => {
                 eprintln!("karvus: 3D model: {e:#}");
@@ -283,10 +297,10 @@ impl Space3d {
             }
         };
         let gpu = built.map(|m| {
-            let bytes: &[u8] = bytemuck::cast_slice(&m);
+            let bytes: &[u8] = bytemuck::cast_slice(&m.mesh);
             let buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("mesh"), size: bytes.len() as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
             self.queue.write_buffer(&buf, 0, bytes);
-            GpuMesh { buf, n: m.len() as u32, used: self.frame }
+            GpuMesh { buf, parts: m.parts, spans: m.spans, used: self.frame }
         });
         self.meshes.insert(key.to_string(), gpu);
     }
@@ -360,20 +374,19 @@ impl Space3d {
     #[allow(clippy::too_many_arguments)]
     fn draw_inner(&mut self, s: &SpaceSnap, now: &Now, list: &[Item], v: &super::View, pics: &HashMap<PicKey, Shown>, w: u32, h: u32) -> Result<Image> {
         // solid things in any order, see-through ones from the back
-        let mut todo: Vec<(bool, f32, String, usize, Inst)> = Vec::with_capacity(list.len());
-        let keys: Vec<String> = s.space.nodes.iter().map(|n| mesh_key(&n.what)).collect();
+        let mut todo: Vec<(bool, f32, &str, usize, usize, Inst)> = Vec::with_capacity(list.len());
+        let keys: Vec<String> = s.space.nodes.iter().map(mesh_key).collect();
         for i in list {
             let n = &s.space.nodes[i.node];
-            self.mesh(&keys[i.node], &n.what);
-            if !matches!(self.meshes.get(&keys[i.node]), Some(Some(_))) {
-                continue;
-            }
+            self.mesh(&keys[i.node], n);
+            let Some(Some(gpu)) = self.meshes.get(&keys[i.node]) else { continue };
+            let spans = gpu.spans.clone();
             let screen = n.what.is_screen();
             let skin = n.what.is_solid() && n.skin.is_some();
             let mut tint = rgb(n.color, i.opacity);
             let mut pic = self.white.clone();
             let mut ends = i.opacity < 0.999;
-            if let (true, Some(p)) = (screen || skin || matches!(n.what, What::Text(_)), pics.get(&(i.node, i.track.unwrap_or(0)))) {
+            if let (true, Some(p)) = (screen || skin || matches!(n.what, What::Text(_)), pics.get(&(i.node, 0, i.track.unwrap_or(0)))) {
                 let lit = if p.img.is_some() { p.lit } else { 0.03 };
                 tint = [tint[0] * lit, tint[1] * lit, tint[2] * lit, tint[3]];
                 pic = p.img.clone().unwrap_or(pic);
@@ -388,18 +401,61 @@ impl Space3d {
             let aspect = mesh::SCREEN_W * len(0) / len(1).max(1e-6);
             let edge = rgb(n.edge_of(i.track), if screen { n.edge_width.max(0.0) } else { 0.0 });
             let pic = self.picture(&pic);
-            todo.push((!ends, dot(d, d), keys[i.node].clone(), pic, Inst { m: i.m.0, tint, edge, misc: [i.glow, i.edge, if skin { 2.0 } else { screen as u8 as f32 } + n.shine.clamp(0.0, 0.99) * 0.5, aspect] }));
-        }
-        todo.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| if a.0 { a.2.cmp(&b.2).then(a.3.cmp(&b.3)) } else { b.1.total_cmp(&a.1) }));
-        let mut batches: Vec<Batch> = Vec::new();
-        for (k, (solid, _, mesh, pic, _)) in todo.iter().enumerate() {
-            let k = k as u32;
-            match batches.last_mut().filter(|b| b.solid == *solid && b.mesh == *mesh && b.pic == *pic) {
-                Some(b) => b.to = k + 1,
-                None => batches.push(Batch { mesh: mesh.clone(), pic: *pic, from: k, to: k + 1, solid: *solid }),
+            let shine = n.shine.clamp(0.0, 0.99) * 0.5;
+            // (a screen without its back only shows from the front)
+            let thin = screen && n.sides.iter().any(|s| s.hide);
+            let whole = Inst { m: i.m.0, tint, edge, misc: [i.glow, i.edge, if skin { 2.0 } else { screen as u8 as f32 } + shine, aspect], fit: [1.0, 0.0, if thin { 2.0 } else { 0.0 }, 0.0] };
+            todo.push((!ends, dot(d, d), &keys[i.node], 0, pic, whole));
+            for (k, side) in n.sides.iter().enumerate().filter(|s| !s.1.hide) {
+                let shown = side.skin.as_ref().and_then(|w| Some((w, pics.get(&(i.node, k + 1, w.track(i.copy).unwrap_or(0)))?)));
+                let color = rgb(side.color.unwrap_or(n.color), i.opacity);
+                let (mut inst, mut pic) = (whole, self.white.clone());
+                let mut ends = i.opacity < 0.999;
+                inst.edge[3] = if side.skin.is_some() { edge[3] } else { 0.0 };
+                match (shown, &side.skin) {
+                    (Some((w, p)), _) if p.img.is_some() || w.is_screen() => {
+                        let lit = if p.img.is_some() { p.lit } else { 0.03 };
+                        let c = if screen { color } else { [1.0; 4] };
+                        inst.tint = [c[0] * lit, c[1] * lit, c[2] * lit, i.opacity];
+                        pic = p.img.clone().unwrap_or(pic);
+                        ends |= screen && matches!(w, What::Text(_));
+                        // how wide the picture is against the side it is on
+                        let [a, b] = spans.get(k + 1).copied().unwrap_or_default().map(|v| [0, 1, 2].map(|r| (0..3).map(|c| i.m.0[r][c] * v[c]).sum::<f32>()));
+                        let (a, b) = (mesh::len(a), mesh::len(b));
+                        let wide = if a > 1e-6 && b > 1e-6 && side.fit != Fit::Stretch { pic.w as f32 / pic.h.max(1) as f32 * b / a } else { 1.0 };
+                        inst.fit = [wide, (side.fit == Fit::Contain) as u8 as f32, if side.through { 0.0 } else if thin { 2.0 } else { 1.0 }, side.lit as u8 as f32];
+                        if !screen {
+                            inst.edge = color;
+                            inst.misc[2] = 3.0 + shine;
+                        }
+                    }
+                    // screens without a track are dark, texts that aren't there yet nothing
+                    (_, Some(w)) if w.is_screen() && screen => inst.tint = [0.0, 0.0, 0.0, i.opacity],
+                    (_, Some(w)) if w.is_screen() => {
+                        inst.tint = [0.02, 0.02, 0.02, i.opacity];
+                        inst.misc[2] = shine;
+                    }
+                    (_, Some(_)) if screen => continue,
+                    _ => {
+                        inst.tint = color;
+                        // (the plain back of a screen is like its rim)
+                        inst.misc[2] = if screen && side.color.is_none() { 1.0 } else { 0.0 } + shine;
+                    }
+                }
+                let pic = self.picture(&pic);
+                todo.push((!ends, dot(d, d), &keys[i.node], k + 1, pic, inst));
             }
         }
-        let insts: Vec<Inst> = todo.iter().map(|t| t.4).collect();
+        todo.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| if a.0 { a.2.cmp(b.2).then(a.3.cmp(&b.3)).then(a.4.cmp(&b.4)) } else { b.1.total_cmp(&a.1) }));
+        let mut batches: Vec<Batch> = Vec::new();
+        for (k, (solid, _, mesh, part, pic, _)) in todo.iter().enumerate() {
+            let k = k as u32;
+            match batches.last_mut().filter(|b| b.solid == *solid && b.mesh == *mesh && b.part == *part && b.pic == *pic) {
+                Some(b) => b.to = k + 1,
+                None => batches.push(Batch { mesh: mesh.to_string(), part: *part, pic: *pic, from: k, to: k + 1, solid: *solid }),
+            }
+        }
+        let insts: Vec<Inst> = todo.iter().map(|t| t.5).collect();
         let white = self.picture(&self.white.clone());
         let ib = (!insts.is_empty()).then(|| {
             let bytes: &[u8] = bytemuck::cast_slice(&insts);
@@ -476,7 +532,9 @@ impl Space3d {
                     pass.set_pipeline(if b.solid { &self.solid } else { &self.clear });
                     pass.set_bind_group(1, &self.pics[&b.pic].bg, &[]);
                     pass.set_vertex_buffer(0, m.buf.slice(..));
-                    pass.draw(0..m.n, b.from..b.to);
+                    if let Some(r) = m.parts.get(b.part).filter(|r| !r.is_empty()) {
+                        pass.draw(r.clone(), b.from..b.to);
+                    }
                 }
             };
             if mirror > 0.0 && above {
@@ -506,14 +564,19 @@ impl Space3d {
 }
 
 /// What a mesh depends on.
-fn mesh_key(w: &What) -> String {
-    match w {
+fn mesh_key(n: &Node) -> String {
+    let whole = match &n.what {
         What::Screens { .. } | What::Picture { .. } => "screen".into(),
         What::Text(_) => "text".into(),
         // (a model that was changed on disk is read again)
         What::Model { path } => format!("{}|{:?}", path.display(), std::fs::metadata(path).ok().and_then(|m| Some((m.modified().ok()?, m.len())))),
         w => format!("{w:?}"),
+    };
+    if n.sides.is_empty() {
+        return whole;
     }
+    let sides: Vec<_> = n.sides.iter().map(|s| (n.what.side(&s.side), s.turn, s.flip, s.hide, s.skin.is_some())).collect();
+    format!("{whole}|{sides:?}")
 }
 
 /// Half as big.
@@ -595,6 +658,62 @@ mod tests {
         s.space.nodes.push(Node { id: 2, color: [0, 255, 0], ..Node::new("l", What::Light, Moves::of(&[(P3::Z, 2.0)])) });
         let lit = px(&render(&v, &s, 0.0, 320, 180, &|_| None).unwrap(), 0.5, 0.5);
         assert!(lit[1] > dark[1] + 80 && lit[0] < dark[0] + 20, "{dark:?} {lit:?}");
+    }
+
+    /// Each side of a cube with a picture of its own, upright as seen from there; a screen that
+    /// only shows on its front.
+    #[test]
+    fn sides_by_themselves() {
+        use super::super::Side;
+        if !works() {
+            return;
+        }
+        // red on the left half, green on the upper half
+        let mut img = Image::new(64, 64);
+        for (k, p) in img.px.chunks_exact_mut(4).enumerate() {
+            p.copy_from_slice(&[if k % 64 < 32 { 255 } else { 0 }, if k / 64 < 32 { 255 } else { 0 }, 0, 255]);
+        }
+        let src = crate::video::media::Source::image(img, "a.png".into());
+        let pic = || Some(What::Picture { path: "a.png".into(), from: 0.0 });
+        let side = |name: &str| Side { side: name.into(), skin: pic(), ..Default::default() };
+        let world = World { sky: false, floor: false, ambient: 1.0, ..Default::default() };
+        let (v, mut s) = empty(Space { world, nodes: vec![Node { color: [0, 0, 255], ..Node::new("c", What::Cube, Moves::default()) }], shots: vec![Shot::default()], ..Default::default() });
+        let mut look = |sides: Vec<Side>, yaw: f32, pitch: f32| {
+            s.space.nodes[0].sides = sides;
+            s.space.check().unwrap();
+            s.space.shots[0].place = Moves::of(&[(P3::Dist, 2.0), (P3::Yaw, yaw), (P3::Pitch, pitch)]);
+            let i = render(&v, &s, 0.0, 320, 180, &|_| Some(src.clone())).unwrap();
+            [px(&i, 0.42, 0.35), px(&i, 0.58, 0.35), px(&i, 0.42, 0.65), px(&i, 0.58, 0.65)].map(|p| [p[0] > 128, p[1] > 128, p[2] > 128, p[3] > 128])
+        };
+        let upright = [[true, true, false, true], [false, true, false, true], [true, false, false, true], [false, false, false, true]];
+        let blue = [[false, false, true, true]; 4];
+        for (name, yaw, pitch) in [("front", 0.0, 0.0), ("right", 90.0, 0.0), ("back", 180.0, 0.0), ("left", 270.0, 0.0), ("top", 0.0, 90.0), ("bottom", 0.0, -90.0)] {
+            assert_eq!(look(vec![side(name)], yaw, pitch), upright, "{name}");
+            // no other side has it
+            assert_eq!(look(vec![side(name)], yaw + 180.0, -pitch), if pitch == 0.0 { blue } else { look(vec![], 0.0, 0.0) }, "behind {name}");
+        }
+        let turned = look(vec![Side { turn: 90, ..side("front") }], 0.0, 0.0);
+        assert_eq!(turned, [upright[2], upright[0], upright[3], upright[1]], "a quarter to the right");
+        assert_eq!(look(vec![Side { flip: true, ..side("front") }], 0.0, 0.0), [upright[1], upright[0], upright[3], upright[2]]);
+        // open at the front: the inner side of the back, plain or with its picture mirrored
+        let open = Side { side: "front".into(), hide: true, ..Default::default() };
+        assert_eq!(look(vec![open.clone(), side("back")], 0.0, 0.0), blue);
+        assert_eq!(look(vec![open, Side { through: true, ..side("back") }], 0.0, 0.0), [upright[1], upright[0], upright[3], upright[2]]);
+        // a screen: on both sides, only in front with a plain back, and thin
+        s.space.nodes[0] = Node { edge: [0, 0, 100], ..Node::new("p", What::Picture { path: "a.png".into(), from: 0.0 }, Moves::default()) };
+        let mut look = |back: Option<Side>, yaw: f32| {
+            s.space.nodes[0].sides = back.into_iter().collect();
+            s.space.shots[0].place = Moves::of(&[(P3::Dist, 1.5), (P3::Yaw, yaw)]);
+            px(&render(&v, &s, 0.0, 320, 180, &|_| Some(src.clone())).unwrap(), 0.4, 0.4)
+        };
+        let back = || Side { side: "back".into(), ..Default::default() };
+        let yellow = |p: [u8; 4]| p[0] > 200 && p[1] > 200;
+        assert!(yellow(look(None, 0.0)) && yellow(look(None, 180.0)));
+        let b = look(Some(back()), 180.0);
+        assert!(yellow(look(Some(back()), 0.0)) && !yellow(b) && b[0] < 60 && b[3] == 255, "{b:?}");
+        let thin = Side { hide: true, ..back() };
+        assert!(yellow(look(Some(thin.clone()), 0.0)));
+        assert_eq!(look(Some(thin), 180.0)[3], 0);
     }
 
     #[test]

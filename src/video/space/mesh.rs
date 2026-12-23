@@ -1,7 +1,8 @@
 //! Meshes of the 3D scene: solids, turned and extruded outlines, and .obj models.
 
-use super::{What, V3};
+use super::{Side, What, V3};
 use anyhow::{anyhow, bail, Result};
+use std::ops::Range;
 use std::path::Path;
 
 #[repr(C)]
@@ -415,9 +416,125 @@ pub fn build(w: &What) -> Result<Mesh> {
     })
 }
 
+/// A mesh with some sides apart: the rest first, then each of `sides`, by their vertices.
+pub struct Sided {
+    pub mesh: Mesh,
+    pub parts: Vec<Range<u32>>,
+    /// The ways across and up a side's picture, as long as the side (0: not known).
+    pub spans: Vec<[V3; 2]>,
+}
+
+/// Which side each triangle is of (as `What::side` numbers them).
+fn side_of(w: &What, m: &Mesh) -> Vec<usize> {
+    let n = m.len() / 3;
+    match w {
+        What::Cube => (0..n).map(|i| i / 2).collect(),
+        What::Screens { .. } | What::Picture { .. } => (0..n).map(|i| if i < 8 { 0 } else { 1 + (i - 8) / 2 }).collect(),
+        What::Cylinder { .. } => m.chunks_exact(3).map(|t| if t.iter().all(|v| v.pos[1] > 1.0 - 1e-4) { 1 } else if t.iter().all(|v| v.pos[1] < 1e-4) { 2 } else { 0 }).collect(),
+        What::Extrude { .. } => m.chunks_exact(3).map(|t| if t.iter().all(|v| v.pos[2] > 0.4999) { 1 } else if t.iter().all(|v| v.pos[2] < -0.4999) { 2 } else { 0 }).collect(),
+        What::Mesh { faces, .. } => faces.iter().enumerate().flat_map(|(i, f)| std::iter::repeat_n(i, f.len().saturating_sub(2))).collect(),
+        _ => vec![usize::MAX; n],
+    }
+}
+
+/// The mesh of `w` with `sides` apart, each filled by its own picture.
+pub fn sided(w: &What, sides: &[Side]) -> Result<Sided> {
+    let all = build(w)?;
+    let of = side_of(w, &all);
+    if of.len() * 3 != all.len() {
+        bail!("this shape's sides can't be told apart");
+    }
+    let screen = w.is_screen();
+    let open = screen && sides.iter().any(|s| s.hide);
+    let nums: Vec<Option<usize>> = sides.iter().map(|s| w.side(&s.side)).collect();
+    let mut out = Sided { mesh: Mesh::with_capacity(all.len()), parts: Vec::new(), spans: Vec::new() };
+    for (t, k) in all.chunks_exact(3).zip(&of) {
+        // (a screen without its back is a thin one, without a rim)
+        if !nums.contains(&Some(*k)) && !(open && *k == 0) {
+            out.mesh.extend(t);
+        }
+    }
+    out.parts.push(0..out.mesh.len() as u32);
+    out.spans.push([[0.0; 3]; 2]);
+    for (s, k) in sides.iter().zip(nums) {
+        let from = out.mesh.len();
+        let mut part: Mesh = all.chunks_exact(3).zip(&of).filter(|(_, x)| Some(**x) == k && !s.hide).flat_map(|(t, _)| t.iter().copied()).collect();
+        let mut span = fill(w, k.unwrap_or(0), &mut part);
+        let quarters = (s.turn as f32 / 90.0).round() as i32;
+        for v in part.iter_mut() {
+            let mut q = [v.uv[0] - 0.5, v.uv[1] - 0.5];
+            for _ in 0..quarters.rem_euclid(4) {
+                q = [q[1], -q[0]];
+            }
+            v.uv = [if s.flip { 0.5 - q[0] } else { 0.5 + q[0] }, 0.5 + q[1]];
+            v.color = if screen && s.skin.is_some() { [1.0; 4] } else { WHITE };
+        }
+        if quarters % 2 != 0 {
+            span.reverse();
+        }
+        out.mesh.append(&mut part);
+        out.parts.push(from as u32..out.mesh.len() as u32);
+        out.spans.push(span);
+    }
+    Ok(out)
+}
+
+/// Lay a picture over the whole of a side, upright as seen from outside.
+fn fill(w: &What, side: usize, m: &mut Mesh) -> [V3; 2] {
+    match w {
+        What::Cylinder { top, .. } if side == 0 => {
+            m.iter_mut().for_each(|v| v.uv[1] = 1.0 - v.pos[1]);
+            return [[std::f32::consts::PI * (1.0 + top.clamp(0.0, 4.0)) * 0.5, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        }
+        // (each wall has the picture once)
+        What::Extrude { .. } if side == 0 => return [[0.0; 3]; 2],
+        What::Screens { .. } | What::Picture { .. } if side == 0 => return [[0.0; 3]; 2],
+        _ => {}
+    }
+    let dot = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let n = m.chunks_exact(3).map(|t| cross(sub(t[1].pos, t[0].pos), sub(t[2].pos, t[0].pos))).fold([0.0f32; 3], |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]]);
+    if m.is_empty() || len(n) < 1e-12 {
+        return [[0.0; 3]; 2];
+    }
+    let n = norm(n);
+    // up is up; on level sides it is away from the front (the bottom: towards it)
+    let up = if n[1].abs() > 0.999 { [0.0, 0.0, -n[1].signum()] } else { [0.0, 1.0, 0.0] };
+    let k = dot(up, n);
+    let up = norm([up[0] - n[0] * k, up[1] - n[1] * k, up[2] - n[2] * k]);
+    let right = cross(up, n);
+    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for v in m.iter_mut() {
+        v.uv = [dot(v.pos, right), dot(v.pos, up)];
+        for c in 0..2 {
+            (lo[c], hi[c]) = (lo[c].min(v.uv[c]), hi[c].max(v.uv[c]));
+        }
+    }
+    let size = [0, 1].map(|c| (hi[c] - lo[c]).max(1e-6));
+    m.iter_mut().for_each(|v| v.uv = [(v.uv[0] - lo[0]) / size[0], 1.0 - (v.uv[1] - lo[1]) / size[1]]);
+    [right.map(|x| x * size[0]), up.map(|x| x * size[1])]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every side of every shape is found, and none of the shape is lost.
+    #[test]
+    fn sides_are_apart() {
+        let l = What::Extrude { points: vec![[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [1.0, 1.0], [1.0, 2.0], [0.0, 2.0]] };
+        for w in [What::Cube, What::Cylinder { top: 1.0, sides: 24 }, What::Cylinder { top: 0.5, sides: 5 }, l, What::Picture { path: "x".into(), from: 0.0 }, to_own(&What::Cube).unwrap()] {
+            let n = build(&w).unwrap().len();
+            let names: Vec<String> = if let What::Mesh { faces, .. } = &w { (0..faces.len()).map(|i| i.to_string()).collect() } else { w.sides().iter().map(|s| s.to_string()).collect() };
+            let mut all = 0;
+            for side in names {
+                let s = sided(&w, &[Side { side: side.clone(), ..Default::default() }]).unwrap();
+                assert!(s.parts[1].len() >= 3 && s.parts[0].len() + s.parts[1].len() == n, "{w:?} {side}");
+                all += s.parts[1].len();
+                assert!(s.mesh.iter().all(|v| v.uv.iter().all(|x| (-1e-3..=1.001).contains(x))), "{w:?} {side}");
+            }
+            assert_eq!(all, n, "{w:?}");
+        }
+    }
 
     #[test]
     fn solids_and_models() {

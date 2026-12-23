@@ -466,6 +466,12 @@ mod tests {
         assert_eq!((&n[1]["parent"], &n[2]["parent"], &n[2]["color"][0], &n[0]["move"]["hits"][0]["track"], &n[1]["skin"]["screens"]["tracks"][0]), (&n[0]["id"], &n[1]["id"], &json!(255), &t["track"], &t["track"]), "{c}");
         let (err, _) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [{ "op": "set_node", "clip": clip, "node": "Arm", "set": { "parent": "Lamp" } }] }));
         assert!(err, "a loop");
+        // a cube with a screen on one side, tracks by name
+        let (err, v) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [{ "op": "add_node", "clip": clip, "node": { "name": "Box", "what": "cube", "sides": [{ "side": "front", "skin": { "screens": { "tracks": ["lead"] } } }, { "side": "back", "hide": true }] } }] }));
+        assert!(!err, "{v}");
+        assert_eq!(daw.project.video.film.clip(clip).unwrap().space().unwrap().tracks(), [t["track"].as_u64().unwrap()]);
+        let (err, v) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [{ "op": "set_node", "clip": clip, "node": "Box", "set": { "sides": [{ "side": "inside" }] } }] }));
+        assert!(err && v.to_string().contains("front"), "{v}");
         // one keyframe at a time, by name
         let key = |at: f64, v: f64| json!({ "op": "set_scene_key", "clip": clip, "node": "arm", "prop": "yaw", "at": at, "value": v });
         let (err, v) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [key(0.0, 0.0), key(2.0, 90.0), { "op": "remove_scene_key", "clip": clip, "node": "Arm", "prop": "yaw", "at": 0 }] }));

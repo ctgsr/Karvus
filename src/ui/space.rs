@@ -9,11 +9,11 @@ use super::theme::*;
 use super::HintExt;
 use crate::daw::DawState;
 use crate::video::film::FilmKind;
-use crate::video::model::Ease;
+use crate::video::model::{Ease, Fit};
 use crate::video::motion::KEY_EPS;
 use crate::video::film::Pic as FilmPic;
 use crate::video::snap::VideoSnap;
-use crate::video::space::{self, mesh, Copies, Layout, Moves, Node, Now, Push, Shot, Space, SpaceSnap, View, What, World, WorldKey, M34, P3, V3};
+use crate::video::space::{self, mesh, Copies, Layout, Moves, Node, Now, Push, Shot, Side, Space, SpaceSnap, View, What, World, WorldKey, M34, P3, V3};
 use egui::{pos2, vec2, Align2, Color32, Pos2, Rect, RichText, Sense, Stroke, Ui};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1144,11 +1144,20 @@ fn node(d: &mut DawState, ui: &mut Ui, n: &mut Node, beat: f64, tracks: &[(u64, 
         ui.menu_button("Make it…", |ui| {
             if let Some(w) = what_menu(ui, d) {
                 n.what = w;
+                n.sides.retain(|s| n.what.side(&s.side).is_some());
             }
         });
         if n.what.is_solid() && !matches!(n.what, What::Mesh { .. }) && ui.button("To own shape").hint("Points and faces to change by hand").clicked() {
             match mesh::to_own(&n.what) {
-                Ok(w) => n.what = w,
+                Ok(w) => {
+                    // (its faces are in the order of a cube's sides; other shapes' are cut up)
+                    if n.what == What::Cube {
+                        n.sides.iter_mut().for_each(|s| s.side = What::Cube.side(&s.side).unwrap_or(0).to_string());
+                    } else {
+                        n.sides.clear();
+                    }
+                    n.what = w;
+                }
                 Err(e) => d.status = Some(format!("{e:#}")),
             }
         }
@@ -1163,7 +1172,15 @@ fn node(d: &mut DawState, ui: &mut Ui, n: &mut Node, beat: f64, tracks: &[(u64, 
         .hint("The object it belongs to: it moves, turns and is copied with it");
     });
     if !matches!(n.what, What::Group | What::Cube | What::Light) {
+        let was = (!n.sides.is_empty()).then(|| n.what.clone());
         icons::section(ui, "shape", icon(&n.what), n.what.label(), true, |ui| made_of(ui, &mut n.what, &video, &mut d.film_ui.space.points));
+        if let Some(was) = was.filter(|w| *w != n.what) {
+            follow_faces(&was, &n.what, &mut n.sides);
+        }
+    }
+    if n.what.is_screen() || !n.what.sides().is_empty() || matches!(n.what, What::Mesh { .. }) {
+        let open = !n.sides.is_empty() || n.what == What::Cube;
+        icons::section(ui, "sides", Icon::Cube, "Sides", open, |ui| sides(ui, n, &video, &d.film_ui.space.points));
     }
     let own = matches!(n.shows(), What::Screens { .. });
     let mut go = None;
@@ -1208,6 +1225,153 @@ fn node(d: &mut DawState, ui: &mut Ui, n: &mut Node, beat: f64, tracks: &[(u64, 
     }
     icons::section(ui, "copies", Icon::Grid, "Copies", n.copies.n > 1, |ui| copies(ui, &mut n.copies));
     go
+}
+
+/// Sides set by themselves stay on their faces when an own shape was changed.
+fn follow_faces(was: &What, now: &What, sides: &mut Vec<Side>) {
+    let (What::Mesh { points: p0, faces: f0, .. }, What::Mesh { points: p1, faces: f1, .. }) = (was, now) else {
+        sides.retain(|s| now.side(&s.side).is_some());
+        return;
+    };
+    let at = |p: &[V3], f: &[u32]| -> Vec<[u32; 3]> { f.iter().map(|i| p[*i as usize].map(f32::to_bits)).collect() };
+    let (old, new): (Vec<_>, Vec<_>) = (f0.iter().map(|f| at(p0, f)).collect(), f1.iter().map(|f| at(p1, f)).collect());
+    sides.retain_mut(|s| {
+        let Some(i) = was.side(&s.side) else { return false };
+        // the same face somewhere else in the list, or the one in its place if that was only moved
+        let to = new.iter().position(|f| *f == old[i]).or_else(|| (new.len() >= old.len() && new[i].len() == old[i].len() && !old.contains(&new[i])).then_some(i));
+        if let Some(k) = to {
+            s.side = k.to_string();
+        }
+        to.is_some()
+    });
+}
+
+/// What each side of an object shows.
+fn sides(ui: &mut Ui, n: &mut Node, video: &[(u64, String)], points: &[usize]) {
+    let same = |w: &What, a: &str, b: &str| w.side(a).is_some() && w.side(a) == w.side(b);
+    let id = ui.scope_id().with("side");
+    let mut pick: String = ui.data(|m| m.get_temp(id)).unwrap_or_default();
+    if n.what.is_screen() {
+        ui.horizontal(|ui| {
+            ui.label("Shows on");
+            let plain = |side: &str| n.sides.iter().any(|s| s.side.eq_ignore_ascii_case(side) && s.skin.is_none());
+            let (f, b) = (!plain("front"), !plain("back"));
+            for (name, on, off, hint) in [("Both", f && b, vec![], "From behind it is the right way round too"), ("Front", f && !b, vec!["back"], "The back is plain"), ("Back", b && !f, vec!["front"], "The front is plain")] {
+                if ui.add(egui::Button::new(name).selected(on)).hint(hint).clicked() {
+                    n.sides.retain(|s| s.skin.is_some() || !["front", "back"].contains(&s.side.to_lowercase().as_str()));
+                    for o in off {
+                        n.sides.retain(|s| !s.side.eq_ignore_ascii_case(o));
+                        n.sides.push(Side { side: o.into(), ..Default::default() });
+                    }
+                }
+            }
+        });
+    }
+    ui.horizontal_wrapped(|ui| {
+        if let What::Mesh { faces, .. } = &n.what {
+            let mut i: usize = pick.parse().unwrap_or(0).min(faces.len().saturating_sub(1));
+            ui.label("Face");
+            ui.add(egui::DragValue::new(&mut i).range(0..=faces.len().saturating_sub(1)).speed(0.05));
+            let here = faces.iter().position(|f| f.iter().all(|p| points.contains(&(*p as usize))));
+            if ui.add_enabled(here.is_some(), egui::Button::new("The selected one").small()).hint("The face whose points are selected").clicked() {
+                i = here.unwrap_or(i);
+            }
+            pick = i.to_string();
+            for s in &n.sides {
+                if ui.add(egui::Button::new(RichText::new(&s.side).small().color(pal::accent())).selected(same(&n.what, &pick, &s.side))).clicked() {
+                    pick = s.side.clone();
+                }
+            }
+        } else {
+            if n.what.side(&pick).is_none() {
+                pick = if n.what == What::Cube { "front" } else { n.what.sides()[1] }.into();
+            }
+            for name in n.what.sides() {
+                let own = n.sides.iter().any(|s| s.side.eq_ignore_ascii_case(name));
+                let label = name[..1].to_uppercase() + &name[1..];
+                let label = RichText::new(label).small();
+                if ui.add(egui::Button::new(if own { label.color(pal::accent()) } else { label }).selected(pick.eq_ignore_ascii_case(name))).clicked() {
+                    pick = name.to_string();
+                }
+            }
+        }
+    });
+    ui.data_mut(|m| m.insert_temp(id, pick.clone()));
+    let at = n.sides.iter().position(|s| same(&n.what, &s.side, &pick));
+    let now = at.map(|i| &n.sides[i]);
+    let plain = now.is_some_and(|s| s.skin.is_none() && !s.hide);
+    let kind = |f: fn(&What) -> bool| now.is_some_and(|s| !s.hide && s.skin.as_ref().is_some_and(f));
+    let (tracks, file, text) = (kind(|w| matches!(w, What::Screens { .. })), kind(|w| matches!(w, What::Picture { .. })), kind(|w| matches!(w, What::Text(_))));
+    let mut set: Option<Option<Side>> = None;
+    let with = |skin: Option<What>, hide: bool| Some(Some(Side { skin, hide, ..now.cloned().unwrap_or(Side { side: pick.clone(), ..Default::default() }) }));
+    ui.horizontal_wrapped(|ui| {
+        if ui.add(egui::Button::new("As the rest").selected(now.is_none())).clicked() {
+            set = Some(None);
+        }
+        if ui.add(egui::Button::new("Plain").selected(plain)).hint("Only a colour").clicked() {
+            set = with(None, false);
+        }
+        if ui.add_enabled(!video.is_empty(), egui::Button::new("Tracks").selected(tracks)).hint("A screen for the note-driven video of tracks").clicked() && !tracks {
+            set = with(Some(What::Screens { tracks: Vec::new(), voice: 0, dim: 0.4 }), false);
+        }
+        if ui.add(egui::Button::new("File…").selected(file)).hint("A video or a picture").clicked() {
+            if let Some(w) = pick_picture() {
+                set = with(Some(w), false);
+            }
+        }
+        if ui.add(egui::Button::new("Text").selected(text)).clicked() && !text {
+            set = with(Some(What::Text(crate::video::text::TextSpec { text: "Text".into(), size: 0.3, ..Default::default() })), false);
+        }
+        if ui.add(egui::Button::new("Open").selected(now.is_some_and(|s| s.hide))).hint(if n.what.is_screen() { "Leave it out: without a back, the screen can't be seen from behind" } else { "Leave it out, to look inside" }).clicked() {
+            set = with(None, true);
+        }
+    });
+    match (set, at) {
+        (Some(None), Some(i)) => drop(n.sides.remove(i)),
+        (Some(Some(s)), Some(i)) => n.sides[i] = s,
+        (Some(Some(s)), None) => n.sides.push(s),
+        _ => {}
+    }
+    let body = n.color;
+    if let Some(s) = n.sides.iter_mut().find(|s| same(&n.what, &s.side, &pick)).filter(|s| !s.hide) {
+        ui.push_id(("side", &pick), |ui| {
+            ui.horizontal(|ui| {
+                let mut own = s.color.is_some();
+                if ui.checkbox(&mut own, "Own colour").changed() {
+                    s.color = own.then_some(body);
+                }
+                if let Some(c) = &mut s.color {
+                    color(ui, c);
+                }
+            });
+            let Some(skin) = &mut s.skin else { return };
+            made_of(ui, skin, video, &mut Vec::new());
+            ui.horizontal(|ui| {
+                for (f, name, hint) in [(Fit::Cover, "Fill", "Fill the side; what doesn't fit is cut off"), (Fit::Contain, "Whole", "All of the picture"), (Fit::Stretch, "Stretch", "Bent to the side's shape")] {
+                    if ui.add(egui::Button::new(name).selected(s.fit == f)).hint(hint).clicked() {
+                        s.fit = f;
+                    }
+                }
+                if ui.button("Turn").hint("A quarter to the right").clicked() {
+                    s.turn = (s.turn + 90).rem_euclid(360);
+                }
+                ui.checkbox(&mut s.flip, "Mirror");
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut s.lit, "Shines").hint("Bright by itself, as a screen is; else the scene's light falls on it");
+                ui.checkbox(&mut s.through, "From inside too").hint("The picture also shows on the inner side, the wrong way round");
+            });
+        });
+    }
+    ui.horizontal(|ui| {
+        let many = !n.what.is_screen() && !n.what.sides().is_empty() && !video.is_empty();
+        if many && ui.button("A track on each side").hint("Every side a screen of its own, sharing out the tracks that have video").clicked() {
+            n.sides = n.what.sides().iter().enumerate().map(|(i, name)| Side { side: name.to_string(), skin: Some(What::Screens { tracks: vec![video[i % video.len()].0], voice: 0, dim: 0.4 }), ..Default::default() }).collect();
+        }
+        if !n.sides.is_empty() && ui.button("All as the rest").clicked() {
+            n.sides.clear();
+        }
+    });
 }
 
 fn copies(ui: &mut Ui, c: &mut Copies) {
@@ -2145,6 +2309,43 @@ mod tests {
         delete_key(&mut s, SceneKey::Shots, 8.0);
         assert_eq!((s.nodes[0].place.keys[&P3::X].len(), s.shots.len()), (1, 1));
         s.check().unwrap();
+    }
+
+    /// Sides by hand: a video on the front only, a cube's sides, and faces that keep theirs
+    /// while the shape is changed.
+    #[test]
+    fn sides_by_hand() {
+        let mut w = W::new(vec![Node { id: 1, ..Node::new("p", What::Picture { path: "/none.png".into(), from: 0.0 }, Moves::default()) }]);
+        w.click(PIC.center());
+        w.press("Sides");
+        for _ in 0..30 {
+            w.frame(vec![]);
+        }
+        w.press("Front");
+        let sides = |w: &W| w.s().nodes[0].sides.iter().map(|s| (s.side.clone(), s.skin.is_some(), s.hide)).collect::<Vec<_>>();
+        assert_eq!(sides(&w), [("back".to_string(), false, false)]);
+        w.press("Both");
+        assert!(sides(&w).is_empty());
+
+        let mut w = W::new(vec![Node { id: 1, ..Node::new("c", What::Cube, Moves::default()) }]);
+        w.click(PIC.center());
+        w.press("Top");
+        w.press("Open");
+        assert_eq!(sides(&w), [("top".to_string(), false, true)]);
+        w.press("Right");
+        w.press("Plain");
+        w.press("To own shape");
+        assert_eq!(sides(&w), [("2".to_string(), false, true), ("0".to_string(), false, false)]);
+        // the right one is pulled out and keeps its side; one that goes takes it along
+        let right = |w: &W| if let What::Mesh { points, .. } = &w.s().nodes[0].what { (0..points.len()).filter(|i| points[*i][0] > 0.4).collect::<Vec<_>>() } else { panic!() };
+        w.d.film_ui.space.points = right(&w);
+        w.frame(vec![]);
+        w.press("Pull out");
+        assert_eq!(sides(&w).len(), 2);
+        assert!(w.s().check().is_ok());
+        w.press("Delete faces");
+        assert_eq!(sides(&w).iter().filter(|s| !s.2).count(), 0);
+        w.s().check().unwrap();
     }
 
     #[test]

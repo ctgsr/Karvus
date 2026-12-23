@@ -8,7 +8,7 @@ pub mod mesh;
 pub mod presets;
 
 use super::film::stream_path;
-use super::model::Ease;
+use super::model::{Ease, Fit};
 use super::motion::{self, Key, Onsets};
 use super::text::TextSpec;
 use anyhow::{bail, Result};
@@ -291,6 +291,75 @@ impl What {
     }
 }
 
+/// One side of an object by itself: another picture than the rest, none, or left out.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Side {
+    /// Its name (`What::sides`), or the number of a face of an own shape.
+    #[serde(deserialize_with = "side_name")]
+    pub side: String,
+    /// What it shows: `screens`, `picture` or `text`, as in `what` (none: its plain colour).
+    pub skin: Option<What>,
+    /// Its colour (none: the object's).
+    pub color: Option<[u8; 3]>,
+    /// Left out: the shape is open there.
+    pub hide: bool,
+    pub fit: Fit,
+    /// The picture turned by quarters (degrees), and mirrored.
+    pub turn: i32,
+    pub flip: bool,
+    /// The picture shines by itself, as a screen does (else the light falls on it).
+    pub lit: bool,
+    /// The picture shows from inside the shape too, the wrong way round.
+    pub through: bool,
+}
+
+impl Default for Side {
+    fn default() -> Self {
+        Self { side: String::new(), skin: None, color: None, hide: false, fit: Fit::Cover, turn: 0, flip: false, lit: true, through: false }
+    }
+}
+
+fn side_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum N {
+        Face(u32),
+        Name(String),
+    }
+    Ok(match N::deserialize(d)? {
+        N::Face(n) => n.to_string(),
+        N::Name(s) => s,
+    })
+}
+
+/// How many sides of one object can be different.
+const MAX_SIDES: usize = 64;
+
+impl What {
+    /// Its sides by name (an own shape has numbered faces instead).
+    pub fn sides(&self) -> &'static [&'static str] {
+        match self {
+            What::Cube => &["right", "left", "top", "bottom", "front", "back"],
+            What::Screens { .. } | What::Picture { .. } => &["rim", "front", "back"],
+            What::Cylinder { .. } => &["around", "top", "bottom"],
+            What::Extrude { .. } => &["around", "front", "back"],
+            _ => &[],
+        }
+    }
+    /// The number of a side.
+    pub fn side(&self, name: &str) -> Option<usize> {
+        match self {
+            What::Mesh { faces, .. } => name.trim().parse().ok().filter(|i| *i < faces.len()),
+            w => w.sides().iter().position(|s| s.eq_ignore_ascii_case(name.trim())),
+        }
+    }
+    /// The track copy `i` plays.
+    pub fn track(&self, i: u32) -> Option<u64> {
+        if let What::Screens { tracks, .. } = self { tracks.get(i as usize % tracks.len().max(1)).copied() } else { None }
+    }
+}
+
 /// How the copies are laid out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -363,6 +432,9 @@ pub struct Node {
     pub color: [u8; 3],
     /// A picture on a solid's surface: `screens`, `picture` or `text`, as in `what`.
     pub skin: Option<What>,
+    /// The sides that are different from the rest.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sides: Vec<Side>,
     /// How glossy a solid is (0 to 1).
     pub shine: f32,
     /// The frame of a screen: its colour, and width as a share of the height.
@@ -377,7 +449,7 @@ pub struct Node {
 
 impl Default for Node {
     fn default() -> Self {
-        Self { id: 0, name: String::new(), visible: true, solo: false, locked: false, parent: None, what: What::Group, color: [255; 3], skin: None, shine: 0.0, edge: [90, 160, 220], edge_width: 0.02, edge_hue: 0.0, copies: Default::default(), place: Default::default() }
+        Self { id: 0, name: String::new(), visible: true, solo: false, locked: false, parent: None, what: What::Group, color: [255; 3], skin: None, sides: Vec::new(), shine: 0.0, edge: [90, 160, 220], edge_width: 0.02, edge_hue: 0.0, copies: Default::default(), place: Default::default() }
     }
 }
 
@@ -385,6 +457,10 @@ impl Node {
     /// Where its picture comes from: itself, or what is on it.
     pub fn shows(&self) -> &What {
         self.skin.as_ref().filter(|_| self.what.is_solid()).unwrap_or(&self.what)
+    }
+    /// All it shows: itself (0), and each of its different sides (from 1).
+    pub fn looks(&self) -> impl Iterator<Item = (usize, &What)> {
+        std::iter::once((0, self.shows())).chain(self.sides.iter().enumerate().filter(|s| !s.1.hide).filter_map(|(i, s)| Some((i + 1, s.skin.as_ref()?))))
     }
     pub fn new(name: &str, what: What, place: Moves) -> Self {
         Self { name: name.into(), what, place, ..Default::default() }
@@ -519,12 +595,27 @@ impl Space {
             if c.n as usize > MAX_COPIES {
                 bail!("{}: at most {MAX_COPIES} copies", n.name);
             }
-            if let Some(s) = &n.skin {
+            if n.sides.len() > MAX_SIDES {
+                bail!("{}: at most {MAX_SIDES} sides can be different", n.name);
+            }
+            for (i, s) in n.sides.iter().enumerate() {
+                let Some(k) = n.what.side(&s.side) else {
+                    match &n.what {
+                        What::Mesh { faces, .. } => bail!("{}: there is no face {} (they go from 0 to {})", n.name, s.side, faces.len().saturating_sub(1)),
+                        w if w.sides().is_empty() => bail!("{}: this shape has no sides to set by themselves", n.name),
+                        w => bail!("{}: no side {}: {}", n.name, s.side, w.sides().join(", ")),
+                    }
+                };
+                if n.sides[..i].iter().any(|o| n.what.side(&o.side) == Some(k)) {
+                    bail!("{}: side {} is there twice", n.name, s.side);
+                }
+            }
+            for s in n.skin.iter().chain(n.sides.iter().filter_map(|s| s.skin.as_ref())) {
                 if !s.is_screen() && !matches!(s, What::Text(_)) {
                     bail!("{}: a skin is screens, a picture or text", n.name);
                 }
             }
-            for w in [Some(&n.what), n.skin.as_ref()].into_iter().flatten() {
+            for w in [Some(&n.what), n.skin.as_ref()].into_iter().flatten().chain(n.sides.iter().filter_map(|s| s.skin.as_ref())) {
                 match w {
                     What::Mesh { points, faces, .. } if points.len() > 100_000 || faces.len() > 100_000 || points.iter().flatten().any(|v| !v.is_finite()) || faces.iter().any(|f| f.len() < 3 || f.len() > 1000 || f.iter().any(|i| *i as usize >= points.len())) => bail!("{}: faces need 3 or more of the shape's points (numbered from 0)", n.name),
                     What::Mesh { faces, .. } if faces.iter().map(|f| f.len()).sum::<usize>() > 500_000 => bail!("{}: too many corners", n.name),
@@ -580,6 +671,7 @@ impl Space {
                 gone.push(n.id);
             }
             n.skin.take_if(lost);
+            n.sides.iter_mut().for_each(|s| drop(s.skin.take_if(lost)));
         }
         for id in gone {
             self.remove(id);
@@ -597,7 +689,7 @@ impl Space {
 
     /// Tracks whose notes it needs.
     pub fn tracks(&self) -> Vec<u64> {
-        let mut v: Vec<u64> = self.nodes.iter().flat_map(|n| if let What::Screens { tracks, .. } = n.shows() { tracks.clone() } else { vec![] }).collect();
+        let mut v: Vec<u64> = self.nodes.iter().flat_map(|n| n.looks()).flat_map(|(_, w)| if let What::Screens { tracks, .. } = w { tracks.clone() } else { vec![] }).collect();
         v.extend(self.nodes.iter().map(|n| &n.place).chain(self.shots.iter().map(|s| &s.place)).flat_map(|m| m.hits.iter().filter_map(|h| h.track)));
         v.sort_unstable();
         v.dedup();
@@ -624,7 +716,7 @@ impl Space {
 
     /// The files (and texts) it shows.
     pub fn sources(&self) -> Vec<PathBuf> {
-        self.nodes.iter().filter_map(|n| n.shows().source()).collect()
+        self.nodes.iter().flat_map(|n| n.looks()).filter_map(|(_, w)| w.source()).collect()
     }
 
     /// The shot at a beat of the scene: its index, and the beat it counts from.
@@ -777,6 +869,8 @@ pub struct Item {
     pub m: M34,
     /// The track it plays.
     pub track: Option<u64>,
+    /// Which copy it is.
+    pub copy: u32,
     pub opacity: f32,
     pub glow: f32,
     pub edge: f32,
@@ -802,7 +896,7 @@ pub fn items(s: &Space, now: &Now) -> Vec<Item> {
                 if part <= 0.0 {
                     break;
                 }
-                let track = if let What::Screens { tracks, .. } = n.shows() { tracks.get(i as usize % tracks.len().max(1)).copied() } else { None };
+                let track = n.shows().track(i);
                 let late = i as f64 * n.copies.late;
                 let v = |p| now.at(&n.place, p, late, track);
                 let size = v(P3::Size) * part;
@@ -815,7 +909,7 @@ pub fn items(s: &Space, now: &Now) -> Vec<Item> {
                     *left -= 1;
                     let m = b.mul(&local);
                     if shown[ni] && n.what != What::Group && opacity * o > 0.003 && size > 1e-4 {
-                        out.push(Item { node: ni, m, track, opacity: opacity * o, glow, edge });
+                        out.push(Item { node: ni, m, track, copy: i, opacity: opacity * o, glow, edge });
                     }
                     mine.push((m, opacity * o));
                 }
