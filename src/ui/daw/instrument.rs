@@ -168,12 +168,12 @@ fn rack_cards(d: &mut crate::daw::DawState, conv: OctaveConvention, ui: &mut Ui,
                         actions.push(RackAction::Changed);
                     }
                 });
-                if matches!(&slot.kind, InstKind::Plugin(p) if p.r.format == crate::plugins::Format::Vst2) {
+                if matches!(&slot.kind, InstKind::Plugin(p) if p.r.format.bends()) {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Bend").small().color(pal::text_dim()));
                         if ui
                             .add(egui::DragValue::new(&mut slot.bend_range).range(1..=48).suffix(" st"))
-                            .hint("Pitch bend range of this plugin. Slide notes reach VST2 plugins as pitch bend: set this to the plugin's own bend range")
+                            .hint("Pitch bend range of this plugin. Slide notes reach plugins of this format as pitch bend: set this to the plugin's own bend range")
                             .changed()
                         {
                             actions.push(RackAction::Changed);

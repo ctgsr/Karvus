@@ -3,9 +3,7 @@
 
 use crate::audio::AudioBuf;
 use crate::dsp::resample::{read, Interp};
-use anyhow::{anyhow, Result};
-use cpal::traits::{DeviceTrait, StreamTrait};
-use cpal::{FromSample, SizedSample};
+use anyhow::Result;
 use parking_lot::Mutex;
 use std::sync::Arc;
 
@@ -38,7 +36,7 @@ impl Default for PlayState {
 }
 
 pub struct Player {
-    _stream: cpal::Stream,
+    _stream: crate::audio_dev::Stream,
     pub state: Arc<Mutex<PlayState>>,
     pub device_rate: u32,
     pub device_name: String,
@@ -47,18 +45,9 @@ pub struct Player {
 impl Player {
     pub fn new() -> Result<Self> {
         let out = crate::audio_dev::open_output(&crate::settings::get().audio, None)?;
-        let (device, device_name, fmt, cfg) = (out.device, out.name, out.format, out.config);
+        let (device_name, device_rate) = (out.name.clone(), out.rate);
         let state = Arc::new(Mutex::new(PlayState::default()));
-        let device_rate = cfg.sample_rate as u32;
-        let stream = match fmt {
-            cpal::SampleFormat::F32 => build::<f32>(&device, cfg, state.clone())?,
-            cpal::SampleFormat::I16 => build::<i16>(&device, cfg, state.clone())?,
-            cpal::SampleFormat::I32 => build::<i32>(&device, cfg, state.clone())?,
-            cpal::SampleFormat::U16 => build::<u16>(&device, cfg, state.clone())?,
-            cpal::SampleFormat::F64 => build::<f64>(&device, cfg, state.clone())?,
-            other => return Err(anyhow!("unsupported output sample format {other}")),
-        };
-        stream.play()?;
+        let stream = out.start("audio stream", callback(state.clone(), device_rate))?;
         Ok(Self { _stream: stream, state, device_rate, device_name })
     }
 
@@ -84,53 +73,43 @@ impl Player {
     }
 }
 
-fn build<T>(device: &cpal::Device, cfg: cpal::StreamConfig, state: Arc<Mutex<PlayState>>) -> Result<cpal::Stream>
-where
-    T: SizedSample + FromSample<f32>,
-{
-    let channels = cfg.channels as usize;
-    let dev_sr = cfg.sample_rate as f64;
-    let stream = device.build_output_stream(
-        cfg,
-        move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-            let mut s = state.lock();
-            let mut peak = [0.0f32; 2];
-            for frame in data.chunks_mut(channels) {
-                let mut lr = [0.0f32; 2];
-                if s.playing {
-                    if let Some(buf) = s.buf.clone() {
-                        let step = s.rate * buf.sample_rate as f64 / dev_sr;
-                        for (c, out) in lr.iter_mut().enumerate() {
-                            let ch = &buf.channels[c.min(buf.num_channels() - 1)];
-                            *out = read(ch, s.pos, s.interp, step) * s.volume;
-                        }
-                        s.pos += step;
-                        if s.pos >= s.end as f64 {
-                            if s.looping && s.end > s.start {
-                                s.pos = s.start as f64 + (s.pos - s.end as f64) % (s.end - s.start) as f64;
-                            } else {
-                                s.playing = false;
-                            }
+fn callback(state: Arc<Mutex<PlayState>>, rate: u32) -> impl FnMut(&mut [f32], usize) + Send + 'static {
+    let dev_sr = rate as f64;
+    move |data: &mut [f32], channels: usize| {
+        let mut s = state.lock();
+        let mut peak = [0.0f32; 2];
+        for frame in data.chunks_mut(channels) {
+            let mut lr = [0.0f32; 2];
+            if s.playing {
+                if let Some(buf) = s.buf.clone() {
+                    let step = s.rate * buf.sample_rate as f64 / dev_sr;
+                    for (c, out) in lr.iter_mut().enumerate() {
+                        let ch = &buf.channels[c.min(buf.num_channels() - 1)];
+                        *out = read(ch, s.pos, s.interp, step) * s.volume;
+                    }
+                    s.pos += step;
+                    if s.pos >= s.end as f64 {
+                        if s.looping && s.end > s.start {
+                            s.pos = s.start as f64 + (s.pos - s.end as f64) % (s.end - s.start) as f64;
+                        } else {
+                            s.playing = false;
                         }
                     }
                 }
-                if let Some(f) = s.tone {
-                    let v = (s.tone_phase * std::f64::consts::TAU).sin() as f32 * s.tone_volume;
-                    s.tone_phase = (s.tone_phase + f / dev_sr).fract();
-                    lr[0] += v;
-                    lr[1] += v;
-                }
-                peak[0] = peak[0].max(lr[0].abs());
-                peak[1] = peak[1].max(lr[1].abs());
-                for (c, o) in frame.iter_mut().enumerate() {
-                    *o = T::from_sample(lr[c.min(1)].clamp(-1.0, 1.0));
-                }
             }
-            s.meter[0] = s.meter[0].max(peak[0]);
-            s.meter[1] = s.meter[1].max(peak[1]);
-        },
-        |e| eprintln!("audio stream error: {e}"),
-        None,
-    )?;
-    Ok(stream)
+            if let Some(f) = s.tone {
+                let v = (s.tone_phase * std::f64::consts::TAU).sin() as f32 * s.tone_volume;
+                s.tone_phase = (s.tone_phase + f / dev_sr).fract();
+                lr[0] += v;
+                lr[1] += v;
+            }
+            peak[0] = peak[0].max(lr[0].abs());
+            peak[1] = peak[1].max(lr[1].abs());
+            for (c, o) in frame.iter_mut().enumerate() {
+                *o = lr[c.min(1)].clamp(-1.0, 1.0);
+            }
+        }
+        s.meter[0] = s.meter[0].max(peak[0]);
+        s.meter[1] = s.meter[1].max(peak[1]);
+    }
 }

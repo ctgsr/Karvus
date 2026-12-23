@@ -7,7 +7,7 @@ older.
 To **build** Karvus you need:
 
 - Rust (with rustup)
-- a C and C++ compiler (the WORLD vocoder is compiled from C++ sources)
+- a C and C++ compiler (the WORLD vocoder and the JSFX engine in `third_party/ysfx` are compiled from source)
 - on Linux: `pkg-config`, the ALSA headers (audio and MIDI input) and the JACK headers (`jack.pc`: only checked for, nothing is linked; build with `--no-default-features` to leave the JACK backend out)
 
 To **run** it, you can also install:
@@ -258,7 +258,23 @@ git pull
 cargo build --release
 ```
 
+## JSFX
+
+The JSFX engine is always built in and needs nothing beyond the C++ compiler. With Visual
+Studio's compiler, install **nasm** (`winget install NASM.NASM`) too: without it scripts are
+interpreted, about four times slower, and cargo prints a warning.
+
+## ASIO (Windows)
+
+ASIO is built in on Windows and needs nothing extra: the SDK files are in
+`third_party/asio-sys`. `cargo build --release --no-default-features --features jack` leaves it
+out. To try it without a sound card that has an ASIO driver, install ASIO4ALL or FlexASIO; under
+Wine, WineASIO (run it with JACK or `pw-jack`).
+
 ## Audio to MIDI (MuScriptor)
+
+(Stem separation is built along with it, from `tools/separate` and `third_party/bsroformer`
+on the same ggml, and is missing when it is.)
 
 **Convert to MIDI** with the MuScriptor models needs
 [muscriptor.cpp](https://github.com/DamRsn/muscriptor.cpp) (MIT), which `cargo build` compiles

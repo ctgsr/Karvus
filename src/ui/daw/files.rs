@@ -140,6 +140,8 @@ impl Default for FilesUi {
 /// What a click or a menu asked for; done after drawing.
 enum Act {
     Go(PathBuf),
+    /// A click on a sound: into the preview panel, and played if that is on.
+    Select(PathBuf),
     Preview(PathBuf),
     OpenProject(PathBuf),
     AddTracks(PathBuf),
@@ -443,7 +445,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 } else if picture {
                     continue;
                 } else {
-                    Act::Preview(path.clone())
+                    Act::Select(path.clone())
                 });
             }
             let hint = if e.dir {
@@ -453,7 +455,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             } else if picture {
                 "A picture: drag it onto an instrument track to show it for that track's notes. Right-click: more."
             } else {
-                "Click: preview. Drag onto a track: audio clip. Drag onto the sampler: load sample. Right-click: more."
+                "Click: preview (again: stop). Drag onto a track: audio clip. Drag onto the sampler: load sample. Right-click: more."
             };
             let r = r.hint(hint);
             r.context_menu(|ui| {
@@ -611,7 +613,7 @@ fn load_into(d: &mut crate::daw::DawState, p: &Path, tid: u64, slot: u64, sub: u
     }
 }
 
-fn save_prefs(app: &mut App) {
+pub(super) fn save_prefs(app: &mut App) {
     app.prefs.sanitize();
     if let Err(e) = crate::settings::save(&app.prefs) {
         app.daw.status = Some(format!("Couldn't save the settings: {e}"));
@@ -625,13 +627,13 @@ fn valid_name(name: &str) -> Option<&str> {
 }
 
 fn run(app: &mut App, ui: &mut Ui, a: Act) {
-    let sr = app.daw.engine.sample_rate();
     match a {
         Act::Go(p) => app.daw.files.go(p),
-        Act::Preview(p) => match crate::daw::DawState::load_audio(&p, sr) {
-            Ok((b, _)) => app.daw.engine.shared.preview(b),
-            Err(e) => app.daw.status = Some(format!("Could not open {}: {e}", p.display())),
-        },
+        Act::Select(p) => {
+            let auto = app.prefs.browser_autoplay;
+            app.daw.audition.click(&app.daw.engine.shared, ui.ctx(), &p, auto);
+        }
+        Act::Preview(p) => app.daw.audition.open(&app.daw.engine.shared, ui.ctx(), &p, true),
         Act::OpenProject(p) => replace_project(app, Pending::Open(p)),
         Act::AddTracks(p) => match app.daw.add_from_template(&p) {
             Ok(w) if w.is_empty() => app.daw.status = Some("Added the project's tracks".into()),

@@ -30,8 +30,12 @@ pub struct Settings {
     pub browser_dir: Option<PathBuf>,
     /// Folders kept in the browser's Places menu.
     pub browser_places: Vec<PathBuf>,
+    /// Play a sound when it is clicked in the browser (off: only show it in the preview panel).
+    pub browser_autoplay: bool,
     /// Where transcription models are kept (None: `~/.local/share/karvus/models`).
     pub models_dir: Option<PathBuf>,
+    /// The models folder of Ultimate Vocal Remover, for stem separation (None: found by itself).
+    pub uvr_dir: Option<PathBuf>,
     /// A MuScriptor helper to use instead of the one Karvus finds by itself.
     pub helper: Option<PathBuf>,
     /// Run MuScriptor on the GPU when there is one.
@@ -69,6 +73,8 @@ pub struct Settings {
     pub video_scope: crate::video::scopes::Scope,
     /// The panels kept in the dock along the bottom (by name; None: the default set).
     pub docked: Option<Vec<String>>,
+    /// Kinds of plugins the plugin lists leave out.
+    pub hidden_formats: Vec<crate::plugins::Format>,
     /// Assistants (MCP clients such as Claude Code, through `karvus --mcp`) may work on the
     /// open project.
     pub mcp_live: bool,
@@ -186,6 +192,9 @@ pub struct PluginPaths {
     pub vst2: Vec<PathBuf>,
     pub vst3: Vec<PathBuf>,
     pub clap: Vec<PathBuf>,
+    pub lv2: Vec<PathBuf>,
+    pub ladspa: Vec<PathBuf>,
+    pub jsfx: Vec<PathBuf>,
 }
 
 impl PluginPaths {
@@ -195,6 +204,9 @@ impl PluginPaths {
             Format::Vst2 => &self.vst2,
             Format::Vst3 => &self.vst3,
             Format::Clap => &self.clap,
+            Format::Lv2 => &self.lv2,
+            Format::Ladspa => &self.ladspa,
+            Format::Jsfx => &self.jsfx,
             Format::Builtin => &[],
         }
     }
@@ -204,6 +216,9 @@ impl PluginPaths {
             Format::Vst2 => Some(&mut self.vst2),
             Format::Vst3 => Some(&mut self.vst3),
             Format::Clap => Some(&mut self.clap),
+            Format::Lv2 => Some(&mut self.lv2),
+            Format::Ladspa => Some(&mut self.ladspa),
+            Format::Jsfx => Some(&mut self.jsfx),
             Format::Builtin => None,
         }
     }
@@ -233,7 +248,9 @@ impl Default for Settings {
             window_chosen: false,
             browser_dir: None,
             browser_places: Vec::new(),
+            browser_autoplay: true,
             models_dir: None,
+            uvr_dir: None,
             helper: None,
             transcribe_gpu: true,
             autosave: true,
@@ -253,6 +270,7 @@ impl Default for Settings {
             film_row: crate::ui::film::ROW_H,
             video_scope: Default::default(),
             docked: None,
+            hidden_formats: Vec::new(),
             mcp_live: false,
             video_gpu: true,
             video_hw_encode: true,
@@ -325,6 +343,9 @@ impl Settings {
         }
         self.ui_scale = self.ui_scale.clamp(0.5, 2.5);
         self.autosave_secs = self.autosave_secs.clamp(10, 3600);
+        if self.uvr_dir.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+            self.uvr_dir = None;
+        }
         if self.models_dir.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
             self.models_dir = None;
         }

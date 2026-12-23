@@ -62,6 +62,9 @@ impl EditorWindow {
         std::ptr::null_mut()
     }
     pub fn resize(&self, _w: u32, _h: u32) {}
+    pub fn child_size(&self) -> Option<(u32, u32)> {
+        None
+    }
     pub fn poll_closed(&mut self) -> bool {
         true
     }

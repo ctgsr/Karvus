@@ -46,6 +46,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     super::settings::window(app, ui);
     super::themes::window(app, ui);
     super::about::window(app, ui);
+    super::jsfx::windows(ui.ctx());
     super::finder::window(app, ui);
     super::rawimport::window(app, ui);
     if app.mode == Mode::Daw {
@@ -344,6 +345,12 @@ fn transport(app: &mut App, ui: &mut Ui) {
                 let buf = app.buf.clone();
                 app.mode = crate::app::Mode::Daw;
                 crate::ui::daw::transcribe::open_buffer(app, &name, buf);
+            }
+            if ui.small_button("Stems…").hint("Split this sample into vocals, instrumental, drums, bass… on new tracks in the DAW").clicked() {
+                let name = app.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or("sample".into());
+                let buf = app.buf.clone();
+                app.mode = crate::app::Mode::Daw;
+                crate::ui::daw::stems::open_buffer(app, &name, buf);
             }
             if let Some(p) = app.path.clone().filter(|_| !app.dirty) {
                 ui.separator();

@@ -92,7 +92,7 @@ fn dawproject_round_trip() {
     p.session.scenes.truncate(2);
     p.session.scenes[1].name = "Verse".into();
     d.fit_slots();
-    d.project.track_mut(m).unwrap().slots[1] = Some(SlotClip { clip: Clip { id: 906, len: 2.0, pattern: 79, data: ClipData::Midi(notes.clone()), ..Default::default() }, s: Default::default() });
+    d.project.track_mut(m).unwrap().slots[1] = Some(SlotClip { clip: Clip { id: 906, len: 2.0, pattern: 79, data: ClipData::Midi(notes.clone()), ..Default::default() }, s: Default::default(), auto: Vec::new() });
     let synth = builtin::find("karvus.trio").unwrap();
     d.add_instrument_plugin(k, &builtin::plugin_ref(&synth)).unwrap();
     let eq = d.load_plugin(&builtin::plugin_ref(&builtin::find("karvus.eq").unwrap())).unwrap();
@@ -106,7 +106,7 @@ fn dawproject_round_trip() {
     let point = |beat, value| Point { beat, value, curve: 0.0, ease: Default::default() };
     for (target, pts) in [(Target::TrackVolume(a), vec![point(0.0, vol_to_norm(1.0)), point(8.0, vol_to_norm(0.5))]), (Target::Param { track: Some(a), plugin: eq_id, index: gain }, vec![point(0.0, 0.5), point(10.0, 0.25)])] {
         let id = d.project.automation.new_id();
-        d.project.automation.lanes.push(Lane { id, target, enabled: true, points: pts });
+        d.project.automation.lanes.push(Lane { id, target, enabled: true, clips: Vec::new(), points: pts });
     }
     let before = render(&d);
     let file = tmp.join("song.dawproject");

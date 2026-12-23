@@ -66,6 +66,37 @@ fn appearance(app: &mut App, ui: &mut Ui) {
     });
 }
 
+fn stem_models(app: &mut App, ui: &mut Ui) {
+    use crate::separate;
+    section(ui, "Separate stems (models of Ultimate Vocal Remover)");
+    card(ui, |ui| {
+        ui.label(RichText::new("Kept where Ultimate Vocal Remover (UVR) keeps its models, so one downloaded in either program is there in both. RoFormer models run in Karvus.").small().color(pal::text_dim()));
+        let dir = separate::dir();
+        ui.horizontal(|ui| {
+            ui.label("Folder");
+            ui.label(RichText::new(dir.display().to_string()).monospace().small());
+        });
+        if app.prefs.uvr_dir.is_none() && dir == separate::own_dir() {
+            ui.label(RichText::new("No UVR found on this computer, so this is Karvus's own folder. If you have UVR, choose its folder here.").small().color(pal::text_dim()));
+        }
+        let busy = app.daw.transcribe.downloads.any_busy();
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Choose folder…").hint("The folder of UVR, or its models folder (with MDX_Net_Models inside)").clicked() {
+                    if let Some(d) = rfd::FileDialog::new().set_directory(&dir).pick_folder() {
+                        app.prefs.uvr_dir = Some(separate::models_folder(&d));
+                    }
+                }
+                if app.prefs.uvr_dir.is_some() && ui.button("Find it again").hint("Forget the folder: use UVR's own if it is installed").clicked() {
+                    app.prefs.uvr_dir = None;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        crate::ui::daw::stems::model_rows(ui, &mut app.daw.transcribe.downloads, None);
+    });
+}
+
 fn transcription(app: &mut App, ui: &mut Ui) {
     section(ui, "Convert to MIDI (transcription models)");
     card(ui, |ui| {
@@ -186,7 +217,8 @@ fn plugins(app: &mut App, ui: &mut Ui) {
     section(ui, "Plugins");
     card(ui, |ui| {
         let mut changed = false;
-        for (fmt, label) in [(Format::Vst2, "VST2"), (Format::Vst3, "VST3"), (Format::Clap, "CLAP")] {
+        for fmt in Format::FILES {
+            let label = fmt.label();
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{label} folders")).strong());
                 if ui.small_button("Add folder…").clicked() {
@@ -266,12 +298,33 @@ fn audio_devices(app: &mut App, ui: &mut Ui) {
             });
         };
         let host_none = format!("Default ({})", cpal::default_host().id().name());
+        let was = a.host.clone();
         pick(ui, "host", "Backend", &mut a.host, &hosts, &host_none);
+        if a.host != was {
+            // the devices of one backend mean nothing to another
+            (a.output, a.input) = Default::default();
+        }
+        let asio = a.host == crate::audio_dev::ASIO;
         if !hosts.iter().any(|h| h == "JACK") {
             ui.label(RichText::new("JACK isn't available in this build or system.").small().color(pal::text_dim()));
         }
-        pick(ui, "out", "Output", &mut a.output, &lists.outputs, "Default device");
-        pick(ui, "in", "Input", &mut a.input, &lists.inputs, "Default device");
+        if asio {
+            pick(ui, "out", "Driver", &mut a.output, &lists.outputs, "First that works");
+            if lists.outputs.is_empty() {
+                ui.label(RichText::new("No ASIO driver is installed. Your sound card's maker may have one; ASIO4ALL and FlexASIO work with any card.").small().color(pal::text_dim()));
+            } else {
+                ui.label(RichText::new("Plays through the driver's outputs 1 and 2 and records its inputs 1 and 2.").small().color(pal::text_dim()));
+            }
+            let on = app.daw.engine.host == crate::audio_dev::ASIO;
+            if ui.add_enabled(on, egui::Button::new("Driver settings…")).hint("The driver's own window, for its buffer size and inputs (Apply the driver first)").clicked() {
+                if let Err(e) = crate::audio_dev::asio_panel() {
+                    app.daw.status = Some(format!("Audio: {e:#}"));
+                }
+            }
+        } else {
+            pick(ui, "out", "Output", &mut a.output, &lists.outputs, "Default device");
+            pick(ui, "in", "Input", &mut a.input, &lists.inputs, "Default device");
+        }
         ui.horizontal(|ui| {
             ui.label("Sample rate");
             egui::ComboBox::from_id_salt(ui.scope_id().with("rate")).selected_text(if a.sample_rate == 0 { "Device default".into() } else { format!("{} Hz", a.sample_rate) }).show_ui(ui, |ui| {
@@ -293,17 +346,14 @@ fn audio_devices(app: &mut App, ui: &mut Ui) {
         if let Some(err) = &e.error {
             ui.label(RichText::new(err).small().color(pal::warn()));
         }
-        let changed = app.prefs.audio != app.daw.audio_applied;
+        // (also to try a device again that didn't open)
+        let changed = app.prefs.audio != app.daw.audio_applied || app.daw.engine.error.is_some();
         if ui.add_enabled(changed, egui::Button::new("Apply")).hint("Open the chosen devices now (a different sample rate applies when Karvus starts again)").clicked() {
             app.daw.audio_applied = app.prefs.audio.clone();
             crate::settings::set(app.prefs.clone());
             let _ = crate::settings::save(&app.prefs);
-            let r = app.daw.engine.reopen();
-            app.player = None;
-            match crate::playback::Player::new() {
-                Ok(p) => (app.player, app.player_error) = (Some(p), None),
-                Err(e) => app.player_error = Some(format!("Audio output unavailable: {e}")),
-            }
+            crate::audio_dev::try_again();
+            let r = app.reopen_audio();
             app.daw.status = Some(match r {
                 Ok(()) => format!("Audio: {} through {}", app.daw.engine.device_name, app.daw.engine.host),
                 Err(e) => format!("Audio: {e:#}"),
@@ -358,6 +408,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
     audio_devices(app, ui);
     midi_inputs(app, ui);
     appearance(app, ui);
+    stem_models(app, ui);
     transcription(app, ui);
     projects(app, ui);
     plugins(app, ui);
@@ -460,13 +511,8 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
             });
         }
         if ui.button("Reconnect audio device").clicked() {
-            app.player = None;
-            match crate::playback::Player::new() {
-                Ok(p) => {
-                    app.player = Some(p);
-                    app.player_error = None;
-                }
-                Err(e) => app.player_error = Some(format!("Audio output unavailable: {e}")),
+            if let Err(e) = app.reopen_audio() {
+                app.daw.status = Some(format!("Audio: {e:#}"));
             }
         }
     });

@@ -1,4 +1,6 @@
 mod app;
+#[cfg(all(windows, feature = "asio"))]
+mod asio_host;
 mod audio;
 mod audio_dev;
 mod chain;
@@ -19,6 +21,7 @@ mod finder;
 mod mcp;
 mod recent;
 mod sandbox;
+mod separate;
 mod settings;
 mod ui;
 mod video;
@@ -40,7 +43,7 @@ fn ensure_plugin_lib_path() {
     // system-wide libraries (NixOS profile) as a last resort
     parts.extend(cur.split(':').filter(|s| !s.is_empty()));
     parts.push("/run/current-system/sw/lib");
-    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(exe) = platform::self_exe() else { return };
     use std::os::unix::process::CommandExt;
     let err = std::process::Command::new(exe)
         .args(std::env::args_os().skip(1))
@@ -56,7 +59,7 @@ fn ensure_plugin_lib_path() {}
 fn main() {
     // the MuScriptor helper (a child process of the Convert to MIDI window)
     let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    if raw.get(1).is_some_and(|a| a == models::HELPER_ARG) {
+    if raw.get(1).is_some_and(|a| a == models::HELPER_ARG || a == models::SEPARATE_ARG) {
         quick_exit(models::helper_main(&raw[1..]));
     }
     ensure_plugin_lib_path();
@@ -64,6 +67,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 3 && args[1] == "--describe-plugin" {
         std::process::exit(plugins::db::describe_main(&args[2], std::path::Path::new(&args[3])));
+    }
+    #[cfg(all(windows, feature = "asio"))]
+    if args.get(1).is_some_and(|a| a == asio_host::ARG) {
+        quick_exit(asio_host::main(&args[2..]));
     }
     if args.len() > 1 && args[1].starts_with("--") {
         let code = match cli(&args[1..]) {
@@ -195,6 +202,63 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        "--audio-test" => {
+            // open the devices as the app does: --audio-test SECS [HOST [DEVICE]] [tone]
+            let secs: f64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(2.0);
+            let tone = args.iter().any(|a| a == "tone");
+            let rest: Vec<&String> = args.iter().skip(2).filter(|a| *a != "tone").collect();
+            let mut s = settings::load();
+            if let Some(h) = rest.first() {
+                s.audio.host = h.to_string();
+                s.audio.output = rest.get(1).map(|d| d.to_string()).unwrap_or_default();
+            }
+            settings::set(s);
+            let mut e = daw::engine::Engine::new();
+            if let Some(err) = &e.error {
+                return Err(anyhow!("{err}"));
+            }
+            println!("engine: {} through {}, {} Hz, buffer {}", e.device_name, e.host, e.sample_rate(), e.buffer);
+            // silent unless asked: a sound of zeros, whose position still moves
+            let mut p = playback::Player::new()?;
+            println!("player: {}, {} Hz", p.device_name, p.device_rate);
+            match e.open_input() {
+                Ok(sr) => println!("input: {sr} Hz"),
+                Err(err) => println!("input: {err:#}"),
+            }
+            e.shared.rec_on.store(true, std::sync::atomic::Ordering::Relaxed);
+            let sr = p.device_rate;
+            p.play(std::sync::Arc::new(audio::AudioBuf::new(2, sr as usize * 600, sr)), 0, sr as usize * 600, 1.0, false);
+            if tone {
+                p.state.lock().tone = Some(440.0);
+                let mut project = daw::project::Project::default();
+                project.metronome = true;
+                *e.shared.snap.lock() = std::sync::Arc::new(project.snapshot());
+            }
+            e.shared.transport.lock().playing = true;
+            let t0 = std::time::Instant::now();
+            while t0.elapsed().as_secs_f64() < secs {
+                plugins::editor::pump_messages();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                // as the app does
+                if let Some(why) = audio_dev::take_lost() {
+                    println!("{:.2} s: {why}", t0.elapsed().as_secs_f64());
+                    drop(p);
+                    e.reopen()?;
+                    p = playback::Player::new()?;
+                    println!("{:.2} s: opened again", t0.elapsed().as_secs_f64());
+                }
+            }
+            let t = t0.elapsed().as_secs_f64();
+            println!("in {t:.2} s: engine played {:.2} s, player {:.2} s, input gave {:.2} s", e.shared.transport.lock().pos as f64 / e.sample_rate() as f64, p.position().unwrap_or(0) as f64 / sr as f64, e.shared.rec_buf.lock().len() as f64 / 2.0 / sr as f64);
+            // everything closed and opened again, as after a driver's reset request
+            drop(p);
+            let at = e.shared.transport.lock().pos;
+            e.reopen()?;
+            let p = playback::Player::new()?;
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            println!("opened again: {}, {} Hz, engine played {:.2} s more", p.device_name, p.device_rate, (e.shared.transport.lock().pos - at) as f64 / e.sample_rate() as f64);
+            Ok(())
+        }
         "--list-plugins" => {
             for p in plugins::scan(&[]) {
                 println!("{:5} {}  {}", p.format.label(), p.name, p.path.display());
@@ -203,12 +267,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
         }
         "--plugin-test" => {
             let path = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing PATH"))?);
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            let format = match ext {
-                "clap" => plugins::Format::Clap,
-                "vst3" => plugins::Format::Vst3,
-                _ => plugins::Format::Vst2,
-            };
+            let format = plugins::Format::of(&path);
             let r = plugins::PluginRef { format, path: path.clone(), sub_id: args.get(2).cloned(), name: String::new() };
             for sub in plugins::enumerate(&r)? {
                 println!("contains: {} ({:?})", sub.name, sub.sub_id);
@@ -224,7 +283,16 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             let buf = audio::AudioBuf::from_channels(vec![tone.clone(), tone], sr as u32);
             let out = plugins::render(p.as_mut(), &buf, 0.5)?;
             println!("main bus channels (in, out): {:?}", p.main_channels());
+            p.activate(sr as f64, plugins::BLOCK)?;
             println!("processed: in peak {:.3}, out peak {:.3}, out rms {:.3}, {} ch, {} samples", buf.peak(), out.peak(), out.rms(), out.num_channels(), out.len());
+            // how much of a core it takes while it plays, in the engine's blocks
+            let (n, t0) = (60 * sr / plugins::BLOCK, std::time::Instant::now());
+            let (il, ir) = (vec![0.1f32; plugins::BLOCK], vec![0.1f32; plugins::BLOCK]);
+            let (mut ol, mut or) = (il.clone(), ir.clone());
+            for _ in 0..n {
+                p.process_block([&il, &ir], [&mut ol, &mut or], &[]);
+            }
+            println!("speed: {:.3} % of a core", t0.elapsed().as_secs_f64() / 60.0 * 100.0);
             println!("has editor: {}", p.has_editor());
             Ok(())
         }
@@ -283,11 +351,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             }
             if let Some(plug) = args.get(3) {
                 let path = PathBuf::from(plug);
-                let format = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
-                    "clap" => plugins::Format::Clap,
-                    "vst3" => plugins::Format::Vst3,
-                    _ => plugins::Format::Vst2,
-                };
+                let format = plugins::Format::of(&path);
                 let r = plugins::PluginRef { format, path, sub_id: None, name: String::new() };
                 let mut pl = plugins::load(&r, sr as f64)?;
                 pl.activate(sr as f64, plugins::BLOCK)?;
@@ -389,11 +453,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
                     plugins::builtin::plugin_ref(&plugins::builtin::find(id).ok_or_else(|| anyhow!("unknown device {id}"))?)
                 } else {
                     let path = PathBuf::from(plug);
-                    let format = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
-                        "clap" => plugins::Format::Clap,
-                        "vst3" => plugins::Format::Vst3,
-                        _ => plugins::Format::Vst2,
-                    };
+                    let format = plugins::Format::of(&path);
                     plugins::PluginRef { format, path, sub_id: None, name: "synth".into() }
                 };
                 let t = d.add_track(TrackKind::Instrument);
@@ -418,12 +478,19 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
         }
         "--download-model" => {
             // download a MuScriptor model the way the Convert to MIDI window does
-            let size = match args.get(1).map(|s| s.to_lowercase()).as_deref() {
-                Some("small") => models::ModelSize::Small,
-                Some("medium") => models::ModelSize::Medium,
-                Some("large") => models::ModelSize::Large,
-                _ => return Err(anyhow!("usage: --download-model small|medium|large")),
+            // (or one that separates stems)
+            let size: models::Model = match args.get(1).map(|s| s.to_lowercase()).as_deref() {
+                Some("small") => models::ModelSize::Small.into(),
+                Some("medium") => models::ModelSize::Medium.into(),
+                Some("large") => models::ModelSize::Large.into(),
+                Some("duo") => separate::StemModel::Duo.into(),
+                Some("vocals") => separate::StemModel::Vocals.into(),
+                Some("six") => separate::StemModel::Six.into(),
+                _ => return Err(anyhow!("usage: --download-model small|medium|large (notes) or duo|vocals|six (stems)")),
             };
+            if let models::Model::Stems(_) = size {
+                separate::refresh();
+            }
             let mut dl = models::Downloads::default();
             dl.start(size);
             let j = dl.get(size);
@@ -469,6 +536,67 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
                 let all: Vec<daw::project::Note> = parts.into_iter().flat_map(|p| p.1).collect();
                 std::fs::write(out, daw::midi_import::write(&all, 120.0, 480))?;
                 println!("wrote {out}");
+            }
+            Ok(())
+        }
+        "--separate-models" => {
+            // the stem separation models found, and where they are looked for
+            for d in separate::dirs() {
+                println!("folder {}", d.display());
+            }
+            for f in separate::scan() {
+                match &f.config {
+                    Ok(_) => println!("{:<44} {}", f.name, f.stems().join(", ")),
+                    Err(e) => println!("{:<44} can't run: {e}", f.name),
+                }
+            }
+            Ok(())
+        }
+        "--uvr-models" => {
+            // UVR's list: --uvr-models [WORDS], or --uvr-models get NAME to download one
+            if args.get(1).is_some_and(|a| a == "get") {
+                let i = separate::catalog::find(args.get(2).ok_or_else(|| anyhow!("missing NAME"))?).ok_or_else(|| anyhow!("no such model"))?;
+                let mut dl = models::Downloads::default();
+                dl.start_uvr(i);
+                loop {
+                    let s = dl.uvr(i);
+                    if !s.busy {
+                        return s.error.map_or_else(|| { println!("installed in {}", separate::dir().display()); Ok(()) }, |e| Err(anyhow!("{e}")));
+                    }
+                    eprint!("\r{:.1} / {:.1} MB   ", s.done as f64 / 1e6, s.total as f64 / 1e6);
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+            }
+            let found = separate::scan();
+            for m in separate::catalog::all().iter().filter(|m| args.get(1).is_none_or(|w| m.matches(w))) {
+                println!("{:<66} {:<18} {:>6} MB  {}{}", m.label(), m.net, m.bytes() / 1_000_000, if m.runs() { "runs here" } else { "UVR only" }, if m.installed(&found) { ", installed" } else { "" });
+            }
+            Ok(())
+        }
+        "--separate" => {
+            // stem separation: --separate FILE OUTDIR [MODEL] [cpu]
+            let path = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing FILE"))?);
+            let out = PathBuf::from(args.get(2).ok_or_else(|| anyhow!("missing OUTDIR"))?);
+            let all = separate::scan();
+            let model = separate::pick(&all, args.get(3).map(|s| s.as_str()))?.clone();
+            let (buf, _) = audio::load_file(&path)?;
+            println!("{:.1} s of audio with {}", buf.duration_secs(), model.name);
+            let t0 = std::time::Instant::now();
+            let job = separate::Job::start(buf, model, args.get(4).is_none_or(|a| a != "cpu"));
+            let r = loop {
+                if let Ok(r) = job.rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                    break r;
+                }
+                eprint!("\r{} {:.0}%   ", job.phase.lock().unwrap(), job.fraction() * 100.0);
+            };
+            eprintln!();
+            let r = r?;
+            println!("{} stems in {:.1} s on {}", r.stems.len(), t0.elapsed().as_secs_f64(), r.device);
+            std::fs::create_dir_all(&out)?;
+            for (name, b) in &r.stems {
+                let p = out.join(format!("{name}.wav"));
+                audio::save_wav(&p, b, audio::WavFormat::Float32, &Default::default())?;
+                println!("  {:<16} rms {:.4}  {}", name, b.rms(), p.display());
             }
             Ok(())
         }
@@ -632,11 +760,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
         "--synth-test" => {
             // play a C major chord (FL C5 = MIDI 60) through an instrument plugin
             let path = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing PATH"))?);
-            let format = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
-                "clap" => plugins::Format::Clap,
-                "vst3" => plugins::Format::Vst3,
-                _ => plugins::Format::Vst2,
-            };
+            let format = plugins::Format::of(&path);
             let r = plugins::PluginRef { format, path: path.clone(), sub_id: args.get(2).cloned(), name: String::new() };
             let mut p = plugins::load(&r, 44100.0)?;
             println!("loaded '{}' ({}), instrument: {}", p.name(), p.format().label(), p.is_instrument());
@@ -657,11 +781,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
         "--plugin-gui" => {
             let path = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing PATH"))?);
             let secs: f64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5.0);
-            let format = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
-                "clap" => plugins::Format::Clap,
-                "vst3" => plugins::Format::Vst3,
-                _ => plugins::Format::Vst2,
-            };
+            let format = plugins::Format::of(&path);
             let r = plugins::PluginRef { format, path, sub_id: None, name: String::new() };
             let mut p = plugins::load(&r, 44100.0)?;
             let wait: f64 = std::env::var("KARVUS_GUI_WAIT").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0);
@@ -1033,7 +1153,7 @@ fn video_test(args: &[String]) -> anyhow::Result<()> {
     {
         use daw::automation::*;
         let a = &mut d.project.automation;
-        a.lanes.push(Lane { id: 1, target: Target::TrackVolume(tid), enabled: true, points: vec![Point { beat: 0.0, value: 0.3, curve: 0.0, ease: Default::default() }, Point { beat: 4.0, value: 0.66, curve: 0.4, ease: Default::default() }, Point { beat: 6.0, value: 0.5, curve: 0.0, ease: Default::default() }] });
+        a.lanes.push(Lane { id: 1, target: Target::TrackVolume(tid), enabled: true, clips: Vec::new(), points: vec![Point { beat: 0.0, value: 0.3, curve: 0.0, ease: Default::default() }, Point { beat: 4.0, value: 0.66, curve: 0.4, ease: Default::default() }, Point { beat: 6.0, value: 0.5, curve: 0.0, ease: Default::default() }] });
         a.lfos.push(Lfo { id: 2, name: "Wobble".into(), shape: Shape::Triangle, beats: 0.5, routes: vec![Route { target: Target::TrackPan(tid), amount: 0.6, base: 0.5 }], ..Default::default() });
         a.next_id = 3;
         if let Some(c) = d.project.track(tid).and_then(|t| t.clips.first()).map(|c| c.pattern) {

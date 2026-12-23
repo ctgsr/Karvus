@@ -18,16 +18,16 @@ A DAW and sample editor for YTPMV work, written in Rust.
 - **DAW mode:** arrange sampler / VST instrument / audio tracks, write notes in a piano roll, mix them with plugin FX chains, automate and modulate anything, and render to audio or video.
 - **Video:** every note plays its sample's video in a grid cell, with flips, effects and scene changes, previewed live and rendered to MP4, WebM or MOV.
 - **Video mode:** a film timeline on the same song: footage, pictures and text with the note-driven video, whole or one layer per track, with keyframes, movement from notes, trimming tools, blending and effects, and 3D scenes you model, light and animate yourself.
-- **Sample editor:** tune samples to C5 (or any note), stretch and pitch them with many algorithms (including Rubber Band), run them through built-in effects and VST2 / VST3 / CLAP plugins, and fix drum hits.
+- **Sample editor:** tune samples to C5 (or any note), stretch and pitch them with many algorithms (including Rubber Band), run them through built-in effects and plugins, and fix drum hits.
 
 See **[FEATURES.md](FEATURES.md)** for the full list of features.
 
 ## Supported systems
 
 - **Linux, x86-64:** supported. Developed and tested on NixOS; other distributions work too (see Run). Audio through ALSA or JACK (including PipeWire's JACK), picked in Settings.
-- **Windows 10 / 11, x86-64:** supported. Audio through WASAPI; plugin editors open in their own windows.
+- **Windows 10 / 11, x86-64:** supported. Audio through WASAPI or ASIO, picked in Settings; plugin editors open in their own windows.
 - **Desktops (Linux):** X11 and Wayland. Plugin editor windows open through X11 (XWayland on Wayland).
-- **Plugins:** builds of VST2, VST3 and CLAP plugins for your system (`.so` / `.dll` VST2s, `.vst3` bundles or files, `.clap`).
+- **Plugins:** builds of VST2, VST3, CLAP and LV2 plugins for your system (`.so` / `.dll` VST2s, `.vst3` bundles or files, `.clap`, `.lv2` bundles), LADSPA on Linux, and JSFX scripts everywhere.
 - **macOS:** not supported yet.
 
 ## Run
@@ -63,7 +63,7 @@ karvus --tune IN.wav OUT.wav C5 [resample|stretch|psola|spectral|freqshift|rubbe
 karvus --install-desktop                         # Linux: add Karvus and its icon to the app menu (--uninstall-desktop removes them)
 karvus --list-plugins
 karvus --gpu-info                                # the GPU used for video, and the hardware H.264 / H.265 encoders
-karvus --audio-devices                           # audio backends (ALSA, JACK, WASAPI) and their devices
+karvus --audio-devices                           # audio backends (ALSA, JACK, WASAPI, ASIO) and their devices
 karvus --midi-inputs                             # MIDI input ports (keyboards, controllers)
 karvus --plugin-test PATH [ID]
 karvus --plugin-gui PATH [SECONDS]
@@ -80,6 +80,10 @@ karvus --export-dawproject PROJECT.karvus OUT.dawproject   # write a project for
 karvus --video-test OUTDIR [VIDEO]               # video: flips, effects, scenes, every render format, project round trip
 karvus --midi-info FILE.mid                      # list a MIDI file's tracks, channels, instruments, tempos
 karvus --download-model small|medium|large      # download a MuScriptor model (as the Convert to MIDI window does)
+karvus --audio-test SECS [BACKEND [DEVICE]] [tone]      # open the audio devices and say how much they played (silent without `tone`)
+karvus --separate FILE OUTDIR [MODEL] [cpu]          # split into stems (WAVs) with a separation model
+karvus --separate-models                              # the separation models found, and where they are looked for
+karvus --uvr-models [WORDS]                           # the models Ultimate Vocal Remover offers; `--uvr-models get NAME` downloads one
 karvus --transcribe FILE [melody|small|medium|large] [OUT.mid]   # audio to MIDI, printing the notes per instrument
 karvus --nostr-test                              # sign / verify Nostr posts and the encrypted key (no network)
 karvus --video-bench PROJECT [PLACES] [FRAMES] [WIDTH] [OUTDIR]  # how fast a project's video draws, and where the time goes
@@ -126,4 +130,4 @@ The link to a running window is a socket on 127.0.0.1 guarded by a random token 
 
 ## License
 
-Karvus is free software under the GNU Affero General Public License, version 3 or (at your option) any later version. See [LICENSE](LICENSE). Parts of the DAW interface (theme, mixer strips, faders, meters, clip colours, monitor section) are ported from [Zrythm](https://www.zrythm.org) by Alexandros Theodotou (AGPL-3.0-or-later); the ported files say so in their headers. Zrythm is a trademark of Alexandros Theodotou; Karvus is not affiliated with it. The FL Studio project reader in `src/daw/flp/parse.rs` is ported from [DawVert](https://github.com/DawVert/DawVert) (GPL-3.0-or-later); the Ableton Live reader in `src/daw/exchange/` follows DawVert and LYNX (AGPL-3.0-or-later). Many video effects and the motion tracking come from [EffectCraft](https://github.com/storytold/effectcraft) (MIT or Apache-2.0), built from pinned sources by cargo; Karvus is not affiliated with it. The vocoder tuning uses [WORLD](https://github.com/mmorise/World) by Masanori Morise (modified BSD licence), built from source by the `rsworld-sys` crate (MIT).
+Karvus is free software under the GNU Affero General Public License, version 3 or (at your option) any later version. See [LICENSE](LICENSE). Parts of the DAW interface (theme, mixer strips, faders, meters, clip colours, monitor section) are ported from [Zrythm](https://www.zrythm.org) by Alexandros Theodotou (AGPL-3.0-or-later); the ported files say so in their headers. Zrythm is a trademark of Alexandros Theodotou; Karvus is not affiliated with it. The FL Studio project reader in `src/daw/flp/parse.rs` is ported from [DawVert](https://github.com/DawVert/DawVert) (GPL-3.0-or-later); the Ableton Live reader in `src/daw/exchange/` follows DawVert and LYNX (AGPL-3.0-or-later). Many video effects and the motion tracking come from [EffectCraft](https://github.com/storytold/effectcraft) (MIT or Apache-2.0), built from pinned sources by cargo; Karvus is not affiliated with it. ASIO support contains files of the ASIO SDK, used under the GPL version 3 (`third_party/asio-sys`); ASIO is a trademark and software of Steinberg Media Technologies GmbH. JSFX run on [ysfx](https://github.com/JoepVanlier/ysfx) (Apache-2.0) with parts of Cockos WDL (zlib licence). Stem separation runs on [BSRoformer.cpp](third_party/bsroformer/README-KARVUS.md) and uses the model tables and folder layout of [Ultimate Vocal Remover](https://github.com/Anjok07/ultimatevocalremovergui) (MIT, © 2022 Ultimate Vocal Remover) by Anjok07 and aufr33; the models are by their own authors, under their own licences. The vocoder tuning uses [WORLD](https://github.com/mmorise/World) by Masanori Morise (modified BSD licence), built from source by the `rsworld-sys` crate (MIT).

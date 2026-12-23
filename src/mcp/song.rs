@@ -412,9 +412,22 @@ pub fn get_automation(c: &mut Ctx, _: &Value) -> Result<Value> {
         Ok(v)
     });
     Ok(json!({
-        "lanes": p.automation.lanes.iter().map(|l| json!({ "target": describe(p, l.target), "on": l.enabled, "points": l.points })).collect::<Vec<_>>(),
+        "lanes": p.automation.lanes.iter().map(|l| json!({ "target": describe(p, l.target), "lane": l.id, "on": l.enabled, "points": l.points, "clips": l.clips })).collect::<Vec<_>>(),
+        "patterns": p.automation.patterns,
         "modulators": mods.collect::<Result<Vec<_>>>()?,
     }))
+}
+
+/// Points as the tools give them.
+fn points_arg(p: &Project, t: Target, l: &[Value], real: bool) -> Result<Vec<Point>> {
+    l.iter()
+        .map(|v| {
+            let value = need_num(v, "value")?;
+            let value = if real { norm(p, t, value)? } else { within(v, "value", 0.0, 1.0)?.unwrap_or(0.0) as f32 };
+            let ease = v.get("ease").map(|e| serde_json::from_value(e.clone()).map_err(|_| anyhow!("no ease {e}"))).transpose()?.unwrap_or_default();
+            Ok(Point { beat: within(v, "beat", 0.0, FAR)?.ok_or_else(|| anyhow!("a point has no beat"))?, value, curve: within(v, "curve", -1.0, 1.0)?.unwrap_or(0.0) as f32, ease })
+        })
+        .collect()
 }
 
 pub fn set_automation(c: &mut Ctx, a: &Value) -> Result<Value> {
@@ -426,19 +439,11 @@ pub fn set_automation(c: &mut Ctx, a: &Value) -> Result<Value> {
         if p.automation.lanes.len() == n {
             bail!("that isn't automated");
         }
+        c.daw.prune_auto_patterns();
         return Ok(json!("removed"));
     }
     let real = flag(a, "real").unwrap_or(false);
-    let points = list(a, "points")?.map(|l| {
-        l.iter()
-            .map(|v| {
-                let value = need_num(v, "value")?;
-                let value = if real { norm(p, t, value)? } else { within(v, "value", 0.0, 1.0)?.unwrap_or(0.0) as f32 };
-                let ease = v.get("ease").map(|e| serde_json::from_value(e.clone()).map_err(|_| anyhow!("no ease {e}"))).transpose()?.unwrap_or_default();
-                Ok(Point { beat: within(v, "beat", 0.0, FAR)?.ok_or_else(|| anyhow!("a point has no beat"))?, value, curve: within(v, "curve", -1.0, 1.0)?.unwrap_or(0.0) as f32, ease })
-            })
-            .collect::<Result<Vec<Point>>>()
-    });
+    let points = list(a, "points")?.map(|l| points_arg(p, t, l, real));
     let points = points.transpose()?;
     let au = &mut p.automation;
     if !au.lanes.iter().any(|l| l.target == t) {
@@ -446,7 +451,7 @@ pub fn set_automation(c: &mut Ctx, a: &Value) -> Result<Value> {
             bail!("points is missing");
         }
         let id = au.new_id();
-        au.lanes.push(Lane { id, target: t, enabled: true, points: Vec::new() });
+        au.lanes.push(Lane { id, target: t, enabled: true, clips: Vec::new(), points: Vec::new() });
     }
     let l = au.lanes.iter_mut().find(|l| l.target == t).ok_or_else(|| anyhow!("no lane"))?;
     if let Some(new) = points {
@@ -461,6 +466,104 @@ pub fn set_automation(c: &mut Ctx, a: &Value) -> Result<Value> {
     }
     l.enabled = flag(a, "on").unwrap_or(l.enabled);
     Ok(json!({ "points": l.points.len(), "on": l.enabled }))
+}
+
+/// Automation clips: make one, change one, or edit the pattern it plays.
+pub fn set_automation_clip(c: &mut Ctx, a: &Value) -> Result<Value> {
+    use crate::daw::autoclip::{AutoClip, ClipEdit, MIN_LEN};
+    let d = &mut *c.daw;
+    let old = a.get("clip").filter(|v| !v.is_null()).map(|_| id_arg(a, "clip")).transpose()?;
+    if let Some(id) = old {
+        if d.project.automation.clip(id).is_none() {
+            bail!("no automation clip {id}");
+        }
+        if flag(a, "remove").unwrap_or(false) {
+            d.delete_auto_clip(id);
+            return Ok(json!("removed"));
+        }
+        if flag(a, "to_points").unwrap_or(false) {
+            d.auto_clip_to_points(id);
+            return Ok(json!("turned into points of its lane"));
+        }
+    }
+    let t = match old.and_then(|id| d.project.automation.clip(id)) {
+        Some((lane, _)) => d.project.automation.lanes.iter().find(|l| l.id == lane).map(|l| l.target).ok_or_else(|| anyhow!("no lane"))?,
+        None => target(d, a.get("target").ok_or_else(|| anyhow!("target is missing (or clip, to change one)"))?)?,
+    };
+    // everything is read before anything changes
+    let real = flag(a, "real").unwrap_or(false);
+    let points = list(a, "points")?.map(|l| points_arg(&d.project, t, l, real)).transpose()?;
+    let len = within(a, "len", MIN_LEN, FAR)?;
+    let pattern_len = within(a, "pattern_len", MIN_LEN, FAR)?;
+    let edit = ClipEdit { start: within(a, "start", 0.0, FAR)?, len, offset: within(a, "offset", 0.0, FAR)?, looped: flag(a, "looped"), muted: flag(a, "muted") };
+    let pattern = a.get("pattern").filter(|v| !v.is_null()).map(|_| id_arg(a, "pattern")).transpose()?;
+    if let Some(p) = pattern.filter(|p| d.project.automation.pattern(*p).is_none()) {
+        bail!("no automation pattern {p}");
+    }
+    let rows = d.project.session.scenes.len();
+    let scene = a.get("scene").filter(|v| !v.is_null()).map(|v| v.as_u64().map(|r| r as usize).filter(|r| *r < rows).ok_or_else(|| anyhow!("scene is a row of the session from 0"))).transpose()?;
+    if let Some(r) = scene {
+        if t.track().and_then(|t| d.project.track(t)?.slots.get(r)?.as_ref()).is_none() {
+            bail!("that track has no session clip in scene {r}");
+        }
+    }
+    let id = match old {
+        Some(id) => {
+            if flag(a, "unique").unwrap_or(false) {
+                d.unlink_auto_clip(id);
+            }
+            if let Some(p) = pattern {
+                if let Some(k) = d.project.automation.clip_mut(id) {
+                    k.pattern = p;
+                }
+                d.prune_auto_patterns();
+            }
+            id
+        }
+        None => {
+            let start = edit.start.ok_or_else(|| anyhow!("start is missing"))?;
+            let had = d.project.automation.lane_for(t).is_some();
+            if !had {
+                // (without a point: nothing counts but the clips, whose last value stays)
+                let id = d.project.automation.new_id();
+                d.project.automation.lanes.push(Lane { id, target: t, enabled: true, clips: Vec::new(), points: Vec::new() });
+            }
+            let lane = d.project.automation.lane_for(t).map(|l| l.id).ok_or_else(|| anyhow!("no lane"))?;
+            let new = if flag(a, "from_points").unwrap_or(false) {
+                d.points_to_auto_clip(lane, start, start + len.ok_or_else(|| anyhow!("len is missing"))?)
+            } else if let Some(p) = pattern {
+                let plen = d.project.automation.pattern(p).map_or(4.0, |p| p.len);
+                d.put_auto_clip(lane, AutoClip { pattern: p, start, len: len.unwrap_or(plen), looped: true, ..Default::default() })
+            } else {
+                d.add_auto_clip(lane, start, len.or(pattern_len).unwrap_or(4.0))
+            };
+            new.ok_or_else(|| anyhow!("there is no automation to make a clip of"))?
+        }
+    };
+    d.edit_auto_clip(id, edit);
+    let pid = d.project.automation.clip(id).map(|c| c.1.pattern).ok_or_else(|| anyhow!("no clip"))?;
+    if let Some(p) = d.project.automation.pattern_mut(pid) {
+        if let Some(l) = pattern_len {
+            p.len = l;
+        }
+        if let Some(n) = str_arg(a, "name") {
+            p.name = n.to_string();
+        }
+        if let Some(new) = points {
+            p.points = new;
+            p.points.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+        }
+    }
+    let times = a.get("times").and_then(|v| v.as_u64()).unwrap_or(0).min(1000);
+    let (mut copies, mut last) = (Vec::new(), id);
+    for _ in 0..times {
+        last = d.duplicate_auto_clip(last).ok_or_else(|| anyhow!("no clip"))?;
+        copies.push(last);
+    }
+    let session = scene.and_then(|r| d.auto_to_slot(id, r));
+    d.snap_dirty = true;
+    let k = d.project.automation.clip(id).map(|c| c.1.clone());
+    Ok(json!({ "clip": id, "pattern": pid, "is": k, "copies": copies, "plays_with_scene": session }))
 }
 
 pub fn set_modulator(c: &mut Ctx, a: &Value) -> Result<Value> {

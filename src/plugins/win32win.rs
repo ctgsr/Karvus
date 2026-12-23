@@ -105,6 +105,15 @@ impl EditorWindow {
         unsafe { SetWindowPos(self.hwnd, std::ptr::null_mut(), 0, 0, ow, oh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) };
     }
 
+    /// The size of what was put into the window.
+    pub fn child_size(&self) -> Option<(u32, u32)> {
+        unsafe {
+            let c = GetWindow(self.hwnd, GW_CHILD);
+            let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            (!c.is_null() && GetWindowRect(c, &mut r) != 0).then(|| ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32))
+        }
+    }
+
     /// Returns true if the user closed the window.
     pub fn poll_closed(&mut self) -> bool {
         self.closed.load(Ordering::Relaxed)

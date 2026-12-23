@@ -321,6 +321,11 @@ impl Writer<'_> {
     }
 
     fn plugin(&mut self, p: &PluginSlot, track: Option<u64>, id: u64, enabled: bool, role: &str) {
+        // (the format only knows these)
+        if !matches!(p.r.format, Format::Vst2 | Format::Vst3 | Format::Clap) {
+            self.lost.insert(format!("{} ({} plugins have no place in the format)", p.name, p.r.format.label()));
+            return;
+        }
         // (which parameters need an id)
         let lanes: Vec<u32> = self.d.project.automation.lanes.iter().filter_map(|l| match l.target {
             Target::Param { track: t, plugin, index } if t == track && plugin == id => Some(index),
@@ -533,8 +538,18 @@ impl Writer<'_> {
 
     fn automation(&mut self) {
         let d = self.d;
-        for l in d.project.automation.lanes.iter().filter(|l| l.enabled && !l.points.is_empty()) {
+        for l in d.project.automation.lanes.iter().filter(|l| l.enabled) {
             if l.target.is_video() {
+                continue;
+            }
+            // clips are written out as points
+            let points = if l.clips.is_empty() {
+                l.points.clone()
+            } else {
+                let to = l.clips.iter().map(|c| c.end()).chain(l.points.last().map(|p| p.beat)).fold(0.0, f64::max);
+                d.project.automation.curve(l).flat(0.0, to)
+            };
+            if points.is_empty() {
                 continue;
             }
             let Some((_, id, scale)) = self.params.iter().find(|p| p.0 == l.target).cloned() else {
@@ -553,9 +568,9 @@ impl Writer<'_> {
             let mut point = |beat: f64, v: f32, hold: bool| {
                 let _ = writeln!(self.x, "<RealPoint time=\"{}\" value=\"{}\" interpolation=\"{}\"/>", n(beat), n(value(v)), if hold { "hold" } else { "linear" });
             };
-            for (i, p) in l.points.iter().enumerate() {
+            for (i, p) in points.iter().enumerate() {
                 point(p.beat, p.value, p.ease == Ease::Hold);
-                let Some(next) = l.points.get(i + 1) else { continue };
+                let Some(next) = points.get(i + 1) else { continue };
                 // (a straight line on a frequency's scale is a curve in hertz)
                 let bent = matches!(scale, Scale::Plain(d) if matches!(d.kind, crate::dsp::effects::PK::Log(_)));
                 let straight = matches!(p.ease, Ease::Hold | Ease::Linear) || (p.ease == Ease::Auto && p.curve == 0.0);
@@ -565,7 +580,7 @@ impl Writer<'_> {
                 // curves, as short lines
                 for k in 1..16 {
                     let b = p.beat + (next.beat - p.beat) * k as f64 / 16.0;
-                    point(b, envelope(&l.points, b).unwrap_or(p.value), false);
+                    point(b, envelope(&points, b).unwrap_or(p.value), false);
                 }
             }
             self.x += "</Points>\n</Lanes>\n";

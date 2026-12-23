@@ -145,9 +145,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         }
         Some(Act::Preview(p)) => {
             if is_audio(&p) {
-                if let Ok((b, _)) = crate::daw::DawState::load_audio(&p, d.engine.sample_rate()) {
-                    d.engine.shared.preview(b);
-                }
+                d.audition.click(&d.engine.shared, ui.ctx(), &p, app.prefs.browser_autoplay);
             }
         }
         Some(Act::ToTrack(p)) => {
@@ -189,7 +187,7 @@ fn item(ui: &mut Ui, b: &BinItem, folders: &[String], has_sampler: bool, act: &m
     if r.clicked() && !missing {
         *act = Some(Act::Preview(b.path.clone()));
     }
-    let r = r.hint(format!("{}{}\nClick: preview. Drag onto a track or sampler. Right-click for more.", b.path.display(), if missing { " (missing)" } else { "" }));
+    let r = r.hint(format!("{}{}\nClick: preview (again: stop). Drag onto a track or sampler. Right-click for more.", b.path.display(), if missing { " (missing)" } else { "" }));
     r.context_menu(|ui| {
         let name_id = ui.scope_id().with(("bin_rename", b.id));
         let mut name: String = ui.data(|d| d.get_temp(name_id)).unwrap_or_else(|| b.name.clone());

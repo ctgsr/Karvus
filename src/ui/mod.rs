@@ -1,4 +1,5 @@
 pub mod about;
+pub mod jsfx;
 pub mod color;
 pub mod daw;
 pub mod dialog;

@@ -10,6 +10,7 @@
 //! private file (`link_path`) only the user can read.
 
 mod song;
+mod stems;
 pub mod tools;
 
 use anyhow::{anyhow, Context as _, Result};
@@ -124,6 +125,8 @@ pub fn run_stdio(project: Option<PathBuf>) -> Result<()> {
         daw.mark_saved();
     }
     let mut db = crate::plugins::db::PluginDb::new();
+    // (known plugins come from the cache: only new ones take time)
+    db.rescan(Vec::new(), false);
     eprintln!("karvus --mcp: headless{}", project.as_ref().map(|p| format!(" on {}", p.display())).unwrap_or_default());
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
@@ -133,6 +136,9 @@ pub fn run_stdio(project: Option<PathBuf>) -> Result<()> {
         }
         let reply = match serde_json::from_str::<Value>(&line) {
             Ok(msg) => handle(&msg, &mut |name, args| {
+                while ["list_plugins", "add_instrument", "add_effect"].contains(&name) && db.progress().2 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
                 let r = tools::call(&mut tools::Ctx { daw: &mut daw, db: &mut db, headless: true }, name, args);
                 daw.update(false);
                 r
@@ -669,6 +675,16 @@ mod tests {
         assert_eq!((&v["chain"][0]["id"], &v["chain"][1]["id"]), (&b, &a));
         ok("set_automation", json!({ "target": { "kind": "track_volume", "track": "Lead" }, "real": true, "points": [{ "beat": 4, "value": 0.0 }, { "beat": 0, "value": 1.0, "ease": "InOut" }] }));
         ok("set_automation", json!({ "target": { "kind": "param", "device": a, "param": "mix" }, "points": [{ "beat": 0, "value": 0.2 }] }));
+        let vol = json!({ "kind": "track_pan", "track": "Lead" });
+        let k = ok("set_automation_clip", json!({ "target": vol, "start": 4, "len": 4, "pattern_len": 2, "name": "Wah", "points": [{ "beat": 2, "value": 1 }, { "beat": 0, "value": 0 }], "times": 1 }));
+        assert_eq!((k["is"]["len"].as_f64(), k["copies"].as_array().unwrap().len()), (Some(4.0), 1), "{k}");
+        ok("set_automation_clip", json!({ "clip": k["copies"][0], "unique": true, "points": [{ "beat": 0, "value": 0.5 }] }));
+        let v = ok("get_automation", json!({}));
+        assert_eq!((v["patterns"].as_array().unwrap().len(), v["patterns"][0]["points"].as_array().unwrap().len(), v["lanes"][2]["clips"][1]["start"].as_f64()), (2, 2, Some(8.0)), "{v}");
+        ok("set_automation_clip", json!({ "clip": k["copies"][0], "remove": true }));
+        ok("set_automation_clip", json!({ "clip": k["clip"], "to_points": true }));
+        assert_eq!(ok("get_automation", json!({}))["patterns"], json!([]));
+        ok("set_automation", json!({ "target": vol, "remove": true }));
         let m = ok("set_modulator", json!({ "settings": { "name": "Wob", "shape": "SawUp", "beats": 0.5, "source": "Lead" }, "routes": [{ "target": { "kind": "track_pan", "track": lead }, "amount": 0.3 }] }))["modulator"].clone();
         ok("set_modulator", json!({ "modulator": m, "settings": { "kind": "Steps" } }));
         let v = ok("get_automation", json!({}));
@@ -692,6 +708,10 @@ mod tests {
             ("set_send", json!({ "track": "Bus", "to": "Lead" })),
             ("set_effect", json!({ "effect": a, "mix": 0.1, "sidechain": "Bus" })),
             ("set_automation", json!({ "target": { "kind": "track_pan", "track": "Lead" }, "points": [{ "beat": 0, "value": 3 }] })),
+            ("set_automation_clip", json!({ "target": { "kind": "track_pan", "track": "Lead" }, "len": 4 })),
+            ("set_automation_clip", json!({ "target": { "kind": "track_pan", "track": "Lead" }, "start": 0, "pattern": 9999 })),
+            ("separate_stems", json!({ "clip": 999_999 })),
+            ("separation_models", json!({ "download": "everything" })),
             ("set_automation", json!({ "target": { "kind": "param", "device": a, "param": "nope" }, "points": [{ "beat": 0, "value": 0 }] })),
             ("set_modulator", json!({ "settings": { "wobble": 1 } })),
             ("render", json!({ "path": "a.wav", "from": 3, "to": 1 })),

@@ -275,6 +275,9 @@ pub struct Lane {
     pub target: Target,
     pub enabled: bool,
     pub points: Vec<Point>,
+    /// Clips on the lane; while one plays, its pattern counts instead of `points`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clips: Vec<super::autoclip::AutoClip>,
 }
 
 impl Lane {
@@ -679,6 +682,9 @@ pub fn notes_off(l: &Lfo, n: &mut NoteState, t: f64) {
 pub struct Automation {
     pub lanes: Vec<Lane>,
     pub lfos: Vec<Lfo>,
+    /// What the lanes' clips play.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub patterns: Vec<super::autoclip::AutoPattern>,
     pub next_id: u64,
     /// The engine's modulator outputs (shared with every snapshot).
     #[serde(skip)]
@@ -738,7 +744,9 @@ pub struct TargetSnap {
     pub target: Target,
     /// Value without automation / modulation.
     pub base: f32,
-    pub lane: Option<Vec<Point>>,
+    pub lane: Option<super::autoclip::Curve>,
+    /// What launched session clips play on it.
+    pub launched: Vec<super::autoclip::CurveClip>,
     /// (index into `AutoSnap::lfos`, amount)
     pub mods: Vec<(usize, f32)>,
 }
@@ -804,12 +812,16 @@ impl AutoSnap {
             if let Some(i) = targets.iter().position(|x| x.target == t) {
                 return i;
             }
-            targets.push(TargetSnap { target: t, base: base(t).unwrap_or(fallback), lane: None, mods: Vec::new() });
+            targets.push(TargetSnap { target: t, base: base(t).unwrap_or(fallback), lane: None, launched: Vec::new(), mods: Vec::new() });
             targets.len() - 1
         };
-        for l in a.lanes.iter().filter(|l| l.enabled && !l.points.is_empty() && keep(l.target)) {
+        for l in a.lanes.iter().filter(|l| l.enabled && keep(l.target)) {
+            let curve = a.curve(l);
+            if curve.is_empty() {
+                continue;
+            }
             let i = entry(l.target, 0.5, &mut targets);
-            targets[i].lane = Some(l.points.clone());
+            targets[i].lane = Some(curve);
         }
         for (li, lfo) in lfos.iter().enumerate() {
             for r in &lfo.routes {
@@ -827,7 +839,7 @@ impl AutoSnap {
     /// Value of target `i` at song beat `beat`, with the modulators' outputs `mods`.
     pub fn value_with(&self, i: usize, beat: f64, mods: &[f32]) -> f32 {
         let t = &self.targets[i];
-        let mut v = t.lane.as_deref().and_then(|p| envelope(p, beat)).unwrap_or(t.base);
+        let mut v = t.launched.iter().rev().find(|c| c.start <= beat && beat < c.end).and_then(|c| c.at(beat)).or_else(|| t.lane.as_ref()?.at(beat)).unwrap_or(t.base);
         for (li, amt) in &t.mods {
             v += mods.get(*li).copied().unwrap_or(0.0) * amt;
         }
@@ -900,7 +912,7 @@ mod tests {
     #[test]
     fn snap_combines_lane_and_lfo() {
         let mut a = Automation::default();
-        a.lanes.push(Lane { id: 1, target: Target::TrackVolume(7), enabled: true, points: vec![Point { beat: 0.0, value: 0.4, curve: 0.0, ease: Default::default() }] });
+        a.lanes.push(Lane { id: 1, target: Target::TrackVolume(7), enabled: true, clips: Vec::new(), points: vec![Point { beat: 0.0, value: 0.4, curve: 0.0, ease: Default::default() }] });
         let route = Route { target: Target::TrackVolume(7), amount: 0.5, base: 0.5 };
         a.lfos.push(Lfo { id: 2, shape: Shape::Square, skew: 0.5, routes: vec![route], ..Default::default() });
         let s = AutoSnap::build(&a, Default::default(), |_| Some(0.9), |_| true);

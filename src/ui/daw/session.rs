@@ -411,7 +411,7 @@ fn slot_menu(d: &mut DawState, ui: &mut Ui, tid: u64, r: usize, kind: TrackKind)
                 k.start = 0.0;
                 if let Some(t) = d.project.track_mut(tid) {
                     if let Some(s) = t.slots.get_mut(r) {
-                        *s = Some(crate::daw::session::SlotClip { clip: k, s: Default::default() });
+                        *s = Some(crate::daw::session::SlotClip { clip: k, s: Default::default(), auto: Vec::new() });
                     }
                 }
             }
@@ -424,7 +424,24 @@ fn slot_menu(d: &mut DawState, ui: &mut Ui, tid: u64, r: usize, kind: TrackKind)
     let mut to_arr = false;
     let bar = d.project.beats_per_bar.max(1) as f64;
     let scenes: Vec<String> = d.project.session.scenes.iter().map(|s| s.name.clone()).collect();
+    // the automation that plays along
+    let autos: Vec<(usize, String)> = d.project.track(tid).and_then(|t| t.slots.get(r)?.as_ref()).map(|s| {
+        s.auto.iter().enumerate().filter_map(|(i, a)| Some((i, format!("{}: {}", super::automation::target_label(&d.project, a.target), d.project.automation.pattern(a.pattern)?.name)))).collect()
+    }).unwrap_or_default();
+    let mut drop_auto = None;
+    for (i, name) in &autos {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(name).small());
+            if ui.small_button("×").hint("Stop this automation from playing with the clip").clicked() {
+                drop_auto = Some(*i);
+            }
+        });
+    }
     let Some(s) = d.project.track_mut(tid).and_then(|t| t.slots.get_mut(r)?.as_mut()) else { return };
+    if let Some(i) = drop_auto {
+        s.auto.remove(i);
+        d.snap_dirty = true;
+    }
     ui.horizontal(|ui| {
         ui.label("Name");
         ui.text_edit_singleline(&mut s.clip.name);

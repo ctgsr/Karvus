@@ -523,7 +523,7 @@ impl Builder<'_> {
                 if t.slots.len() <= row {
                     t.slots.resize_with(row + 1, || None);
                 }
-                t.slots[row] = Some(SlotClip { clip, s });
+                t.slots[row] = Some(SlotClip { clip, s, auto: Vec::new() });
             }
         }
     }
@@ -575,7 +575,7 @@ impl Builder<'_> {
             Some(l) => l.points.append(&mut points),
             None => {
                 let id = a.new_id();
-                a.lanes.push(Lane { id, target, enabled: true, points });
+                a.lanes.push(Lane { id, target, enabled: true, clips: Vec::new(), points });
             }
         }
         if let Some(l) = a.lanes.iter_mut().find(|l| l.target == target) {

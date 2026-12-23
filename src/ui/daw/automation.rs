@@ -12,6 +12,7 @@ use crate::daw::project::{InstKind, Project};
 use crate::daw::DawState;
 use crate::ui::theme::*;
 use crate::ui::widgets;
+use crate::daw::autoclip::{AutoClip, ClipEdit};
 use egui::{pos2, vec2, Align2, Color32, Rect, RichText, Sense, Stroke, Ui};
 
 const HEADER_W: f32 = 180.0;
@@ -23,14 +24,43 @@ pub struct AutoUi {
     pub view_beat: f64,
     pub px_per_beat: f32,
     pub snap: f64,
-    /// (lane id, point index) being dragged, or (lane id, segment) being bent.
-    pub drag: Option<(u64, usize, bool)>,
+    /// What is being dragged, on which lane.
+    pub drag: Option<(u64, Drag)>,
+    /// The automation clip selected (it counts while no clip of the song is).
+    pub sel: Option<u64>,
+    /// A copied automation clip, with its lane.
+    pub clipboard: Option<(u64, AutoClip)>,
+    /// The lane under the pointer, and the beat there.
+    pub hover: Option<(u64, f64)>,
+    /// What the lane menu was opened on.
+    menu: Menu,
     pub filter: String,
+}
+
+/// A drag on a lane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Drag {
+    /// Point `i` of the lane, or of the pattern `clip` plays, whose beat 0 is at `base`.
+    Point { clip: Option<u64>, i: usize, base: f64 },
+    /// The segment after point `i`, bent.
+    Bend { clip: Option<u64>, i: usize, base: f64 },
+    /// A clip, held `grab` beats after its start.
+    Move { clip: u64, grab: f64 },
+    Left { clip: u64 },
+    Right { clip: u64 },
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Menu {
+    clip: Option<u64>,
+    beat: f64,
+    /// The segment under it: whose points, and the point before it.
+    seg: Option<(Option<u64>, usize)>,
 }
 
 impl Default for AutoUi {
     fn default() -> Self {
-        Self { view_beat: 0.0, px_per_beat: 24.0, snap: 0.25, drag: None, filter: String::new() }
+        Self { view_beat: 0.0, px_per_beat: 24.0, snap: 0.25, drag: None, sel: None, clipboard: None, hover: None, menu: Menu::default(), filter: String::new() }
     }
 }
 
@@ -378,7 +408,7 @@ pub fn add_lane(d: &mut DawState, t: Target) {
     let v = d.project.target_base(t).unwrap_or(0.5);
     let a = &mut d.project.automation;
     let id = a.new_id();
-    a.lanes.push(Lane { id, target: t, enabled: true, points: vec![Point { beat: 0.0, value: v, curve: 0.0, ease: Default::default() }] });
+    a.lanes.push(Lane { id, target: t, enabled: true, clips: Vec::new(), points: vec![Point { beat: 0.0, value: v, curve: 0.0, ease: Default::default() }] });
     d.snap_dirty = true;
 }
 
@@ -402,6 +432,7 @@ fn lanes(d: &mut DawState, ui: &mut Ui) {
     }
     if let Some(id) = remove {
         d.project.automation.lanes.retain(|l| l.id != id);
+        d.prune_auto_patterns();
         d.snap_dirty = true;
     }
 }
@@ -416,14 +447,70 @@ pub struct LaneView {
     pub own_wheel: bool,
 }
 
-/// One lane: its header in `header`, the envelope in `env`. Returns true when it should be
-/// deleted.
+/// Height of the clips' header strip.
+const CLIP_H: f32 = 14.0;
+
+/// The automation clip the keys act on: the selected one, unless a clip of the song is.
+pub fn selected(d: &DawState) -> Option<u64> {
+    d.auto_ui.sel.filter(|c| d.selected_clip.is_none() && d.clip_sel.is_empty() && d.project.automation.clip(*c).is_some())
+}
+
+pub fn copy(d: &mut DawState, clip: u64) {
+    d.auto_ui.clipboard = d.project.automation.clip(clip).map(|(l, c)| (l, c.clone()));
+}
+
+/// Paste the copied clip on `at` (a lane and beat), else where the pointer is, else at the
+/// playhead on the lane it comes from. It plays the same pattern as the one copied.
+pub fn paste(d: &mut DawState, at: Option<(u64, f64)>) {
+    let Some((lane, c)) = d.auto_ui.clipboard.clone() else { return };
+    let snap = if d.snap > 0.0 { d.snap } else { 0.25 };
+    let (lane, start) = at.or(d.auto_ui.hover).map_or((lane, d.position_beats()), |(l, b)| (l, super::snap_floor(b, snap)));
+    let end = start + c.len;
+    if let Some(id) = d.put_auto_clip(lane, AutoClip { start, ..c }) {
+        select(d, id);
+        // the next one goes after it
+        if at.is_none() && d.auto_ui.hover.is_none() && !d.engine.shared.is_playing() {
+            d.seek_beat(end);
+        }
+    } else {
+        d.status = Some("The copied automation's pattern is gone".into());
+    }
+}
+
+fn select(d: &mut DawState, clip: u64) {
+    d.select_clips(Vec::new());
+    d.auto_ui.sel = Some(clip);
+}
+
+/// The points a drag works on: the lane's own, or those of the pattern a clip plays.
+fn points_of(a: &mut Automation, li: usize, clip: Option<u64>) -> Option<&mut Vec<Point>> {
+    match clip {
+        None => a.lanes.get_mut(li).map(|l| &mut l.points),
+        Some(c) => {
+            let p = a.clip(c)?.1.pattern;
+            a.pattern_mut(p).map(|p| &mut p.points)
+        }
+    }
+}
+
+/// Where the pattern's beat 0 is for the pass of the clip playing at `beat`.
+fn base_of(a: &Automation, c: &AutoClip, beat: f64) -> f64 {
+    let p = beat - c.start + c.offset;
+    match a.pattern(c.pattern).filter(|_| c.looped) {
+        Some(x) => beat - p.rem_euclid(x.len),
+        None => beat - p,
+    }
+}
+
+/// One lane: its header in `header`, the envelope and its clips in `env`. Returns true when
+/// it should be deleted.
 pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, header: Rect, env: Rect, view: LaneView) -> bool {
     let Some(li) = d.project.automation.lanes.iter().position(|l| l.id == id) else { return false };
     let target = d.project.automation.lanes[li].target;
     let col = track_col(&d.project, target);
     let label = target_label(&d.project, target);
     let pos = d.position_beats();
+    let bar = d.project.tempo().bar_len(pos).max(0.25);
     // header
     let mut delete = false;
     {
@@ -432,18 +519,26 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, header: Rect, env: Rect, vie
         p.rect_filled(Rect::from_min_size(header.min, vec2(4.0, header.height())), cr(2.0), col);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(header.shrink2(vec2(10.0, 4.0))).layout(egui::Layout::top_down(egui::Align::Min)));
         child.add(egui::Label::new(RichText::new(&label).strong().color(col)).truncate());
-        let snapv = d.engine.shared.is_playing().then(|| d.project.automation.lanes[li].points.as_slice()).and_then(|pts| envelope(pts, pos));
-        let now = snapv.or_else(|| envelope(&d.project.automation.lanes[li].points, pos)).unwrap_or(0.0);
+        let a = &d.project.automation;
+        let now = a.curve(&a.lanes[li]).at(pos).or_else(|| d.project.target_base(target)).unwrap_or(0.0);
         child.label(RichText::new(value_text(&d.project, target, now)).monospace().color(pal::text_dim()));
+        let mut add = false;
         let lane = &mut d.project.automation.lanes[li];
         child.horizontal(|ui| {
             if ui.checkbox(&mut lane.enabled, "On").changed() {
                 d.snap_dirty = true;
             }
+            add = ui.small_button("+ Clip").hint("A clip of automation, with a curve of its own to copy, loop and move: over the loop region if it is on, else one bar at the playhead").clicked();
             if ui.small_button("Delete").clicked() {
                 delete = true;
             }
         });
+        if add {
+            let (start, len) = if d.project.loop_on { (d.project.loop_start, d.project.loop_end - d.project.loop_start) } else { (d.project.tempo().bar_at(pos).1, bar) };
+            if let Some(c) = d.add_auto_clip(id, start, len) {
+                select(d, c);
+            }
+        }
     }
     // envelope
     let resp = ui.interact(env, ui.scope_id().with(("auto_env", id)), Sense::click_and_drag());
@@ -451,8 +546,10 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, header: Rect, env: Rect, vie
     let vb = view.view_beat;
     let x_of = |b: f64| env.left() + ((b - vb) as f32) * ppb;
     let beat_of = |x: f32| vb + ((x - env.left()) / ppb) as f64;
-    let y_of = |v: f32| env.bottom() - 4.0 - v.clamp(0.0, 1.0) * (env.height() - 8.0);
-    let val_of = |y: f32| ((env.bottom() - 4.0 - y) / (env.height() - 8.0)).clamp(0.0, 1.0);
+    // (clips have a header strip along the top)
+    let top = if d.project.automation.lanes[li].clips.is_empty() { 4.0 } else { CLIP_H + 4.0 };
+    let y_of = |v: f32| env.bottom() - 4.0 - v.clamp(0.0, 1.0) * (env.height() - 4.0 - top);
+    let val_of = |y: f32| ((env.bottom() - 4.0 - y) / (env.height() - 4.0 - top)).clamp(0.0, 1.0);
     // wheel: Ctrl zooms; sideways scrolling (a trackpad, a tilt wheel, or Shift+wheel, which
     // egui turns sideways) moves through time; the plain wheel scrolls the lane list
     if resp.hovered() && view.own_wheel {
@@ -467,105 +564,165 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, header: Rect, env: Rect, vie
             }
         }
     }
+    match resp.hover_pos() {
+        Some(p) => d.auto_ui.hover = Some((id, beat_of(p.x).max(0.0))),
+        None if d.auto_ui.hover.is_some_and(|h| h.0 == id) => d.auto_ui.hover = None,
+        None => {}
+    }
     let alt = super::free(ui);
     let ctrl = ui.input(|i| i.modifiers.command);
     let snap = if alt { 0.0 } else { view.snap };
-    let lane = &mut d.project.automation.lanes[li];
-    let hit = |pts: &[Point], p: egui::Pos2| pts.iter().position(|q| (pos2(x_of(q.beat), y_of(q.value)) - p).length() < 7.0);
+    // the clip at a place (the one heard: that started last), and whether it's its header
+    let clip_at = |a: &Automation, p: egui::Pos2| -> Option<(AutoClip, bool)> {
+        let b = beat_of(p.x);
+        let head = p.y < env.top() + CLIP_H;
+        a.lanes[li].clips.iter().filter(|c| c.start <= b && b < c.end() && (head || !c.muted)).max_by(|x, y| x.start.total_cmp(&y.start)).map(|c| (c.clone(), head))
+    };
+    let hit = |pts: &[Point], base: f64, p: egui::Pos2| pts.iter().position(|q| (pos2(x_of(q.beat + base), y_of(q.value)) - p).length() < 7.0);
+    // whose points are at a place, and where their beat 0 is
+    let body = |a: &Automation, p: egui::Pos2| clip_at(a, p).filter(|c| !c.1).map_or((None, 0.0), |(c, _)| (Some(c.id), base_of(a, &c, beat_of(p.x))));
     // press: hit-test at the press position
     if resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
         if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
-            if let Some(i) = hit(&lane.points, p) {
-                d.auto_ui.drag = Some((id, i, false));
-            } else if ctrl {
-                let b = beat_of(p.x);
-                let seg = lane.points.partition_point(|q| q.beat <= b);
-                if seg > 0 && seg < lane.points.len() {
-                    d.auto_ui.drag = Some((id, seg - 1, true));
-                }
-            } else {
-                let b = super::snap_beat(beat_of(p.x), snap).max(0.0);
-                lane.points.push(Point { beat: b, value: val_of(p.y), curve: 0.0, ease: Default::default() });
-                lane.sort();
-                let i = lane.points.iter().position(|q| q.beat == b).unwrap_or(0);
-                d.auto_ui.drag = Some((id, i, false));
-            }
-            d.snap_dirty = true;
-        }
-    }
-    if let Some((lid, i, bend_seg)) = d.auto_ui.drag {
-        if lid == id {
-            if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
-                if bend_seg {
-                    if let (Some(a), Some(b)) = (lane.points.get(i).copied(), lane.points.get(i + 1).copied()) {
-                        // drag up/down bends: the segment's value at the pointer's beat follows
-                        let t = (((beat_of(p.x) - a.beat) / (b.beat - a.beat).max(1e-9)) as f32).clamp(0.05, 0.95);
-                        let want = ((val_of(p.y) - a.value) / (b.value - a.value)).clamp(0.01, 0.99);
-                        if (b.value - a.value).abs() > 1e-4 {
-                            // t^(1+4c) = want  ->  c = (ln want / ln t - 1) / 4, mirrored for c < 0
-                            let c = if want <= t { (want.ln() / t.ln() - 1.0) / 4.0 } else { -(((1.0 - want).ln() / (1.0 - t).ln()) - 1.0) / 4.0 };
-                            lane.points[i].curve = c.clamp(-1.0, 1.0);
+            if let Some((mut c, true)) = clip_at(&d.project.automation, p) {
+                let (x0, x1) = (x_of(c.start), x_of(c.end()));
+                let edge = ((x1 - x0) * 0.25).min(7.0);
+                let kind = if p.x > x1 - edge {
+                    Drag::Right { clip: c.id }
+                } else if p.x < x0 + edge {
+                    Drag::Left { clip: c.id }
+                } else {
+                    if ctrl {
+                        // a linked copy, dragged away from the clip
+                        if let Some(k) = d.put_auto_clip(id, c.clone()) {
+                            c.id = k;
                         }
                     }
-                } else if i < lane.points.len() {
-                    let b = super::snap_beat(beat_of(p.x), snap).max(0.0);
-                    let v = val_of(p.y);
-                    let moved = Point { beat: b, value: v, ..lane.points[i] };
-                    lane.points[i] = moved;
-                    lane.sort();
-                    let ni = lane.points.iter().position(|q| *q == moved).unwrap_or(i);
-                    d.auto_ui.drag = Some((id, ni, false));
-                }
-                d.snap_dirty = true;
-            }
-            if !ui.input(|i| i.pointer.primary_down()) {
-                d.auto_ui.drag = None;
-            }
-        }
-    }
-    // right-click: on a point deletes it, on a segment picks its easing
-    let seg_id = ui.scope_id().with(("auto_seg", id));
-    if resp.secondary_clicked() {
-        let mut seg = None;
-        if let Some(p) = resp.interact_pointer_pos() {
-            if let Some(i) = hit(&lane.points, p) {
-                if lane.points.len() > 1 {
-                    lane.points.remove(i);
-                    d.snap_dirty = true;
-                }
+                    Drag::Move { clip: c.id, grab: beat_of(p.x) - c.start }
+                };
+                select(d, c.id);
+                d.auto_ui.drag = Some((id, kind));
             } else {
-                let i = lane.points.partition_point(|q| q.beat <= beat_of(p.x));
-                if i > 0 && i < lane.points.len() {
-                    seg = Some(i - 1);
+                d.auto_ui.sel = None;
+                let (clip, base) = body(&d.project.automation, p);
+                if let Some(pts) = points_of(&mut d.project.automation, li, clip) {
+                    if let Some(i) = hit(pts, base, p) {
+                        d.auto_ui.drag = Some((id, Drag::Point { clip, i, base }));
+                    } else if ctrl {
+                        let b = beat_of(p.x) - base;
+                        let seg = pts.partition_point(|q| q.beat <= b);
+                        if seg > 0 && seg < pts.len() {
+                            d.auto_ui.drag = Some((id, Drag::Bend { clip, i: seg - 1, base }));
+                        }
+                    } else {
+                        let b = (super::snap_beat(beat_of(p.x), snap) - base).max(0.0);
+                        let i = pts.partition_point(|q| q.beat <= b);
+                        pts.insert(i, Point { beat: b, value: val_of(p.y), curve: 0.0, ease: Default::default() });
+                        d.auto_ui.drag = Some((id, Drag::Point { clip, i, base }));
+                    }
                 }
-            }
-        }
-        ui.data_mut(|m| m.insert_temp(seg_id, seg));
-    }
-    resp.context_menu(|ui| {
-        let Some(i) = ui.data(|m| m.get_temp::<Option<usize>>(seg_id)).flatten().filter(|i| *i + 1 < lane.points.len()) else {
-            ui.close();
-            return;
-        };
-        ui.label(RichText::new("Easing to the next point").small().color(pal::text_dim()));
-        for e in crate::video::model::Ease::ALL {
-            let name = if e == crate::video::model::Ease::Auto { "Curve (Ctrl+drag to bend)" } else { e.label() };
-            if ui.selectable_label(lane.points[i].ease == e, name).clicked() {
-                lane.points[i].ease = e;
                 d.snap_dirty = true;
-                ui.close();
             }
         }
-        ui.separator();
-        if ui.button("Same easing for all segments").clicked() {
-            let e = lane.points[i].ease;
-            for q in lane.points.iter_mut() {
-                q.ease = e;
+    }
+    if let Some((_, drag)) = d.auto_ui.drag.filter(|x| x.0 == id) {
+        if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+            let moved = ui.input(|i| i.pointer.press_origin()).is_some_and(|o| (o.x - p.x).abs() > 3.0);
+            let at = super::snap_beat(beat_of(p.x), snap).max(0.0);
+            let find = |d: &DawState, clip: u64| d.project.automation.clip(clip).map(|c| c.1.clone());
+            match drag {
+                Drag::Point { clip, i, base } => {
+                    // (a clip's points stay inside what it can play)
+                    let end = clip.and_then(|c| find(d, c)).and_then(|c| Some(if c.looped { d.project.automation.pattern(c.pattern)?.len } else { c.offset + c.len })).unwrap_or(f64::INFINITY);
+                    if let Some(pts) = points_of(&mut d.project.automation, li, clip).filter(|p| i < p.len()) {
+                        let q = Point { beat: (at - base).clamp(0.0, end), value: val_of(p.y), ..pts[i] };
+                        pts.remove(i);
+                        // past its neighbours the point changes places with them
+                        let mut ni = i;
+                        while ni > 0 && pts[ni - 1].beat > q.beat {
+                            ni -= 1;
+                        }
+                        while ni < pts.len() && pts[ni].beat < q.beat {
+                            ni += 1;
+                        }
+                        pts.insert(ni, q);
+                        d.auto_ui.drag = Some((id, Drag::Point { clip, i: ni, base }));
+                    }
+                }
+                Drag::Bend { clip, i, base } => {
+                    if let Some(pts) = points_of(&mut d.project.automation, li, clip) {
+                        if let (Some(a), Some(b)) = (pts.get(i).copied(), pts.get(i + 1).copied()) {
+                            // drag up/down bends: the segment's value at the pointer's beat follows
+                            let t = (((beat_of(p.x) - base - a.beat) / (b.beat - a.beat).max(1e-9)) as f32).clamp(0.05, 0.95);
+                            let want = ((val_of(p.y) - a.value) / (b.value - a.value)).clamp(0.01, 0.99);
+                            if (b.value - a.value).abs() > 1e-4 {
+                                // t^(1+4c) = want  ->  c = (ln want / ln t - 1) / 4, mirrored for c < 0
+                                let c = if want <= t { (want.ln() / t.ln() - 1.0) / 4.0 } else { -(((1.0 - want).ln() / (1.0 - t).ln()) - 1.0) / 4.0 };
+                                pts[i].curve = c.clamp(-1.0, 1.0);
+                            }
+                        }
+                    }
+                }
+                Drag::Move { clip, grab } if moved => {
+                    d.edit_auto_clip(clip, ClipEdit { start: Some(super::snap_beat(beat_of(p.x) - grab, snap).max(0.0)), ..Default::default() });
+                }
+                Drag::Right { clip } if moved => {
+                    if let Some(c) = find(d, clip) {
+                        let len = if at > c.start { at - c.start } else { snap.max(crate::daw::autoclip::MIN_LEN) };
+                        d.edit_auto_clip(clip, ClipEdit { len: Some(len), ..Default::default() });
+                    }
+                }
+                Drag::Left { clip } if moved => {
+                    if let Some(c) = find(d, clip) {
+                        // the curve stays where it is; a loop has more of it to the left
+                        let plen = d.project.automation.pattern(c.pattern).map_or(1.0, |p| p.len);
+                        let least = if c.looped { 0.0 } else { (c.start - c.offset).max(0.0) };
+                        let start = at.clamp(least, (c.end() - snap.max(crate::daw::autoclip::MIN_LEN)).max(least));
+                        let offset = c.offset + start - c.start;
+                        let offset = if c.looped { offset.rem_euclid(plen) } else { offset };
+                        d.edit_auto_clip(clip, ClipEdit { start: Some(start), len: Some(c.end() - start), offset: Some(offset), ..Default::default() });
+                    }
+                }
+                _ => {}
             }
             d.snap_dirty = true;
-            ui.close();
         }
-    });
+        if !ui.input(|i| i.pointer.primary_down()) {
+            d.auto_ui.drag = None;
+        }
+    }
+    // right-click: on a point deletes it, on a segment picks its easing, on a clip's header
+    // the clip's menu
+    if resp.secondary_clicked() {
+        let mut m = Menu::default();
+        if let Some(p) = resp.interact_pointer_pos() {
+            m.beat = beat_of(p.x).max(0.0);
+            if let Some((c, true)) = clip_at(&d.project.automation, p) {
+                m.clip = Some(c.id);
+                select(d, c.id);
+            } else {
+                let (clip, base) = body(&d.project.automation, p);
+                let clips = !d.project.automation.lanes[li].clips.is_empty();
+                if let Some(pts) = points_of(&mut d.project.automation, li, clip) {
+                    if let Some(i) = hit(pts, base, p) {
+                        if pts.len() > 1 || clip.is_none() && clips {
+                            pts.remove(i);
+                            d.snap_dirty = true;
+                        }
+                        m.beat = -1.0;
+                    } else {
+                        let i = pts.partition_point(|q| q.beat <= m.beat - base);
+                        m.seg = (i > 0 && i < pts.len()).then(|| (clip, i - 1));
+                    }
+                }
+            }
+        }
+        d.auto_ui.menu = m;
+    }
+    resp.context_menu(|ui| lane_menu(d, ui, li, id, bar));
+    if li >= d.project.automation.lanes.len() {
+        return delete;
+    }
     // draw
     let p = ui.painter_at(env);
     p.rect_filled(env, cr(4.0), pal::graph());
@@ -584,41 +741,252 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, header: Rect, env: Rect, vie
             p.line_segment([pos2(x, env.top()), pos2(x, env.bottom())], Stroke::new(lw(1.0), pal::graph_strong()));
         }
     }
-    let lane = &d.project.automation.lanes[li];
-    let mid = if target_is_bipolar(target) { Some(y_of(0.5)) } else { None };
-    if let Some(y) = mid {
+    if let Some(t) = target.track() {
+        super::arrange::ghost(d, &p, env, t, &x_of, &beat_of);
+    }
+    let a = &d.project.automation;
+    let lane = &a.lanes[li];
+    let lc = if lane.enabled { col } else { pal::text_dim() };
+    if target_is_bipolar(target) {
+        let y = y_of(0.5);
         p.line_segment([pos2(env.left(), y), pos2(env.right(), y)], Stroke::new(lw(1.0), pal::graph_grid()));
     }
-    let mut line = Vec::new();
+    // the clips, the one heard on top
+    let mut clips: Vec<&AutoClip> = lane.clips.iter().filter(|c| x_of(c.end()) > env.left() && x_of(c.start) < env.right()).collect();
+    clips.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let sel = selected(d);
+    for c in &clips {
+        let Some(pat) = a.pattern(c.pattern) else { continue };
+        let r = Rect::from_min_max(pos2(x_of(c.start), env.top() + 1.0), pos2(x_of(c.end()), env.bottom() - 1.0));
+        let on = sel == Some(c.id);
+        let k = if c.muted { 0.35 } else { 1.0 };
+        p.rect_filled(r, cr(3.0), lc.gamma_multiply(0.14 * k));
+        let head = Rect::from_min_size(r.min, vec2(r.width(), CLIP_H - 1.0));
+        let fill = crate::ui::color::blend(pal::graph(), lc, if on { 0.95 } else { 0.65 } * k);
+        p.rect_filled(head, cr(3.0), fill);
+        p.rect_stroke(r, cr(3.0), Stroke::new(lw(1.0), if on { pal::clip_selected() } else { lc.gamma_multiply(0.7 * k) }), egui::StrokeKind::Inside);
+        // where it loops
+        if c.looped && pat.len as f32 * ppb >= 4.0 {
+            let mut b = c.start - c.offset.rem_euclid(pat.len) + pat.len;
+            while b < c.end() - 1e-6 {
+                let x = x_of(b);
+                if x > env.right() {
+                    break;
+                }
+                if x > env.left() {
+                    p.line_segment([pos2(x, head.top()), pos2(x, r.bottom())], Stroke::new(lw(1.0), lc.gamma_multiply(0.45 * k)));
+                }
+                b += pat.len;
+            }
+        }
+        let text = Rect::from_min_max(pos2(head.left().max(env.left()) + 4.0, head.top()), pos2(head.right() - 2.0, head.bottom()));
+        if text.width() > 8.0 {
+            let n = a.uses(c.pattern);
+            let name = if n > 1 { format!("{}  ×{n}", pat.name) } else { pat.name.clone() };
+            p.with_clip_rect(text.intersect(p.clip_rect())).text(pos2(text.left(), head.center().y), Align2::LEFT_CENTER, name, fid(10.0), crate::ui::color::polarity_text(fill));
+        }
+    }
+    // the curve, broken where there is none (before the first clip of a lane without points)
+    let curve = a.curve(lane);
+    let mut runs: Vec<Vec<egui::Pos2>> = vec![Vec::new()];
     let mut x = env.left();
     while x <= env.right() {
-        if let Some(v) = envelope(&lane.points, beat_of(x)) {
-            line.push(pos2(x, y_of(v)));
+        match (curve.at(beat_of(x)), runs.last_mut()) {
+            (Some(v), Some(r)) => r.push(pos2(x, y_of(v))),
+            (None, Some(r)) if !r.is_empty() => runs.push(Vec::new()),
+            _ => {}
         }
         x += 2.0;
     }
-    let lc = if lane.enabled { col } else { pal::text_dim() };
-    if line.len() > 1 {
-        let mut fill = line.clone();
-        fill.push(pos2(env.right(), env.bottom()));
-        fill.push(pos2(env.left(), env.bottom()));
+    for line in runs.into_iter().filter(|l| l.len() > 1) {
         for w in line.windows(2) {
             p.add(egui::Shape::convex_polygon(vec![w[0], w[1], pos2(w[1].x, env.bottom()), pos2(w[0].x, env.bottom())], lc.gamma_multiply(0.12), Stroke::NONE));
         }
         p.add(egui::Shape::line(line, Stroke::new(lw(1.8), lc)));
     }
-    for q in &lane.points {
-        let c = pos2(x_of(q.beat), y_of(q.value));
-        p.circle(c, 4.5, pal::graph(), Stroke::new(lw(2.0), lc));
+    let dot = |b: f64, v: f32| {
+        let c = pos2(x_of(b), y_of(v));
+        if c.x > env.left() - 5.0 && c.x < env.right() + 5.0 {
+            p.circle(c, 4.5, pal::graph(), Stroke::new(lw(2.0), lc));
+        }
+    };
+    let covered = |b: f64| clips.iter().any(|c| !c.muted && c.start <= b && b < c.end());
+    for q in lane.points.iter().filter(|q| !covered(q.beat)) {
+        dot(q.beat, q.value);
+    }
+    for c in clips.iter().filter(|c| !c.muted) {
+        let Some(pat) = a.pattern(c.pattern) else { continue };
+        // the points of every pass (while there is room to see them)
+        let step = if c.looped { pat.len } else { f64::INFINITY };
+        if step as f32 * ppb < 14.0 {
+            continue;
+        }
+        let mut base = base_of(a, c, c.start);
+        while base < c.end().min(beat_of(env.right())) {
+            for q in &pat.points {
+                let b = base + q.beat;
+                if b >= c.start - 1e-9 && b <= c.end() + 1e-9 && (!c.looped || q.beat <= pat.len + 1e-9) {
+                    dot(b, q.value);
+                }
+            }
+            base += step;
+        }
     }
     let px = x_of(pos);
     if px >= env.left() && px <= env.right() {
         p.line_segment([pos2(px, env.top()), pos2(px, env.bottom())], Stroke::new(lw(1.5), pal::playhead()));
     }
-    if resp.hovered() {
-        resp.hint("Click: add a point · drag: move (Alt: free) · Ctrl+drag a segment: bend · right-click: delete · Ctrl+wheel: zoom");
+    if let Some(h) = resp.hover_pos() {
+        match clip_at(a, h) {
+            Some((c, true)) => {
+                let edge = ((x_of(c.end()) - x_of(c.start)) * 0.25).min(7.0);
+                if h.x < x_of(c.start) + edge || h.x > x_of(c.end()) - edge {
+                    ui.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                resp.hint("Drag: move the clip · its ends: longer or shorter · Ctrl+drag: a linked copy · Ctrl+D: repeat · Delete · right-click: loop, name, own copy, session…");
+            }
+            _ => {
+                resp.hint("Click: add a point · drag: move (Alt: free) · Ctrl+drag a segment: bend · right-click: delete a point, or clips · Ctrl+wheel: zoom");
+            }
+        }
     }
     delete
+}
+
+/// The right-click menu of a lane: its clip's, or the easing there and new clips.
+fn lane_menu(d: &mut DawState, ui: &mut Ui, li: usize, id: u64, bar: f64) {
+    let m = d.auto_ui.menu;
+    if m.beat < 0.0 {
+        // (a point was deleted: no menu)
+        ui.close();
+        return;
+    }
+    if let Some(c) = m.clip {
+        clip_menu(d, ui, li, c);
+        return;
+    }
+    if let Some((clip, i)) = m.seg {
+        if let Some(pts) = points_of(&mut d.project.automation, li, clip).filter(|p| i + 1 < p.len()) {
+            ui.label(RichText::new("Easing to the next point").small().color(pal::text_dim()));
+            for e in crate::video::model::Ease::ALL {
+                let name = if e == crate::video::model::Ease::Auto { "Curve (Ctrl+drag to bend)" } else { e.label() };
+                if ui.selectable_label(pts[i].ease == e, name).clicked() {
+                    pts[i].ease = e;
+                    d.snap_dirty = true;
+                    ui.close();
+                }
+            }
+            if ui.button("Same easing for all segments").clicked() {
+                let e = pts[i].ease;
+                for q in pts.iter_mut() {
+                    q.ease = e;
+                }
+                d.snap_dirty = true;
+                ui.close();
+            }
+            ui.separator();
+        }
+    }
+    let at = d.project.tempo().bar_at(m.beat).1;
+    let mut new = None;
+    if ui.button("New clip").hint("One bar of automation with a curve of its own").clicked() {
+        new = d.add_auto_clip(id, at, bar);
+        ui.close();
+    }
+    let pts = &d.project.automation.lanes[li].points;
+    let span = pts.first().zip(pts.last()).filter(|(a, b)| b.beat > a.beat).map(|(a, b)| (a.beat, b.beat));
+    let (la, lb) = (d.project.loop_start, d.project.loop_end);
+    if ui.add_enabled(d.project.loop_on && lb > la, egui::Button::new("Clip of the loop region")).hint("What the lane does in the loop region, as a clip").clicked() {
+        new = d.points_to_auto_clip(id, la, lb);
+        ui.close();
+    }
+    if ui.add_enabled(span.is_some(), egui::Button::new("Clip of all points")).clicked() {
+        if let Some((a, b)) = span {
+            new = d.points_to_auto_clip(id, a, b);
+        }
+        ui.close();
+    }
+    let pats: Vec<(u64, String, f64)> = d.project.automation.patterns.iter().map(|p| (p.id, p.name.clone(), p.len)).collect();
+    ui.add_enabled_ui(!pats.is_empty(), |ui| {
+        ui.menu_button("Clip with the pattern", |ui| {
+            for (pattern, name, len) in &pats {
+                if ui.button(name).clicked() {
+                    new = d.put_auto_clip(id, AutoClip { pattern: *pattern, start: at, len: *len, looped: true, ..Default::default() });
+                    ui.close();
+                }
+            }
+        });
+    });
+    if ui.add_enabled(d.auto_ui.clipboard.is_some(), egui::Button::new("Paste clip")).clicked() {
+        paste(d, Some((id, m.beat)));
+        ui.close();
+    }
+    if let Some(c) = new {
+        select(d, c);
+    }
+}
+
+fn clip_menu(d: &mut DawState, ui: &mut Ui, li: usize, clip: u64) {
+    let a = &mut d.project.automation;
+    let Some(c) = a.clip(clip).map(|c| c.1.clone()) else {
+        ui.close();
+        return;
+    };
+    let uses = a.uses(c.pattern);
+    let track = a.lanes[li].target.track();
+    let Some(p) = a.pattern_mut(c.pattern) else { return };
+    let mut dirty = false;
+    ui.horizontal(|ui| {
+        ui.label("Name");
+        ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(140.0));
+    });
+    ui.horizontal(|ui| {
+        ui.label("Pattern length");
+        dirty |= ui.add(egui::DragValue::new(&mut p.len).range(crate::daw::autoclip::MIN_LEN..=4096.0).speed(0.25).suffix(" beats")).hint("Where a looped clip starts over").changed();
+    });
+    let (mut looped, mut on) = (c.looped, !c.muted);
+    if ui.checkbox(&mut looped, "Loop").hint("Start the pattern over at its end; else its last value stays").changed() | ui.checkbox(&mut on, "On").changed() {
+        d.edit_auto_clip(clip, ClipEdit { looped: Some(looped), muted: Some(!on), ..Default::default() });
+    }
+    d.snap_dirty |= dirty;
+    ui.separator();
+    if ui.button("Repeat").hint("A linked copy right after it").clicked() {
+        if let Some(k) = d.duplicate_auto_clip(clip) {
+            select(d, k);
+        }
+        ui.close();
+    }
+    if ui.add_enabled(uses > 1, egui::Button::new("Make unique")).hint("Give this clip a curve of its own: editing it no longer changes its copies").clicked() {
+        d.unlink_auto_clip(clip);
+        ui.close();
+    }
+    if ui.button("Copy").clicked() {
+        copy(d, clip);
+        ui.close();
+    }
+    let target = d.project.automation.lanes[li].target;
+    let slots: Vec<(usize, String, bool)> = track
+        .and_then(|t| d.project.track(t))
+        .map(|t| t.slots.iter().enumerate().filter_map(|(i, s)| s.as_ref().map(|s| (i, s.clip.name.clone(), s.auto.iter().any(|a| a.target == target && a.pattern == c.pattern)))).collect())
+        .unwrap_or_default();
+    ui.add_enabled_ui(!slots.is_empty(), |ui| {
+        ui.menu_button("Play with a session clip", |ui| {
+            for (row, name, mut has) in slots {
+                if ui.checkbox(&mut has, format!("{}. {name}", row + 1)).changed() {
+                    d.auto_to_slot(clip, row);
+                }
+            }
+        });
+    });
+    ui.separator();
+    if ui.button("Turn into points").clicked() {
+        d.auto_clip_to_points(clip);
+        ui.close();
+    }
+    if ui.button("Delete").clicked() {
+        d.delete_auto_clip(clip);
+        ui.close();
+    }
 }
 
 fn target_is_bipolar(t: Target) -> bool {
@@ -1050,6 +1418,55 @@ mod tests {
             *t += 1.0 / 60.0;
             frame(ctx, d, id, *t, e);
         }
+    }
+
+    /// Clips on a lane: points inside one go into its pattern (seen in every copy and pass),
+    /// the header moves it, its ends resize it, Ctrl+drag leaves a linked copy.
+    #[test]
+    fn clip_editing() {
+        let mut d = DawState::new();
+        let tid = d.project.tracks[0].id;
+        add_lane(&mut d, Target::TrackVolume(tid));
+        let id = d.project.automation.lanes[0].id;
+        (d.auto_ui.px_per_beat, d.auto_ui.snap) = (30.0, 1.0);
+        let c = d.add_auto_clip(id, 2.0, 4.0).unwrap();
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        let env = frame(&ctx, &mut d, id, t, vec![]);
+        let at = |beat: f64, v: f32| pos2(env.left() + beat as f32 * 30.0, env.bottom() - 4.0 - v * (env.height() - 8.0 - CLIP_H));
+        let head = |beat: f64| pos2(env.left() + beat as f32 * 30.0, env.top() + 6.0);
+        let k = |d: &DawState, c: u64| d.project.automation.clip(c).map(|c| (c.1.start, c.1.len, c.1.offset)).unwrap();
+        let none = egui::Modifiers::default();
+        // a point inside it: in the pattern, not among the lane's points
+        gesture(&ctx, &mut d, id, &mut t, at(4.0, 0.2), at(5.0, 1.0), PointerButton::Primary, none);
+        let a = &d.project.automation;
+        assert_eq!((a.lanes[0].points.len(), a.patterns[0].points.len()), (1, 2));
+        assert_eq!((a.patterns[0].points[1].beat, a.patterns[0].points[1].value), (3.0, 1.0));
+        // its right end: longer, so it loops; a point in the second pass is the same one
+        gesture(&ctx, &mut d, id, &mut t, head(5.95), head(10.0), PointerButton::Primary, none);
+        assert_eq!(k(&d, c), (2.0, 8.0, 0.0));
+        gesture(&ctx, &mut d, id, &mut t, at(9.0, 1.0), at(8.0, 0.5), PointerButton::Primary, none);
+        assert_eq!(d.project.automation.patterns[0].points[1].beat, 2.0);
+        // its left end keeps the curve in place
+        gesture(&ctx, &mut d, id, &mut t, head(2.05), head(3.0), PointerButton::Primary, none);
+        assert_eq!(k(&d, c), (3.0, 7.0, 1.0));
+        gesture(&ctx, &mut d, id, &mut t, head(6.0), head(7.0), PointerButton::Primary, none);
+        assert_eq!(k(&d, c), (4.0, 7.0, 1.0));
+        assert_eq!(selected(&d), Some(c));
+        // a click on the header moves nothing
+        gesture(&ctx, &mut d, id, &mut t, head(6.4), head(6.4), PointerButton::Primary, none);
+        assert_eq!(k(&d, c).0, 4.0);
+        gesture(&ctx, &mut d, id, &mut t, head(6.0), head(13.0), PointerButton::Primary, egui::Modifiers::COMMAND);
+        let l = &d.project.automation.lanes[0];
+        assert_eq!((l.clips.len(), l.clips[1].start, l.clips[1].pattern), (2, 11.0, l.clips[0].pattern));
+        // copy and paste where the pointer is
+        copy(&mut d, c);
+        paste(&mut d, Some((id, 20.3)));
+        let l = &d.project.automation.lanes[0];
+        assert_eq!((l.clips.len(), l.clips[2].start.floor()), (3, 20.0));
+        // once a clip of the song is selected, the keys mean that one
+        d.selected_clip = Some(1);
+        assert_eq!(selected(&d), None);
     }
 
     /// Click adds a point (and drags it), dragging a point moves it with snapping, Ctrl+drag

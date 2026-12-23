@@ -160,6 +160,8 @@ pub struct SlotClip {
     /// `start` is unused (0); `len` is the loop length in beats.
     pub clip: Clip,
     pub s: SlotSettings,
+    /// Automation of its track that plays along with it.
+    pub auto: Vec<super::autoclip::SlotAuto>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -508,6 +510,34 @@ impl Launcher {
         out
     }
 
+    /// The automation that goes with the launched clips.
+    fn automation(&self, p: &super::project::Project) -> Vec<(super::automation::Target, super::autoclip::CurveClip)> {
+        let mut out = Vec::new();
+        let mut add = |t: u64, row: usize, start: f64, stop: Option<f64>, phase: f64| {
+            let Some(s) = slot(p, t, row) else { return };
+            // (a clip copied to another track leaves the old track's automation alone)
+            for a in s.auto.iter().filter(|a| a.target.track() == Some(t)) {
+                if let Some(pat) = p.automation.pattern(a.pattern) {
+                    out.push((a.target, super::autoclip::CurveClip::launched(start, stop, phase, pat)));
+                }
+            }
+        };
+        for (t, pl) in &self.playing {
+            add(*t, pl.slot, pl.start, pl.stop, pl.phase);
+        }
+        for (t, q) in &self.queued {
+            if let Some(row) = q.slot {
+                // (legato: where the clip before it was, like the clip itself)
+                let phase = match (self.playing.get(t), slot(p, *t, row)) {
+                    (Some(o), Some(s)) if q.legato => (q.at - o.start + o.phase).rem_euclid(s.clip.len.max(1e-6)),
+                    _ => 0.0,
+                };
+                add(*t, row, q.at, None, phase);
+            }
+        }
+        out
+    }
+
     /// How far a playing clip is through its loop (0..1), for the progress pie.
     pub fn progress(&self, p: &super::project::Project, track: u64, now: f64) -> Option<(usize, f32)> {
         let pl = self.playing.get(&track)?;
@@ -548,7 +578,7 @@ mod tests {
     fn project() -> (Project, u64) {
         let mut p = Project::default();
         let t = p.add_track(TrackKind::Instrument, "Drums");
-        let mk = |len: f64, name: &str| Some(SlotClip { clip: Clip { name: name.into(), len, data: ClipData::Midi(Vec::new()), ..Default::default() }, s: SlotSettings::default() });
+        let mk = |len: f64, name: &str| Some(SlotClip { clip: Clip { name: name.into(), len, data: ClipData::Midi(Vec::new()), ..Default::default() }, s: SlotSettings::default(), auto: Vec::new() });
         let tr = p.tracks.iter_mut().find(|x| x.id == t).unwrap();
         tr.slots = vec![mk(4.0, "a"), mk(8.0, "b"), None, mk(2.0, "d")];
         (p, t)
@@ -654,6 +684,13 @@ impl DawState {
                     t.launch = v;
                 }
             }
+            for (target, c) in self.launcher.automation(&self.project) {
+                let i = s.auto.index(target).unwrap_or_else(|| {
+                    s.auto.targets.push(super::automation::TargetSnap { target, base: self.project.target_base(target).unwrap_or(0.5), lane: None, launched: Vec::new(), mods: Vec::new() });
+                    s.auto.targets.len() - 1
+                });
+                s.auto.targets[i].launched.push(c);
+            }
         }
         s
     }
@@ -752,7 +789,7 @@ impl DawState {
             return None;
         }
         let name = format!("{} {}", t.name, row + 1);
-        *t.slots.get_mut(row)? = Some(SlotClip { clip: Clip { id, name, len: bar, data: ClipData::Midi(Vec::new()), pattern, ..Default::default() }, s: SlotSettings::default() });
+        *t.slots.get_mut(row)? = Some(SlotClip { clip: Clip { id, name, len: bar, data: ClipData::Midi(Vec::new()), pattern, ..Default::default() }, auto: Vec::new(), s: SlotSettings::default() });
         Some(id)
     }
 
@@ -782,9 +819,9 @@ impl DawState {
                 n.selected = false;
             }
         }
-        let keep = self.project.track(tid).and_then(|t| t.slots.get(row)?.as_ref()).map(|s| s.s.clone()).unwrap_or_default();
+        let (keep, auto) = self.project.track(tid).and_then(|t| t.slots.get(row)?.as_ref()).map(|s| (s.s.clone(), s.auto.clone())).unwrap_or_default();
         if let Some(sl) = self.project.track_mut(tid).and_then(|t| t.slots.get_mut(row)) {
-            *sl = Some(SlotClip { clip: k, s: keep });
+            *sl = Some(SlotClip { clip: k, s: keep, auto });
         }
         self.snap_dirty = true;
     }
@@ -1093,6 +1130,7 @@ impl DawState {
         }
         let mut written = 0;
         for s in spans {
+            self.write_slot_auto(&s);
             let Some(sc) = self.project.track(s.track).and_then(|t| t.slots.get(s.slot)?.as_ref()).map(|x| x.clip.clone()) else { continue };
             let len = sc.len.max(1e-6);
             let mut pos = s.start;
@@ -1131,5 +1169,18 @@ impl DawState {
         }
         self.snap_dirty = true;
         self.status = Some(format!("Wrote the session performance into the arrangement ({written} clip{})", if written == 1 { "" } else { "s" }));
+    }
+
+    /// The automation of a launched clip, as an automation clip over the time it played.
+    fn write_slot_auto(&mut self, s: &Span) {
+        use super::autoclip::AutoClip;
+        let Some(autos) = self.project.track(s.track).and_then(|t| t.slots.get(s.slot)?.as_ref()).map(|x| x.auto.clone()) else { return };
+        for a in autos.iter().filter(|a| a.target.track() == Some(s.track)) {
+            crate::ui::daw::automation::add_lane(self, a.target);
+            let Some(l) = self.project.automation.lanes.iter_mut().find(|l| l.target == a.target) else { continue };
+            l.clips.retain(|c| c.start < s.start - 1e-6 || c.end() > s.end + 1e-6);
+            let lane = l.id;
+            self.put_auto_clip(lane, AutoClip { pattern: a.pattern, start: s.start, len: s.end - s.start, offset: s.phase, looped: true, ..Default::default() });
+        }
     }
 }

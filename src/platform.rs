@@ -92,6 +92,17 @@ pub fn quick_exit(code: i32) -> ! {
     }
 }
 
+/// The running program, to start again as a helper. On Linux the file may have been replaced
+/// or deleted since (an update or a rebuild while Karvus is open): then it is started from the
+/// kernel's own handle on it.
+pub fn self_exe() -> std::io::Result<std::path::PathBuf> {
+    let p = std::env::current_exe()?;
+    if cfg!(target_os = "linux") && !p.is_file() {
+        return Ok("/proc/self/exe".into());
+    }
+    Ok(p)
+}
+
 /// Is a Karvus process with this id running?
 pub fn karvus_running(pid: u32) -> bool {
     #[cfg(target_os = "linux")]

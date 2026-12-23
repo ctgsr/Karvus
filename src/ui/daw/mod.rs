@@ -1,6 +1,7 @@
 //! DAW mode: transport, file browser, arrangement, piano roll, instrument & mixer panels.
 
 pub mod arrange;
+pub mod audition;
 pub mod bin;
 pub mod automation;
 pub mod builtin;
@@ -17,6 +18,7 @@ pub mod render;
 pub mod session;
 pub mod share;
 pub mod strip;
+pub mod stems;
 pub mod transcribe;
 pub mod chorus;
 pub mod video;
@@ -114,6 +116,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         windows(app, ui);
     }
     transcribe::window(app, ui);
+    stems::window(app, ui);
     chorus::window(app, ui);
     share::window(app, ui);
     cleanup_window(app, ui);
@@ -613,6 +616,7 @@ fn chrono_like_now() -> String {
 fn clip_copy(app: &mut App, ui: &Ui) {
     let n = app.daw.copy_clips();
     if n > 0 {
+        app.daw.auto_ui.clipboard = None;
         // something on the system clipboard, so the next Ctrl+V arrives
         ui.ctx().copy_text(format!("{n} Karvus clip(s)"));
         app.daw.status = Some(format!("Copied {n} clip{}", if n == 1 { "" } else { "s" }));
@@ -676,14 +680,25 @@ pub fn shortcuts(app: &mut App, ui: &mut Ui) {
     let note_dup = pr_focus && pianoroll::keys(app, ui);
     if !pr_focus {
         let (copy, cut, paste) = (on(ui, Cmd::Copy), on(ui, Cmd::Cut), on(ui, Cmd::Paste));
-        if copy {
-            clip_copy(app, ui);
+        let auto = automation::selected(&app.daw);
+        if let Some(c) = auto.filter(|_| copy || cut) {
+            automation::copy(&mut app.daw, c);
+            ui.ctx().copy_text("1 Karvus automation clip".into());
+            if cut {
+                app.daw.delete_auto_clip(c);
+            }
+        } else {
+            if copy {
+                clip_copy(app, ui);
+            }
+            if cut {
+                clip_copy(app, ui);
+                app.daw.cut_clips();
+            }
         }
-        if cut {
-            clip_copy(app, ui);
-            app.daw.cut_clips();
-        }
-        if paste {
+        if paste && app.daw.auto_ui.clipboard.is_some() {
+            automation::paste(&mut app.daw, None);
+        } else if paste {
             let at = app.daw.arrange_hover;
             app.daw.paste_clips(at);
         }
@@ -692,16 +707,22 @@ pub fn shortcuts(app: &mut App, ui: &mut Ui) {
         }
         if on(ui, Cmd::Deselect) {
             app.daw.select_clips(Vec::new());
+            app.daw.auto_ui.sel = None;
         }
         clip_keys(app, ui);
     }
-    if !note_dup && on(ui, Cmd::Duplicate) {
+    let auto = automation::selected(&app.daw).filter(|_| !pr_focus);
+    if let Some(c) = auto.filter(|_| on(ui, Cmd::Duplicate)) {
+        app.daw.auto_ui.sel = app.daw.duplicate_auto_clip(c);
+    } else if !note_dup && on(ui, Cmd::Duplicate) {
         app.daw.duplicate_clips();
     }
     if !pr_focus && on(ui, Cmd::Split) {
         split_at_playhead(app);
     }
-    if on(ui, Cmd::Delete) {
+    if let Some(c) = auto.filter(|_| on(ui, Cmd::Delete)) {
+        app.daw.delete_auto_clip(c);
+    } else if on(ui, Cmd::Delete) {
         let has_sel_notes = app.daw.selected_notes_mut().map(|n| n.iter().any(|n| n.selected)).unwrap_or(false);
         if pr_focus && has_sel_notes {
             app.daw.push_undo();
@@ -1040,6 +1061,9 @@ pub fn side_browser(app: &mut App, ui: &mut Ui) {
         }
     });
     ui.separator();
+    if app.daw.browser_tab != BrowserTab::Plugins {
+        audition::view(app, ui);
+    }
     match app.daw.browser_tab {
         BrowserTab::Files => files::view(app, ui),
         BrowserTab::Bin => bin::view(app, ui),

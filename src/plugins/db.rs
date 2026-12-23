@@ -107,7 +107,7 @@ impl PluginDb {
         let favs: Vec<String> = self.favorites.iter().cloned().collect();
         let recent = self.recent.clone();
         std::thread::spawn(move || {
-            let cf = match describe_in_child(&r) {
+            let cf = match describe(&r) {
                 Ok(entries) => CachedFile { mtime: mtime(&r.path), entries, error: None, quarantine: None },
                 Err(e) => CachedFile { mtime: mtime(&r.path), entries: Vec::new(), error: Some(e), quarantine: None },
             };
@@ -159,7 +159,7 @@ impl PluginDb {
                         let shared = shared.clone();
                         std::thread::spawn(move || loop {
                             let Some(r) = queue.lock().pop() else { break };
-                            let res = describe_in_child(&r);
+                            let res = describe(&r);
                             let cf = match res {
                                 Ok(entries) => CachedFile { mtime: mtime(&r.path), entries, error: None, quarantine: None },
                                 Err(e) => CachedFile { mtime: mtime(&r.path), entries: Vec::new(), error: Some(e), quarantine: None },
@@ -324,9 +324,18 @@ fn take_crash_markers(files: &mut HashMap<String, CachedFile>) -> bool {
 
 const MARK: &str = "KARVUS_DESCRIBE:";
 
+/// Describe a plugin file: LV2 bundles and scripts by reading them, the others in a child.
+fn describe(r: &PluginRef) -> Result<Vec<Entry>, String> {
+    match r.format {
+        Format::Lv2 => super::lv2::describe(&r.path).map_err(|e| format!("{e:#}")),
+        Format::Jsfx => super::jsfx::describe(&r.path).map_err(|e| format!("{e:#}")),
+        _ => describe_in_child(r),
+    }
+}
+
 /// Run `karvus --describe-plugin FORMAT PATH` and parse its answer (20 s timeout).
 fn describe_in_child(r: &PluginRef) -> Result<Vec<Entry>, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::platform::self_exe().map_err(|e| e.to_string())?;
     let mut child = std::process::Command::new(exe)
         .arg("--describe-plugin")
         .arg(r.format.label())
@@ -369,6 +378,9 @@ pub fn describe_main(format: &str, path: &Path) -> i32 {
     let res: Result<Vec<Entry>, String> = match format {
         "CLAP" => super::clap::describe(path),
         "VST3" => super::vst3::describe(path),
+        "LV2" => super::lv2::describe(path),
+        "LADSPA" => super::ladspa::describe(path),
+        "JSFX" => super::jsfx::describe(path),
         _ => super::vst2::describe(path),
     }
     .map_err(|e| format!("{e:#}"));
@@ -419,6 +431,9 @@ pub fn format_rank(f: Format) -> u8 {
         Format::Clap => 1,
         Format::Vst3 => 2,
         Format::Vst2 => 3,
+        Format::Lv2 => 4,
+        Format::Jsfx => 5,
+        Format::Ladspa => 6,
     }
 }
 

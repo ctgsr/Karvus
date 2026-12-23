@@ -1,10 +1,14 @@
-//! Plugin hosting: VST2, VST3 and CLAP, plus Karvus's own built-in devices (`builtin`),
+//! Plugin hosting: VST2, VST3, CLAP, LV2, LADSPA and JSFX scripts, plus Karvus's own built-in devices (`builtin`),
 //! which implement the same `Plugin` trait. Native plugin editors are embedded in X11 / Win32
 //! windows (works under XWayland too).
 
 pub mod builtin;
 pub mod clap;
 pub mod db;
+pub mod jsfx;
+pub mod ladspa;
+pub mod lv2;
+pub mod ports;
 pub mod vst2;
 pub mod vst3;
 pub mod editor;
@@ -22,16 +26,42 @@ pub enum Format {
     Vst2,
     Vst3,
     Clap,
+    /// `path` is the bundle, `sub_id` the plugin's URI.
+    Lv2,
+    /// `sub_id` is the plugin's label.
+    Ladspa,
+    /// A script in REAPER's effect language.
+    Jsfx,
     /// Karvus's own devices (`builtin`): `sub_id` is the device id.
     Builtin,
 }
 
 impl Format {
+    /// The formats that come from files, the most capable first.
+    pub const FILES: [Format; 6] = [Format::Clap, Format::Vst3, Format::Vst2, Format::Lv2, Format::Jsfx, Format::Ladspa];
+    /// The format of a plugin file by its name.
+    pub fn of(path: &Path) -> Format {
+        match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase().as_str() {
+            "clap" => Format::Clap,
+            "vst3" => Format::Vst3,
+            "lv2" => Format::Lv2,
+            "jsfx" | "" => Format::Jsfx,
+            _ if path.components().any(|c| c.as_os_str() == "ladspa") => Format::Ladspa,
+            _ => Format::Vst2,
+        }
+    }
+    /// Has no per-note tuning: slides reach it as pitch bend.
+    pub fn bends(self) -> bool {
+        matches!(self, Format::Vst2 | Format::Lv2 | Format::Ladspa | Format::Jsfx)
+    }
     pub fn label(self) -> &'static str {
         match self {
             Format::Vst2 => "VST2",
             Format::Vst3 => "VST3",
             Format::Clap => "CLAP",
+            Format::Lv2 => "LV2",
+            Format::Ladspa => "LADSPA",
+            Format::Jsfx => "JSFX",
             Format::Builtin => "Karvus",
         }
     }
@@ -39,6 +69,9 @@ impl Format {
         match s {
             "CLAP" => Format::Clap,
             "VST3" => Format::Vst3,
+            "LV2" => Format::Lv2,
+            "LADSPA" => Format::Ladspa,
+            "JSFX" => Format::Jsfx,
             "Karvus" => Format::Builtin,
             _ => Format::Vst2,
         }
@@ -76,7 +109,7 @@ impl Transport {
 pub struct PluginRef {
     pub format: Format,
     pub path: PathBuf,
-    /// CLAP plugin id or VST3 class id (hex). None for VST2 / not yet enumerated.
+    /// CLAP plugin id, VST3 class id (hex), LV2 URI or LADSPA label. None for VST2 / not yet enumerated.
     pub sub_id: Option<String>,
     pub name: String,
 }
@@ -375,11 +408,26 @@ pub fn default_search_paths(fmt: Format) -> Vec<PathBuf> {
         Format::Vst2 => ("vst", "VST_PATH"),
         Format::Vst3 => ("vst3", "VST3_PATH"),
         Format::Clap => ("clap", "CLAP_PATH"),
+        Format::Lv2 => ("lv2", "LV2_PATH"),
+        Format::Ladspa => ("ladspa", "LADSPA_PATH"),
+        Format::Jsfx => ("", "JSFX_PATH"),
         Format::Builtin => return Vec::new(),
     };
     let mut v: Vec<PathBuf> = Vec::new();
     if let Some(p) = std::env::var_os(env) {
         v.extend(std::env::split_paths(&p));
+    }
+    if fmt == Format::Jsfx {
+        // Karvus's own folder, and REAPER's
+        v.push(crate::daw::file::data_dir().join("jsfx"));
+        v.push(if cfg!(windows) {
+            std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(home).join("REAPER").join("Effects")
+        } else if cfg!(target_os = "macos") {
+            home().join("Library/Application Support/REAPER/Effects")
+        } else {
+            home().join(".config/REAPER/Effects")
+        });
+        return v;
     }
     if cfg!(windows) {
         let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
@@ -388,6 +436,8 @@ pub fn default_search_paths(fmt: Format) -> Vec<PathBuf> {
         match fmt {
             Format::Vst3 => v.extend([Some(common.join("VST3")), local.map(|l| l.join("VST3"))].into_iter().flatten()),
             Format::Clap => v.extend([Some(common.join("CLAP")), local.map(|l| l.join("CLAP"))].into_iter().flatten()),
+            Format::Lv2 => v.extend([var("APPDATA").map(|a| a.join("LV2")), Some(common.join("LV2"))].into_iter().flatten()),
+            Format::Ladspa => v.push(common.join("LADSPA")),
             _ => {
                 let pf = var("ProgramFiles").unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
                 v.extend([pf.join("VSTPlugins"), pf.join("Steinberg").join("VSTPlugins"), common.join("VST2"), common.join("Steinberg").join("VST2")]);
@@ -396,7 +446,7 @@ pub fn default_search_paths(fmt: Format) -> Vec<PathBuf> {
         return v;
     }
     if cfg!(target_os = "macos") {
-        let sub = match fmt { Format::Vst2 => "VST", Format::Vst3 => "VST3", _ => "CLAP" };
+        let sub = match fmt { Format::Vst2 => "VST", Format::Vst3 => "VST3", Format::Lv2 => "LV2", Format::Ladspa => "LADSPA", _ => "CLAP" };
         v.push(home().join("Library/Audio/Plug-Ins").join(sub));
         v.push(PathBuf::from("/Library/Audio/Plug-Ins").join(sub));
         return v;
@@ -418,13 +468,19 @@ pub fn default_search_paths(fmt: Format) -> Vec<PathBuf> {
 /// The file extension of VST2 plugins here.
 const VST2_EXT: &str = if cfg!(windows) { "dll" } else if cfg!(target_os = "macos") { "vst" } else { "so" };
 
+/// The file extension of LADSPA plugins here.
+const LADSPA_EXT: &str = if cfg!(windows) { "dll" } else if cfg!(target_os = "macos") { "dylib" } else { "so" };
+
 /// Find plugin files (does not load anything).
 pub fn scan(extra_dirs: &[PathBuf]) -> Vec<PluginRef> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for fmt in [Format::Clap, Format::Vst3, Format::Vst2] {
+    for fmt in Format::FILES {
         let mut dirs = search_paths(fmt);
-        dirs.extend(extra_dirs.iter().cloned());
+        // (a LADSPA library looks like a VST2 one: those only come from their own folders)
+        if fmt != Format::Ladspa {
+            dirs.extend(extra_dirs.iter().cloned());
+        }
         for d in dirs {
             walk(&d, fmt, 0, &mut out, &mut seen);
         }
@@ -434,7 +490,7 @@ pub fn scan(extra_dirs: &[PathBuf]) -> Vec<PluginRef> {
 }
 
 fn walk(dir: &Path, fmt: Format, depth: usize, out: &mut Vec<PluginRef>, seen: &mut std::collections::HashSet<PathBuf>) {
-    if depth > 4 {
+    if depth > if fmt == Format::Jsfx { 8 } else { 4 } {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -448,6 +504,9 @@ fn walk(dir: &Path, fmt: Format, depth: usize, out: &mut Vec<PluginRef>, seen: &
             Format::Clap => ext == "clap" && !is_dir,
             Format::Vst3 => ext == "vst3",
             Format::Vst2 => ext == VST2_EXT && !is_dir,
+            Format::Lv2 => is_dir && p.join("manifest.ttl").is_file(),
+            Format::Ladspa => ext == LADSPA_EXT && !is_dir,
+            Format::Jsfx => !is_dir && !stem.starts_with('.') && jsfx::is_script(&p),
             Format::Builtin => false,
         };
         if found {
@@ -468,6 +527,9 @@ pub fn enumerate(r: &PluginRef) -> Result<Vec<PluginRef>> {
         Format::Vst2 => Ok(vec![r.clone()]),
         Format::Clap => clap::enumerate(&r.path),
         Format::Vst3 => vst3::enumerate(&r.path),
+        Format::Lv2 => Ok(lv2::describe(&r.path)?.into_iter().map(|e| e.r).collect()),
+        Format::Ladspa => ladspa::enumerate(&r.path),
+        Format::Jsfx => Ok(jsfx::describe(&r.path)?.into_iter().map(|e| e.r).collect()),
         Format::Builtin => Ok(builtin::all().map(|d| builtin::plugin_ref(&d)).collect()),
     }
 }
@@ -537,6 +599,9 @@ fn load_unguarded(r: &PluginRef, sample_rate: f64) -> Result<Box<dyn Plugin>> {
         Format::Vst2 => Ok(Box::new(vst2::Vst2Plugin::load(&r.path, sample_rate)?)),
         Format::Clap => Ok(Box::new(clap::ClapPlugin::load(&r.path, r.sub_id.as_deref(), sample_rate)?)),
         Format::Vst3 => Ok(Box::new(vst3::Vst3Plugin::load(&r.path, r.sub_id.as_deref(), sample_rate)?)),
+        Format::Lv2 => Ok(Box::new(lv2::Lv2Plugin::load(&r.path, r.sub_id.as_deref(), sample_rate)?)),
+        Format::Ladspa => Ok(Box::new(ladspa::LadspaPlugin::load(&r.path, r.sub_id.as_deref(), sample_rate)?)),
+        Format::Jsfx => Ok(Box::new(jsfx::JsfxPlugin::load(&r.path, sample_rate)?)),
         Format::Builtin => builtin::create(r.sub_id.as_deref().unwrap_or(""), sample_rate),
     }
 }

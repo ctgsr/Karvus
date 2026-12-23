@@ -1,0 +1,17 @@
+[package]
+name = "asio-sys"
+version = "0.4.0"
+authors = ["Tom Gowan <tomrgowan@gmail.com>"]
+description = "Low-level interface for the Steinberg ASIO SDK (Karvus's copy: see README-KARVUS.md)"
+repository = "https://github.com/RustAudio/cpal"
+license = "Apache-2.0 AND GPL-3.0-only"
+edition = "2021"
+publish = false
+links = "asio"
+
+[build-dependencies]
+cc = "1.2"
+
+[dependencies]
+num-derive = "0.4"
+num-traits = "0.2"

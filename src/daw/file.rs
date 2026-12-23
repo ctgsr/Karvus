@@ -182,6 +182,8 @@ struct SlotClipFile {
     clip: ClipFile,
     #[serde(default)]
     settings: super::session::SlotSettings,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    auto: Vec<super::autoclip::SlotAuto>,
 }
 
 fn clip_file(w: &mut Writer, c: &Clip) -> Result<ClipFile> {
@@ -498,7 +500,7 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
             .slots
             .iter()
             .map(|s| match s {
-                Some(s) => Ok(Some(SlotClipFile { clip: clip_file(w, &s.clip)?, settings: s.s.clone() })),
+                Some(s) => Ok(Some(SlotClipFile { clip: clip_file(w, &s.clip)?, settings: s.s.clone(), auto: Vec::new() })),
                 None => Ok(None),
             })
             .collect::<Result<Vec<_>>>()?;
@@ -534,6 +536,13 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
         None => p.master_fx.iter().position(|s| s.id == pid).map(|i| i as u64),
     };
     automation.map(&track_index, &plugin_index);
+    for (t, f) in p.tracks.iter().zip(tracks.iter_mut()) {
+        for (s, f) in t.slots.iter().zip(f.slots.iter_mut()) {
+            if let (Some(s), Some(f)) = (s, f) {
+                f.auto = s.auto.iter().filter_map(|a| Some(super::autoclip::SlotAuto { target: a.target.map(&track_index, &plugin_index)?, pattern: a.pattern })).collect();
+            }
+        }
+    }
     let midi_map = p.midi_map.iter().filter_map(|m| Some(MidiMapFile { ch: m.ch, cc: m.cc, target: m.target.map(&track_index, &plugin_index)? })).collect();
     let f = ProjectFile {
         karvus_project: 1,
@@ -726,7 +735,7 @@ fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
                 }
             }
             for sf in &tf.slots {
-                slots.push(sf.as_ref().and_then(|sf| load_clip(d, &sf.clip, &mut l).0.map(|clip| super::session::SlotClip { clip, s: sf.settings.clone() })));
+                slots.push(sf.as_ref().and_then(|sf| load_clip(d, &sf.clip, &mut l).0.map(|clip| super::session::SlotClip { clip, s: sf.settings.clone(), auto: Vec::new() })));
             }
         }
         clip_fx_ids.push(cfx_ids);
@@ -823,6 +832,15 @@ fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
         }
     };
     automation.map(&track_id, &plugin_id);
+    automation.tidy_clips();
+    for (i, tf) in f.tracks.iter().enumerate() {
+        let Some(t) = ids.get(i).and_then(|id| d.project.track_mut(*id)) else { continue };
+        for (s, f) in t.slots.iter_mut().zip(&tf.slots) {
+            if let (Some(s), Some(f)) = (s, f) {
+                s.auto = f.auto.iter().filter_map(|a| Some(super::autoclip::SlotAuto { target: a.target.map(&track_id, &plugin_id)?, pattern: a.pattern })).collect();
+            }
+        }
+    }
     d.project.midi_map = f.midi_map.iter().filter_map(|m| Some(super::project::MidiMap { ch: m.ch & 0x0F, cc: m.cc, target: m.target.map(&track_id, &plugin_id)?, picked: false, last: None, prev_in: None })).collect();
     d.project.automation = automation;
     d.project.render = f.render.clone();

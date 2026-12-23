@@ -326,6 +326,20 @@ pub fn all() -> &'static [Tool] {
             edits: true,
         },
         Tool {
+            name: "separate_stems",
+            description: "Split an audio clip into stems (vocals, instrumental, drums, bass…) on new tracks under it. It runs in the background: while it does this answers with its progress, so call again with the same clip until status is done. model: a name from separation_models, or duo (vocals + instrumental), vocals, six (bass, drums, other, vocals, guitar, piano); default the first installed. stems: keep only these. mute: mute the clip afterwards (default true). cancel: true stops it.",
+            schema: || obj(json!({ "clip": { "type": "integer" }, "model": { "type": "string" }, "stems": { "type": "array", "items": { "type": "string" } }, "mute": { "type": "boolean" }, "cancel": { "type": "boolean" } }), &["clip"]),
+            run: super::stems::separate_stems,
+            edits: true,
+        },
+        Tool {
+            name: "separation_models",
+            description: "The stem separation models on this computer (shared with Ultimate Vocal Remover) with the stems each makes, and the ones that can be downloaded. search: words to look for in the list of every model UVR offers (an empty text lists all; runs_here says which Karvus can separate with, the others are for UVR). download: duo, vocals, six, or a name from that list; often a few hundred MB from the internet (ask the user first; call again to see how far it is).",
+            schema: || obj(json!({ "download": { "type": "string" }, "search": { "type": "string" } }), &[]),
+            run: super::stems::separation_models,
+            edits: false,
+        },
+        Tool {
             name: "split_clip",
             description: "Cut a clip in two at a beat of the song. Returns the ids of both parts.",
             schema: || obj(json!({ "clip": { "type": "integer" }, "at": { "type": "number" } }), &["clip", "at"]),
@@ -368,12 +382,19 @@ pub fn all() -> &'static [Tool] {
             edits: true,
         },
         Tool { name: "remove_instrument", description: "Remove an instrument from a track's rack.", schema: || obj(json!({ "track": track_arg(), "instrument": { "type": "integer" } }), &["track", "instrument"]), run: song::remove_instrument, edits: true },
-        Tool { name: "get_automation", description: "The automation lanes (target, points with beat and value 0..1) and the modulators (LFOs, envelopes, step sequences, note expression) with their settings and routes.", schema: || obj(json!({}), &[]), run: song::get_automation, edits: false },
+        Tool { name: "get_automation", description: "The automation lanes (target, points with beat and value 0..1, clips and the pattern each plays), the automation patterns, and the modulators (LFOs, envelopes, step sequences, note expression) with their settings and routes.", schema: || obj(json!({}), &[]), run: song::get_automation, edits: false },
         Tool {
             name: "set_automation",
             description: "Automate something over the song: points [{beat, value, curve (-1..1, the bend to the next point), ease (Auto | Linear | In | Out | InOut | Back | Bounce | Elastic | Steps)}] replaces the target's lane (append: true adds to it). Values are 0..1 of the range (volume: 1 is the fader's top; pan: 0.5 is the middle), or with real: true in the target's own unit (linear gain, pan -1..1, Hz, dB…). on: false switches the lane off, remove: true takes it away.",
             schema: || obj(json!({ "target": song::target_arg(), "points": { "type": "array", "items": { "type": "object", "properties": { "beat": { "type": "number" }, "value": { "type": "number" }, "curve": { "type": "number" }, "ease": { "type": "string" } }, "required": ["beat", "value"] } }, "real": { "type": "boolean" }, "append": { "type": "boolean" }, "on": { "type": "boolean" }, "remove": { "type": "boolean" } }), &["target"]),
             run: song::set_automation,
+            edits: true,
+        },
+        Tool {
+            name: "set_automation_clip",
+            description: "Automation clips: blocks on a target's lane that play a pattern (points in beats from the pattern's start, values as in set_automation), over the lane's own points. New: target, start, len and points, or pattern (an id) to reuse one: clips with the same pattern stay linked, so editing it changes them all. Change one: clip (its id) with any of start, len, offset (pattern beat it starts at), looped (start over after pattern_len beats, default true), muted, name, pattern_len, points (replace the pattern's); unique: true gives it its own pattern. times: that many linked copies after it. from_points: make it of what the lane does from start for len beats. to_points: write it out as lane points. scene: also play its pattern with the track's session clip in that scene row (from 0; again to stop). remove: delete it.",
+            schema: || obj(json!({ "target": song::target_arg(), "clip": { "type": "integer" }, "start": { "type": "number" }, "len": { "type": "number" }, "offset": { "type": "number" }, "looped": { "type": "boolean" }, "muted": { "type": "boolean" }, "name": { "type": "string" }, "pattern": { "type": "integer" }, "pattern_len": { "type": "number" }, "points": { "type": "array", "items": { "type": "object", "properties": { "beat": { "type": "number" }, "value": { "type": "number" }, "curve": { "type": "number" }, "ease": { "type": "string" } }, "required": ["beat", "value"] } }, "real": { "type": "boolean" }, "unique": { "type": "boolean" }, "times": { "type": "integer" }, "from_points": { "type": "boolean" }, "to_points": { "type": "boolean" }, "scene": { "type": "integer" }, "remove": { "type": "boolean" } }), &[]),
+            run: song::set_automation_clip,
             edits: true,
         },
         Tool {

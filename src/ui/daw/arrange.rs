@@ -234,36 +234,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 }
                 ClipData::Audio(a) => {
                     draw_fades(&lane_painter, r, inner, c.start, c.len, a, &x_of, col);
-                    // mini waveform
-                    let buf = &a.buf;
-                    if !buf.is_empty() && inner.height() > 4.0 {
-                        let ch = &buf.channels[0];
-                        let mid = inner.center().y;
-                        let h = inner.height() * 0.5;
-                        let x_start = inner.left().max(lanes.left());
-                        let x_end = inner.right().min(lanes.right());
-                        let mut x = x_start;
-                        let cs = tempo.secs(c.start);
-                        while x < x_end {
-                            let beat_in = beat_of(x) - c.start;
-                            let s0 = a.offset as f64 + (tempo.secs(c.start + beat_in) - cs) * buf.sample_rate as f64;
-                            let s1 = a.offset as f64 + (tempo.secs(beat_of(x + 1.0)) - cs) * buf.sample_rate as f64;
-                            let (i0, i1) = (s0.max(0.0) as usize, (s1.max(0.0) as usize).min(ch.len()));
-                            if i0 >= ch.len() {
-                                break;
-                            }
-                            let stride = ((i1 - i0) / 48).max(1);
-                            let mut m = 0.0f32;
-                            let mut i = i0;
-                            while i < i1.max(i0 + 1).min(ch.len()) {
-                                m = m.max(ch[i].abs());
-                                i += stride;
-                            }
-                            let v = (m * a.gain).min(1.0) * h;
-                            lane_painter.line_segment([pos2(x, mid - v), pos2(x, mid + v)], Stroke::new(lw(1.0), col));
-                            x += 1.0;
-                        }
-                    }
+                    waveform(&lane_painter, inner, lanes, c, a, &tempo, &beat_of, col);
                 }
             }
         }
@@ -781,6 +752,11 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     super::transcribe::open_clip(app, cid);
                     return;
                 }
+                if ui.button("Separate stems…").hint("Split the clip into vocals, instrumental, drums, bass… on new tracks").clicked() {
+                    ui.close();
+                    super::stems::open_clip(app, cid);
+                    return;
+                }
                 if ui.button("Load into a new sampler track").clicked() {
                     if let Some((_, c)) = d.project.clip(cid) {
                         if let ClipData::Audio(a) = &c.data {
@@ -1084,6 +1060,53 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// An audio clip's waveform across `inner`, where it is in `view`.
+#[allow(clippy::too_many_arguments)]
+fn waveform(p: &egui::Painter, inner: Rect, view: Rect, c: &crate::daw::project::Clip, a: &crate::daw::project::AudioClip, tempo: &crate::daw::tempo::Tempo, beat_of: &impl Fn(f32) -> f64, col: Color32) {
+    let buf = &a.buf;
+    if buf.is_empty() || inner.height() <= 4.0 {
+        return;
+    }
+    let ch = &buf.channels[0];
+    let mid = inner.center().y;
+    let h = inner.height() * 0.5;
+    let x_end = inner.right().min(view.right());
+    let mut x = inner.left().max(view.left());
+    let cs = tempo.secs(c.start);
+    while x < x_end {
+        let s0 = a.offset as f64 + (tempo.secs(beat_of(x)) - cs) * buf.sample_rate as f64;
+        let s1 = a.offset as f64 + (tempo.secs(beat_of(x + 1.0)) - cs) * buf.sample_rate as f64;
+        let (i0, i1) = (s0.max(0.0) as usize, (s1.max(0.0) as usize).min(ch.len()));
+        if i0 >= ch.len() {
+            break;
+        }
+        let stride = ((i1 - i0.min(i1)) / 48).max(1);
+        let mut m = 0.0f32;
+        let mut i = i0;
+        while i < i1.max(i0 + 1).min(ch.len()) {
+            m = m.max(ch[i].abs());
+            i += stride;
+        }
+        let v = (m * a.gain).min(1.0) * h;
+        p.line_segment([pos2(x, mid - v), pos2(x, mid + v)], Stroke::new(lw(1.0), col));
+        x += 1.0;
+    }
+}
+
+/// The track's audio, faintly, behind one of its automation lanes.
+pub fn ghost(d: &crate::daw::DawState, p: &egui::Painter, env: Rect, track: u64, x_of: &impl Fn(f64) -> f32, beat_of: &impl Fn(f32) -> f64) {
+    let Some(t) = d.project.track(track) else { return };
+    let tempo = d.project.tempo();
+    let col = pal::text().gamma_multiply(0.10);
+    for c in t.clips.iter().filter(|c| !c.muted) {
+        let ClipData::Audio(a) = &c.data else { continue };
+        let r = Rect::from_x_y_ranges(x_of(c.start)..=x_of(c.end()), env.y_range());
+        if r.intersects(env) {
+            waveform(p, r, env, c, a, &tempo, beat_of, col);
+        }
+    }
+}
+
 /// The automation rows under the tracks: each lane's header in the header column (from
 /// `area.left()` to `lane_x0`) and its envelope right of it, clipped to `area`.
 fn automation_rows(d: &mut crate::daw::DawState, ui: &mut Ui, auto_rows: &[AutoRow], area: Rect, lane_x0: f32, view: super::automation::LaneView) {
@@ -1126,6 +1149,7 @@ fn automation_rows(d: &mut crate::daw::DawState, ui: &mut Ui, auto_rows: &[AutoR
     }
     if let Some(id) = delete {
         d.project.automation.lanes.retain(|l| l.id != id);
+        d.prune_auto_patterns();
         d.snap_dirty = true;
     }
 }

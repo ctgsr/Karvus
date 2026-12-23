@@ -903,7 +903,7 @@ impl Project {
                                 InstKind::Plugin(p) => InstSnap::Plugin(p.plugin.clone()),
                             };
                             let bend_range = match &s.kind {
-                                InstKind::Plugin(p) if p.r.format == crate::plugins::Format::Vst2 => s.bend_range.max(1),
+                                InstKind::Plugin(p) if p.r.format.bends() => s.bend_range.max(1),
                                 _ => 0,
                             };
                             let latency = match &s.kind {

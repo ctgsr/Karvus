@@ -97,6 +97,13 @@ impl EditorWindow {
         let _ = self.conn.flush();
     }
 
+    /// The size of what was put into the window.
+    pub fn child_size(&self) -> Option<(u32, u32)> {
+        let kids = self.conn.query_tree(self.window).ok()?.reply().ok()?.children;
+        let g = self.conn.get_geometry(*kids.last()?).ok()?.reply().ok()?;
+        Some((g.width as u32, g.height as u32))
+    }
+
     /// Process pending events. Returns true if the user closed the window.
     pub fn poll_closed(&mut self) -> bool {
         while let Ok(Some(ev)) = self.conn.poll_for_event() {

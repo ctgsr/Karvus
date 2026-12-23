@@ -154,9 +154,8 @@ pub struct PluginBrowser {
     pub fx_kind: KindFilter,
     pub favorites_only: bool,
     pub highlight: usize,
-    pub show_vst2: bool,
-    pub show_vst3: bool,
-    pub show_clap: bool,
+    /// Formats left out of the list.
+    pub hidden: std::collections::HashSet<crate::plugins::Format>,
 }
 
 pub struct App {
@@ -271,6 +270,18 @@ impl App {
         self.daw.video_cache.set_preview(s.video_preview.height, s.video_preview.fps);
     }
 
+    /// Open the audio devices again with the current Settings, for the DAW and the editor.
+    pub fn reopen_audio(&mut self) -> anyhow::Result<()> {
+        // both must let go first: an ASIO driver is only unloaded when nothing uses it
+        self.player = None;
+        let r = self.daw.engine.reopen();
+        match Player::new() {
+            Ok(p) => (self.player, self.player_error) = (Some(p), None),
+            Err(e) => self.player_error = Some(format!("Audio output unavailable: {e}")),
+        }
+        r
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>) -> Self {
         let prefs = crate::settings::load();
         ui::theme::set(&cc.egui_ctx, &prefs.theme());
@@ -364,9 +375,7 @@ impl App {
                 fx_kind: KindFilter::Effects,
                 favorites_only: false,
                 highlight: 0,
-                show_vst2: true,
-                show_vst3: true,
-                show_clap: true,
+                hidden: crate::settings::get().hidden_formats.into_iter().collect(),
             },
             convention: OctaveConvention::FlStudio,
             export_format: WavFormat::Pcm24,
@@ -400,6 +409,10 @@ impl App {
         if let Some(t) = std::env::var("KARVUS_THEME").ok().and_then(|n| ui::theme::presets::find(&n)) {
             app.prefs.set_theme(t.name, t.theme());
             ui::theme::set(&cc.egui_ctx, &app.prefs.theme());
+        }
+        // KARVUS_AUDITION=FILE shows a sound in the browser's preview panel (without playing it)
+        if let Some(p) = std::env::var_os("KARVUS_AUDITION") {
+            app.daw.audition.open(&app.daw.engine.shared, &cc.egui_ctx, &PathBuf::from(p), false);
         }
         // ... with "Finder", the Find sounds window (scanning KARVUS_FINDER, a file, if set)
         if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("finder")).unwrap_or(false) {
@@ -542,6 +555,13 @@ impl App {
                         app.daw.transcribe.size = crate::models::ModelSize::Small;
                     }
                 }
+                // ... "Stems": Separate stems on the first audio clip
+                if std::env::var("KARVUS_WINDOWS").map(|w| w.split(',').any(|x| x.trim().eq_ignore_ascii_case("stems"))).unwrap_or(false) {
+                    let clip = app.daw.project.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| !c.is_midi()).map(|c| c.id);
+                    if let Some(c) = clip {
+                        ui::daw::stems::open_clip(&mut app, c);
+                    }
+                }
                 // ... "Chorus": the Chorus builder, with keys 1 and 2 on the first two clips
                 if std::env::var("KARVUS_WINDOWS").map(|w| w.split(',').any(|x| x.trim().eq_ignore_ascii_case("chorus"))).unwrap_or(false) {
                     let ids: Vec<u64> = app.daw.project.tracks.iter().flat_map(|t| t.clips.iter()).take(2).map(|c| c.id).collect();
@@ -558,12 +578,22 @@ impl App {
                     let d = &app.daw;
                     app.daw.fx_sel = d.project.tracks.iter().find_map(|t| t.fx.first().map(|f| (Some(t.id), f.id))).or(d.project.master_fx.first().map(|f| (None, f.id)));
                 }
+                // ... "Editor": the first effect's own editor
+                if std::env::var("KARVUS_WINDOWS").is_ok_and(|w| w.split(',').any(|x| x.trim().eq_ignore_ascii_case("editor"))) {
+                    if let Some(f) = app.daw.project.tracks.iter().find_map(|t| t.fx.first()) {
+                        if let Err(e) = crate::plugins::open_editor(&mut **f.plugin.lock()) {
+                            app.status = format!("{}: {e:#}", f.name);
+                        }
+                    }
+                }
             } else {
                 app.open(f);
             }
         }
         let mut midi = crate::midi_in::MidiIn::new(app.daw.engine.shared.clone());
         midi.apply(&prefs.midi);
+        let ctx = cc.egui_ctx.clone();
+        crate::audio_dev::set_waker(Box::new(move || ctx.request_repaint()));
         let ctx = cc.egui_ctx.clone();
         midi.set_waker(Box::new(move || ctx.request_repaint()));
         app.midi = Some(midi);
@@ -1392,6 +1422,15 @@ impl eframe::App for App {
         if self.daw.exchange_open.is_some() || self.daw.exchange_save.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        if let Some(why) = crate::audio_dev::take_lost() {
+            self.daw.status = Some(match self.reopen_audio() {
+                Ok(()) => format!("Audio: {why}, opened again"),
+                Err(e) => format!("Audio: {why}. Now: {e:#}"),
+            });
+        }
+        if let Some(t) = crate::audio_dev::take_note() {
+            self.daw.status = Some(format!("Audio: {t}"));
+        }
         self.midi_input();
         self.mcp_requests(ctx);
         // Shift+F11: fullscreen on / off (F11 alone shows the Video window)
@@ -1446,6 +1485,7 @@ impl eframe::App for App {
             self.daw.tick_autosave(!pointer_down);
         }
         crate::ui::daw::chorus::tick(self, ctx);
+        crate::ui::daw::audition::tick(self);
         let _u = crate::prof::scope("daw.update");
         if self.daw.update(pointer_down) {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));

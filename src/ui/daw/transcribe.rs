@@ -243,11 +243,19 @@ fn instrument_picker(t: &mut TranscribeUi, ui: &mut Ui) {
     }
     let list = t.instruments.lock().unwrap().clone();
     let picked = if t.opts.instruments.is_empty() { "Any instrument".to_string() } else { format!("{} instruments", t.opts.instruments.len()) };
-    egui::CollapsingHeader::new(RichText::new(format!("Look for: {picked}")).small()).id_salt("tr_instruments").show(ui, |ui| {
+    egui::CollapsingHeader::new(RichText::new(format!("Look for: {picked}")).small()).id_salt("tr_instruments").default_open(super::stems::open_lists()).show(ui, |ui| {
         let Some(list) = list else {
             ui.spinner();
             return;
         };
+        if list.is_empty() {
+            ui.label(RichText::new("The instrument list could not be read from the MuScriptor helper.").small().color(pal::warn()));
+            if ui.small_button("Try again").clicked() {
+                *t.instruments.lock().unwrap() = None;
+                t.listing = false;
+            }
+            return;
+        }
         if ui.small_button("Any instrument").clicked() {
             t.opts.instruments.clear();
         }
@@ -305,5 +313,63 @@ fn place(app: &mut App, tr: transcribe::Transcript) {
             crate::daw::midi_import::import_clip(d, &f, &format!("{} (MIDI)", src.name), id, src.beat);
             d.status = Some(format!("{total} notes (ran on {})", tr.device));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use egui::{Event, Pos2, RawInput};
+
+    /// Text drawn in the frame, with where it is.
+    fn texts(out: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(s: &egui::Shape, v: &mut Vec<(String, egui::Rect)>) {
+            match s {
+                egui::Shape::Text(t) => v.push((t.galley.text().to_string(), egui::Rect::from_min_size(t.pos, t.galley.size()))),
+                egui::Shape::Vec(l) => l.iter().for_each(|s| walk(s, v)),
+                _ => {}
+            }
+        }
+        let mut v = Vec::new();
+        out.shapes.iter().for_each(|s| walk(&s.shape, &mut v));
+        v
+    }
+    fn click(p: Pos2) -> [Vec<Event>; 2] {
+        let b = |pressed| Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        [vec![Event::PointerMoved(p), b(true)], vec![b(false)]]
+    }
+    fn input(t: f64, events: Vec<Event>) -> RawInput {
+        RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(460.0, 900.0))), time: Some(t), events, ..Default::default() }
+    }
+
+    #[test]
+    fn instruments_are_listed_or_the_reason_is() {
+        let ctx = egui::Context::default();
+        let mut tr = TranscribeUi { listing: true, ..Default::default() };
+        let mut t = 0.0;
+        let mut step = |tr: &mut TranscribeUi, events: Vec<Event>| {
+            t += 0.1;
+            texts(&ctx.run_ui(input(t, events), |ui| instrument_picker(tr, ui)))
+        };
+        // the helper couldn't be asked: said so, and asked again
+        *tr.instruments.lock().unwrap() = Some(vec![]);
+        step(&mut tr, vec![]);
+        let v = step(&mut tr, vec![]);
+        let again = v.iter().find(|x| x.0 == "Try again").unwrap_or_else(|| panic!("{v:?}")).1.center();
+        let [down, up] = click(again);
+        step(&mut tr, down);
+        // (the test's own program isn't the helper: put the answer in by hand)
+        step(&mut tr, up);
+        assert!(!tr.listing);
+        tr.listing = true;
+        *tr.instruments.lock().unwrap() = Some(vec![(0, "acoustic_piano".into()), (5, "electric_bass".into())]);
+        step(&mut tr, vec![]);
+        let v = step(&mut tr, vec![]);
+        let bass = v.iter().find(|x| x.0 == "Electric bass").unwrap_or_else(|| panic!("{v:?}")).1.center();
+        for e in click(bass) {
+            step(&mut tr, e);
+        }
+        assert_eq!(tr.opts.instruments, [5]);
     }
 }

@@ -16,6 +16,7 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Browser on the right (Ctrl+B) with three tabs:
   - Files: preview on click, drag and drop onto tracks and the sampler, drops from the system file manager. Back / forward / up / home, a clickable path, Places (saved folders and the project's folder), a type filter (audio, video, pictures, projects), file sizes, and it reopens in the folder used last. Right-click a file to preview it, put it on a track as a clip at the playhead (the selected track, any audio track or a new one), load it into a sampler (the selected track's, any sampler's main sample or sub-samplers, a new sub-sampler, or a new sampler track), open it in the sample editor, add it to the bin, find sounds in it, rename it, show it in the file manager or copy its path; a project to open it or add its tracks to this one; a folder to add it to Places; the empty space below for a new folder, refresh, sort by name / newest / largest, hidden files and the folder's own options.
   - Project bin: media and samples gathered for the project (Import…, Gather the project's own files, or drag from Files), in folders, with preview, rename, and drag onto tracks and samplers. Saved with the project.
+  - Preview panel under Files and Project bin: the clicked sound's waveform, length, bars at the song's tempo, sample rate and channels. Click or drag in the waveform to play from there, Play / Stop next to it, and a speaker button for whether a click on a file plays it at once or only shows it. Clicking the playing file again stops it, as does leaving the browser. Long files load in the background.
   - Plugins: search, then click to make an instrument track or add an effect to the selected track.
 - Transport with digital displays (bar.beat.tick, time, tempo you click to type or drag up / down, time signature), Play, Stop and Record.
 - Status bar: audio backend and device, buffer size and its latency, sample rate, plugin delay compensation and DSP load.
@@ -83,10 +84,13 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Per layer: on / off, volume, pan, transpose, key range (for keyboard splits) and pitch-bend range.
 
 ### Plugin hosting
-- VST2, VST3 and CLAP instruments and effects, with their native editors.
+- VST2, VST3, CLAP and LV2 instruments and effects, with their native editors (LV2: X11 editors on Linux, Windows ones on Windows).
+- LADSPA effects (Linux), with Karvus's own knobs.
+- JSFX, the scripts REAPER uses: compiled to machine code, with their sliders, `@gfx` drawing, mouse and keyboard, files and a sidechain on channels 3 / 4. Found in REAPER's `Effects` folder, `~/.local/share/karvus/jsfx` and `JSFX_PATH`. MIDI a script sends out is not passed on.
+- LV2 presets aren't listed, and LV2 plugins that need a fixed block length or only process MIDI are refused with the reason.
 - Edits made in a plugin's own editor reach the audio thread.
 - Plugins receive the tempo and song position.
-- Fuzzy plugin search over name, vendor and type, with Instruments / Effects / All tabs and format filters.
+- Fuzzy plugin search over name, vendor and type, with Instruments / Effects / All tabs. The Formats menu shows or hides each format and Karvus's own devices, and remembers the choice.
 - A plugin available in several formats is listed once, with clickable format badges.
 - Favorites and recently used plugins appear at the top.
 - Plugins are scanned in a separate child process, so a crashing plugin can't take Karvus down, and the results are cached. Rescan and full rescan.
@@ -119,6 +123,8 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 ### Automation and modulators
 - Automation lanes for master volume, track volume / pan, rack-slot volume / pan, any plugin parameter (clip effects too), any video effect parameter, and the Karvus Sampler's volume, pan, pitch, filter cutoff and resonance, attack, decay, sustain, release, sample start, vibrato depth and rate, and glide.
 - Right-click a sampler knob: Automation lane, or modulate it with a new LFO, envelope or step sequence.
+- Automation clips: a stretch of automation as a clip on its lane ("+ Clip", or a lane's right-click menu), named, looped, trimmed, muted, copied and moved like other clips. Clips of the same pattern are linked: editing one changes all, Make unique separates one. Turn points into a clip and back. Between clips the lane's own points count.
+- Session clips can carry automation patterns that play along when they are launched and are written into the arrangement with them (video effects follow the arrangement's automation only).
 - Points with bendable curves, or keyframe easing per segment (right-click a segment: linear, ease in / out / in-out, overshoot, bounce, elastic, steps). Video effect lanes are keyframes: Zoom / pan / rotate for position, scale and rotation, Opacity, Mask and every other effect parameter.
 - Lanes are edited in the Automation window or under each track in the arrangement. In the window the wheel scrolls the lanes, Shift+wheel or sideways scrolling moves through time, Ctrl+wheel zooms, and a time bar along the bottom (drag or click) shows where you are in the song and follows the playhead.
 - Bitwig-style modulators routed to any number of targets, each with its own bipolar amount, adding on top of lanes, with a live display:
@@ -206,6 +212,12 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Slide notes stay slide notes.
 - Anything skipped is reported.
 
+### Stem separation
+- Separate stems… (right-click an audio clip, or Stems… in the sample editor) splits a sound into vocals, instrumental, drums, bass, guitar, piano and so on, depending on the model; the stems land on their own tracks under the clip. Runs in the background on the graphics card (Vulkan) or the CPU.
+- Shares its models with Ultimate Vocal Remover: models UVR has downloaded are found and used where they are, and downloads go to UVR's folder when it is installed (or chosen in Settings; on Linux UVR has no fixed place), laid out as UVR expects. UVR's own files are never changed.
+- Three suggested models, and a searchable list of every model UVR offers that can be downloaded without an account, with its licence. Karvus runs the plain RoFormers (BS and Mel-Band, stereo, 44.1 kHz); the other kinds (VR, MDX-Net, MDX23C, Demucs, SCNet…) can be downloaded for UVR and are marked so.
+- Models have their own licences, some of them non-commercial.
+
 ### Projects
 - `.karvus` JSON plus a `_files/` folder with the audio and plugin states.
 - Opening a project is safe with files from others: it only loads plugins that are installed (standard plugin folders, scanned folders, or ones you loaded this session; others are skipped with a warning, unless Settings allows any plugin), only reads files inside its own `_files/` folder, and never touches network paths.
@@ -237,6 +249,7 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 ### Assistants (MCP)
 
 - `karvus --mcp` is an MCP server, so Claude Code, Claude Desktop and other MCP clients can work on projects: read the project; add, change and remove tracks (instrument, audio, group; name, volume, pan, mute, solo, colour, output); add MIDI clips with notes (MIDI numbers or note names), replace or append notes, run note tools on clips (quantize, swing, time signature, half / double time, change scale…), move, resize and remove clips; put audio or video files on tracks; load samples into samplers and their sub-samplers (and pick a note's sub-sampler); find sounds in a video or recording by category (kick, snare, hat, bass, held note…; the scan runs in the background) and cut one into a sampler, a sub-sampler or an audio clip with its video; read and change any sampler setting (flatten, loop / ping-pong loop and loop points, region, one-shot, envelope, pitch engine, filter…) on the main sample or the sub-samplers; build the video: size and frame rate, scenes (grids with gaps, tracks placed on cells by name, sub-scenes over an area), cues with transitions and easing, each track's flip / fit / note end, and video effects by parameter name; edit the film of the Video mode with every edit the page has (many in one undo step), build 3D scenes object by object (own meshes, lights, cameras, keyframes, movement from notes), see the finished video at any beat as a picture, and look into media files (length, size, a frame); list, add and remove instruments and effects (Karvus devices and installed plugins); read and set device parameters by name or index; set tempo and time signature and their changes along the song; play, stop and seek; undo and redo; save; render to WAV, FLAC, MP3, Ogg, Opus, MP4, WebM or MOV.
+- Assistants can separate stems, list and download separation models and edit automation clips.
 - Assistants also reach the rest of the song: loop region, markers, key and scale, master volume; split, copy and import (MIDI) clips, clip gain, fades, number keys and effects; sends, sidechains, an effect's on / mix / place in the chain; an instrument's volume, pan, transpose and key range in the rack; automation lanes and modulators for anything that can be automated; freeze and bounce; and renders of any part, with quality, loudness and stems.
 - Live: with Settings > Assistants (MCP) on, it works on the project open in the Karvus window, changes appear at once and each is one undo step. Otherwise it works headless on a project file.
 - The live link only accepts programs that can read a private token file; it is off until turned on.
@@ -339,7 +352,7 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
   - Multisample: renders the tuned sample at every note of a range (any step, by default the source note ±2 octaves, in parallel), with a start trim, optionally finding a loop in each note and running the built-in effects chain on each, as WAVs with root notes plus an SFZ map. Runs in the background with progress and cancel.
 - Time stretch: resample / tape, OLA, WSOLA, phase vocoder, phase-locked PV, PV with transients, PaulStretch, granular, TD-PSOLA (pitched sounds, exact timbre), and Rubber Band (R3 / R2 with every option). Stretch by a factor, to a length, or to beats at a BPM.
 - Pitch shift: resample (nearest / linear / cubic / sinc), stretch + resample, PSOLA, spectral with formant preservation and shift, harmonic shift (moves each harmonic peak with its phase, optional formants), a zero-padded phase vocoder (fine frequency resolution for low notes), frequency shift, Rubber Band. All but stretch + resample can follow an autotune curve.
-- Effects chain: 47 built-in effects mixed freely with VST2 / VST3 / CLAP plugins, each with dry/wet, bypass and tail length. Native editors or generic sliders.
+- Effects chain: 47 built-in effects mixed freely with VST2 / VST3 / CLAP / LV2 / LADSPA / JSFX plugins, each with dry/wet, bypass and tail length. Native editors or generic sliders.
   - Shaping: Stack (pitched copies by resampling, linear or ×1.5 spacing, mirrored below, linear / exponential taper), oversampled Saturation (soft, hard, tube; 2× / 4× / 8×), Noise blur (white / pink / brown noise shaped by the sound's envelope, with a tail, width and tone), and a Resonance suppressor (dynamic spectral notches with depth, sharpness, selectivity, attack / release, and a "listen to what's removed" switch with its own gain).
   - The Compressor has mix and lookahead; the Frequency shifter shifts in Hz (inharmonic) or in cents (resampled).
   - Harmonics (for pitched sounds, following the detected pitch): Harmonic cleanup (cleanliness and smart low cut, as in the Tune tab), Harmonic limiter (a ceiling per harmonic for the first 20, with a compression amount), and Breathiness (WORLD aperiodicity raised up to 5×, optionally only in the highs).
@@ -372,6 +385,6 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 
 ## Platforms
 
-- Linux x86-64 (X11 and Wayland; ALSA or JACK, including PipeWire's JACK) and Windows 10 / 11 x86-64 (WASAPI).
+- Linux x86-64 (X11 and Wayland; ALSA or JACK, including PipeWire's JACK) and Windows 10 / 11 x86-64 (WASAPI or ASIO). With ASIO, Karvus plays through the chosen driver's outputs 1 and 2 and records its inputs 1 and 2, has a button for the driver's own settings window, and opens the driver again by itself when they change. The driver runs in a process of its own, so one that crashes or hangs can't take Karvus down: Karvus says so and opens it again (one that keeps crashing stays closed until you press Apply in Settings).
 - Builds with plain cargo. Rubber Band is optional, with built-in fallbacks.
 - Program icon: on Windows built into `karvus.exe`; on Linux `karvus --install-desktop` adds the app-menu entry and icon.

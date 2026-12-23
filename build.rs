@@ -23,7 +23,107 @@ fn main() {
     }
     build_info();
     windows_icon();
+    ysfx();
     muscriptor();
+    cxx_runtime();
+}
+
+/// The JSFX runtime (third_party/ysfx, C and C++), compiled and linked into karvus
+/// (src/plugins/jsfx.rs). Scripts are compiled to machine code; with MSVC that needs nasm,
+/// and without it they are interpreted, about four times slower. macOS gets no `@gfx`
+/// drawing (`cfg(jsfx_gfx)`): it would need SWELL's Cocoa files.
+fn ysfx() {
+    use std::path::{Path, PathBuf};
+    println!("cargo:rustc-check-cfg=cfg(jsfx_gfx)");
+    println!("cargo:rerun-if-changed=third_party/ysfx");
+    let root = Path::new("third_party/ysfx");
+    let wdl = root.join("thirdparty/WDL/source/WDL");
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    let x64 = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64");
+    let (windows, gfx) = (os == "windows", os != "macos");
+    if gfx {
+        println!("cargo:rustc-cfg=jsfx_gfx");
+    }
+    let mut asm: Option<PathBuf> = None;
+    if msvc && x64 {
+        let obj = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("asm-nseel-x64-sse.obj");
+        let made = ["nasm", r"C:\Program Files\NASM\nasm.exe"].iter().any(|n| {
+            std::process::Command::new(n).args(["-f", "win64", "-o"]).arg(&obj).arg(wdl.join("eel2/asm-nseel-x64-sse.asm")).status().is_ok_and(|s| s.success())
+        });
+        if made {
+            asm = Some(obj);
+        } else {
+            println!("cargo:warning=nasm isn't installed: JSFX scripts will be interpreted, which is slower");
+        }
+    }
+    let portable = msvc && asm.is_none();
+    let set = |b: &mut cc::Build| {
+        b.warnings(false).opt_level(2).include(root.join("include")).include(root.join("sources")).include(root.join("thirdparty/WDL/source"));
+        b.include(root.join("thirdparty/dr_libs")).include(root.join("thirdparty/stb"));
+        b.define("WDL_FFT_REALSIZE", "8").define("WDL_LINEPARSE_ATOF", "ysfx_wdl_atof").define("NSEEL_ATOF", "ysfx_wdl_atof").define("YSFX_API", "");
+        if portable {
+            b.define("EEL_TARGET_PORTABLE", None);
+        }
+        if gfx {
+            if os != "windows" {
+                b.define("SWELL_LICE_GDI", None);
+            }
+        } else {
+            b.define("YSFX_NO_GFX", None);
+        }
+        if windows {
+            b.define("NOMINMAX", None).define("YSFX_NO_FTS", None).define("_USE_MATH_DEFINES", None);
+            b.define("_CRT_SECURE_NO_WARNINGS", None).define("_CRT_NONSTDC_NO_WARNINGS", None);
+        } else {
+            b.define("_FILE_OFFSET_BITS", "64");
+        }
+        // (WDL wants a signed char, which ARM doesn't have by default)
+        b.flag_if_supported("-fsigned-char").flag_if_supported("-w");
+    };
+    let mut c = cc::Build::new();
+    set(&mut c);
+    c.file(wdl.join("fft.c"));
+    for f in ["caltab", "cfunc", "compiler", "eval", "lextab", "ram", "yylex"] {
+        c.file(wdl.join(format!("eel2/nseel-{f}.c")));
+    }
+    if windows {
+        c.file(wdl.join("win32_utf8.c"));
+    }
+    if !msvc {
+        c.file(root.join("sources/eel2-gas/sources/asm-nseel-x64-sse.S"));
+    }
+    if let Some(o) = asm {
+        c.object(o);
+    }
+    let mut cpp = cc::Build::new();
+    set(&mut cpp);
+    // (cxx_runtime links the C++ library, once, after everything that needs it)
+    cpp.cpp(true).std("c++17").cpp_link_stdlib(None);
+    if msvc {
+        cpp.flag("/EHsc");
+    }
+    let add = |b: &mut cc::Build, dir: PathBuf, keep: &dyn Fn(&str) -> bool| {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "cpp") && keep(&p.file_stem().unwrap().to_string_lossy())).collect();
+        v.sort();
+        b.files(v);
+    };
+    add(&mut cpp, root.join("sources"), &|_| true);
+    if gfx {
+        add(&mut cpp, wdl.join("lice"), &|n| n != "lice_import");
+        add(&mut cpp, root.join("sources/lice_stb"), &|_| true);
+        if !windows {
+            add(&mut cpp, wdl.join("swell"), &|_| true);
+        }
+    }
+    // C++ first: it uses the C part
+    cpp.compile("karvus_ysfx");
+    c.compile("karvus_eel2");
+    if windows {
+        for l in ["comdlg32", "shell32", "ole32", "user32", "gdi32", "msimg32", "advapi32"] {
+            println!("cargo:rustc-link-lib={l}");
+        }
+    }
 }
 
 /// Builds the MuScriptor helper (tools/muscriptor, CMake) for audio to MIDI and links it
@@ -38,6 +138,8 @@ fn muscriptor() {
     use std::process::Command;
     println!("cargo:rustc-check-cfg=cfg(muscriptor)");
     println!("cargo:rerun-if-changed=tools/muscriptor");
+    println!("cargo:rerun-if-changed=tools/separate");
+    println!("cargo:rerun-if-changed=third_party/bsroformer");
     for v in ["KARVUS_NO_MUSCRIPTOR", "KARVUS_REQUIRE_MUSCRIPTOR", "KARVUS_MUSCRIPTOR_SRC", "KARVUS_GGML_SRC", "CC_x86_64_pc_windows_gnu", "CXX_x86_64_pc_windows_gnu"] {
         println!("cargo:rerun-if-env-changed={v}");
     }
@@ -55,8 +157,6 @@ fn muscriptor() {
     };
     let ok = |c: &str| Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success());
     let (target, host) = (var("TARGET").unwrap_or_default(), var("HOST").unwrap_or_default());
-    let windows = var("CARGO_CFG_TARGET_OS").as_deref() == Some("windows");
-    let gnu = var("CARGO_CFG_TARGET_ENV").as_deref() == Some("gnu");
     // CMake settings for a cross build
     let mut cross: Vec<String> = Vec::new();
     if target != host {
@@ -141,33 +241,6 @@ fn muscriptor() {
             println!("cargo:rustc-link-arg={l}"); // -pthread, /DELAYLOAD:…
         }
     }
-    // the C++ runtime (CMake links with the C++ driver, rustc with the C one)
-    match (var("CARGO_CFG_TARGET_ENV").as_deref(), var("CARGO_CFG_TARGET_OS").as_deref()) {
-        (Some("msvc"), _) => {}
-        (_, Some("macos")) => println!("cargo:rustc-link-lib=c++"),
-        // MinGW: static, so karvus.exe needs no libstdc++ / thread-library DLLs
-        _ if windows && gnu => {
-            // by file name: rustc puts -l libraries between -Bdynamic, which would pick the DLLs
-            println!("cargo:rustc-link-lib=static:+verbatim=libstdc++.a");
-            // the threads libstdc++ was built on ("Thread model: mcf" in Nix's MinGW, posix in most others)
-            let cxx = var("CXX_x86_64_pc_windows_gnu").unwrap_or_else(|| if target == host { "g++".into() } else { "x86_64-w64-mingw32-g++".into() });
-            let info = Command::new(&cxx).arg("-v").output().map(|o| String::from_utf8_lossy(&o.stderr).into_owned()).unwrap_or_default();
-            // as a library for libstdc++, and again at the end for libgcc, which rustc adds after
-            // the libraries (with the system DLLs it calls)
-            let threads = match info.lines().find_map(|l| l.strip_prefix("Thread model: ")).map(str::trim) {
-                Some("mcf") => Some("mcfgthread"),
-                Some("posix") => Some("winpthread"),
-                _ => None,
-            };
-            if let Some(t) = threads {
-                println!("cargo:rustc-link-lib=static:+verbatim=lib{t}.a");
-                for a in [format!("-l:lib{t}.a"), "-lkernel32".into(), "-lntdll".into()] {
-                    println!("cargo:rustc-link-arg={a}");
-                }
-            }
-        }
-        _ => println!("cargo:rustc-link-lib=stdc++"),
-    }
     println!("cargo:rustc-cfg=muscriptor");
 }
 
@@ -243,4 +316,40 @@ fn build_info() {
     println!("cargo:rustc-env=KARVUS_DIRTY={}", if dirty { "1" } else { "" });
     println!("cargo:rustc-env=KARVUS_TARGET={}", std::env::var("TARGET").unwrap_or_default());
     println!("cargo:rustc-env=KARVUS_PROFILE={}", std::env::var("PROFILE").unwrap_or_default());
+}
+
+/// The C++ library, for everything C++ linked before.
+fn cxx_runtime() {
+    use std::process::Command;
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let (target, host) = (var("TARGET").unwrap_or_default(), var("HOST").unwrap_or_default());
+    let windows = var("CARGO_CFG_TARGET_OS").as_deref() == Some("windows");
+    let gnu = var("CARGO_CFG_TARGET_ENV").as_deref() == Some("gnu");
+    // the C++ runtime (rustc links with the C driver)
+    match (var("CARGO_CFG_TARGET_ENV").as_deref(), var("CARGO_CFG_TARGET_OS").as_deref()) {
+        (Some("msvc"), _) => {}
+        (_, Some("macos")) => println!("cargo:rustc-link-lib=c++"),
+        // MinGW: static, so karvus.exe needs no libstdc++ / thread-library DLLs
+        _ if windows && gnu => {
+            // by file name: rustc puts -l libraries between -Bdynamic, which would pick the DLLs
+            println!("cargo:rustc-link-lib=static:+verbatim=libstdc++.a");
+            // the threads libstdc++ was built on ("Thread model: mcf" in Nix's MinGW, posix in most others)
+            let cxx = var("CXX_x86_64_pc_windows_gnu").unwrap_or_else(|| if target == host { "g++".into() } else { "x86_64-w64-mingw32-g++".into() });
+            let info = Command::new(&cxx).arg("-v").output().map(|o| String::from_utf8_lossy(&o.stderr).into_owned()).unwrap_or_default();
+            // as a library for libstdc++, and again at the end for libgcc, which rustc adds after
+            // the libraries (with the system DLLs it calls)
+            let threads = match info.lines().find_map(|l| l.strip_prefix("Thread model: ")).map(str::trim) {
+                Some("mcf") => Some("mcfgthread"),
+                Some("posix") => Some("winpthread"),
+                _ => None,
+            };
+            if let Some(t) = threads {
+                println!("cargo:rustc-link-lib=static:+verbatim=lib{t}.a");
+                for a in [format!("-l:lib{t}.a"), "-lkernel32".into(), "-lntdll".into()] {
+                    println!("cargo:rustc-link-arg={a}");
+                }
+            }
+        }
+        _ => println!("cargo:rustc-link-lib=stdc++"),
+    }
 }

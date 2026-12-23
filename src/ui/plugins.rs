@@ -45,6 +45,9 @@ fn badge(f: Format) -> (Color32, &'static str) {
         Format::Clap => (pal::good(), "CLAP"),
         Format::Vst3 => (pal::wave(), "VST3"),
         Format::Vst2 => (pal::warn(), "VST2"),
+        Format::Lv2 => (pal::text_dim(), "LV2"),
+        Format::Ladspa => (pal::text_dim(), "LADSPA"),
+        Format::Jsfx => (pal::warn(), "JSFX"),
         Format::Builtin => (pal::accent(), "KARVUS"),
     }
 }
@@ -60,9 +63,42 @@ struct Group {
     fav: bool,
 }
 
+/// The menu with a tick for every kind of plugin (Karvus's own first). It stays open while
+/// ticking.
+fn formats_menu(ui: &mut Ui, hidden: &mut std::collections::HashSet<Format>) -> egui::Response {
+    use egui::containers::menu;
+    let text = RichText::new(if hidden.is_empty() { "Formats" } else { "Formats (some hidden)" }).small();
+    let stay = menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let list = |ui: &mut Ui| {
+        for f in std::iter::once(Format::Builtin).chain(Format::FILES) {
+            let mut on = !hidden.contains(&f);
+            let name = if f == Format::Builtin { "Karvus (built in)" } else { f.label() };
+            if ui.checkbox(&mut on, name).changed() {
+                if on { hidden.remove(&f) } else { hidden.insert(f) };
+            }
+        }
+        ui.separator();
+        if ui.add_enabled(!hidden.is_empty(), egui::Button::new("Show all")).clicked() {
+            hidden.clear();
+        }
+    };
+    if menu::is_in_menu(ui) { menu::SubMenuButton::new(text).config(stay).ui(ui, list).0 } else { menu::MenuButton::new(text).config(stay).ui(ui, list).0 }
+}
+
 /// Searchable plugin list; returns what the user picked.
 pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<Pick> {
     let mut pick = None;
+    let mut shown: Vec<Format> = app.browser.hidden.iter().copied().collect();
+    shown.sort_by_key(|f| f.label());
+    if shown != app.prefs.hidden_formats {
+        // (remembered, whichever picker it was changed in)
+        app.prefs.hidden_formats = shown.clone();
+        let mut s = crate::settings::get();
+        s.hidden_formats = shown;
+        if let Err(e) = crate::settings::save(&s) {
+            app.status = format!("Could not save the settings: {e}");
+        }
+    }
     let b = &mut app.browser;
     // ---- search row
     let search = ui.add(egui::TextEdit::singleline(&mut b.filter).hint_text("search name, vendor, type (reverb, synth, eq…)").desired_width(f32::INFINITY).id_salt(("plugin_search", id)));
@@ -84,9 +120,7 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
             }
         }
         ui.separator();
-        ui.toggle_value(&mut b.show_clap, RichText::new("CLAP").small());
-        ui.toggle_value(&mut b.show_vst3, RichText::new("VST3").small());
-        ui.toggle_value(&mut b.show_vst2, RichText::new("VST2").small());
+        formats_menu(ui, &mut b.hidden).hint("Which kinds of plugins the list shows");
         ui.toggle_value(&mut b.favorites_only, RichText::new("Favorites").small()).hint("Show favorites only");
     });
     let kind = *kind;
@@ -102,18 +136,12 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
     let q = b.filter.clone();
     let favs = b.db.favorites.clone();
     let recent = b.db.recent.clone();
-    let (show_clap, show_vst3, show_vst2, fav_only) = (b.show_clap, b.show_vst3, b.show_vst2, b.favorites_only);
+    let fav_only = b.favorites_only;
     let entries: Vec<Entry> = b.db.entries().to_vec();
     let mut groups: Vec<Group> = Vec::new();
     let mut index: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
     for e in &entries {
-        let shown = match e.r.format {
-            Format::Clap => show_clap,
-            Format::Vst3 => show_vst3,
-            Format::Vst2 => show_vst2,
-            Format::Builtin => true,
-        };
-        if !shown {
+        if b.hidden.contains(&e.r.format) {
             continue;
         }
         match (kind, e.instrument) {
@@ -153,7 +181,7 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
             .then(b.score.cmp(&a.score))
             .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
-    let builtin = mode == PickerMode::Instruments && kind != KindFilter::Effects && (q.is_empty() || "karvus sampler built-in sample".contains(&q.to_lowercase()) || "karvus sampler".split(' ').any(|w| q.to_lowercase().split_whitespace().all(|t| w.contains(t) || "karvus sampler built-in".contains(t))));
+    let builtin = !b.hidden.contains(&Format::Builtin) && mode == PickerMode::Instruments && kind != KindFilter::Effects && (q.is_empty() || "karvus sampler built-in sample".contains(&q.to_lowercase()) || "karvus sampler".split(' ').any(|w| q.to_lowercase().split_whitespace().all(|t| w.contains(t) || "karvus sampler built-in".contains(t))));
     let n_rows = groups.len() + builtin as usize;
 
     // ---- keyboard
@@ -322,4 +350,41 @@ fn star(ui: &mut Ui, filled: bool, col: Color32) -> egui::Response {
         ui.painter().add(egui::Shape::line(closed, egui::Stroke::new(lw(1.0), col)));
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Pos2, RawInput};
+
+    /// Several kinds can be ticked in one go (Karvus's own too): the menu stays open.
+    #[test]
+    fn formats_menu_stays_open() {
+        let ctx = egui::Context::default();
+        let mut hidden = std::collections::HashSet::new();
+        let mut t = 0.0;
+        let mut step = |hidden: &mut std::collections::HashSet<Format>, events: Vec<Event>| {
+            t += 0.1;
+            let input = RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 500.0))), time: Some(t), events, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                formats_menu(ui, hidden);
+            })
+        };
+        fn find(s: &egui::Shape, label: &str) -> Option<Pos2> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text().starts_with(label) => Some(t.pos + t.galley.size() / 2.0),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        for label in ["Formats", "Karvus", "LADSPA", "VST2"] {
+            step(&mut hidden, vec![]);
+            let out = step(&mut hidden, vec![]);
+            let p = out.shapes.iter().find_map(|s| find(&s.shape, label)).unwrap_or_else(|| panic!("no {label}: the menu closed"));
+            let b = |pressed| Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            step(&mut hidden, vec![Event::PointerMoved(p), b(true)]);
+            step(&mut hidden, vec![b(false)]);
+        }
+        assert_eq!(hidden, [Format::Builtin, Format::Ladspa, Format::Vst2].into());
+    }
 }

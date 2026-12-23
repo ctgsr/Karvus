@@ -7,8 +7,6 @@ use super::sampler::SamplerVoices;
 use crate::audio::AudioBuf;
 use crate::plugins::{MidiEvent, BLOCK};
 use anyhow::{anyhow, Result};
-use cpal::traits::{DeviceTrait, StreamTrait};
-use cpal::{FromSample, SizedSample};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -27,6 +25,50 @@ struct Preview {
     buf: Arc<AudioBuf>,
     pos: f64,
     step: f64,
+    /// Short fades around a jump or a stop, so neither clicks.
+    gain: f32,
+    /// Fade out, then go on from here.
+    jump: Option<f64>,
+    /// Fade out, then end.
+    stopping: bool,
+    /// Ended. Kept until the UI replaces it, so its sound is never freed on the audio thread.
+    done: bool,
+}
+
+impl Preview {
+    /// Add the next frames to `l` / `r` (audio thread).
+    fn mix(&mut self, l: &mut [f32], r: &mut [f32], sr: u32) {
+        use crate::dsp::resample::{read, Interp};
+        let (Some(a), fade) = (self.buf.channels.first(), 1.0 / (sr as f32 * 0.004).max(1.0)) else { return };
+        let b = self.buf.channels.get(1).unwrap_or(a);
+        for (l, r) in l.iter_mut().zip(r.iter_mut()) {
+            if self.done {
+                return;
+            }
+            if self.stopping || self.jump.is_some() {
+                self.gain -= fade;
+                if self.gain <= 0.0 {
+                    self.gain = 0.0;
+                    match self.jump.take() {
+                        Some(p) => self.pos = p,
+                        None => {
+                            self.done = true;
+                            return;
+                        }
+                    }
+                }
+            } else {
+                self.gain = (self.gain + fade).min(1.0);
+            }
+            if self.pos >= a.len() as f64 {
+                self.done = true;
+                return;
+            }
+            *l += read(a, self.pos, Interp::Cubic, self.step) * 0.8 * self.gain;
+            *r += read(b, self.pos, Interp::Cubic, self.step) * 0.8 * self.gain;
+            self.pos += self.step;
+        }
+    }
 }
 
 pub struct Shared {
@@ -766,9 +808,9 @@ impl Rt {
 
 pub struct Engine {
     pub shared: Arc<Shared>,
-    _stream: Option<cpal::Stream>,
+    _stream: Option<crate::audio_dev::Stream>,
     /// The audio input (opened for the first recording): (stream, its sample rate).
-    input: Option<(cpal::Stream, u32)>,
+    input: Option<(crate::audio_dev::Stream, u32)>,
     pub device_name: String,
     /// The audio backend in use ("ALSA", "JACK"…).
     pub host: String,
@@ -790,40 +832,30 @@ impl Engine {
 
     fn try_new() -> Result<Self> {
         let out = crate::audio_dev::open_output(&crate::settings::get().audio, None)?;
-        let shared = Arc::new(Shared::new(out.config.sample_rate as u32));
+        let shared = Arc::new(Shared::new(out.rate));
         let mut e = Engine { shared, _stream: None, input: None, device_name: String::new(), host: String::new(), buffer: 0, error: None };
         e.start(out)?;
         Ok(e)
     }
 
     fn start(&mut self, out: crate::audio_dev::Output) -> Result<()> {
-        let crate::audio_dev::Output { device, config: cfg, format, name, host } = out;
-        let buffer = match cfg.buffer_size {
-            cpal::BufferSize::Fixed(n) => n,
-            cpal::BufferSize::Default => 0,
-        };
-        let shared = self.shared.clone();
-        let stream = match format {
-            cpal::SampleFormat::F32 => build::<f32>(&device, cfg, shared)?,
-            cpal::SampleFormat::I16 => build::<i16>(&device, cfg, shared)?,
-            cpal::SampleFormat::I32 => build::<i32>(&device, cfg, shared)?,
-            cpal::SampleFormat::F64 => build::<f64>(&device, cfg, shared)?,
-            other => return Err(anyhow!("unsupported output sample format {other}")),
-        };
-        stream.play()?;
+        let (name, host, buffer) = (out.name.clone(), out.host.clone(), out.buffer);
+        let stream = out.start("audio stream", callback(self.shared.clone()))?;
         (self._stream, self.device_name, self.host, self.buffer, self.error) = (Some(stream), name, host, buffer, None);
         Ok(())
     }
 
-    /// Open the audio device again with the current Settings (after they changed). The
+    /// Open the audio device again with the current Settings (after they changed; `App::reopen_audio`
+    /// closes the editor's player first, which ASIO needs). The
     /// engine keeps its sample rate: a device that can't run at it is refused, and a new
     /// rate applies at the next start.
     pub fn reopen(&mut self) -> Result<()> {
         self._stream = None;
         self.input = None;
+        crate::audio_dev::closed();
         let sr = self.sample_rate();
         let r = crate::audio_dev::open_output(&crate::settings::get().audio, Some(sr)).and_then(|out| {
-            if out.config.sample_rate as u32 != sr {
+            if out.rate != sr {
                 return Err(anyhow!("{} can't run at {sr} Hz: the new rate applies when Karvus starts again", out.name));
             }
             self.start(out)
@@ -843,50 +875,25 @@ impl Engine {
         if let Some((_, sr)) = &self.input {
             return Ok(*sr);
         }
-        let (device, cfg) = crate::audio_dev::open_input(&crate::settings::get().audio).ok_or_else(|| anyhow!("no audio input device"))?;
-        let sr = cfg.sample_rate() as u32;
-        let fmt = cfg.sample_format();
-        let cfg: cpal::StreamConfig = cfg.into();
-        let stream = match fmt {
-            cpal::SampleFormat::F32 => build_input::<f32>(&device, cfg, self.shared.clone())?,
-            cpal::SampleFormat::I16 => build_input::<i16>(&device, cfg, self.shared.clone())?,
-            cpal::SampleFormat::I32 => build_input::<i32>(&device, cfg, self.shared.clone())?,
-            cpal::SampleFormat::F64 => build_input::<f64>(&device, cfg, self.shared.clone())?,
-            other => return Err(anyhow!("unsupported input sample format {other}")),
-        };
-        stream.play()?;
-        self.input = Some((stream, sr));
-        Ok(sr)
-    }
-}
-
-/// The input stream: while recording, frames go to `Shared::rec_buf` as stereo (a mono
-/// input on both sides). The UI drains the buffer every frame, so it rarely grows.
-fn build_input<T>(device: &cpal::Device, cfg: cpal::StreamConfig, shared: Arc<Shared>) -> Result<cpal::Stream>
-where
-    T: SizedSample,
-    f32: FromSample<T>,
-{
-    let channels = (cfg.channels as usize).max(1);
-    shared.rec_buf.lock().reserve(1 << 18);
-    let stream = device.build_input_stream(
-        cfg,
-        move |data: &[T], _: &cpal::InputCallbackInfo| {
+        let input = crate::audio_dev::open_input(&crate::settings::get().audio)?;
+        let sr = input.rate;
+        let shared = self.shared.clone();
+        shared.rec_buf.lock().reserve(1 << 18);
+        // while recording, frames go to `Shared::rec_buf` as stereo (a mono input on both
+        // sides). The UI drains the buffer every frame, so it rarely grows.
+        let stream = input.start(move |data, channels| {
             if !shared.rec_on.load(Ordering::Relaxed) {
                 return;
             }
             let mut b = shared.rec_buf.lock();
             for f in data.chunks(channels) {
-                let l = <f32 as FromSample<T>>::from_sample_(f[0]);
-                let r = if channels > 1 { <f32 as FromSample<T>>::from_sample_(f[1]) } else { l };
-                b.push(l);
-                b.push(r);
+                b.push(f[0]);
+                b.push(f[if channels > 1 { 1 } else { 0 }]);
             }
-        },
-        |e| eprintln!("audio input error: {e}"),
-        None,
-    )?;
-    Ok(stream)
+        })?;
+        self.input = Some((stream, sr));
+        Ok(sr)
+    }
 }
 
 impl Shared {
@@ -957,8 +964,38 @@ impl Shared {
     }
 
     pub fn preview(&self, buf: Arc<AudioBuf>) {
+        self.preview_from(buf, 0.0);
+    }
+
+    /// Preview `buf` from sample `pos` on; one that is playing jumps there.
+    pub fn preview_from(&self, buf: Arc<AudioBuf>, pos: f64) {
+        let mut g = self.preview.lock();
+        if let Some(p) = g.as_mut().filter(|p| !p.done && Arc::ptr_eq(&p.buf, &buf)) {
+            p.jump = Some(pos);
+            p.stopping = false;
+            return;
+        }
         let step = buf.sample_rate as f64 / self.sample_rate as f64;
-        *self.preview.lock() = Some(Preview { buf, pos: 0.0, step });
+        // from the very start there is nothing to fade in: keep the attack
+        let gain = if pos <= 0.0 { 1.0 } else { 0.0 };
+        let old = g.replace(Preview { buf, pos, step, gain, jump: None, stopping: false, done: false });
+        // (a long sound takes a while to free: not while the audio thread may wait)
+        drop(g);
+        drop(old);
+    }
+
+    /// Where the preview of `buf` is (samples), while it plays.
+    pub fn preview_pos(&self, buf: &Arc<AudioBuf>) -> Option<f64> {
+        let g = self.preview.lock();
+        g.as_ref().filter(|p| !p.done && !p.stopping && Arc::ptr_eq(&p.buf, buf)).map(|p| p.jump.unwrap_or(p.pos))
+    }
+
+    /// End the preview, whatever it plays.
+    pub fn stop_preview(&self) {
+        if let Some(p) = self.preview.lock().as_mut() {
+            p.jump = None;
+            p.stopping = true;
+        }
     }
 
     /// Release every hanging note (e.g. after editing).
@@ -1030,87 +1067,67 @@ impl Shared {
     }
 }
 
-fn build<T>(device: &cpal::Device, cfg: cpal::StreamConfig, shared: Arc<Shared>) -> Result<cpal::Stream>
-where
-    T: SizedSample + FromSample<f32>,
-{
-    let channels = cfg.channels as usize;
+fn callback(shared: Arc<Shared>) -> impl FnMut(&mut [f32], usize) + Send + 'static {
     let mut l = vec![0.0f32; 8192];
     let mut r = vec![0.0f32; 8192];
-    let stream = device.build_output_stream(
-        cfg,
-        move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-            let t0 = std::time::Instant::now();
-            let frames = data.len() / channels.max(1);
-            if l.len() < frames {
-                l.resize(frames, 0.0);
-                r.resize(frames, 0.0);
+    move |data: &mut [f32], channels: usize| {
+        let t0 = std::time::Instant::now();
+        let frames = data.len() / channels.max(1);
+        if l.len() < frames {
+            l.resize(frames, 0.0);
+            r.resize(frames, 0.0);
+        }
+        if shared.suspended.load(Ordering::Relaxed) {
+            for s in data.iter_mut() {
+                *s = 0.0;
             }
-            if shared.suspended.load(Ordering::Relaxed) {
+            return;
+        }
+        let snap = shared.snap.lock().clone();
+        let (playing, pos, jumped) = {
+            let mut t = shared.transport.lock();
+            let j = t.jumped;
+            t.jumped = false;
+            (t.playing, t.pos, j)
+        };
+        let live = std::mem::take(&mut *shared.live.lock());
+        let new_pos = {
+            let Some(mut rt) = shared.rt.try_lock_for(std::time::Duration::from_millis(2)) else {
                 for s in data.iter_mut() {
-                    *s = T::from_sample(0.0f32);
+                    *s = 0.0;
                 }
                 return;
-            }
-            let snap = shared.snap.lock().clone();
-            let (playing, pos, jumped) = {
-                let mut t = shared.transport.lock();
-                let j = t.jumped;
-                t.jumped = false;
-                (t.playing, t.pos, j)
             };
-            let live = std::mem::take(&mut *shared.live.lock());
-            let new_pos = {
-                let Some(mut rt) = shared.rt.try_lock_for(std::time::Duration::from_millis(2)) else {
-                    for s in data.iter_mut() {
-                        *s = T::from_sample(0.0f32);
-                    }
-                    return;
-                };
-                if jumped {
-                    rt.release_all(false);
-                }
-                let p = rt.process(&snap, playing, pos, &live, &mut l[..frames], &mut r[..frames], true);
-                shared.publish_meters(&mut rt);
-                p
-            };
-            if playing {
-                let mut t = shared.transport.lock();
-                if !t.jumped && t.playing {
-                    t.pos = new_pos;
-                }
+            if jumped {
+                rt.release_all(false);
             }
-            // browser / clip preview
-            {
-                let mut pv = shared.preview.lock();
-                if let Some(p) = pv.as_mut() {
-                    let nch = p.buf.num_channels().max(1);
-                    for i in 0..frames {
-                        let k = p.pos as usize;
-                        if k >= p.buf.len() {
-                            *pv = None;
-                            break;
-                        }
-                        l[i] += p.buf.channels[0][k] * 0.8;
-                        r[i] += p.buf.channels[(nch - 1).min(1)][k] * 0.8;
-                        p.pos += p.step;
-                    }
-                }
+            let p = rt.process(&snap, playing, pos, &live, &mut l[..frames], &mut r[..frames], true);
+            shared.publish_meters(&mut rt);
+            p
+        };
+        if playing {
+            let mut t = shared.transport.lock();
+            if !t.jumped && t.playing {
+                t.pos = new_pos;
             }
-            monitor(shared.monitor.load(Ordering::Relaxed), &mut l[..frames], &mut r[..frames]);
-            for (i, frame) in data.chunks_mut(channels).enumerate() {
-                for (c, o) in frame.iter_mut().enumerate() {
-                    let v = if c == 0 { l[i] } else if c == 1 { r[i] } else { 0.0 };
-                    *o = T::from_sample(v.clamp(-1.0, 1.0));
-                }
+        }
+        // browser / clip preview
+        {
+            let mut pv = shared.preview.lock();
+            if let Some(p) = pv.as_mut() {
+                p.mix(&mut l[..frames], &mut r[..frames], shared.sample_rate);
             }
-            let load = t0.elapsed().as_secs_f32() * shared.sample_rate as f32 / frames.max(1) as f32;
-            let _ = shared.load.fetch_max(load.to_bits(), Ordering::Relaxed);
-        },
-        |e| eprintln!("audio stream error: {e}"),
-        None,
-    )?;
-    Ok(stream)
+        }
+        monitor(shared.monitor.load(Ordering::Relaxed), &mut l[..frames], &mut r[..frames]);
+        for (i, frame) in data.chunks_mut(channels).enumerate() {
+            for (c, o) in frame.iter_mut().enumerate() {
+                let v = if c == 0 { l[i] } else if c == 1 { r[i] } else { 0.0 };
+                *o = v.clamp(-1.0, 1.0);
+            }
+        }
+        let load = t0.elapsed().as_secs_f32() * shared.sample_rate as f32 / frames.max(1) as f32;
+        let _ = shared.load.fetch_max(load.to_bits(), Ordering::Relaxed);
+    }
 }
 
 /// Tuning events for one sounding note bent by slide notes, every few samples while a
@@ -1248,6 +1265,38 @@ mod held_note_tests {
 #[cfg(test)]
 mod monitor_tests {
     use super::*;
+
+    /// A preview starts at full level, jumps and stops through a short fade, and ends by itself.
+    #[test]
+    fn preview_jumps_and_stops() {
+        let sh = Shared::offline(48000);
+        let run = |n: usize| {
+            let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
+            if let Some(p) = sh.preview.lock().as_mut() {
+                p.mix(&mut l, &mut r, 48000);
+            }
+            l
+        };
+        let buf = Arc::new(AudioBuf::from_channels(vec![vec![0.5; 24000]], 24000));
+        sh.preview(buf.clone());
+        let l = run(1000);
+        assert!((l[0] - 0.4).abs() < 1e-3, "the attack is kept: {}", l[0]);
+        assert!((sh.preview_pos(&buf).unwrap() - 500.0).abs() < 1.0, "at the file's own rate");
+        sh.preview_from(buf.clone(), 12000.0);
+        assert_eq!(sh.preview_pos(&buf), Some(12000.0), "shown at once");
+        let l = run(1000);
+        assert!(l.windows(2).all(|w| (w[1] - w[0]).abs() < 0.01), "no click");
+        assert!(sh.preview_pos(&buf).unwrap() > 12300.0);
+        sh.stop_preview();
+        assert_eq!(sh.preview_pos(&buf), None);
+        let l = run(1000);
+        assert!(l[0] > 0.3 && l[999] == 0.0 && l.windows(2).all(|w| (w[1] - w[0]).abs() < 0.01));
+        // played again after a stop, to its end
+        sh.preview_from(buf.clone(), 23900.0);
+        assert!(sh.preview_pos(&buf).is_some());
+        run(1000);
+        assert_eq!(sh.preview_pos(&buf), None, "over");
+    }
 
     /// Mono folds both sides together; dim is -20 dB; mute wins over dim.
     #[test]

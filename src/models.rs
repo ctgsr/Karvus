@@ -1,4 +1,5 @@
-//! Transcription models: the MuScriptor checkpoints, downloaded on demand from Hugging Face,
+//! Downloaded models: the RoFormers that separate stems (`crate::separate`, which says where
+//! they go) and the MuScriptor checkpoints, downloaded on demand from Hugging Face,
 //! the way NeuralNote does it.
 //!
 //! - The files are pinned to one commit of `DamRsn/muscriptor-gguf`, with sizes and SHA-256
@@ -86,6 +87,68 @@ impl ModelSize {
     }
 }
 
+/// A model Karvus can download: for Convert to MIDI or for separating stems.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Model {
+    Notes(ModelSize),
+    Stems(crate::separate::StemModel),
+    /// One file of a model from UVR's list.
+    Uvr(crate::separate::catalog::Part),
+}
+
+impl From<ModelSize> for Model {
+    fn from(s: ModelSize) -> Self {
+        Self::Notes(s)
+    }
+}
+
+impl From<crate::separate::StemModel> for Model {
+    fn from(s: crate::separate::StemModel) -> Self {
+        Self::Stems(s)
+    }
+}
+
+impl Model {
+    pub fn entry(self) -> Entry {
+        match self {
+            Self::Notes(s) => s.entry(),
+            Self::Stems(s) => s.entry(),
+            Self::Uvr(p) => Entry { file: &p.file().name, bytes: p.file().bytes, sha256: &p.file().sha256 },
+        }
+    }
+    fn url(self) -> String {
+        match self {
+            Self::Notes(s) => s.url(),
+            Self::Stems(s) => s.url(),
+            Self::Uvr(p) => p.file().url.clone(),
+        }
+    }
+    pub fn path(self) -> PathBuf {
+        match self {
+            Self::Notes(s) => s.path(),
+            Self::Stems(s) => s.path(),
+            Self::Uvr(p) => crate::separate::dir().join(&p.file().dir).join(&p.file().name),
+        }
+    }
+    fn part(self) -> PathBuf {
+        let e = self.entry();
+        self.path().with_file_name(format!("{}.{}.part", e.file, e.sha256.get(..12).map_or_else(|| e.bytes.to_string(), str::to_string)))
+    }
+    /// The file is where a download puts it, with the expected size.
+    fn in_place(self) -> bool {
+        // (a settings file that is there already is the user's: it stays)
+        let config = matches!(self, Self::Uvr(p) if p.file().config);
+        std::fs::metadata(self.path()).is_ok_and(|m| config || m.len() == self.entry().bytes)
+    }
+    pub fn installed(self) -> bool {
+        match self {
+            Self::Notes(s) => s.installed(),
+            Self::Stems(s) => s.found().is_some(),
+            Self::Uvr(_) => self.in_place(),
+        }
+    }
+}
+
 pub fn dir() -> PathBuf {
     crate::settings::get().models_dir.unwrap_or_else(default_dir)
 }
@@ -135,7 +198,7 @@ pub enum Phase {
 
 /// A download, shared with the thread doing it.
 pub struct Download {
-    pub size: ModelSize,
+    pub model: Model,
     phase: AtomicU8,
     done: AtomicU64,
     cancel: AtomicBool,
@@ -159,11 +222,11 @@ impl Download {
         if self.busy() {
             self.done.load(Ordering::Relaxed)
         } else {
-            std::fs::metadata(self.size.part()).map(|m| m.len()).unwrap_or(0)
+            std::fs::metadata(self.model.part()).map(|m| m.len()).unwrap_or(0)
         }
     }
     pub fn progress(&self) -> f32 {
-        (self.done() as f64 / self.size.entry().bytes as f64).clamp(0.0, 1.0) as f32
+        (self.done() as f64 / self.model.entry().bytes as f64).clamp(0.0, 1.0) as f32
     }
     pub fn error(&self) -> String {
         self.error.lock().unwrap().clone()
@@ -176,30 +239,90 @@ impl Download {
     }
 }
 
-/// One download per size for the whole app.
+fn uvr_parts(model: usize) -> impl Iterator<Item = Model> {
+    let n = crate::separate::catalog::all().get(model).map_or(0, |m| m.files.len());
+    (0..n).map(move |f| Model::Uvr(crate::separate::catalog::Part { model: model as u16, file: f as u16 }))
+}
+
+/// A model of several files, downloading.
+#[derive(Default)]
+pub struct UvrState {
+    pub busy: bool,
+    pub done: u64,
+    pub total: u64,
+    pub error: Option<String>,
+}
+
+/// One download per model for the whole app.
 #[derive(Default)]
 pub struct Downloads {
     jobs: Vec<Arc<Download>>,
 }
 
 impl Downloads {
-    pub fn get(&mut self, size: ModelSize) -> Arc<Download> {
-        if let Some(j) = self.jobs.iter().find(|j| j.size == size) {
+    pub fn get(&mut self, model: impl Into<Model>) -> Arc<Download> {
+        let model = model.into();
+        if let Some(j) = self.jobs.iter().find(|j| j.model == model) {
             return j.clone();
         }
-        let j = Arc::new(Download { size, phase: AtomicU8::new(0), done: AtomicU64::new(0), cancel: AtomicBool::new(false), error: Mutex::new(String::new()) });
+        let j = Arc::new(Download { model, phase: AtomicU8::new(0), done: AtomicU64::new(0), cancel: AtomicBool::new(false), error: Mutex::new(String::new()) });
         self.jobs.push(j.clone());
         j
     }
 
-    /// Start (or resume) downloading `size` in the background.
-    pub fn start(&mut self, size: ModelSize) {
-        let j = self.get(size);
-        if j.busy() || size.installed() {
+    /// Start (or resume) every file of a model from UVR's list.
+    pub fn start_uvr(&mut self, model: usize) {
+        for p in uvr_parts(model) {
+            self.start(p);
+        }
+    }
+
+    /// How a model from UVR's list is doing, all its files together.
+    pub fn uvr(&mut self, model: usize) -> UvrState {
+        let mut s = UvrState::default();
+        for p in uvr_parts(model) {
+            // (most were never asked for)
+            let Some(j) = self.jobs.iter().find(|j| j.model == p) else { continue };
+            let bytes = p.entry().bytes;
+            match j.phase() {
+                Phase::Downloading | Phase::Verifying => {
+                    s.busy = true;
+                    s.done += j.done();
+                    s.total += bytes;
+                }
+                Phase::Failed => s.error = Some(j.error()),
+                _ => {}
+            }
+        }
+        s
+    }
+    /// Why a model from UVR's list failed, once: the next start is a new try.
+    pub fn take_uvr_error(&mut self, model: usize) -> Option<String> {
+        let e = self.uvr(model).error;
+        for p in uvr_parts(model) {
+            if let Some(j) = self.jobs.iter().find(|j| j.model == p && j.phase() == Phase::Failed) {
+                j.set(Phase::Idle);
+            }
+        }
+        e
+    }
+    pub fn cancel_uvr(&mut self, model: usize) {
+        for p in uvr_parts(model) {
+            if let Some(j) = self.jobs.iter().find(|j| j.model == p) {
+                j.cancel();
+            }
+        }
+    }
+
+    /// Start (or resume) downloading `model` in the background.
+    pub fn start(&mut self, model: impl Into<Model>) {
+        let model = model.into();
+        let j = self.get(model);
+        if j.busy() || model.installed() {
             return;
         }
         j.cancel.store(false, Ordering::Relaxed);
-        j.done.store(std::fs::metadata(size.part()).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
+        j.done.store(std::fs::metadata(model.part()).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
         j.set(Phase::Downloading);
         std::thread::spawn(move || {
             let r = download(&j);
@@ -232,31 +355,39 @@ impl FileLock {
 }
 
 fn download(j: &Download) -> Result<()> {
-    let size = j.size;
-    let e = size.entry();
-    if size.installed() {
+    let model = j.model;
+    let e = model.entry();
+    if model.in_place() {
         return Ok(());
     }
-    std::fs::create_dir_all(dir())?;
-    let _lock = FileLock::try_new(&dir().join(format!("{}.lock", e.file))).ok_or_else(|| anyhow!("another Karvus is already downloading this model"))?;
+    if model.path().exists() && matches!(model, Model::Uvr(_)) {
+        return Err(anyhow!("there is another {} already", model.path().display()));
+    }
+    // (kept from here on: the folder may be changed in Settings meanwhile)
+    let (path, part) = (model.path(), model.part());
+    let dir = path.parent().ok_or_else(|| anyhow!("no models folder"))?.to_path_buf();
+    std::fs::create_dir_all(&dir).map_err(|e| anyhow!("could not make {}: {e}", dir.display()))?;
+    // (not next to the model: that can be UVR's folder)
+    let locks = crate::platform::cache_base().join("karvus").join("locks");
+    let _ = std::fs::create_dir_all(&locks);
+    let _lock = FileLock::try_new(&locks.join(format!("{}.lock", e.file))).ok_or_else(|| anyhow!("another Karvus is already downloading this model"))?;
     // parts of other releases of this file
-    if let Ok(rd) = std::fs::read_dir(dir()) {
+    if let Ok(rd) = std::fs::read_dir(&dir) {
         for f in rd.flatten() {
             let n = f.file_name().to_string_lossy().to_string();
-            if n.starts_with(e.file) && n.ends_with(".part") && f.path() != size.part() {
+            if n.starts_with(e.file) && n.ends_with(".part") && f.path() != part {
                 let _ = std::fs::remove_file(f.path());
             }
         }
     }
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(std::time::Duration::from_secs(30))).timeout_recv_body(Some(std::time::Duration::from_secs(60))).max_redirects(5).http_status_as_error(false).https_only(true).build().into();
-    let part = size.part();
     let mut failed = 0;
     loop {
         let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         if have == e.bytes {
             break;
         }
-        match attempt(j, &agent, have) {
+        match attempt(j, &agent, &part, have) {
             Ok(()) => continue,
             Err((err, retry)) => {
                 if j.cancel.load(Ordering::Relaxed) {
@@ -296,24 +427,30 @@ fn download(j: &Download) -> Result<()> {
         h.update(&buf[..n]);
     }
     let digest: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    if digest != e.sha256 {
+    // (UVR's oldest files have no published checksum: https and the exact size have to do)
+    if !digest.starts_with(e.sha256) {
         let _ = std::fs::remove_file(&part);
         return Err(anyhow!("the download was corrupted: try again"));
     }
-    std::fs::rename(&part, size.path())?;
+    std::fs::rename(&part, &path)?;
+    if let Model::Stems(s) = model {
+        s.downloaded()?;
+    }
+    if let Model::Uvr(_) = model {
+        crate::separate::refresh();
+    }
     Ok(())
 }
 
 /// One request, from where the part file ends. Err: (why, worth retrying).
-fn attempt(j: &Download, agent: &ureq::Agent, mut offset: u64) -> std::result::Result<(), (anyhow::Error, bool)> {
-    let e = j.size.entry();
-    let part = j.size.part();
+fn attempt(j: &Download, agent: &ureq::Agent, part: &std::path::Path, mut offset: u64) -> std::result::Result<(), (anyhow::Error, bool)> {
+    let e = j.model.entry();
     if offset > e.bytes {
-        let _ = std::fs::remove_file(&part);
+        let _ = std::fs::remove_file(part);
         offset = 0;
     }
     j.done.store(offset, Ordering::Relaxed);
-    let mut req = agent.get(&j.size.url());
+    let mut req = agent.get(&j.model.url());
     if offset > 0 {
         req = req.header("Range", &format!("bytes={offset}-"));
     }
@@ -324,23 +461,23 @@ fn attempt(j: &Download, agent: &ureq::Agent, mut offset: u64) -> std::result::R
             let cr = resp.headers().get("content-range").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
             let total_ok = cr.rsplit('/').next().and_then(|t| t.parse::<u64>().ok()) == Some(e.bytes);
             if !cr.starts_with(&format!("bytes {offset}-")) || !total_ok {
-                let _ = std::fs::remove_file(&part);
-                return Err((anyhow!("unexpected answer from huggingface.co"), true));
+                let _ = std::fs::remove_file(part);
+                return Err((anyhow!("unexpected answer from the server"), true));
             }
         }
         200 => {
             // the whole file
             offset = 0;
             j.done.store(0, Ordering::Relaxed);
-            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(part);
         }
         416 => {
-            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(part);
             return Err((anyhow!("the partial download could not be resumed"), true));
         }
-        s => return Err((anyhow!("huggingface.co answered HTTP {s}"), s >= 500)),
+        s => return Err((anyhow!("the server answered HTTP {s}"), s >= 500)),
     }
-    let mut out = std::fs::OpenOptions::new().create(true).append(true).open(&part).map_err(|err| (anyhow!("could not write {}: {err}", part.display()), false))?;
+    let mut out = std::fs::OpenOptions::new().create(true).append(true).open(part).map_err(|err| (anyhow!("could not write {}: {err}", part.display()), false))?;
     let mut body = resp.into_body();
     let mut r = body.as_reader();
     let mut buf = vec![0u8; CHUNK];
@@ -355,7 +492,7 @@ fn attempt(j: &Download, agent: &ureq::Agent, mut offset: u64) -> std::result::R
             Err(err) => return Err((anyhow!("the connection dropped: {err}"), true)),
         };
         if got + n as u64 > e.bytes {
-            return Err((anyhow!("huggingface.co sent more than the expected size"), false));
+            return Err((anyhow!("the server sent more than the expected size"), false));
         }
         out.write_all(&buf[..n]).map_err(|err| (anyhow!("could not write {}: {err}", part.display()), false))?;
         got += n as u64;
@@ -388,6 +525,17 @@ impl Helper {
             Self::Program(p) => std::process::Command::new(p),
         }
     }
+    /// The command that separates stems.
+    pub fn separate_command(&self) -> std::process::Command {
+        let mut c = std::process::Command::new(match self {
+            Self::BuiltIn(p) | Self::Program(p) => p,
+        });
+        c.arg(match self {
+            Self::BuiltIn(_) => SEPARATE_ARG,
+            Self::Program(_) => "separate",
+        });
+        c
+    }
     pub fn describe(&self) -> String {
         match self {
             Self::BuiltIn(_) => "built in".into(),
@@ -399,6 +547,9 @@ impl Helper {
 /// The argument that makes karvus run the built-in helper (main.rs).
 pub const HELPER_ARG: &str = "--muscriptor-helper";
 
+/// The argument that makes karvus run the stem separation helper.
+pub const SEPARATE_ARG: &str = "--separate-helper";
+
 /// The MuScriptor helper: the program set in Settings or in `$KARVUS_MUSCRIPTOR`, the one
 /// built into karvus, or a `karvus-muscriptor` next to the karvus binary or on the PATH.
 pub fn helper() -> Option<Helper> {
@@ -407,7 +558,7 @@ pub fn helper() -> Option<Helper> {
         return Some(Helper::Program(p));
     }
     if cfg!(muscriptor) {
-        if let Ok(exe) = std::env::current_exe() {
+        if let Ok(exe) = crate::platform::self_exe() {
             return Some(Helper::BuiltIn(exe));
         }
     }
@@ -417,14 +568,15 @@ pub fn helper() -> Option<Helper> {
     next_to.filter(|p| p.is_file()).or(on_path).map(Helper::Program)
 }
 
-/// Runs the built-in helper with `args` (the first one stands for the program name) and
-/// returns its exit code. Without it (built without CMake), says so.
+/// Runs the built-in helper with `args` (the first one names it: `HELPER_ARG` or
+/// `SEPARATE_ARG`) and returns its exit code. Without it (built without CMake), says so.
 pub fn helper_main(args: &[std::ffi::OsString]) -> i32 {
     #[cfg(muscriptor)]
     {
         use std::ffi::{CString, c_char, c_int};
         unsafe extern "C" {
             fn karvus_muscriptor_main(argc: c_int, argv: *mut *mut c_char) -> c_int;
+            fn karvus_separate_main(argc: c_int, argv: *mut *mut c_char) -> c_int;
         }
         #[cfg(unix)]
         let bytes = |a: &std::ffi::OsString| std::os::unix::ffi::OsStrExt::as_bytes(a.as_os_str()).to_vec();
@@ -434,7 +586,9 @@ pub fn helper_main(args: &[std::ffi::OsString]) -> i32 {
         let mut argv: Vec<*mut c_char> = owned.iter().map(|a| a.as_ptr() as *mut c_char).collect();
         argv.push(std::ptr::null_mut());
         // SAFETY: argv holds argc NUL-terminated strings (kept alive by `owned`) and a final null
-        unsafe { karvus_muscriptor_main(owned.len() as c_int, argv.as_mut_ptr()) }
+        unsafe {
+            if args.first().is_some_and(|a| a == SEPARATE_ARG) { karvus_separate_main(owned.len() as c_int, argv.as_mut_ptr()) } else { karvus_muscriptor_main(owned.len() as c_int, argv.as_mut_ptr()) }
+        }
     }
     #[cfg(not(muscriptor))]
     {

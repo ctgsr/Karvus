@@ -1,5 +1,6 @@
 //! The DAW: project model, realtime engine, sampler instrument, project files.
 
+pub mod autoclip;
 pub mod automation;
 pub mod chorus;
 pub mod chorusbuild;
@@ -16,6 +17,7 @@ pub mod midi_import;
 pub mod notation;
 pub mod notefn;
 pub mod tempo;
+pub mod stems;
 pub mod transcribe;
 pub mod project;
 pub mod render;
@@ -559,6 +561,8 @@ pub struct DawState {
     pub bounce_opts: (BounceFrom, bool),
     /// The browser's Files tab.
     pub files: crate::ui::daw::files::FilesUi,
+    /// The sound in the browser's preview panel.
+    pub audition: crate::ui::daw::audition::Audition,
     /// The side panels: the inspector (left) and the browser (right).
     pub inspector: InspectorUi,
     pub browser_tab: BrowserTab,
@@ -610,6 +614,9 @@ pub struct DawState {
     pub auto_ui: crate::ui::daw::automation::AutoUi,
     /// The "Convert to MIDI" window.
     pub transcribe: crate::ui::daw::transcribe::TranscribeUi,
+    pub stems: crate::ui::daw::stems::StemsUi,
+    /// Separate stems on the GPU (starts as Settings say).
+    pub stems_gpu: bool,
     /// The Chorus builder window.
     pub chorus: crate::ui::daw::chorus::ChorusUi,
     pub share: crate::ui::daw::share::ShareUi,
@@ -801,6 +808,7 @@ impl DawState {
             bounce: None,
             bounce_opts: (BounceFrom::Inserts, true),
             files: crate::ui::daw::files::FilesUi::new(),
+            audition: Default::default(),
             inspector: InspectorUi { open: true, browser: true, show_clip: true, ..Default::default() },
             browser_tab: BrowserTab::Files,
             dsp_load: 0.0,
@@ -831,6 +839,8 @@ impl DawState {
             session_slots: (0, Vec::new()),
             auto_ui: Default::default(),
             transcribe: Default::default(),
+            stems: Default::default(),
+            stems_gpu: crate::settings::get().transcribe_gpu,
             chorus: Default::default(),
             share: Default::default(),
             film_ui: Default::default(),
@@ -3346,6 +3356,7 @@ mod tests {
             id: 1,
             target: Target::TrackVolume(tid),
             enabled: true,
+            clips: Vec::new(),
             points: vec![Point { beat: 0.0, value: 0.0, curve: 0.0, ease: Default::default() }, Point { beat: 4.0, value: vol_to_norm(1.0), curve: 0.0, ease: Default::default() }],
         });
         let o = render(&d);
@@ -3455,9 +3466,9 @@ mod tests {
         let pat = d.project.clip(c).unwrap().1.pattern;
         d.insert_pattern(pat, None, 4.0);
         d.add_midi_clip(t0, 8.0, 4.0).unwrap();
-        d.project.automation.lanes.push(Lane { id: 1, target: Target::TrackVolume(t1), enabled: true, points: vec![Point { beat: 2.0, value: 0.25, curve: 0.3, ease: Default::default() }] });
+        d.project.automation.lanes.push(Lane { id: 1, target: Target::TrackVolume(t1), enabled: true, clips: Vec::new(), points: vec![Point { beat: 2.0, value: 0.25, curve: 0.3, ease: Default::default() }] });
         let vfx = d.project.track_mut(t1).unwrap().video.add_fx(crate::video::fx::VideoFx::new(crate::video::fx::VideoFxType::Opacity));
-        d.project.automation.lanes.push(Lane { id: 3, target: Target::VideoFx { track: t1, fx: vfx, param: 0 }, enabled: true, points: vec![Point { beat: 0.0, value: 0.5, curve: 0.0, ease: Default::default() }] });
+        d.project.automation.lanes.push(Lane { id: 3, target: Target::VideoFx { track: t1, fx: vfx, param: 0 }, enabled: true, clips: Vec::new(), points: vec![Point { beat: 0.0, value: 0.5, curve: 0.0, ease: Default::default() }] });
         let route = |t| Route { target: t, amount: 0.5, base: 0.5 };
         d.project.automation.lfos.push(Lfo { id: 2, routes: vec![route(Target::TrackPan(t0)), route(Target::SlotVolume(t0, slot))], kind: Kind::Steps, trigger: Trigger::Single, source: Some(t1), steps: vec![0.1, 0.9], ..Default::default() });
         let dir = std::env::temp_dir().join(format!("karvus_rt_{}", std::process::id()));
@@ -4012,7 +4023,7 @@ mod tests {
         d.selected_notes_mut().unwrap().push(Note { start: 4.0, len: 1.0, key: 60, vel: 100, selected: false, slide: false, ..Default::default() });
         let _ = c;
         // a lane fades the opacity from 0 at beat 0 to 1 at beat 4
-        d.project.automation.lanes.push(Lane { id: 1, target: Target::VideoFx { track: t0, fx: opacity, param: 0 }, enabled: true, points: vec![Point { beat: 0.0, value: 0.0, curve: 0.0, ease: Default::default() }, Point { beat: 4.0, value: 1.0, curve: 0.0, ease: Default::default() }] });
+        d.project.automation.lanes.push(Lane { id: 1, target: Target::VideoFx { track: t0, fx: opacity, param: 0 }, enabled: true, clips: Vec::new(), points: vec![Point { beat: 0.0, value: 0.0, curve: 0.0, ease: Default::default() }, Point { beat: 4.0, value: 1.0, curve: 0.0, ease: Default::default() }] });
         // a gate (note-triggered) opens the zoom while the note sounds
         d.project.automation.lfos.push(Lfo { id: 2, kind: Kind::Expression, expr: Expr::Gate, routes: vec![Route { target: Target::VideoFx { track: t0, fx: zoom, param: 0 }, amount: 0.5, base: 0.0 }], ..Default::default() });
         let snap = crate::video::snap::VideoSnap::build(&d.project);
@@ -4396,7 +4407,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("karvus_cfx_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("p.karvus");
-        d.project.automation.lanes.push(automation::Lane { id: 1, target: automation::Target::Param { track: Some(a), plugin: fx, index: 0 }, enabled: true, points: Vec::new() });
+        d.project.automation.lanes.push(automation::Lane { id: 1, target: automation::Target::Param { track: Some(a), plugin: fx, index: 0 }, enabled: true, clips: Vec::new(), points: Vec::new() });
         file::save(&d, &path).unwrap();
         file::load(&mut d, &path).unwrap();
         let t = d.project.tracks.iter().find(|t| t.name == "A").unwrap();
@@ -4685,7 +4696,7 @@ mod tests {
         d.project.bin.push(project::BinItem { id: 0, name: "kick".into(), path: "/path/to/kick.wav".into(), folder: "Drums".into() });
         d.add_marker(8.0);
         let target = automation::Target::Sampler { track: s, slot, param: automation::SParam::Cutoff.index() };
-        d.project.automation.lanes.push(automation::Lane { id: 1, target, enabled: true, points: Vec::new() });
+        d.project.automation.lanes.push(automation::Lane { id: 1, target, enabled: true, clips: Vec::new(), points: Vec::new() });
         let dir = std::env::temp_dir().join(format!("karvus_mix_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("p.karvus");
