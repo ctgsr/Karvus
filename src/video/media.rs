@@ -58,6 +58,23 @@ pub fn local_input(path: &Path) -> Result<String> {
     Ok(format!("file:{}", p.display()))
 }
 
+/// The path of a table or shape file for reading it whole: like `local_input`, and no bigger
+/// than `max` bytes (a project can name any file, also a pipe or a device).
+pub fn local_file(path: &Path, max: u64) -> Result<PathBuf> {
+    if crate::platform::is_network_path(path) {
+        return Err(anyhow!("{} is a network path", path.display()));
+    }
+    let p = crate::platform::canonicalize(path).with_context(|| format!("{} not found", path.display()))?;
+    let m = std::fs::metadata(&p)?;
+    if !m.is_file() || crate::platform::is_network_path(&p) {
+        return Err(anyhow!("{} is not a local file", p.display()));
+    }
+    if m.len() > max {
+        return Err(anyhow!("{} is too big ({} MB)", p.display(), m.len() >> 20));
+    }
+    Ok(p)
+}
+
 pub fn probe(path: &Path) -> Result<Info> {
     let input = local_input(path)?;
     let out = Command::new(super::tool("ffprobe"))

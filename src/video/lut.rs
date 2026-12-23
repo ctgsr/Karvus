@@ -10,6 +10,8 @@ use std::time::SystemTime;
 
 /// Largest table accepted (65³ is the usual maximum).
 const MAX_SIZE: usize = 129;
+/// Largest file read, in bytes.
+pub const MAX_FILE: u64 = 64 << 20;
 
 pub struct Lut {
     /// Entries per axis.
@@ -101,13 +103,14 @@ fn cache() -> &'static Cache {
 
 /// The table in `path` (read once, again after the file changes), or why not.
 pub fn load(path: &Path) -> Result<Arc<Lut>, String> {
-    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let file = super::media::local_file(path, MAX_FILE).map_err(|e| format!("{e:#}"))?;
+    let mtime = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
     if let Some((t, r)) = cache().lock().get(path) {
         if *t == mtime {
             return r.clone();
         }
     }
-    let r = std::fs::read_to_string(path).map_err(|e| format!("{e}")).and_then(|s| Lut::parse(&s).map(Arc::new).map_err(|e| format!("{e:#}")));
+    let r = std::fs::read_to_string(&file).map_err(|e| format!("{e}")).and_then(|s| Lut::parse(&s).map(Arc::new).map_err(|e| format!("{e:#}")));
     cache().lock().insert(path.to_path_buf(), (mtime, r.clone()));
     r
 }
@@ -129,6 +132,20 @@ pub(crate) fn invert_cube(size: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only ordinary files of a sensible size are read (a project can name anything).
+    #[test]
+    fn odd_files_are_refused() {
+        let dir = std::env::temp_dir().join(format!("karvus-lut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(load(&dir).is_err(), "a folder");
+        let big = dir.join("big.cube");
+        std::fs::File::create(&big).unwrap().set_len(MAX_FILE + 1).unwrap();
+        assert!(load(&big).is_err_and(|e| e.contains("too big")));
+        #[cfg(unix)]
+        assert!(load(Path::new("/dev/zero")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn cube_files() {

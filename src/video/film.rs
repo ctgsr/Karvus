@@ -37,6 +37,7 @@ use super::fxlib::Show;
 use super::mask::{PathMask, Pt};
 use super::textfx::{TextAnim, TextSnap};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -255,6 +256,11 @@ impl Default for FilmClip {
 }
 
 impl FilmClip {
+    /// The comp it shows.
+    pub fn shows_comp(&self) -> Option<u64> {
+        if let FilmKind::Comp { comp, .. } = self.kind { Some(comp) } else { None }
+    }
+
     pub fn end(&self) -> f64 {
         self.start + self.len
     }
@@ -684,6 +690,53 @@ pub enum Op {
     },
 }
 
+/// How deep comps can be in each other, and how many clips the comps in one list of
+/// tracks can have together, each counted every time it is shown.
+const MAX_DEEP: usize = 16;
+const MAX_ALL: usize = 20_000;
+
+/// Counts the clips a film unfolds into, each comp worked out once.
+struct Tally<'a> {
+    comps: HashMap<u64, &'a Comp>,
+    /// Clips in each comp, and how deep its comps go.
+    done: HashMap<u64, (usize, usize)>,
+    open: Vec<u64>,
+    bad: HashSet<u64>,
+}
+
+impl Tally<'_> {
+    fn comp(&mut self, id: u64) -> (usize, usize) {
+        if let Some(d) = self.done.get(&id) {
+            return *d;
+        }
+        let Some(c) = self.comps.get(&id).copied() else { return (0, 0) };
+        self.open.push(id);
+        let d = self.tracks(&c.tracks);
+        self.open.pop();
+        self.done.insert(id, d);
+        d
+    }
+    fn tracks(&mut self, tracks: &[FilmTrack]) -> (usize, usize) {
+        let (mut own, mut n, mut deep) = (0, 0usize, 0);
+        for c in tracks.iter().flat_map(|t| &t.clips) {
+            own += 1;
+            let Some(k) = c.shows_comp() else { continue };
+            if self.open.contains(&k) || self.open.len() >= MAX_DEEP {
+                self.bad.insert(c.id);
+                continue;
+            }
+            let (m, d) = self.comp(k);
+            if d + 1 > MAX_DEEP || n + m > MAX_ALL {
+                self.bad.insert(c.id);
+                continue;
+            }
+            n += m;
+            deep = deep.max(d + 1);
+        }
+        (own + n, deep)
+    }
+}
+
 impl Film {
     /// Never touched (project files leave it out).
     pub fn is_unused(&self) -> bool {
@@ -729,10 +782,40 @@ impl Film {
     }
     /// Whether comp `a` shows comp `b` (or is it).
     pub fn holds_comp(&self, a: u64, b: u64) -> bool {
-        self.holds(a, b, 0)
+        let (mut seen, mut next) = (HashSet::new(), vec![a]);
+        while let Some(x) = next.pop() {
+            if x == b {
+                return true;
+            }
+            if seen.insert(x) {
+                next.extend(self.comp(x).into_iter().flat_map(|c| &c.tracks).flat_map(|t| &t.clips).filter_map(FilmClip::shows_comp));
+            }
+        }
+        false
     }
-    fn holds(&self, a: u64, b: u64, depth: usize) -> bool {
-        a == b || depth > 16 || self.comp(a).is_some_and(|c| c.tracks.iter().flat_map(|t| &t.clips).any(|c| matches!(c.kind, FilmKind::Comp { comp, .. } if self.holds(comp, b, depth + 1))))
+    /// The clips that show a comp inside itself, too deep, or so many times over that the whole
+    /// has more than `MAX_ALL` clips (comps of comps multiply).
+    fn too_much(&self) -> HashSet<u64> {
+        let mut t = Tally { comps: self.comps.iter().rev().map(|c| (c.id, c)).collect(), done: HashMap::new(), open: Vec::new(), bad: HashSet::new() };
+        t.tracks(&self.tracks);
+        for c in &self.comps {
+            t.comp(c.id);
+        }
+        t.bad
+    }
+    /// Refuse a film that grew too big (see `too_much`).
+    pub fn check_size(&mut self) -> Result<()> {
+        if self.comps.is_empty() {
+            return Ok(());
+        }
+        let inside = self.inside;
+        self.enter(None);
+        let bad = self.too_much();
+        self.enter(inside);
+        if !bad.is_empty() {
+            bail!("groups are inside each other too deep (at most {MAX_DEEP}) or too many times over (at most {MAX_ALL} clips in all)");
+        }
+        Ok(())
     }
     /// Where the last clip ends (clips that last until the end don't count).
     pub fn end(&self) -> f64 {
@@ -797,12 +880,10 @@ impl Film {
 
     /// Values from a file someone else made: sane numbers, sorted clips.
     pub fn sanitize(&mut self) {
-        // (a comp can't show itself)
-        for id in self.comps.iter().map(|c| c.id).collect::<Vec<_>>() {
-            let bad: Vec<u64> = self.comp(id).into_iter().flat_map(|c| c.tracks.iter()).flat_map(|t| &t.clips).filter(|c| matches!(c.kind, FilmKind::Comp { comp, .. } if self.holds(comp, id, 0))).map(|c| c.id).collect();
-            for t in self.comps.iter_mut().filter(|c| c.id == id).flat_map(|c| c.tracks.iter_mut()) {
-                t.clips.retain(|c| !bad.contains(&c.id));
-            }
+        // (a comp can't show itself, nor can a small file unfold into millions of clips)
+        let bad = self.too_much();
+        if !bad.is_empty() {
+            self.all_tracks_mut().for_each(|t| t.clips.retain(|c| c.shows_comp().is_none() || !bad.contains(&c.id)));
         }
         let ids: Vec<u64> = self.comps.iter().map(|c| c.id).collect();
         for t in self.all_tracks_mut() {
@@ -1025,7 +1106,7 @@ impl Film {
         self.swap_comp(id);
         let r = self.apply_here(op, cx);
         self.swap_comp(id);
-        if self.comp(id).is_some_and(|c| c.tracks.iter().flat_map(|t| &t.clips).any(|c| matches!(c.kind, FilmKind::Comp { comp, .. } if self.holds(comp, id, 0)))) {
+        if self.comp(id).is_some_and(|c| c.tracks.iter().flat_map(|t| &t.clips).any(|c| c.shows_comp().is_some_and(|k| self.holds_comp(k, id)))) {
             bail!("a comp can't show itself");
         }
         r
@@ -2089,7 +2170,7 @@ impl Builder<'_> {
         if let Some(c) = self.comps.get(&id) {
             return Some(c.clone());
         }
-        let c = self.f.comp(id).filter(|_| !self.open.contains(&id) && self.open.len() < 16)?;
+        let c = self.f.comp(id).filter(|_| !self.open.contains(&id) && self.open.len() < MAX_DEEP)?;
         self.open.push(id);
         let s = self.film(&c.tracks, [0; 3]);
         self.open.pop();
@@ -2297,6 +2378,31 @@ mod tests {
     }
 
     /// Time keyframes: it plays as before until one is changed.
+    #[test]
+    fn comps_cannot_blow_up() {
+        let clip = |id: u64, comp: u64| FilmClip { id, kind: FilmKind::Comp { comp, from: 0.0 }, len: 4.0, ..Default::default() };
+        let comp = |id: u64, clips: Vec<FilmClip>| Comp { id, name: String::new(), tracks: vec![FilmTrack { id: id + 5000, clips, ..Default::default() }] };
+        let film = |comps: Vec<Comp>| Film { comps, tracks: vec![FilmTrack { id: 9000, clips: vec![clip(9001, 1)], ..Default::default() }], ..Default::default() };
+        // each of 15 comps shows the next one ten times
+        let mut wide = film((1..=15).map(|c| comp(c, (0..10).map(|k| clip(c * 100 + k, c + 1)).collect())).chain([comp(16, vec![])]).collect());
+        assert!(!wide.holds_comp(1, 99) && wide.holds_comp(1, 16) && !wide.holds_comp(16, 1));
+        assert!(wide.check_size().is_err());
+        wide.sanitize();
+        wide.check_size().unwrap();
+        // a chain, and a ring
+        let mut deep = film((1..=3000).map(|c| comp(c, vec![clip(10_000 + c, c + 1)])).chain([comp(3001, vec![])]).collect());
+        deep.sanitize();
+        deep.check_size().unwrap();
+        let mut ring = film(vec![comp(1, vec![clip(100, 2)]), comp(2, vec![clip(200, 1)])]);
+        ring.sanitize();
+        assert!(!ring.holds_comp(2, 1) && ring.holds_comp(1, 2));
+        // ordinary reuse stays
+        let mut fine = film(vec![comp(1, (0..8).map(|k| clip(100 + k, 2)).collect()), comp(2, vec![])]);
+        let was = fine.clone();
+        fine.sanitize();
+        assert_eq!(fine.all_clips().count(), was.all_clips().count());
+    }
+
     #[test]
     fn time_bends() {
         let mut t = T::new();

@@ -225,6 +225,7 @@ impl DawState {
                 }
                 out.push(film.apply(&op, &mut cx).map_err(step)?);
             }
+            film.check_size()?;
         }
         Ok((film, next, out))
     }

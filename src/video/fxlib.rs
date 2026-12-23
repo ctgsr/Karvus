@@ -112,6 +112,10 @@ fn make(spec: &'static EffectSpec) -> LibFx {
         if matches!(p.ui, ParamUi::Hidden) && !curve {
             continue;
         }
+        // (an effect here has one file)
+        if matches!(p.ui, ParamUi::File { .. }) && f.params.iter().any(|q| matches!(q.show, Show::File(_))) {
+            continue;
+        }
         let at = f.descs.len();
         let mut text = String::new();
         let group = group_name(path);
@@ -256,7 +260,7 @@ pub fn params(fx: &VideoFx, id: LibId, size: [f64; 2]) -> Params {
                 n if n < 0 => Some(SONG | (-n) as u64),
                 n => Some(n as u64),
             }),
-            (Show::File(_), _) => Value::Str(fx.file.as_ref().map(|f| f.display().to_string()).unwrap_or_default()),
+            (Show::File(_), _) => Value::Str(fx.file.as_ref().and_then(|f| super::media::local_file(f, super::lut::MAX_FILE).ok()).map(|f| f.display().to_string()).unwrap_or_default()),
             (Show::Text | Show::Curve, _) => Value::Str(fx.texts.get(p.id).cloned().unwrap_or_else(|| p.text.clone())),
             (_, Value::Vec2(_)) => Value::Vec2([v(0), v(1)]),
             (_, Value::Vec3(_)) => Value::Vec3([v(0), v(1), v(2)]),

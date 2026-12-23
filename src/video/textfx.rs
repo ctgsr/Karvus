@@ -148,6 +148,9 @@ struct Set {
 
 type Key = (String, u32, u32);
 
+/// Most pixels the letters of one text take together.
+const SPRITE_PX: f32 = 16e6;
+
 /// Letters drawn lately (every frame of a clip uses the same ones).
 fn set(spec: &TextSpec, h: u32, fine: f32) -> Arc<Set> {
     static SETS: parking_lot::Mutex<Vec<(Key, Arc<Set>)>> = parking_lot::Mutex::new(Vec::new());
@@ -158,7 +161,16 @@ fn set(spec: &TextSpec, h: u32, fine: f32) -> Arc<Set> {
     let f = text::font(spec);
     let px = spec.px(h);
     let letters = text::layout(spec, &f, h);
-    let r = if spec.sane() { (spec.outline_w * px * fine).round() as usize } else { 0 };
+    // big letters needn't be drawn finer than a picture, and all of them together stay in bounds
+    // (a project can ask for any size, outline and number of letters)
+    let mut fine = fine.min(2160.0 / px);
+    let edge_px = if spec.sane() { spec.outline_w * px } else { 0.0 };
+    let glyphs: HashMap<char, _> = letters.iter().map(|l| (l.ch, l.id)).collect();
+    let room: f32 = glyphs.values().filter_map(|id| f.outline_glyph(id.with_scale(PxScale::from(px)))).map(|o| (o.px_bounds().width() + edge_px * 2.0) * (o.px_bounds().height() + edge_px * 2.0)).sum();
+    if room * fine * fine > SPRITE_PX {
+        fine = (SPRITE_PX / room).sqrt();
+    }
+    let r = (edge_px * fine).round() as usize;
     let mut sprites = HashMap::new();
     for l in &letters {
         if sprites.contains_key(&l.ch) {
@@ -180,7 +192,8 @@ fn set(spec: &TextSpec, h: u32, fine: f32) -> Arc<Set> {
     }
     let s = Arc::new(Set { letters, sprites, fine, px });
     let mut all = SETS.lock();
-    if all.len() >= 8 {
+    let held = |s: &Set| s.sprites.values().map(|p| p.fill.len() + p.edge.len()).sum::<usize>();
+    while all.len() >= 8 || (!all.is_empty() && all.iter().map(|x| held(&x.1)).sum::<usize>() + held(&s) > SPRITE_PX as usize * 4) {
         all.remove(0);
     }
     all.push((key, s.clone()));
@@ -387,6 +400,15 @@ mod tests {
 
     fn ink(i: &Image) -> u32 {
         i.px.chunks_exact(4).map(|p| p[3] as u32).sum::<u32>() / 255
+    }
+
+    /// A project can ask for any size of letters: they stay within a fixed amount of memory.
+    #[test]
+    fn huge_letters_stay_small() {
+        let spec = TextSpec { text: ('a'..='z').chain('A'..='Z').chain('0'..='9').collect(), size: 2.0, outline_w: 1.0, ..Default::default() };
+        let s = set(&spec, 2160, 4.0);
+        let all: usize = s.sprites.values().map(|p| p.w * p.h).sum();
+        assert!(s.sprites.len() > 50 && all < SPRITE_PX as usize * 5 / 4, "{all}");
     }
 
     /// A beat is a second here.
