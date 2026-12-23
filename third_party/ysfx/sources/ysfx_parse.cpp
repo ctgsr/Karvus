@@ -129,7 +129,7 @@ ysfx_config_item ysfx_parse_config_line(const char *rest)
         item.name = std::string(cur, pos - cur);
     }
     
-    cur = pos + 1;
+    cur = *pos ? pos + 1 : pos;  // KARVUS: not past the end of an unfinished line
     while (*cur && ysfx::ascii_isspace(*cur)) ++cur;  // Skip whitespace
         
     // Read double
@@ -139,7 +139,7 @@ ysfx_config_item ysfx_parse_config_line(const char *rest)
 
     auto key = std::string(cur, pos - cur);
 
-    cur = pos + 1;
+    cur = *pos ? pos + 1 : pos;  // KARVUS
     while (*cur) {
         while (*cur && ysfx::ascii_isspace(*cur)) ++cur;  // Skip whitespace
         

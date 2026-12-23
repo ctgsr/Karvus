@@ -1074,6 +1074,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(bad.parent().unwrap());
     }
 
+    /// Things a broken or hostile script does that once touched memory beside its own.
+    #[test]
+    fn scripts_stay_in_their_memory() {
+        let src = "desc:Edges\nslider1:0<0,100,1>Length\nconfig: a \"b\n@init\n\
+            s=#;strcpy(s,\"abcdefgh\");str_setchar(s,7,1,'d');str_setchar(s,-1,1,'i');str_setchar(s,8,65);\n\
+            slider1=strlen(s)+(str_getchar(s,7)=='h'?50:0);\n@sample\nspl0=spl0;\n\
+            @gfx 64 64\ngfx_transformblit(-1,0,0,64,64,65536,32768,0);gfx_transformblit(-1,0,0,64,64,46341,46341,0);gfx_transformblit(-1,0,0,64,64,2,2,-5);gfx_transformblit(-1,0,0,64,64,2,2,134217727);\n";
+        let (dir, path) = script("edges.jsfx", src);
+        let mut p = JsfxPlugin::load(&path, 48_000.0).unwrap();
+        assert!(p.param_text(0).starts_with("59"), "nine letters, the eighth untouched: {}", p.param_text(0));
+        if cfg!(jsfx_gfx) {
+            p.open_editor().unwrap();
+            let v = p.view.clone().unwrap();
+            assert!((0..500).any(|_| v.take_frame().is_some() || { std::thread::sleep(std::time::Duration::from_millis(10)); false }), "it draws, and goes on");
+        }
+        for line in ["config: a", "config: a b", "config: a \"b", "config: a 'b' 1", "config: a \"b\" 1 2=\"c"] {
+            std::fs::write(&path, format!("desc:C\n{line}\n@sample\nspl0=0;\n")).unwrap();
+            let _ = JsfxPlugin::load(&path, 48_000.0);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn notes_reach_a_script() {
         let src = "desc:Beep\nin_pin:none\nout_pin:L\nout_pin:R\n@init\nv=0;\n@block\nwhile(midirecv(o,m,n)) ( (m&$xF0)==$x90 ? (v=(n&127)/127;at=o;) : (m&$xF0)==$x80 ? v=0; );\n@sample\nspl0=spl1=v;\n";

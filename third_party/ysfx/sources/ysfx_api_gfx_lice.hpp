@@ -389,6 +389,9 @@ static EEL_F NSEEL_CGEN_CALL ysfx_api_gfx_transformblit(void *opaque, INT_PTR np
     const int divw = (int) (parms[5][0]+0.5);
     const int divh = (int) (parms[6][0]+0.5);
     if (divw < 1 || divh < 1) return 0.0;
+    // KARVUS: worked out in 64 bits and checked against the script's memory, so it can't wrap
+    const long long ram = (long long)NSEEL_RAM_BLOCKS*NSEEL_RAM_ITEMSPERBLOCK;
+    if (divw > ram || divh > ram || (long long)divw*divh*2 > ram) return 0.0;
     const int sz = divw*divh*2;
 
 #ifdef EEL_LICE_RAMFUNC
@@ -398,6 +401,7 @@ static EEL_F NSEEL_CGEN_CALL ysfx_api_gfx_transformblit(void *opaque, INT_PTR np
     EEL_F **blocks = ctx->m_vmref ? ((compileContext*)ctx->m_vmref)->ram_state->blocks : 0;
     if (!blocks || np < 8) return 0.0;
 
+    if (!(parms[7][0] >= 0.0 && parms[7][0] + sz < (double)ram)) return 0.0; // KARVUS
     const int addr1= (int) (parms[7][0]+0.5);
     EEL_F *d=__NSEEL_RAMAlloc(blocks,addr1);
     if (sz>NSEEL_RAM_ITEMSPERBLOCK)

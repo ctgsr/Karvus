@@ -56,7 +56,10 @@ unsafe fn state<'a>(h: *const clap_host) -> &'a RefCell<HostState> {
 static HOST_NAME: &CStr = c"Karvus";
 static HOST_VENDOR: &CStr = c"Karvus";
 static HOST_URL: &CStr = c"";
-static HOST_VERSION: &CStr = c"0.1.0";
+static HOST_VERSION: &CStr = match CStr::from_bytes_with_nul(concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes()) {
+    Ok(v) => v,
+    Err(_) => c"",
+};
 
 unsafe extern "C" fn get_extension(_h: *const clap_host, id: *const c_char) -> *const c_void {
     let id = unsafe { CStr::from_ptr(id) };

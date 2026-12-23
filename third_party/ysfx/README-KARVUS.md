@@ -18,5 +18,6 @@ Changes:
 - `thirdparty/stb/stb_image.h` is v2.34 (https://github.com/nothings/stb at commit
   1da9ade1e66195252114f5da497f244704a6c58d): the 2.27 that came with ysfx writes out of bounds
   on damaged JPEGs. Keep it at least that new when ysfx is updated.
-- marked `KARVUS`: on Linux, text in `@gfx` is drawn with glyphs from the host
+- marked `KARVUS`: three reads and writes past the end of memory a script could cause are
+  refused (`str_setchar` with a wide type, `gfx_transformblit`, unfinished `config:` lines); on Linux, text in `@gfx` is drawn with glyphs from the host
   (`ysfx_karvus_set_glyph_host`), so neither FreeType nor fontconfig is needed.

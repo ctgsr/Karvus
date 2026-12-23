@@ -1284,7 +1284,7 @@ static EEL_F NSEEL_CGEN_CALL _eel_strsetchar2(void *opaque, INT_PTR np, EEL_F **
             wr->AppendRaw(buf,flags&0xf);
           }
         }
-        else
+        else if (l + (flags&0xf) <= wl) // KARVUS: a wide value must fit too, not only its first byte
           eel_setchar_do(flags,(char*)wr->Get()+l,parms[2][0]);
       }
     }

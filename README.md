@@ -32,7 +32,9 @@ See **[FEATURES.md](FEATURES.md)** for the full list of features.
 
 ## Run
 
-Karvus builds with plain `cargo` and **Rust 1.96 or newer** (install it with [rustup](https://rustup.rs); distribution packages are often older). **[BUILDING.md](BUILDING.md)** has the steps for Debian / Ubuntu, Fedora, Arch, openSUSE, NixOS, other distributions and Windows.
+Ready-made builds for Linux and Windows are on the [releases page](https://github.com/ctgsr/Karvus/releases/latest). Install ffmpeg for video.
+
+To build it yourself: Karvus builds with plain `cargo` and **Rust 1.96 or newer** (install it with [rustup](https://rustup.rs); distribution packages are often older). **[BUILDING.md](BUILDING.md)** has the steps for Debian / Ubuntu, Fedora, Arch, openSUSE, NixOS, other distributions and Windows.
 
 **NixOS / nix:**
 
@@ -125,7 +127,7 @@ The link to a running window is a socket on 127.0.0.1 guarded by a random token 
 - FL Studio import: FL's own instruments and effects and automation clips aren't converted, and audio clip offsets ignore FL's time-stretching.
 - Undo doesn't cover a plugin's internal state, changed in its own window.
 - Sidechain inputs are for Karvus's own devices; VST3 / CLAP sidechain buses aren't connected yet.
-- Video is composited on the CPU; very large grids at 1440p export slowly.
+- Without a graphics card that works with Vulkan, DirectX 12, Metal or OpenGL, video is drawn on the CPU, and very large grids at 1440p export slowly.
 - Rendering non-resample sampler keys takes a moment the first time each key is used: a key played live before that is silent (or resampled, if you chose the preview).
 
 ## License
