@@ -515,6 +515,10 @@ impl App {
                     let named = |n: &str| std::env::var("KARVUS_WINDOWS").is_ok_and(|w| w.split(',').any(|x| x.trim().eq_ignore_ascii_case(n)));
                     app.daw.film_ui.song = if named("PianoRoll") { Some(ui::film::SongTab::Notes) } else { named("SongTracks").then_some(ui::film::SongTab::Tracks) };
                 }
+                // GUI checks: with "DockMax", the dock is maximised
+                if std::env::var("KARVUS_WINDOWS").is_ok_and(|w| w.split(',').any(|x| x.trim().eq_ignore_ascii_case("DockMax"))) {
+                    app.daw.windows.dock_max = true;
+                }
                 // GUI checks: KARVUS_TRACK=N selects track N (from 1), for the Instrument window
                 if let Some(t) = std::env::var("KARVUS_TRACK").ok().and_then(|v| v.parse::<usize>().ok()).and_then(|i| app.daw.project.tracks.get(i.wrapping_sub(1))) {
                     app.daw.selected_track = Some(t.id);
@@ -1487,6 +1491,9 @@ impl eframe::App for App {
         crate::ui::daw::chorus::tick(self, ctx);
         crate::ui::daw::audition::tick(self);
         let _u = crate::prof::scope("daw.update");
+        if !pointer_down {
+            self.daw.request_ahead();
+        }
         if self.daw.update(pointer_down) {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }

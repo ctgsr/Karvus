@@ -105,6 +105,32 @@ pub fn synthesize(f0: &[f64], sp: &mut [Vec<f64>], ap: &mut [Vec<f64>], fft: usi
     y
 }
 
+/// The FFT size of WORLD's envelopes at a sample rate.
+pub fn fft_size(fs: u32) -> usize {
+    unsafe {
+        let mut ct: w::CheapTrickOption = std::mem::zeroed();
+        w::InitializeCheapTrickOption(fs as c_int, &mut ct);
+        ct.f0_floor = 71.0;
+        w::GetFFTSizeForCheapTrick(fs as c_int, &mut ct);
+        ct.fft_size as usize
+    }
+}
+
+/// WORLD's synthesiser with frame `i` taking the envelopes of `at[i]`: a stretch without a
+/// copy of every envelope.
+pub fn synthesize_at(f0: &[f64], at: &[usize], sp: &[Vec<f64>], ap: &[Vec<f64>], fft: usize, fs: u32, len: usize) -> Vec<f64> {
+    let mut y = vec![0.0; len];
+    if f0.is_empty() || len == 0 || at.len() != f0.len() || sp.is_empty() {
+        return y;
+    }
+    let row = |m: &[Vec<f64>]| -> Vec<*const f64> { at.iter().map(|i| m[(*i).min(m.len() - 1)].as_ptr()).collect() };
+    let (sp_p, ap_p) = (row(sp), row(ap));
+    unsafe {
+        w::Synthesis(f0.as_ptr(), f0.len() as c_int, sp_p.as_ptr(), ap_p.as_ptr(), fft as c_int, FRAME_MS, fs as c_int, len as c_int, y.as_mut_ptr());
+    }
+    y
+}
+
 /// Full analysis with the pitch contour `f0` used for the envelopes.
 pub fn analyze(x: &[f64], fs: u32) -> Analysis {
     let (f0, times) = pitch(x, fs, 50.0, 500.0);
@@ -385,6 +411,23 @@ pub fn repair_artifacts(y: &[f64], fs: u32, f0: &[f64]) -> Vec<f64> {
     istft(&mut fr, n, hop, y.len()).into_iter().map(|v| v as f64).collect()
 }
 
+/// Adds `amp * cos(ph + dw * t)`: eight turning pointers side by side instead of a cosine for
+/// every sample (the error stays near 1e-12 over a frame).
+fn add_cosine(out: &mut [f64], amp: f64, ph: f64, dw: f64) {
+    const N: usize = 8;
+    let mut re: [f64; N] = std::array::from_fn(|i| amp * (ph + dw * i as f64).cos());
+    let mut im: [f64; N] = std::array::from_fn(|i| amp * (ph + dw * i as f64).sin());
+    let (s, c) = (dw * N as f64).sin_cos();
+    for o in out.chunks_mut(N) {
+        for (o, r) in o.iter_mut().zip(&re) {
+            *o += r;
+        }
+        for i in 0..N {
+            (re[i], im[i]) = (re[i] * c - im[i] * s, re[i] * s + im[i] * c);
+        }
+    }
+}
+
 /// Harmonic + noise resynthesis of WORLD parameters: harmonics summed as cosines (amplitudes
 /// from the envelope, weighted by periodicity), noise shaped by envelope × aperiodicity,
 /// windowed overlap-add at the frame rate, then scaled to the level the envelope implies.
@@ -425,9 +468,7 @@ pub fn hnm_synthesize(f0: &[f64], sp: &[Vec<f64>], ap: &[Vec<f64>], fs: u32, len
                 let amp = ((1.0 - fr) * mag[lo] + fr * mag[lo + 1]) * (1.0 - a * a).max(0.0).sqrt();
                 let ph = phase[k - 1];
                 let dw = std::f64::consts::TAU * fk / fs as f64;
-                for (t, v) in frame.iter_mut().enumerate() {
-                    *v += amp * (ph + dw * t as f64).cos();
-                }
+                add_cosine(&mut frame, amp, ph, dw);
                 phase[k - 1] = (ph + dw * hop as f64) % std::f64::consts::TAU;
             }
         }

@@ -240,7 +240,7 @@ impl TuneSettings {
                 v.amount = self.strength;
                 v.retune_ms = self.retune_ms;
                 v.vibrato = self.keep_vibrato;
-                let out = buf.map_channels(|_, c| crate::dsp::world::tune(c, buf.sample_rate, t, &v).audio);
+                let out = super::memo::map(buf, |c| crate::dsp::world::tune(c, buf.sample_rate, t, &v).audio);
                 (out, root_after(t))
             }
             Correction::Flatten => {

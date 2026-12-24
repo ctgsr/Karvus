@@ -367,6 +367,15 @@ pub fn pitch_params_ui(ui: &mut Ui, p: &mut crate::dsp::pitch::PitchParams, id: 
         PitchAlgo::Harmonic | PitchAlgo::ZeroPadded => {
             ui.checkbox(&mut p.preserve_formants, "Preserve formants (no chipmunk)");
         }
+        PitchAlgo::VoiceWorld | PitchAlgo::VoiceHarmonics | PitchAlgo::VoiceFilter | PitchAlgo::VoiceClear => {
+            ui.add(egui::Slider::new(&mut p.formant_shift, -12.0..=12.0).text("Formant shift").suffix(" st")).hint("Up: a smaller, younger voice; down: a bigger one. The pitch stays");
+            if matches!(p.algo, PitchAlgo::VoiceWorld | PitchAlgo::VoiceHarmonics) {
+                ui.add(egui::Slider::new(&mut p.breath, 0.0..=3.0).text("Breath")).hint("1 = as it was, 0 = none, more = whispery");
+            }
+            if p.algo == PitchAlgo::VoiceClear {
+                rb_ui(ui, &mut p.stretch.rb, id);
+            }
+        }
         PitchAlgo::FrequencyShift => {
             ui.label(RichText::new("Moves every partial by the same Hz amount: the fundamental lands on target, harmonics go inharmonic (metallic).").small().color(pal::text_dim()));
         }
@@ -378,6 +387,8 @@ pub fn interp_ui(ui: &mut Ui, it: &mut Interp, id: &str) {
     ui.horizontal(|ui| {
         ui.label("Interpolation");
         let labels: Vec<&str> = Interp::ALL.iter().map(|a| a.label()).collect();
+        // (its names are long for a narrow column)
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         if combo(ui, &format!("{id}_interp"), &mut ii, &labels) {
             *it = Interp::ALL[ii];
         }
@@ -394,8 +405,9 @@ pub fn fft_ui(ui: &mut Ui, n: &mut usize, id: &str) {
         if combo(ui, id, &mut i, &lr) {
             *n = SIZES[i];
         }
-        ui.label(RichText::new("smaller = tighter timing, larger = smoother tone").small().color(pal::text_dim()));
-    });
+    })
+    .response
+    .hint("Smaller: tighter timing. Larger: smoother tone");
 }
 
 pub fn stretch_algo_ui(ui: &mut Ui, p: &mut crate::dsp::stretch::StretchParams, id: &str) {
@@ -407,6 +419,11 @@ pub fn stretch_algo_ui(ui: &mut Ui, p: &mut crate::dsp::stretch::StretchParams, 
             p.algo = StretchAlgo::ALL[ai];
         }
     });
+    stretch_params_ui(ui, p, id);
+}
+
+/// Settings of the chosen stretch algorithm (without the algorithm selector).
+pub fn stretch_params_ui(ui: &mut Ui, p: &mut crate::dsp::stretch::StretchParams, id: &str) {
     match p.algo {
         StretchAlgo::Resample => interp_ui(ui, &mut p.interp, id),
         StretchAlgo::Ola | StretchAlgo::Wsola => {
@@ -422,7 +439,7 @@ pub fn stretch_algo_ui(ui: &mut Ui, p: &mut crate::dsp::stretch::StretchParams, 
                 p.overlap = ov as usize;
             }
             if p.algo == StretchAlgo::PvTransient {
-                ui.add(egui::Slider::new(&mut p.transient, 0.0..=1.0).text("Transient sensitivity"));
+                ui.add(egui::Slider::new(&mut p.transient, 0.0..=1.0).text("Sensitivity")).hint("How easily a sound counts as a hit, which is kept sharp");
             }
         }
         StretchAlgo::PaulStretch => {
@@ -430,6 +447,26 @@ pub fn stretch_algo_ui(ui: &mut Ui, p: &mut crate::dsp::stretch::StretchParams, 
             ui.label(RichText::new("Bigger FFT = smoother, more smeared. Use 8192+ for pads.").small().color(pal::text_dim()));
         }
         StretchAlgo::RubberBand => rb_ui(ui, &mut p.rb, id),
+        StretchAlgo::Cyclic => {
+            ui.add(egui::Slider::new(&mut p.window_ms, 5.0..=300.0).text("Cycle").suffix(" ms").logarithmic(true)).hint("Short cycles buzz, long ones stutter");
+        }
+        StretchAlgo::HitsTone | StretchAlgo::MultiRes => {
+            fft_ui(ui, &mut p.fft_size, &format!("{id}_fft"));
+            ui.add(egui::Slider::new(&mut p.transient, 0.0..=1.0).text("Sensitivity")).hint("How easily a sound counts as a hit, which is kept sharp");
+        }
+        StretchAlgo::Slices => {
+            ui.add(egui::Slider::new(&mut p.transient, 0.0..=1.0).text("Sensitivity")).hint("Higher finds more places to cut");
+        }
+        StretchAlgo::VoiceWorld => {
+            ui.label(RichText::new("Takes the voice apart into pitch, throat and breath: smooth at any length.").small().color(pal::text_dim()));
+        }
+        StretchAlgo::VoiceGrains => {
+            ui.label(RichText::new("One grain per wave of the voice, following its pitch.").small().color(pal::text_dim()));
+        }
+        StretchAlgo::VoiceSpeech => {
+            ui.add(egui::Slider::new(&mut p.window_ms, 10.0..=100.0).text("Window").suffix(" ms"));
+            ui.label(RichText::new("The vowels take the change, like a person speaking slowly. The video keeps an even speed.").small().color(pal::text_dim()));
+        }
         StretchAlgo::Psola => {
             ui.label(RichText::new("Grains follow the sound's own pitch period: best on held, pitched notes.").small().color(pal::text_dim()));
         }
@@ -453,7 +490,7 @@ pub fn rb_ui(ui: &mut Ui, o: &mut crate::dsp::rubberband::RbOptions, id: &str) {
     ui.horizontal(|ui| {
         ui.label("Engine");
         ui.selectable_value(&mut o.finer, true, "R3 finer").hint("Best quality, slower");
-        ui.selectable_value(&mut o.finer, false, "R2 faster").hint("Classic engine; the transient/detector/phase options apply here");
+        ui.selectable_value(&mut o.finer, false, "R2 faster").hint("Classic engine, with options for transients, detector and phase");
     });
     let mut pm = o.pitch_mode;
     ui.horizontal(|ui| {
@@ -469,7 +506,7 @@ pub fn rb_ui(ui: &mut Ui, o: &mut crate::dsp::rubberband::RbOptions, id: &str) {
             o.window = w;
         }
     });
-    ui.add_enabled_ui(!o.finer, |ui| {
+    if !o.finer {
         let mut t = o.transients;
         ui.horizontal(|ui| {
             ui.label("Transients");
@@ -484,9 +521,13 @@ pub fn rb_ui(ui: &mut Ui, o: &mut crate::dsp::rubberband::RbOptions, id: &str) {
                 o.detector = d;
             }
         });
-        ui.checkbox(&mut o.phase_independent, "Independent phase (looser, more 'phasey')");
-        ui.checkbox(&mut o.smoothing, "Smoothing");
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut o.phase_independent, "Independent phase").hint("Looser, more 'phasey'");
+            ui.checkbox(&mut o.smoothing, "Smoothing");
+        });
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut o.preserve_formants, "Preserve formants");
+        ui.checkbox(&mut o.channels_together, "Channels together").hint("Process left and right together");
     });
-    ui.checkbox(&mut o.preserve_formants, "Preserve formants");
-    ui.checkbox(&mut o.channels_together, "Process channels together");
 }

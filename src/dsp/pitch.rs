@@ -3,7 +3,7 @@
 //! autotune-style per-frame correction.
 
 use super::fft::{hann, princarg, Fft, C32};
-use super::pitch_detect::{analyze, DetectSettings, PitchTrack};
+use super::pitch_detect::{analyze_kept, DetectSettings, PitchTrack};
 use super::resample::{read, resample_speed, resample_varispeed, Interp};
 use super::stretch::{stretch, StretchAlgo, StretchParams};
 use crate::audio::AudioBuf;
@@ -26,12 +26,22 @@ pub enum PitchAlgo {
     Harmonic,
     /// Zero-padded phase vocoder (Lanczos-resampled spectrum), unvoiced parts left alone.
     ZeroPadded,
+    // (saved by name, and by index in effects: only append)
+    /// Voice: the WORLD vocoder, natural formants, breath control.
+    VoiceWorld,
+    /// Voice: harmonics and breath made anew.
+    VoiceHarmonics,
+    /// Voice: the buzz moved through the same throat (linear prediction).
+    VoiceFilter,
+    /// Voice: Rubber Band on what has a pitch, consonants left as they are.
+    VoiceClear,
 }
 
 impl PitchAlgo {
-    pub const ALL: [PitchAlgo; 8] = [
+    pub const ALL: [PitchAlgo; 12] = [
         PitchAlgo::Resample, PitchAlgo::StretchResample, PitchAlgo::Psola, PitchAlgo::Spectral,
         PitchAlgo::FrequencyShift, PitchAlgo::RubberBand, PitchAlgo::Harmonic, PitchAlgo::ZeroPadded,
+        PitchAlgo::VoiceWorld, PitchAlgo::VoiceHarmonics, PitchAlgo::VoiceFilter, PitchAlgo::VoiceClear,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -43,6 +53,10 @@ impl PitchAlgo {
             PitchAlgo::RubberBand => "Rubber Band (studio quality)",
             PitchAlgo::Harmonic => "Harmonic shift (pitched sounds, sharp harmonics)",
             PitchAlgo::ZeroPadded => "Zero-padded vocoder (smooth, keeps noise)",
+            PitchAlgo::VoiceWorld => "Voice: WORLD vocoder (natural formants)",
+            PitchAlgo::VoiceHarmonics => "Voice: harmonics + breath",
+            PitchAlgo::VoiceFilter => "Voice: source + filter (LPC)",
+            PitchAlgo::VoiceClear => "Voice: keep consonants (Rubber Band)",
         }
     }
     pub fn from_index(i: usize) -> Self {
@@ -65,6 +79,13 @@ pub struct PitchParams {
     pub fft_size: usize,
     /// Pitch detection used by PSOLA (and by FrequencyShift to convert ratios to Hz).
     pub detect: DetectSettings,
+    /// Voice engines: breath kept (0 none, 1 as it was, 2 twice).
+    #[serde(default = "one")]
+    pub breath: f32,
+}
+
+fn one() -> f32 {
+    1.0
 }
 
 impl Default for PitchParams {
@@ -77,13 +98,21 @@ impl Default for PitchParams {
             formant_shift: 0.0,
             fft_size: 2048,
             detect: DetectSettings::default(),
+            breath: 1.0,
         }
+    }
+}
+
+impl PitchParams {
+    /// The sound changes even at its own pitch.
+    pub fn reshapes(&self) -> bool {
+        matches!(self.algo, PitchAlgo::VoiceWorld | PitchAlgo::VoiceHarmonics) && (self.breath - 1.0).abs() > 1e-6
     }
 }
 
 /// Constant shift by `ratio` (2.0 = one octave up).
 pub fn shift_constant(buf: &AudioBuf, ratio: f64, p: &PitchParams) -> AudioBuf {
-    if (ratio - 1.0).abs() < 1e-9 && p.formant_shift == 0.0 {
+    if (ratio - 1.0).abs() < 1e-9 && p.formant_shift == 0.0 && !p.reshapes() {
         return buf.clone();
     }
     match p.algo {
@@ -96,11 +125,15 @@ pub fn shift_constant(buf: &AudioBuf, ratio: f64, p: &PitchParams) -> AudioBuf {
             out
         }
         PitchAlgo::RubberBand => crate::dsp::rubberband::process(buf, 1.0, ratio, &rb_opts(p)),
+        PitchAlgo::VoiceClear => {
+            let o = crate::dsp::rubberband::RbOptions { preserve_formants: true, ..rb_opts(p) };
+            super::voice::only_voiced(buf, crate::dsp::rubberband::process(buf, 1.0, ratio, &o))
+        }
         _ => shift_curve(buf, &|_| ratio, p),
     }
 }
 
-fn rb_opts(p: &PitchParams) -> crate::dsp::rubberband::RbOptions {
+pub fn rb_opts(p: &PitchParams) -> crate::dsp::rubberband::RbOptions {
     let mut o = p.stretch.rb.clone();
     o.preserve_formants |= p.preserve_formants;
     if p.formant_shift != 0.0 {
@@ -110,7 +143,7 @@ fn rb_opts(p: &PitchParams) -> crate::dsp::rubberband::RbOptions {
 }
 
 /// Time-varying shift; `ratio_at(sample_pos)` gives the frequency ratio at an input position.
-pub fn shift_curve(buf: &AudioBuf, ratio_at: &dyn Fn(usize) -> f64, p: &PitchParams) -> AudioBuf {
+pub fn shift_curve(buf: &AudioBuf, ratio_at: &(dyn Fn(usize) -> f64 + Sync), p: &PitchParams) -> AudioBuf {
     match p.algo {
         PitchAlgo::Resample => {
             let mono_len = buf.len();
@@ -127,18 +160,28 @@ pub fn shift_curve(buf: &AudioBuf, ratio_at: &dyn Fn(usize) -> f64, p: &PitchPar
             shift_constant(buf, avg, p)
         }
         PitchAlgo::Psola => {
-            let track = analyze(&buf.mono(), buf.sample_rate, &p.detect);
-            psola(buf, &track, ratio_at, p.formant_shift)
+            let track = analyze_kept(&buf.mono(), buf.sample_rate, &p.detect);
+            psola(buf, &track, ratio_at, p.formant_shift, 1.0)
         }
-        PitchAlgo::Spectral => buf.map_channels(|_, c| {
+        PitchAlgo::Spectral => super::memo::map(buf, |c| {
             spectral_shift(c, p.fft_size, ratio_at, p.preserve_formants, p.formant_shift)
         }),
         PitchAlgo::RubberBand => crate::dsp::rubberband::pitch_curve(buf, ratio_at, &rb_opts(p)),
-        PitchAlgo::Harmonic => buf.map_channels(|_, c| super::harmonic::harmonic_shift(c, buf.sample_rate, ratio_at, p.preserve_formants)),
-        PitchAlgo::ZeroPadded => buf.map_channels(|_, c| super::harmonic::zeropad_shift(c, buf.sample_rate, ratio_at, p.preserve_formants)),
+        PitchAlgo::Harmonic => super::memo::map(buf, |c| super::harmonic::harmonic_shift(c, buf.sample_rate, ratio_at, p.preserve_formants)),
+        PitchAlgo::ZeroPadded => super::memo::map(buf, |c| super::harmonic::zeropad_shift(c, buf.sample_rate, ratio_at, p.preserve_formants)),
+        PitchAlgo::VoiceWorld | PitchAlgo::VoiceHarmonics => {
+            let s = super::voice::Shape { formant: p.formant_shift, breath: p.breath, harmonics: p.algo == PitchAlgo::VoiceHarmonics };
+            // (no voice in it: a plain shift that keeps the formants)
+            super::voice::world(buf, 1.0, ratio_at, s).unwrap_or_else(|| super::memo::map(buf, |c| spectral_shift(c, p.fft_size, ratio_at, true, p.formant_shift)))
+        }
+        PitchAlgo::VoiceFilter => super::memo::map(buf, |c| super::voice::source_filter(c, buf.sample_rate, ratio_at, p.formant_shift)),
+        PitchAlgo::VoiceClear => {
+            let o = crate::dsp::rubberband::RbOptions { preserve_formants: true, ..rb_opts(p) };
+            super::voice::only_voiced(buf, crate::dsp::rubberband::pitch_curve(buf, ratio_at, &o))
+        }
         PitchAlgo::FrequencyShift => {
             // convert ratio to Hz offset using detected fundamental
-            let track = analyze(&buf.mono(), buf.sample_rate, &p.detect);
+            let track = analyze_kept(&buf.mono(), buf.sample_rate, &p.detect);
             let f0 = track.summary(super::pitch_detect::Summary::Median).unwrap_or(261.63) as f64;
             let sr = buf.sample_rate as f64;
             buf.map_channels(|_, c| {
@@ -155,8 +198,16 @@ pub fn shift_curve(buf: &AudioBuf, ratio_at: &dyn Fn(usize) -> f64, p: &PitchPar
 // PSOLA
 // ---------------------------------------------------------------------------
 
-fn psola(buf: &AudioBuf, track: &PitchTrack, ratio_at: &dyn Fn(usize) -> f64, formant_shift: f32) -> AudioBuf {
+/// A stretch by pitch-synchronous grains that follow the voice's own pitch.
+pub(super) fn psola_stretch(buf: &AudioBuf, factor: f64) -> AudioBuf {
+    let st = DetectSettings { min_hz: 50.0, max_hz: 1200.0, ..Default::default() };
+    psola(buf, &analyze_kept(&buf.mono(), buf.sample_rate, &st), &|_| 1.0, 0.0, factor)
+}
+
+/// `factor` times as long, at `ratio_at` (input position) times the pitch.
+fn psola(buf: &AudioBuf, track: &PitchTrack, ratio_at: &(dyn Fn(usize) -> f64 + Sync), formant_shift: f32, factor: f64) -> AudioBuf {
     let len = buf.len();
+    let out_len = if factor == 1.0 { len } else { (len as f64 * factor).round().max(1.0) as usize };
     let sr = buf.sample_rate as f32;
     let unvoiced_period = (sr * 0.008) as usize;
     let mono = buf.mono();
@@ -193,24 +244,29 @@ fn psola(buf: &AudioBuf, track: &PitchTrack, ratio_at: &dyn Fn(usize) -> f64, fo
     }
     // grain stretch factor for formant shifting
     let fratio = 2f64.powf(formant_shift as f64 / 12.0);
-    let mut out = AudioBuf::new(buf.num_channels(), len + 4096, buf.sample_rate);
-    let mut norm = vec![0.0f32; len + 4096];
+    let mut out = AudioBuf::new(buf.num_channels(), out_len + 4096, buf.sample_rate);
+    let mut norm = vec![0.0f32; out_len + 4096];
     let mut t = 0.0f64;
     let mut mi = 0usize;
-    while (t as usize) < len {
+    // times the same grain was used before (noise repeated as it is would buzz)
+    let mut again = 0usize;
+    while (t as usize) < out_len {
         let ti = t as usize;
-        while mi + 1 < marks.len() && (marks[mi + 1].0 as f64 - t).abs() <= (marks[mi].0 as f64 - t).abs() {
+        let from = t / factor;
+        while mi + 1 < marks.len() && (marks[mi + 1].0 as f64 - from).abs() <= (marks[mi].0 as f64 - from).abs() {
             mi += 1;
+            again = 0;
         }
         let (mpos, p, voiced) = marks[mi];
-        let r = if voiced { ratio_at(ti).max(0.05) } else { 1.0 };
+        let r = if voiced { ratio_at((from as usize).min(len.max(1) - 1)).max(0.05) } else { 1.0 };
         let out_p = (p as f64 / r).max(4.0);
         // grain of 2 periods centered on the mark
         let half = p as f64 * if voiced { 1.0 } else { 1.0 };
         let glen_out = (2.0 * half / if voiced { fratio } else { 1.0 }).max(8.0) as usize;
         for g in 0..glen_out {
             let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * g as f64 / glen_out as f64).cos();
-            let src = mpos as f64 - half + g as f64 * (2.0 * half / glen_out as f64);
+            let along = g as f64 * (2.0 * half / glen_out as f64);
+            let src = if !voiced && again % 2 == 1 { mpos as f64 + half - along } else { mpos as f64 - half + along };
             let dst = ti as isize - (glen_out / 2) as isize + g as isize;
             if dst < 0 || dst as usize >= norm.len() {
                 continue;
@@ -220,6 +276,7 @@ fn psola(buf: &AudioBuf, track: &PitchTrack, ratio_at: &dyn Fn(usize) -> f64, fo
             }
             norm[dst as usize] += w as f32;
         }
+        again += 1;
         t += if voiced { out_p } else { p as f64 };
     }
     for c in &mut out.channels {
@@ -227,7 +284,7 @@ fn psola(buf: &AudioBuf, track: &PitchTrack, ratio_at: &dyn Fn(usize) -> f64, fo
             *s /= w.max(0.35);
         }
     }
-    out.resize(len);
+    out.resize(out_len);
     out
 }
 
@@ -255,7 +312,7 @@ fn envelope(fft: &mut Fft, mag: &[f32], lifter: usize) -> Vec<f32> {
 pub fn spectral_shift(
     x: &[f32],
     n: usize,
-    ratio_at: &dyn Fn(usize) -> f64,
+    ratio_at: &(dyn Fn(usize) -> f64 + Sync),
     preserve_formants: bool,
     formant_shift: f32,
 ) -> Vec<f32> {
@@ -285,7 +342,7 @@ pub fn spectral_shift(
         }
         fft.forward(&frame, &mut spec);
         let r = ratio_at(center.max(0) as usize).clamp(0.05, 20.0) as f32;
-        let mag: Vec<f32> = spec.iter().map(|c| c.norm()).collect();
+        let mag: Vec<f32> = spec.iter().map(super::fft::size).collect();
         let phase: Vec<f32> = spec.iter().map(|c| c.arg()).collect();
         let use_env = preserve_formants || formant_shift != 0.0;
         let env = if use_env { envelope(&mut efft, &mag, lifter) } else { Vec::new() };
@@ -346,7 +403,7 @@ pub fn spectral_shift(
 // ---------------------------------------------------------------------------
 
 /// Shift every frequency component by `hz_at(pos)` Hz (can be negative).
-pub fn freq_shift(x: &[f32], sr: f64, hz_at: &dyn Fn(usize) -> f64) -> Vec<f32> {
+pub fn freq_shift(x: &[f32], sr: f64, hz_at: &(dyn Fn(usize) -> f64 + Sync)) -> Vec<f32> {
     let analytic = hilbert(x);
     let mut ph = 0.0f64;
     let mut out = Vec::with_capacity(x.len());
@@ -401,6 +458,38 @@ mod tests {
             })
             .collect()
     }
+    /// Silence, noise, stereo and scraps of sound go through every engine: finite, not louder
+    /// than sound can be, and as long as they should be.
+    #[test]
+    fn odd_inputs() {
+        use crate::dsp::stretch::{stretch, StretchAlgo, StretchParams};
+        let mut rng = crate::dsp::stretch::Rng(3);
+        let noise: Vec<f32> = (0..20000).map(|_| rng.bi() * 0.3).collect();
+        let bufs = [
+            AudioBuf::from_channels(vec![vec![0.0; 9000]], 44100),
+            AudioBuf::from_channels(vec![noise.clone(), noise.iter().rev().copied().collect()], 48000),
+            AudioBuf::from_channels(vec![noise[..10].to_vec()], 44100),
+            AudioBuf::from_channels(vec![noise[..1500].to_vec()], 22050),
+            AudioBuf::from_channels(vec![vec![0.5]], 44100),
+        ];
+        let ok = |b: &AudioBuf| b.channels.iter().flatten().all(|v| v.is_finite() && v.abs() < 8.0);
+        for (i, b) in bufs.iter().enumerate() {
+            for algo in PitchAlgo::ALL {
+                for r in [0.03, 0.5, 1.0, 1.7, 12.0] {
+                    let o = shift_constant(b, r, &PitchParams { algo, formant_shift: 3.0, breath: 2.0, ..Default::default() });
+                    assert!(ok(&o), "{algo:?} {r} on {i}");
+                    assert!(algo == PitchAlgo::Resample || o.len() == b.len(), "{algo:?} {r} on {i}: {}", o.len());
+                }
+            }
+            for algo in StretchAlgo::ALL {
+                for f in [0.05, 0.6, 7.0] {
+                    let o = stretch(b, f, &StretchParams { algo, ..Default::default() });
+                    assert!(ok(&o), "{algo:?} {f} on {i}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn shifts_land_on_target() {
         let sr = 44100;

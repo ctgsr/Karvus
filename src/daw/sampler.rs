@@ -2,23 +2,27 @@
 //! (resample/varispeed, stretch+resample with any stretch algorithm incl. WSOLA and
 //! Rubber Band, PSOLA, spectral with formant control, frequency shift, Rubber Band).
 //!
-//! Non-realtime algorithms are rendered per key in a background thread and cached. Until a
+//! Non-realtime algorithms are rendered per key on background threads (`renderpool`) and cached. Until a
 //! key is ready it stays silent (or, if asked, previews with realtime resampling, which
 //! ignores the pitch algorithm). Offline renders (export) wait for every key.
 
 use super::automation::SParam;
 use super::voicemod::{self, Edge, Scratch, Syllable, Vibrato};
+use super::voicing::{stretch_step, Chance, Channels, GlideMode, GlideShape, ModEnv, SampleStretch, StretchMode, Unison, MAX_UNISON};
 use crate::audio::AudioBuf;
 use crate::dsp::notes::midi_to_hz;
-use crate::dsp::pitch::{shift_constant, PitchAlgo, PitchParams};
-use crate::dsp::resample::{read, Interp};
+use crate::dsp::pitch::{rb_opts, shift_constant, PitchAlgo, PitchParams};
+use crate::dsp::resample::{read, resample_speed, Interp};
+use crate::dsp::stretch::{stretch, StretchAlgo};
 use crate::dsp::tune::{Correction, OctaveMode, Target, TuneSettings};
 use crate::plugins::MidiEvent;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::{channel, Sender};
-use std::sync::Arc;
+use super::renderpool::{Pool, Rank, Work};
+use crate::dsp::memo::{buf_bytes, Key, Memo};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
 /// What a key that isn't rendered yet plays (non-resample algorithms only).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,15 +41,17 @@ pub enum FilterMode {
     LowPass,
     HighPass,
     BandPass,
+    Notch,
 }
 
 impl FilterMode {
-    pub const ALL: [FilterMode; 3] = [FilterMode::LowPass, FilterMode::HighPass, FilterMode::BandPass];
+    pub const ALL: [FilterMode; 4] = [FilterMode::LowPass, FilterMode::HighPass, FilterMode::BandPass, FilterMode::Notch];
     pub fn label(self) -> &'static str {
         match self {
             FilterMode::LowPass => "Low pass",
             FilterMode::HighPass => "High pass",
             FilterMode::BandPass => "Band pass",
+            FilterMode::Notch => "Notch",
         }
     }
 }
@@ -58,11 +64,17 @@ pub struct SamplerFilter {
     pub cutoff_hz: f64,
     /// 0..1 (1 = close to self-oscillation).
     pub reso: f64,
+    /// Twice as steep (24 dB per octave).
+    pub steep: bool,
+    /// The cutoff follows the keys: 1 = octave for octave (from middle C).
+    pub keytrack: f64,
+    /// Octaves the cutoff falls for the softest notes.
+    pub vel_oct: f64,
 }
 
 impl Default for SamplerFilter {
     fn default() -> Self {
-        Self { on: false, mode: FilterMode::LowPass, cutoff_hz: 20000.0, reso: 0.0 }
+        Self { on: false, mode: FilterMode::LowPass, cutoff_hz: 20000.0, reso: 0.0, steep: false, keytrack: 0.0, vel_oct: 0.0 }
     }
 }
 
@@ -132,6 +144,45 @@ pub struct SamplerSettings {
     /// How the sample is flattened, and clean-up before it is mapped to keys.
     #[serde(default)]
     pub prep: Prep,
+    /// Making the sample longer or shorter at the same pitch.
+    #[serde(default)]
+    pub stretch: SampleStretch,
+    /// Which notes glide (`glide_ms` long).
+    #[serde(default = "GlideMode::old")]
+    pub glide_mode: GlideMode,
+    #[serde(default)]
+    pub glide_shape: GlideShape,
+    /// Mono: an overlapping note carries on through the sample instead of starting it again.
+    #[serde(default)]
+    pub legato: bool,
+    /// Full level kept between attack and decay.
+    #[serde(default)]
+    pub hold_ms: f64,
+    #[serde(default)]
+    pub pitch_env: ModEnv,
+    #[serde(default)]
+    pub filter_env: ModEnv,
+    #[serde(default)]
+    pub unison: Unison,
+    #[serde(default)]
+    pub chance: Chance,
+    /// Saturation, 0..1.
+    #[serde(default)]
+    pub drive: f64,
+    /// Forward loops: the end fades into what comes before the start, over this share of the
+    /// loop (0..0.5).
+    #[serde(default)]
+    pub loop_fade: f64,
+    /// Letting go of the key leaves the loop and plays on to the end.
+    #[serde(default)]
+    pub loop_exit: bool,
+    /// Fades at the ends of the region, as shares of it.
+    #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
+    #[serde(default)]
+    pub channels: Channels,
 }
 
 /// Preparation of the sample before it is mapped to keys (with `flatten`): which engine
@@ -193,20 +244,49 @@ impl Default for SamplerSettings {
             scratch: Scratch::default(),
             filter: SamplerFilter::default(),
             prep: Prep::default(),
+            stretch: SampleStretch::default(),
+            glide_mode: GlideMode::Off,
+            glide_shape: GlideShape::Smooth,
+            legato: false,
+            hold_ms: 0.0,
+            pitch_env: ModEnv::default(),
+            filter_env: ModEnv { amount: 3.0, ..Default::default() },
+            unison: Unison::default(),
+            chance: Chance::default(),
+            drive: 0.0,
+            loop_fade: 0.0,
+            loop_exit: false,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            channels: Channels::Stereo,
         }
     }
 }
 
+fn sane01(v: f64) -> f64 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+}
+
 impl SamplerSettings {
-    /// Preparing the source takes a while (flatten / clean-up): it's done in the background.
-    pub fn slow_prep(&self) -> bool {
-        self.flatten || self.prep.cleanup.active()
+    /// The loop crossfade as a share of the loop.
+    fn fade_share(&self) -> f64 {
+        if self.loop_fade.is_finite() { self.loop_fade.clamp(0.0, 0.5) } else { 0.0 }
     }
 
-    /// In Resample mode, live playback uses the interpolation picked in the pitch settings.
+    /// Preparing the source takes a while (flatten / clean-up): it's done in the background.
+    pub fn slow_prep(&self) -> bool {
+        self.flatten || self.prep.cleanup.active() || self.stretch.fixed().is_some()
+    }
+
+    /// Fields that follow others: in Resample mode, live playback uses the interpolation picked
+    /// in the pitch settings; and what old files leave open.
     pub fn sync_interp(&mut self) {
         if self.pitch.algo == PitchAlgo::Resample {
             self.interp = self.pitch.interp;
+        }
+        // before glide had a switch, it worked in mono with resampled keys only
+        if self.glide_mode == GlideMode::Old {
+            self.glide_mode = if self.mono && self.pitch.algo == PitchAlgo::Resample { GlideMode::Sounding } else { GlideMode::Off };
         }
     }
 
@@ -216,7 +296,12 @@ impl SamplerSettings {
             "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.pitch, self.root, self.transpose, self.fine_cents, self.keytrack, self.flatten, self.flatten_strength,
             self.flatten_retune_ms, self.flatten_keep_vibrato, self.start, self.end
-        ) + &format!("|{}|{:?}", self.reverse, self.prep)
+        ) + &format!("|{}|{:?}|{}|{}|{:?}", self.reverse, self.prep, self.fade_in, self.fade_out, self.channels)
+            + &match self.stretch.mode {
+                StretchMode::Off => String::new(),
+                StretchMode::Amount => format!("|x{}|{:?}", self.stretch.amount, self.stretch.engine),
+                m => format!("|{m:?}|{:?}", self.stretch.engine),
+            }
     }
 
     /// Frequency ratio for a key.
@@ -240,17 +325,51 @@ impl SamplerSettings {
 
     /// Does this algorithm need offline per-key rendering?
     pub fn needs_render(&self) -> bool {
-        self.pitch.algo != PitchAlgo::Resample
+        self.pitch.algo != PitchAlgo::Resample || self.stretch.per_note()
     }
 }
 
-/// Prepare the sample: trim, reverse, optionally flatten onto the root pitch.
+/// Prepare the sample: trim, reverse, optionally flatten onto the root pitch, stretch, fade.
 pub fn prepare_source(sample: &AudioBuf, s: &SamplerSettings) -> AudioBuf {
+    // (kept, so going back to a setting, or changing what comes after, doesn't start over)
+    static TUNED: Memo<AudioBuf> = Memo::new(64 << 20);
+    let mut buf = if s.flatten || s.prep.cleanup.active() {
+        let what = format!(
+            "{:?}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{:?}",
+            s.pitch, s.root, s.flatten, s.flatten_strength, s.flatten_retune_ms, s.flatten_keep_vibrato, s.prep, s.start, s.end, s.reverse, s.channels
+        );
+        (*TUNED.get(Key::new("tuned").text(&what).buf(sample), buf_bytes, || tuned_source(sample, s))).clone()
+    } else {
+        tuned_source(sample, s)
+    };
+    if let Some(f) = s.stretch.fixed() {
+        // (a long sample is not made endless)
+        let most = (240.0 / buf.duration_secs().max(1e-6)).max(1.0);
+        buf = stretch(&buf, f.min(most), &s.stretch.engine);
+    }
+    let n = buf.len();
+    let share = |x: f64| if x.is_finite() { (x.clamp(0.0, 1.0) * n as f64) as usize } else { 0 };
+    let (a, b) = (share(s.fade_in), share(s.fade_out));
+    if a + b > 0 {
+        for c in buf.channels.iter_mut() {
+            for (i, v) in c.iter_mut().take(a).enumerate() {
+                *v *= i as f32 / a as f32;
+            }
+            for (i, v) in c.iter_mut().rev().take(b).enumerate() {
+                *v *= i as f32 / b as f32;
+            }
+        }
+    }
+    buf
+}
+
+fn tuned_source(sample: &AudioBuf, s: &SamplerSettings) -> AudioBuf {
     let n = sample.len();
     let a = ((s.start.clamp(0.0, 1.0)) * n as f64) as usize;
     let b = ((s.end.clamp(0.0, 1.0)) * n as f64) as usize;
     let (a, b) = (a.min(b), b.max(a));
     let mut buf = sample.slice(a, b.max(a + 1).min(n));
+    s.channels.apply(&mut buf);
     if s.reverse {
         for c in buf.channels.iter_mut() {
             c.reverse();
@@ -290,11 +409,173 @@ pub fn prepare_source(sample: &AudioBuf, s: &SamplerSettings) -> AudioBuf {
     buf
 }
 
+/// A render: its key, and how much longer than the source it is (`stretch_step`; 0: not
+/// stretched).
+type RenderKey = (u8, u32);
+
+/// Stretched renders kept before the ones unused longest go (samples; about 250 MB).
+const CACHE_SAMPLES: usize = 64 << 20;
+
+struct Kept {
+    buf: Arc<AudioBuf>,
+    used: AtomicU64,
+}
+
+/// How far a render that was asked for is.
+#[derive(Clone, Copy, PartialEq)]
+enum Asked {
+    Waiting(Rank),
+    Rendering(Rank),
+}
+
 struct Inner {
     settings: SamplerSettings,
     source: Arc<AudioBuf>,
-    cache: Mutex<HashMap<u8, Arc<AudioBuf>>>,
-    pending: Mutex<HashSet<u8>>,
+    /// The source and the settings all keys share, for `RENDERS`.
+    id: OnceLock<Key>,
+    cache: Mutex<HashMap<RenderKey, Kept>>,
+    pending: Mutex<HashMap<RenderKey, Asked>>,
+    /// Keys nobody needs yet were asked for (`request_ahead`).
+    ahead: AtomicBool,
+    /// Counts uses, to know which renders are old.
+    clock: AtomicU64,
+    /// Where voices are now (0..1 of the source, as f32 bits; NaN: none), for the display.
+    heads: [AtomicU32; HEADS],
+}
+
+/// Renders of all samplers, also of settings changed since: going back to one (undo, trying
+/// engines, another root) finds them again.
+static RENDERS: Memo<AudioBuf> = Memo::new(256 << 20);
+
+/// Renders that had to go while a voice may still play them: they are freed here, not by the
+/// audio thread.
+static GONE: Mutex<Vec<Arc<AudioBuf>>> = Mutex::new(Vec::new());
+
+/// A key to render, for the pool. The sampler may be gone by the time it's its turn.
+struct Job(Weak<Inner>, RenderKey);
+
+fn pool() -> &'static Pool<Job> {
+    static POOL: OnceLock<&'static Pool<Job>> = OnceLock::new();
+    POOL.get_or_init(Pool::start)
+}
+
+impl Work for Job {
+    fn run(self) {
+        let Some(inner) = self.0.upgrade() else { return };
+        let k = self.1;
+        // (asked for again with a higher rank, it is in the queue twice)
+        match inner.pending.lock().get_mut(&k) {
+            Some(a @ Asked::Waiting(_)) => {
+                if let Asked::Waiting(r) = *a {
+                    *a = Asked::Rendering(r);
+                }
+            }
+            _ => return,
+        }
+        /// Also after a render that failed, so it can be asked for again.
+        struct Done<'a>(&'a Inner, RenderKey);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.pending.lock().remove(&self.1);
+            }
+        }
+        let _done = Done(&inner, k);
+        inner.keep(k, inner.render_kept(k));
+    }
+}
+
+/// Voices shown on the waveform.
+pub const HEADS: usize = 8;
+
+impl Inner {
+    /// `render`, or what it gave before.
+    fn render_kept(&self, k: RenderKey) -> Arc<AudioBuf> {
+        let s = &self.settings;
+        let id = self.id.get_or_init(|| Key::new("key").text(&format!("{:?}|{:?}", s.pitch, s.stretch.engine)).buf(&self.source));
+        RENDERS.get(id.num(s.ratio(k.0).to_bits()).num(k.1 as u64), buf_bytes, || {
+            let c = &self.source.channels;
+            // the same on both sides: one is enough (but for an engine that widens the sound)
+            let wide = |a: StretchAlgo| a == StretchAlgo::PaulStretch;
+            if c.len() > 1 && c.windows(2).all(|c| c[0] == c[1]) && !wide(s.pitch.stretch.algo) && !wide(s.stretch.engine.algo) {
+                let one = self.render(&AudioBuf { channels: vec![c[0].clone()], sample_rate: self.source.sample_rate }, k);
+                return AudioBuf { channels: vec![one.channels[0].clone(); c.len()], sample_rate: one.sample_rate };
+            }
+            self.render(&self.source, k)
+        })
+    }
+
+    fn render(&self, src: &AudioBuf, (key, step): RenderKey) -> AudioBuf {
+        let s = &self.settings;
+        let r = s.ratio(key);
+        let p = &s.pitch;
+        let same = (r - 1.0).abs() < 1e-6;
+        if step == 0 {
+            return if same && p.formant_shift == 0.0 && !p.reshapes() { src.clone() } else { shift_constant(src, r, p) };
+        }
+        let f = step as f64 / 10_000.0;
+        let e = &s.stretch.engine;
+        // one pass where an engine does both at once
+        if p.algo == PitchAlgo::RubberBand && e.algo == StretchAlgo::RubberBand {
+            return crate::dsp::rubberband::process(src, f, r, &rb_opts(p));
+        }
+        if p.algo == PitchAlgo::VoiceWorld && e.algo == StretchAlgo::VoiceWorld {
+            let shape = crate::dsp::voice::Shape { formant: p.formant_shift, breath: p.breath, harmonics: false };
+            if let Some(b) = crate::dsp::voice::world(src, f, &|_| r, shape) {
+                return b;
+            }
+        }
+        if p.algo == PitchAlgo::Resample {
+            // stretched so that it is the right length once it plays at the key's speed
+            let len = (src.len() as f64 * f).round().max(1.0) as usize;
+            let mut b = stretch(src, f * r, e);
+            if !same {
+                b = b.map_channels(|_, c| resample_speed(c, r, p.interp));
+            }
+            b.resize(len);
+            return b;
+        }
+        let b = stretch(src, f, e);
+        if same && p.formant_shift == 0.0 && !p.reshapes() { b } else { shift_constant(&b, r, p) }
+    }
+
+    /// Keep a render; old stretched ones make room.
+    fn keep(&self, k: RenderKey, buf: Arc<AudioBuf>) {
+        let size = |b: &AudioBuf| b.len() * b.num_channels();
+        let mut gone = Vec::new();
+        let mut c = self.cache.lock();
+        c.insert(k, Kept { buf, used: AtomicU64::new(self.clock.fetch_add(1, Ordering::Relaxed)) });
+        let mut total: usize = c.values().map(|x| size(&x.buf)).sum();
+        while total > CACHE_SAMPLES {
+            let old = c.iter().filter(|(q, _)| q.1 != 0 && **q != k).min_by_key(|(_, x)| x.used.load(Ordering::Relaxed)).map(|(q, _)| *q);
+            let Some(x) = old.and_then(|q| c.remove(&q)) else { break };
+            total -= size(&x.buf);
+            gone.push(x.buf);
+        }
+        drop(c);
+        let mut g = GONE.lock();
+        g.append(&mut gone);
+        g.retain(|b| Arc::strong_count(b) > 1);
+    }
+}
+
+/// Note that `key` is wanted. True: it has to go into the queue (again, when it was further
+/// back).
+fn raise(p: &mut HashMap<RenderKey, Asked>, key: RenderKey, rank: Rank) -> bool {
+    match p.get_mut(&key) {
+        Some(Asked::Waiting(r)) if rank < *r => {
+            *r = rank;
+            true
+        }
+        Some(Asked::Rendering(r)) => {
+            *r = rank.min(*r);
+            false
+        }
+        Some(_) => false,
+        None => {
+            p.insert(key, Asked::Waiting(rank));
+            true
+        }
+    }
 }
 
 /// Immutable, shareable realtime state of one sampler configuration.
@@ -303,7 +584,6 @@ pub struct SamplerRt {
     /// Playback settings (envelope, loop, volume...); may differ from the render settings
     /// only in fields that don't affect the rendered audio.
     play: SamplerSettings,
-    tx: Mutex<Sender<u8>>,
     pub key: String,
 }
 
@@ -314,30 +594,18 @@ impl SamplerRt {
             settings,
             source: Arc::new(source),
             cache: Mutex::new(HashMap::new()),
-            pending: Mutex::new(HashSet::new()),
+            pending: Mutex::new(HashMap::new()),
+            ahead: AtomicBool::new(false),
+            id: OnceLock::new(),
+            clock: AtomicU64::new(0),
+            heads: std::array::from_fn(|_| AtomicU32::new(f32::NAN.to_bits())),
         });
-        let (tx, rx) = channel::<u8>();
-        let worker = inner.clone();
-        std::thread::Builder::new()
-            .name("sampler-render".into())
-            .spawn(move || {
-                while let Ok(k) = rx.recv() {
-                    if worker.cache.lock().contains_key(&k) {
-                        continue;
-                    }
-                    let r = worker.settings.ratio(k);
-                    let out = if (r - 1.0).abs() < 1e-6 && worker.settings.pitch.formant_shift == 0.0 {
-                        (*worker.source).clone()
-                    } else {
-                        shift_constant(&worker.source, r, &worker.settings.pitch)
-                    };
-                    worker.cache.lock().insert(k, Arc::new(out));
-                    worker.pending.lock().remove(&k);
-                }
-            })
-            .ok();
+        if inner.settings.needs_render() {
+            // (started here, not by the first note on the audio thread)
+            pool();
+        }
         let play = inner.settings.clone();
-        Arc::new(Self { inner, play, tx: Mutex::new(tx), key })
+        Arc::new(Self { inner, play, key })
     }
 
     /// Same renders/cache, new playback settings (envelope, loop, volume...). Fields that
@@ -350,7 +618,7 @@ impl SamplerRt {
 
     /// Settings already merged by `merged`.
     pub fn with_merged(&self, play: SamplerSettings) -> Arc<Self> {
-        Arc::new(Self { inner: self.inner.clone(), play, tx: Mutex::new(self.tx.lock().clone()), key: self.key.clone() })
+        Arc::new(Self { inner: self.inner.clone(), play, key: self.key.clone() })
     }
 
     /// `play`'s playback settings with this render's render fields: what
@@ -370,6 +638,10 @@ impl SamplerRt {
         play.start = r.start;
         play.end = r.end;
         play.reverse = r.reverse;
+        play.stretch = SampleStretch { beats: play.stretch.beats, ..r.stretch.clone() };
+        play.fade_in = r.fade_in;
+        play.fade_out = r.fade_out;
+        play.channels = r.channels;
         play
     }
 
@@ -380,70 +652,142 @@ impl SamplerRt {
         &self.inner.source
     }
 
-    /// Ask the worker to render a key (no-op for realtime algorithms / already cached).
-    pub fn request(&self, key: u8) {
-        if !self.inner.settings.needs_render() || !self.inner.settings.keytrack && key != 60 {
-            if self.inner.settings.needs_render() && !self.inner.settings.keytrack {
-                self.request_raw(60);
-            }
-            return;
-        }
-        self.request_raw(key);
+    /// The factor for a note `note` seconds long (0: not known) that plays syllable `syl`
+    /// from `off` on, at `spb` seconds per beat.
+    pub fn factor(&self, note: f64, spb: f64, syl: u8, off: f64) -> Option<f64> {
+        let whole = self.inner.source.duration_secs();
+        let (a, b) = self.play.syllable_span(syl);
+        self.play.stretch.factor(note, spb, (b - a) * (1.0 - off.clamp(0.0, 1.0)) * whole, whole)
     }
 
-    fn request_raw(&self, key: u8) {
-        if let Some(c) = self.inner.cache.try_lock() {
-            if c.contains_key(&key) {
-                return;
-            }
+    /// The render a key at a factor needs. None: it plays straight from the source.
+    fn render_key_of(&self, key: u8, factor: Option<f64>) -> Option<RenderKey> {
+        let s = &self.inner.settings;
+        let k = if s.keytrack { key } else { 60 };
+        let resample = s.pitch.algo == PitchAlgo::Resample;
+        match factor.map(stretch_step) {
+            None if resample => None,
+            None => Some((k, 0)),
+            Some(10_000) if !resample => Some((k, 0)),
+            Some(f) => Some((k, f.max(1))),
         }
-        if let Some(mut p) = self.inner.pending.try_lock() {
-            if !p.insert(key) {
-                return;
-            }
-        } else {
+    }
+
+    /// Ask for a key at its own length, as the project has notes for it (nothing to do for keys
+    /// that play in realtime or are there already).
+    pub fn request(&self, key: u8) {
+        if let Some(k) = self.render_key_of(key, None) {
+            self.ask(k, Rank::Needed);
+        }
+    }
+
+    /// Ask for what a note needs (see `factor`; `off` as the engine passes it on). From the UI:
+    /// it waits for the short locks.
+    pub fn request_note(&self, key: u8, note: f64, spb: f64, syl: u8, off: f32, rank: Rank) {
+        let off = (off.clamp(0.0, 1.0) as f64 * 1023.0).round() / 1023.0;
+        if let Some(k) = self.render_key_of(key, self.factor(note, spb, syl, off)) {
+            self.ask(k, rank);
+        }
+    }
+
+    /// Have the keys from `lo` to `hi` ready before somebody plays them, when that isn't too
+    /// much work. Only the first call does anything.
+    pub fn request_ahead(&self, lo: u8, hi: u8, spb: f64) {
+        const MOST_SECS: f64 = 8.0;
+        if !self.inner.settings.needs_render() || self.inner.source.duration_secs() > MOST_SECS || self.inner.ahead.swap(true, Ordering::Relaxed) {
             return;
         }
-        if let Some(tx) = self.tx.try_lock() {
-            let _ = tx.send(key);
+        // from the middle outwards
+        let mid = (lo as i32 + hi as i32) / 2;
+        let mut keys: Vec<u8> = (lo..=hi).collect();
+        keys.sort_by_key(|k| (*k as i32 - mid).abs());
+        for k in keys {
+            self.request_note(k, 0.0, spb, 0, 0.0, Rank::Ahead);
+        }
+    }
+
+    fn ask(&self, key: RenderKey, rank: Rank) {
+        if self.inner.cache.lock().contains_key(&key) {
+            return;
+        }
+        let mut p = self.inner.pending.lock();
+        if raise(&mut p, key, rank) {
+            drop(p);
+            pool().push(Job(Arc::downgrade(&self.inner), key), rank);
+        }
+    }
+
+    /// `ask` for a note that plays now, from the audio thread: it never waits (what can't be
+    /// asked for now is asked for again next time).
+    fn request_raw(&self, key: RenderKey) {
+        if self.inner.cache.try_lock().is_some_and(|c| c.contains_key(&key)) {
+            return;
+        }
+        let Some(mut p) = self.inner.pending.try_lock() else { return };
+        let before = p.get(&key).copied();
+        if raise(&mut p, key, Rank::Now) && !pool().try_push(Job(Arc::downgrade(&self.inner), key), Rank::Now) {
+            match before {
+                Some(b) => p.insert(key, b),
+                None => p.remove(&key),
+            };
         }
     }
 
     /// Keys that already have a rendered buffer.
     pub fn cached_keys(&self) -> Vec<u8> {
-        self.inner.cache.try_lock().map(|c| c.keys().copied().collect()).unwrap_or_default()
+        let mut v: Vec<u8> = self.inner.cache.try_lock().map(|c| c.keys().map(|k| k.0).collect()).unwrap_or_default();
+        v.sort_unstable();
+        v.dedup();
+        v
     }
 
+    /// Renders the project or a player waits for.
     pub fn pending(&self) -> usize {
-        self.inner.pending.lock().len()
+        self.inner.pending.lock().values().filter(|a| !matches!(a, Asked::Waiting(Rank::Ahead) | Asked::Rendering(Rank::Ahead))).count()
     }
     pub fn cached(&self) -> usize {
         self.inner.cache.lock().len()
     }
 
-    /// Block until a key is rendered (offline renders only), up to 2 minutes.
-    pub fn wait_rendered(&self, key: u8) -> Option<Arc<AudioBuf>> {
+    /// Where voices are in the source now (0..1), newest first.
+    pub fn heads(&self) -> impl Iterator<Item = f32> + '_ {
+        self.inner.heads.iter().map(|h| f32::from_bits(h.load(Ordering::Relaxed))).filter(|x| x.is_finite())
+    }
+
+    /// Block until a render is there (offline renders only), up to 2 minutes.
+    fn wait_rendered(&self, key: RenderKey) -> Option<Arc<AudioBuf>> {
         let t0 = std::time::Instant::now();
         while t0.elapsed().as_secs() < 120 {
             if let Some(b) = self.rendered(key) {
                 return Some(b);
             }
-            self.request(key);
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            self.request_raw(key);
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         None
     }
 
-    /// Rendered buffer for a key if available (never blocks).
-    fn rendered(&self, key: u8) -> Option<Arc<AudioBuf>> {
-        let k = if self.inner.settings.keytrack { key } else { 60 };
-        self.inner.cache.try_lock().and_then(|c| c.get(&k).cloned())
+    /// A render if it's there (never blocks).
+    fn rendered(&self, key: RenderKey) -> Option<Arc<AudioBuf>> {
+        let c = self.inner.cache.try_lock()?;
+        let k = c.get(&key)?;
+        k.used.store(self.inner.clock.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+        Some(k.buf.clone())
+    }
+
+    /// The render of the same key whose length is nearest: better than silence while a new
+    /// length is being made.
+    fn nearest(&self, key: RenderKey) -> Option<Arc<AudioBuf>> {
+        let far = |f: u32| ((if f == 0 { 10_000 } else { f }) as f64 / (if key.1 == 0 { 10_000 } else { key.1 }) as f64).ln().abs();
+        let c = self.inner.cache.try_lock()?;
+        c.iter().filter(|(k, _)| k.0 == key.0).min_by(|a, b| far(a.0 .1).total_cmp(&far(b.0 .1))).map(|(_, x)| x.buf.clone())
     }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
     Attack,
+    Hold,
     Decay,
     Sustain,
     Release,
@@ -456,10 +800,31 @@ struct Voice {
     pos: f64,
     /// Buffer samples per output sample.
     step: f64,
-    target_step: f64,
+    /// Glide: a speed factor on its way to 1 (smooth), or semitones on their way to 0 by
+    /// `glide_rate` per sample (even).
+    glide: f64,
+    glide_semis: f64,
+    glide_rate: f64,
+    /// It began with a glide.
+    glided: bool,
+    /// Which note (its unison copies share it), and which copy.
+    note: u64,
+    copy: u8,
+    pan: [f32; 2],
+    /// When the key was let go (`t`).
+    off: Option<f64>,
+    /// Pitch envelope's speed factor, and this voice's own filter coefficient.
+    env_pitch: f64,
+    env_g: f32,
+    /// The filter's cutoff factor from the key and velocity.
+    cut_mul: f64,
+    /// Seconds spent at full level.
+    held: f64,
     /// Pitch bend from slide notes, as a speed factor.
     bend: f64,
     dir: f64,
+    /// A ping-pong loop has turned at its end.
+    turned: bool,
     gain: f32,
     stage: Stage,
     env: f64,
@@ -477,7 +842,7 @@ struct Voice {
     /// Seconds per scratch-curve unit.
     unit: f64,
     /// Filter state per channel (two integrators of the state-variable filter).
-    filt: [[f32; 2]; 2],
+    filt: [[f32; 2]; 4],
     /// The sub-sampler it plays (0: the main sample).
     sub: u8,
 }
@@ -502,9 +867,38 @@ pub struct SamplerVoices {
     subs: Vec<(u8, u8)>,
     /// Smoothed (gain factor, pan, pitch factor, cutoff Hz) per sub-sampler, so modulation
     /// never clicks.
-    smooth: [Option<[f64; 4]>; MAX_SUBS + 1],
-    /// Per-sample values of one span: (gain factor, pan left, pan right, pitch factor, filter g).
-    span: Vec<[f32; 5]>,
+    smooth: [Option<[f64; 5]>; MAX_SUBS + 1],
+    /// Per-sample values of one span.
+    span: Vec<Span>,
+    /// Notes started so far (what `Chance` rolls for, and voices' `note`).
+    count: u64,
+    /// The key each sub-sampler played last.
+    last_key: [Option<f64>; MAX_SUBS + 1],
+    /// Sub-samplers whose voices are on display.
+    shown: [bool; MAX_SUBS + 1],
+}
+
+#[derive(Clone, Copy, Default)]
+struct Span {
+    gain: f32,
+    pan: [f32; 2],
+    pitch: f32,
+    /// Filter coefficient, and the cutoff it comes from.
+    g: f32,
+    cutoff: f32,
+    /// Drive into the curve, and the level after it (0: no drive).
+    drive: f32,
+    after: f32,
+}
+
+impl Voice {
+    /// The key it sounds at now, on its way or not.
+    fn key_now(&self) -> f64 {
+        self.key as f64 + 12.0 * self.glide.max(1e-6).log2() + self.glide_semis
+    }
+    fn sounds(&self) -> bool {
+        self.cut.is_none() && self.stage != Stage::Done
+    }
 }
 
 impl SamplerVoices {
@@ -520,8 +914,10 @@ impl SamplerVoices {
         for v in self.voices.iter_mut() {
             if v.stage != Stage::Done {
                 v.stage = Stage::Release;
+                v.off.get_or_insert(v.t);
             }
         }
+        self.last_key = [None; MAX_SUBS + 1];
     }
 
     fn note_on<'a>(&mut self, rt_of: &dyn Fn(u8) -> Option<&'a SamplerRt>, key: u8, vel: u8, out_sr: f64) {
@@ -546,44 +942,74 @@ impl SamplerVoices {
             None => (0, 0.0, 0.0),
         };
         let ratio = s.ratio(key);
-        let mut rendered = rt.rendered(key);
-        if s.needs_render() && rendered.is_none() {
-            rt.request(key);
+        let spb = if self.spb > 0.0 { self.spb } else { 0.5 };
+        let want = rt.render_key_of(key, rt.factor(note_len, spb, syl, off));
+        let mut rendered = want.and_then(|k| rt.rendered(k));
+        if let (Some(k), None) = (want, &rendered) {
+            rt.request_raw(k);
             if self.offline {
-                rendered = rt.wait_rendered(key);
-            } else if s.unrendered == Unrendered::Silent {
-                return;
+                rendered = rt.wait_rendered(k);
+            } else {
+                if s.stretch.per_note() {
+                    rendered = rt.nearest(k);
+                }
+                if rendered.is_none() && s.unrendered == Unrendered::Silent && s.pitch.algo != PitchAlgo::Resample {
+                    return;
+                }
             }
         }
-        let (buf, step) = match (s.needs_render(), rendered) {
-            (true, Some(b)) => {
+        let (buf, step) = match rendered {
+            Some(b) => {
                 let st = b.sample_rate as f64 / out_sr;
                 (b, st)
             }
-            _ => {
-                rt.request(key);
+            None => {
                 let src = rt.source().clone();
                 let st = ratio * src.sample_rate as f64 / out_sr;
                 (src, st)
             }
         };
         let len = buf.len() as f64;
+        let n = self.count;
+        self.count += 1;
+        let roll = s.chance.roll(n, key);
         let vel_gain = 1.0 - s.vel_sens * (1.0 - vel as f64 / 127.0);
-        let gain = (10f64.powf(s.volume_db / 20.0) * vel_gain) as f32;
-        let mut prev_step = None;
+        let copies = s.unison.count();
+        let gain = 10f64.powf((s.volume_db + roll.db) / 20.0) * vel_gain / (copies as f64).sqrt();
+        // where a glide starts: a note that still sounds (or is held), or the last one's key
+        let held = self.voices.iter().rposition(|v| v.sounds() && !v.released_by_noteoff && v.sub == sub);
+        let glide_ms = self.param(s, SParam::Glide);
+        let from = match s.glide_mode {
+            _ if glide_ms <= 0.0 || !s.keytrack => None,
+            GlideMode::Off | GlideMode::Old => None,
+            GlideMode::Overlap => held.map(|i| &self.voices[i]),
+            _ => self.voices.iter().rfind(|v| v.sounds()),
+        };
+        let from = match from {
+            // the other notes of a chord that starts now don't glide from each other
+            Some(v) if !s.mono && v.t < 0.005 && !v.glided => None,
+            Some(v) => Some(v.key_now()),
+            None if s.glide_mode == GlideMode::Always && glide_ms > 0.0 && s.keytrack => self.last_key[sub as usize],
+            None => None,
+        };
+        self.last_key[sub as usize] = Some(key as f64);
+        // legato: carry on where the held note is
+        let carry = held.filter(|_| s.mono && s.legato && syl == 0 && off == 0.0 && !s.scratch.active()).map(|i| self.voices[i].note);
         if s.mono || s.cut_itself {
-            for v in self.voices.iter_mut() {
-                if v.cut.is_none() && v.stage != Stage::Done {
-                    prev_step = Some(v.step);
-                    v.cut = Some(1.0);
-                }
+            for v in self.voices.iter_mut().filter(|v| v.sounds()) {
+                v.cut = Some(1.0);
             }
         }
-        let max = s.max_voices.max(1);
-        let live = self.voices.iter().filter(|v| v.cut.is_none()).count();
-        if live >= max {
-            if let Some(v) = self.voices.iter_mut().find(|v| v.cut.is_none()) {
-                v.cut = Some(1.0);
+        // (the copies of a note stand together)
+        let mut live = 0;
+        let mut prev = None;
+        for v in self.voices.iter().filter(|v| v.cut.is_none()) {
+            live += (prev != Some(v.note)) as usize;
+            prev = Some(v.note);
+        }
+        if live >= s.max_voices.max(1) {
+            if let Some(old) = self.voices.iter().find(|v| v.cut.is_none()).map(|v| v.note) {
+                self.voices.iter_mut().filter(|v| v.note == old && v.cut.is_none()).for_each(|v| v.cut = Some(1.0));
             }
         }
         let (attack_ms, decay_ms) = (self.param(s, SParam::Attack), self.param(s, SParam::Decay));
@@ -591,40 +1017,81 @@ impl SamplerVoices {
         let (lo, hi) = (fa * len, (fb * len).max(fa * len + 1.0).min(len));
         let start = self.param(s, SParam::Start).clamp(0.0, 0.999);
         let pos = lo + (off + start * (1.0 - off)) * (hi - lo);
+        let pos = if roll.start > 0.0 { (pos + roll.start / rt.source().duration_secs().max(1e-6) * len).min((hi - 2.0).max(pos)) } else { pos };
         // a syllable loops inside itself
         let (la, lb) = if syl > 0 { (lo, hi) } else { (s.loop_start.clamp(0.0, 1.0) * len, s.loop_end.clamp(0.0, 1.0) * len) };
-        let spb = if self.spb > 0.0 { self.spb } else { 0.5 };
         // a note of unknown length (played live) takes the part's own length
-        let note_len = if note_len > 0.0 { note_len } else { (hi - pos) / (step * out_sr).max(1e-9) };
+        let known = note_len > 0.0 && (syl > 0 || off > 0.0 || s.stretch.per_note());
+        let note_len = if known { note_len } else { (hi - pos) / (step * out_sr).max(1e-9) };
         let unit = s.scratch.unit(note_len, spb);
         // a scratch that starts backwards starts from the far end
         let pos = if s.scratch.active() && s.scratch.rate(0.0, unit) < 0.0 { (lo + hi - pos - 1.0).max(lo) } else { pos };
-        let glide_ms = self.param(s, SParam::Glide);
-        let start_step = if s.mono && glide_ms > 0.0 && !s.needs_render() { prev_step.unwrap_or(step) } else { step };
-        self.voices.push(Voice {
-            key,
-            buf,
-            pos,
-            step: start_step,
-            target_step: step,
-            bend: 1.0,
-            dir: 1.0,
-            gain,
-            stage: if attack_ms > 0.0 { Stage::Attack } else if decay_ms > 0.0 { Stage::Decay } else { Stage::Sustain },
-            env: if attack_ms > 0.0 { 0.0 } else { 1.0 },
-            cut: None,
-            fade_in: if s.declick_ms > 0.0 && attack_ms <= 0.0 { 0.0 } else { 1.0 },
-            released_by_noteoff: false,
-            loop_a: la.min(lb),
-            loop_b: lb.max(la + 16.0).min(len),
-            lo,
-            hi,
-            t: 0.0,
-            unit,
-            filt: [[0.0; 2]; 2],
-            sub,
-        });
-        if self.voices.len() > 256 {
+        let (loop_a, loop_b) = {
+            let a = la.min(lb);
+            let b = lb.max(la + 16.0).min(len);
+            // a crossfade needs something before the loop, and past its end if it turns there
+            let x = s.fade_share() * (b - a);
+            let b = if s.loop_mode == LoopMode::PingPong { b.min((hi - x).max(a + 16.0)) } else { b };
+            (a.max((lo + x).min(b - 16.0)), b)
+        };
+        let semis = from.map(|f| f - key as f64).unwrap_or(0.0);
+        let ms = (glide_ms * 0.001 * out_sr).max(1.0);
+        let (glide, glide_semis, glide_rate) = match s.glide_shape {
+            GlideShape::Smooth => (2f64.powf(semis / 12.0), 0.0, 0.0),
+            GlideShape::EvenTime => (1.0, semis, semis.abs() / ms),
+            GlideShape::EvenSpeed => (1.0, semis, 12.0 / ms),
+        };
+        let detune = self.param(s, SParam::Detune);
+        let vel_oct = if s.filter.vel_oct.is_finite() { s.filter.vel_oct.clamp(0.0, 10.0) * (vel as f64 / 127.0 - 1.0) } else { 0.0 };
+        let track = if s.filter.keytrack.is_finite() { s.filter.keytrack.clamp(-2.0, 2.0) * (key as f64 - 60.0) / 12.0 } else { 0.0 };
+        let hold = s.hold_ms > 0.0;
+        for i in 0..copies {
+            let (cents, side) = s.unison.copy(i, detune);
+            let p = (side + roll.pan).clamp(-1.0, 1.0) as f32;
+            let mut v = Voice {
+                key,
+                buf: buf.clone(),
+                pos,
+                step: step * 2f64.powf((cents + roll.cents) / 1200.0),
+                glide,
+                glide_semis,
+                glide_rate,
+                glided: from.is_some(),
+                note: n,
+                copy: i as u8,
+                pan: [(1.0 - p).min(1.0), (1.0 + p).min(1.0)],
+                off: None,
+                env_pitch: 1.0,
+                env_g: 0.0,
+                cut_mul: 2f64.powf(vel_oct + track),
+                held: 0.0,
+                bend: 1.0,
+                dir: 1.0,
+                turned: false,
+                gain: gain as f32,
+                stage: if attack_ms > 0.0 { Stage::Attack } else if hold { Stage::Hold } else if decay_ms > 0.0 { Stage::Decay } else { Stage::Sustain },
+                env: if attack_ms > 0.0 { 0.0 } else { 1.0 },
+                cut: None,
+                fade_in: if s.declick_ms > 0.0 && attack_ms <= 0.0 { 0.0 } else { 1.0 },
+                released_by_noteoff: false,
+                loop_a,
+                loop_b,
+                lo,
+                hi,
+                t: 0.0,
+                unit,
+                filt: [[0.0; 2]; 4],
+                sub,
+            };
+            if let Some(o) = carry.and_then(|c| self.voices.iter().find(|o| o.note == c && o.copy == v.copy)) {
+                v.pos = (o.pos / (o.buf.len() as f64).max(1.0) * len).clamp(lo, hi - 1.0);
+                (v.dir, v.turned, v.stage, v.env, v.t, v.held, v.filt) = (o.dir, o.turned, o.stage, o.env, o.t, o.held, o.filt);
+                // the old voice fades out as this one fades in (the two add up to one)
+                v.fade_in = 1.0 / (s.declick_ms.max(0.5) * 0.001 * out_sr).max(1.0);
+            }
+            self.voices.push(v);
+        }
+        while self.voices.len() > 64 * MAX_UNISON {
             self.voices.remove(0);
         }
     }
@@ -635,11 +1102,19 @@ impl SamplerVoices {
                 v.released_by_noteoff = true;
                 let Some(rt) = rt_of(v.sub) else {
                     v.stage = Stage::Release;
+                    v.off = Some(v.t);
                     continue;
                 };
                 let s = rt.settings();
-                if !s.one_shot || s.loop_mode != LoopMode::Off || s.scratch.active() {
+                let looping = s.loop_mode != LoopMode::Off;
+                if looping && s.loop_exit {
+                    v.dir = 1.0;
+                }
+                if !s.one_shot || (looping && !s.loop_exit) || s.scratch.active() {
                     v.stage = Stage::Release;
+                    v.off = Some(v.t);
+                } else if looping {
+                    v.off = Some(v.t);
                 }
             }
         }
@@ -700,6 +1175,27 @@ impl SamplerVoices {
             t = next;
         }
         self.voices.retain(|v| v.stage != Stage::Done);
+        if !self.offline {
+            self.show_heads(rt_of);
+        }
+    }
+
+    /// Tell the display where the voices are.
+    fn show_heads<'a>(&mut self, rt_of: &dyn Fn(u8) -> Option<&'a SamplerRt>) {
+        for sub in 0..=MAX_SUBS as u8 {
+            let any = self.voices.iter().any(|v| v.sub == sub);
+            if !any && !self.shown[sub as usize] {
+                continue;
+            }
+            self.shown[sub as usize] = any;
+            let Some(rt) = rt_of(sub) else { continue };
+            let mut heads = rt.inner.heads.iter();
+            for v in self.voices.iter().rev().filter(|v| v.sub == sub && v.copy == 0 && v.cut.is_none()) {
+                let Some(h) = heads.next() else { break };
+                h.store(((v.pos / (v.buf.len() as f64).max(1.0)) as f32).to_bits(), Ordering::Relaxed);
+            }
+            heads.for_each(|h| h.store(f32::NAN.to_bits(), Ordering::Relaxed));
+        }
     }
 
     fn render_span(&mut self, rt: &SamplerRt, sub: u8, l: &mut [f32], r: &mut [f32], out_sr: f64) {
@@ -725,7 +1221,9 @@ impl SamplerVoices {
             self.param(s, SParam::Pan).clamp(-1.0, 1.0),
             2f64.powf(self.param(s, SParam::Pitch) / 12.0),
             self.param(s, SParam::Cutoff).clamp(20.0, out_sr * 0.49),
+            sane01(self.param(s, SParam::Drive)),
         ];
+        let driven = target[4] > 0.0 || self.mods[SParam::Drive as usize].is_some();
         let filter_on = s.filter.on || self.mods[SParam::Cutoff as usize].is_some();
         let k = (2.0 - 2.0 * s.filter.reso.clamp(0.0, 1.0) * 0.98) as f32;
         let k = match self.mods[SParam::Resonance as usize] {
@@ -736,22 +1234,30 @@ impl SamplerVoices {
         let a = 1.0 - (-1.0 / (0.005 * out_sr)).exp();
         let n = l.len();
         if self.span.len() < n {
-            self.span.resize(n, [0.0; 5]);
+            self.span.resize(n, Span::default());
         }
         for i in 0..n {
             for j in 0..3 {
                 cur[j] += (target[j] - cur[j]) * a;
             }
+            cur[4] += (target[4] - cur[4]) * a;
             // the cutoff glides in octaves
             cur[3] *= (target[3] / cur[3].max(1.0)).powf(a);
             let pan = cur[1] as f32;
             let g = if filter_on { (std::f64::consts::PI * cur[3] / out_sr).tan() as f32 } else { 0.0 };
-            self.span[i] = [cur[0] as f32, (1.0 - pan).min(1.0), (1.0 + pan).min(1.0), cur[2] as f32, g];
+            let (drive, after) = if driven {
+                let d = 1.0 + 30.0 * (cur[4] * cur[4]) as f32;
+                // (a sound at half level keeps its level)
+                (d, 0.5 / (0.5 * d).tanh())
+            } else {
+                (0.0, 0.0)
+            };
+            self.span[i] = Span { gain: cur[0] as f32, pan: [(1.0 - pan).min(1.0), (1.0 + pan).min(1.0)], pitch: cur[2] as f32, g, cutoff: cur[3] as f32, drive, after };
         }
         self.smooth[sub as usize] = Some(cur);
         let mode = s.filter.mode;
         // one state-variable filter step (per channel)
-        let svf = |st: &mut [f32; 2], x: f32, g: f32| -> f32 {
+        let svf = |st: &mut [f32; 2], x: f32, g: f32, k: f32| -> f32 {
             let a1 = 1.0 / (1.0 + g * (g + k));
             let a2 = g * a1;
             let a3 = g * a2;
@@ -764,21 +1270,49 @@ impl SamplerVoices {
                 FilterMode::LowPass => v2,
                 FilterMode::BandPass => v1,
                 FilterMode::HighPass => x - k * v1 - v2,
+                FilterMode::Notch => x - k * v1,
             }
         };
+        let steep = s.filter.steep;
+        let (penv, fenv) = (&s.pitch_env, &s.filter_env);
+        let (pamt, famt) = (self.param(s, SParam::PitchEnv), self.param(s, SParam::FilterEnv));
+        let bends = (penv.on || self.mods[SParam::PitchEnv as usize].is_some()) && pamt.is_finite();
+        let sweeps = filter_on && (fenv.on || self.mods[SParam::FilterEnv as usize].is_some()) && famt.is_finite();
+        let even = s.glide_shape != GlideShape::Smooth;
+        let hold = s.hold_ms.clamp(0.0, 60_000.0) * 1e-3;
+        let xfade = s.fade_share();
         let span = &self.span;
         for v in self.voices.iter_mut().filter(|v| v.sub == sub) {
             let nch = v.buf.num_channels().max(1);
+            let own_g = sweeps || (filter_on && (v.cut_mul - 1.0).abs() > 1e-9);
             for i in 0..n {
                 if v.stage == Stage::Done {
                     break;
                 }
-                let [gm, pl, pr, pitch, fg] = span[i];
+                let sp = span[i];
+                // envelopes and the filter that follows them, every few samples
+                if i % 8 == 0 {
+                    if bends {
+                        v.env_pitch = 2f64.powf(pamt * penv.at(v.t, v.off) / 12.0);
+                    }
+                    if own_g {
+                        let oct = if sweeps { famt * fenv.at(v.t, v.off) } else { 0.0 };
+                        let hz = (sp.cutoff as f64 * v.cut_mul * 2f64.powf(oct)).clamp(20.0, out_sr * 0.45);
+                        v.env_g = (std::f64::consts::PI * hz / out_sr).tan() as f32;
+                    }
+                }
+                let fg = if own_g { v.env_g } else { sp.g };
                 match v.stage {
                     Stage::Attack => {
                         v.env += att;
                         if v.env >= 1.0 {
                             v.env = 1.0;
+                            v.stage = if hold > 0.0 { Stage::Hold } else if decay_ms > 0.0 { Stage::Decay } else { Stage::Sustain };
+                        }
+                    }
+                    Stage::Hold => {
+                        v.held += dt;
+                        if v.held >= hold {
                             v.stage = if decay_ms > 0.0 { Stage::Decay } else { Stage::Sustain };
                         }
                     }
@@ -811,15 +1345,34 @@ impl SamplerVoices {
                     }
                     g *= *c;
                 }
-                let g = g as f32 * v.gain * gm;
-                let mut step = v.step * v.bend * pitch as f64;
+                let g = g as f32 * v.gain * sp.gain;
+                let mut step = v.step * v.glide * v.bend * sp.pitch as f64;
+                if v.glide_semis != 0.0 {
+                    step *= 2f64.powf(v.glide_semis / 12.0);
+                }
+                if bends {
+                    step *= v.env_pitch;
+                }
                 if vib {
                     step *= vibrato.ratio(v.t, spb);
                 }
                 let mut out = |v: &mut Voice, a: f32, b: f32| {
-                    let (a, b) = if filter_on { (svf(&mut v.filt[0], a, fg), svf(&mut v.filt[1], b, fg)) } else { (a, b) };
-                    l[i] += a * g * pl;
-                    r[i] += b * g * pr;
+                    let (mut a, mut b) = if filter_on { (svf(&mut v.filt[0], a, fg, k), svf(&mut v.filt[1], b, fg, k)) } else { (a, b) };
+                    if filter_on && steep {
+                        (a, b) = (svf(&mut v.filt[2], a, fg, 1.414), svf(&mut v.filt[3], b, fg, 1.414));
+                    }
+                    if driven {
+                        (a, b) = ((a * sp.drive).tanh() * sp.after, (b * sp.drive).tanh() * sp.after);
+                    }
+                    l[i] += a * g * sp.pan[0] * v.pan[0];
+                    r[i] += b * g * sp.pan[1] * v.pan[1];
+                };
+                // the glide moves on
+                let slide = |v: &mut Voice| {
+                    v.glide += (1.0 - v.glide) * glide;
+                    if even && v.glide_semis != 0.0 {
+                        v.glide_semis = if v.glide_semis > 0.0 { (v.glide_semis - v.glide_rate).max(0.0) } else { (v.glide_semis + v.glide_rate).min(0.0) };
+                    }
                 };
                 if scr {
                     // the curve drives the readhead; the edge mode decides what lies outside
@@ -830,7 +1383,7 @@ impl SamplerVoices {
                         let b = if nch > 1 { read(&v.buf.channels[1], p, s.interp, st) } else { a };
                         out(v, a, b);
                     }
-                    v.step += (v.target_step - v.step) * glide;
+                    slide(v);
                     v.pos += step * rate;
                     v.t += dt;
                     // past the end of the curve, moving out of the part for good: finished
@@ -839,13 +1392,41 @@ impl SamplerVoices {
                     }
                     continue;
                 }
-                let a = read(&v.buf.channels[0], v.pos, s.interp, step);
-                let b = if nch > 1 { read(&v.buf.channels[1], v.pos, s.interp, step) } else { a };
+                let mut a = read(&v.buf.channels[0], v.pos, s.interp, step);
+                let mut b = if nch > 1 { read(&v.buf.channels[1], v.pos, s.interp, step) } else { a };
+                let looping = s.loop_mode != LoopMode::Off && !(s.loop_exit && v.off.is_some());
+                if xfade > 0.0 && s.loop_mode == LoopMode::PingPong {
+                    // at a turn, what lies beyond it (mirrored) comes in up to half: the wave
+                    // rounds the corner. Counted on both sides of a turn, so leaving the loop is
+                    // smooth too; the start only turns once the end did.
+                    let x = xfade * (v.loop_b - v.loop_a);
+                    let (da, db) = ((v.pos - v.loop_a).abs(), (v.pos - v.loop_b).abs());
+                    let turn = if db < x { Some((v.loop_b, db)) } else if v.turned && da < x { Some((v.loop_a, da)) } else { None };
+                    if let Some((at, d)) = turn {
+                        let u = 1.0 - d / x;
+                        let w = (0.5 * u * u * (3.0 - 2.0 * u)) as f32;
+                        let p = 2.0 * at - v.pos;
+                        let a2 = read(&v.buf.channels[0], p, s.interp, step);
+                        let b2 = if nch > 1 { read(&v.buf.channels[1], p, s.interp, step) } else { a2 };
+                        a += (a2 - a) * w;
+                        b += (b2 - b) * w;
+                    }
+                } else if xfade > 0.0 && looping {
+                    let len = v.loop_b - v.loop_a;
+                    let x = (v.pos - (v.loop_b - xfade * len)) / (xfade * len);
+                    if x > 0.0 && x < 1.0 {
+                        let (p, w) = (v.pos - len, x as f32);
+                        let a2 = read(&v.buf.channels[0], p, s.interp, step);
+                        let b2 = if nch > 1 { read(&v.buf.channels[1], p, s.interp, step) } else { a2 };
+                        a += (a2 - a) * w;
+                        b += (b2 - b) * w;
+                    }
+                }
                 out(v, a, b);
-                v.step += (v.target_step - v.step) * glide;
+                slide(v);
                 v.pos += step * v.dir;
                 v.t += dt;
-                match s.loop_mode {
+                match if looping { s.loop_mode } else { LoopMode::Off } {
                     LoopMode::Off => {
                         if v.pos >= v.hi - 1.0 {
                             v.stage = Stage::Done;
@@ -860,6 +1441,7 @@ impl SamplerVoices {
                         if v.dir > 0.0 && v.pos >= v.loop_b {
                             v.pos = v.loop_b - (v.pos - v.loop_b);
                             v.dir = -1.0;
+                            v.turned = true;
                         } else if v.dir < 0.0 && v.pos <= v.loop_a {
                             v.pos = v.loop_a + (v.loop_a - v.pos);
                             v.dir = 1.0;
@@ -1049,5 +1631,358 @@ mod tests {
         let rt = SamplerRt::new(sv.clone(), prepare_source(&src, &sv));
         let x = run(&rt, &[MidiEvent::note_on(0, 60, 127)], 1.0);
         assert!(val(&x, 0.25) > val(&whole, 0.25) + 0.05, "ahead after the fast half");
+    }
+
+    fn zero_cross_hz(x: &[f32], a: f64, b: f64) -> f64 {
+        let x = &x[(a * 44100.0) as usize..(b * 44100.0) as usize];
+        x.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as f64 / (b - a)
+    }
+
+    /// Renders with every key waited for; `events` at their offsets (samples).
+    fn offline(s: &SamplerSettings, src: &AudioBuf, events: &[MidiEvent], secs: f64) -> [Vec<f32>; 2] {
+        let rt = SamplerRt::new(s.clone(), prepare_source(src, s));
+        let n = (44100.0 * secs) as usize;
+        let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
+        let mut v = SamplerVoices { spb: 0.5, offline: true, ..Default::default() };
+        let mut t = 0;
+        while t < n {
+            let e = (t + 512).min(n);
+            let ev: Vec<MidiEvent> = events.iter().filter(|x| (t..e).contains(&(x.offset as usize))).map(|x| MidiEvent { offset: x.offset - t as u32, ..*x }).collect();
+            v.render(&rt, &ev, [&mut l[t..e], &mut r[t..e]], 44100.0);
+            t = e;
+        }
+        [l, r]
+    }
+
+    fn clean() -> SamplerSettings {
+        SamplerSettings { root: 60.0, declick_ms: 1.0, release_ms: 5.0, vel_sens: 0.0, ..Default::default() }
+    }
+
+    /// Fit the note and To beats: every pitch engine's keys last exactly as long, on pitch.
+    #[test]
+    fn stretched_to_a_length() {
+        let src = tone(44100, 0.4);
+        for algo in [PitchAlgo::Resample, PitchAlgo::RubberBand, PitchAlgo::Psola, PitchAlgo::VoiceWorld] {
+            for (mode, secs) in [(StretchMode::Note, 0.9), (StretchMode::Beats, 1.0), (StretchMode::Note, 0.25)] {
+                let mut s = clean();
+                s.pitch.algo = algo;
+                s.stretch.mode = mode;
+                s.stretch.beats = 2.0;
+                for key in [60, 67] {
+                    let ev = [MidiEvent::slice(0, key, 0, 0.0, if mode == StretchMode::Note { secs } else { 5.0 }), MidiEvent::note_on(0, key, 127)];
+                    let [x, _] = offline(&s, &src, &ev, 1.5);
+                    let end = x.iter().rposition(|v| v.abs() > 0.02).unwrap() as f64 / 44100.0;
+                    assert!((end - secs).abs() < 0.05, "{algo:?} {mode:?} key {key}: ends at {end}, not {secs}");
+                    let hz = zero_cross_hz(&x, secs * 0.3, secs * 0.7);
+                    let want = 261.63 * 2f64.powf((key as f64 - 60.0) / 12.0);
+                    assert!((hz / want - 1.0).abs() < 0.03, "{algo:?} {mode:?} key {key}: {hz} Hz, not {want}");
+                }
+            }
+        }
+        let mut s = clean();
+        (s.stretch.mode, s.stretch.amount) = (StretchMode::Amount, 2.0);
+        assert_eq!(prepare_source(&src, &s).len(), 2 * src.len());
+    }
+
+    /// Many keys at once give the same sound as one at a time, whatever the engine.
+    #[test]
+    fn keys_side_by_side_sound_the_same() {
+        // (a sound of its own, so no other test has rendered it)
+        let mut src = tone(44100, 0.35);
+        let mut rng = crate::dsp::stretch::Rng(77);
+        src.channels[0].iter_mut().for_each(|v| *v += rng.bi() * 0.02);
+        src.channels.push(src.channels[0].iter().map(|v| v * 0.7).collect());
+        for algo in PitchAlgo::ALL.into_iter().filter(|a| *a != PitchAlgo::Resample) {
+            let mut s = clean();
+            s.pitch.algo = algo;
+            let rt = SamplerRt::new(s.clone(), prepare_source(&src, &s));
+            for k in 55..67 {
+                rt.request(k);
+            }
+            while rt.pending() > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(rt.cached(), 12, "{algo:?}");
+            for k in [55, 58, 66] {
+                let alone = rt.inner.render(&rt.inner.source, (k, 0));
+                assert!(rt.rendered((k, 0)).unwrap().channels == alone.channels, "{algo:?} key {k}");
+            }
+        }
+    }
+
+    /// Keys ahead of time aren't waited for, a played one jumps the queue, and a sampler with
+    /// settings used before has its renders at once.
+    #[test]
+    fn renders_are_ranked_and_kept() {
+        let mut p = HashMap::new();
+        let k = (60, 0);
+        assert!(raise(&mut p, k, Rank::Ahead) && !raise(&mut p, k, Rank::Ahead));
+        assert!(raise(&mut p, k, Rank::Now) && !raise(&mut p, k, Rank::Needed));
+        assert!(matches!(p[&k], Asked::Waiting(Rank::Now)));
+        p.insert(k, Asked::Rendering(Rank::Ahead));
+        assert!(!raise(&mut p, k, Rank::Now) && matches!(p[&k], Asked::Rendering(Rank::Now)));
+
+        let mut src = tone(44100, 0.31);
+        src.channels[0][5] = 0.123;
+        let mut s = clean();
+        s.pitch.algo = PitchAlgo::Spectral;
+        let make = |s: &SamplerSettings| SamplerRt::new(s.clone(), prepare_source(&src, s));
+        let rt = make(&s);
+        rt.request_ahead(58, 62, 0.5);
+        let t = std::time::Instant::now();
+        while rt.cached() < 5 {
+            assert!(t.elapsed().as_secs() < 60);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let first = rt.rendered((62, 0)).unwrap();
+        drop(rt);
+        // two semitones up by the root instead of the key: the same sound, not made again
+        s.root = 58.0;
+        let again = make(&s);
+        assert!(Arc::ptr_eq(&first, &again.inner.render_kept((60, 0))));
+        // sounds that are the same on both sides stay so
+        src.channels.push(src.channels[0].clone());
+        let both = SamplerRt::new(s.clone(), prepare_source(&src, &s)).inner.render_kept((60, 0));
+        assert!(both.num_channels() == 2 && both.channels[0] == both.channels[1] && both.channels[0] == first.channels[0]);
+    }
+
+    /// Live, a length that isn't there yet plays the nearest one of its key.
+    #[test]
+    fn a_new_length_plays_the_nearest() {
+        let src = tone(44100, 0.4);
+        let mut s = clean();
+        s.pitch.algo = PitchAlgo::Psola;
+        s.stretch.mode = StretchMode::Note;
+        let rt = SamplerRt::new(s.clone(), prepare_source(&src, &s));
+        rt.request_note(62, 0.8, 0.5, 0, 0.0, Rank::Needed);
+        while rt.pending() > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let x = run(&rt, &[MidiEvent::slice(0, 62, 0, 0.0, 0.7), MidiEvent::note_on(0, 62, 127)], 0.3);
+        assert!(x.iter().any(|v| v.abs() > 0.1));
+        assert_eq!(rt.cached_keys(), vec![62]);
+    }
+
+    /// Glide works with every engine; a chord doesn't glide from itself; old projects keep
+    /// what they had.
+    #[test]
+    fn glides() {
+        let src = tone(44100, 3.0);
+        let two = |gap: bool| {
+            let mut v = vec![MidiEvent::note_on(0, 60, 127), MidiEvent::note_on(22050, 67, 127)];
+            if gap {
+                v.insert(1, MidiEvent::note_off(8000, 60));
+            }
+            v
+        };
+        for algo in [PitchAlgo::Resample, PitchAlgo::Psola, PitchAlgo::RubberBand] {
+            for shape in GlideShape::ALL {
+                let mut s = SamplerSettings { mono: true, glide_mode: GlideMode::Always, glide_shape: shape, glide_ms: 200.0, ..clean() };
+                s.pitch.algo = algo;
+                let [x, _] = offline(&s, &src, &two(true), 1.6);
+                let (early, late) = (zero_cross_hz(&x, 0.51, 0.55), zero_cross_hz(&x, 1.35, 1.55));
+                assert!((220.0..350.0).contains(&early), "{algo:?} {shape:?}: starts at {early}");
+                assert!((late / 392.0 - 1.0).abs() < 0.03, "{algo:?} {shape:?}: ends at {late}");
+            }
+        }
+        let start = |s: &SamplerSettings, gap: bool| zero_cross_hz(&offline(s, &src, &two(gap), 1.0)[0], 0.51, 0.55);
+        let s = SamplerSettings { mono: true, glide_mode: GlideMode::Overlap, glide_ms: 200.0, ..clean() };
+        assert!(start(&s, false) < 350.0 && start(&s, true) > 365.0, "only overlapping notes");
+        // chords in poly start at their pitches
+        let s = SamplerSettings { glide_mode: GlideMode::Always, glide_ms: 500.0, ..clean() };
+        let [x, _] = offline(&s, &src, &[MidiEvent::note_on(0, 60, 127), MidiEvent::note_on(0, 67, 127), MidiEvent::note_off(1, 60)], 0.4);
+        let hz = zero_cross_hz(&x, 0.05, 0.3);
+        assert!((hz / 392.0 - 1.0).abs() < 0.03, "{hz}");
+        // a project from before the switch
+        let old = |mono: bool, algo: PitchAlgo| {
+            let mut v = serde_json::to_value(SamplerSettings { mono, pitch: PitchParams { algo, ..Default::default() }, ..clean() }).unwrap();
+            for k in ["glide_mode", "glide_shape", "stretch", "legato", "pitch_env", "unison", "chance", "channels", "hold_ms", "loop_fade", "loop_exit", "drive", "fade_in", "fade_out", "filter_env"] {
+                assert!(v.as_object_mut().unwrap().remove(k).is_some());
+            }
+            let mut s: SamplerSettings = serde_json::from_value(v).unwrap();
+            s.sync_interp();
+            s.glide_mode
+        };
+        assert_eq!(old(true, PitchAlgo::Resample), GlideMode::Sounding);
+        assert_eq!(old(true, PitchAlgo::RubberBand), GlideMode::Off);
+        assert_eq!(old(false, PitchAlgo::Resample), GlideMode::Off);
+    }
+
+    /// Legato carries on through the sample, without a click, and lets go with the last key.
+    #[test]
+    fn legato_carries_on() {
+        let n = 44100;
+        let src = AudioBuf { channels: vec![(0..n).map(|i| 0.1 + 0.8 * i as f32 / n as f32).collect()], sample_rate: 44100 };
+        let mut s = SamplerSettings { mono: true, legato: true, ..clean() };
+        let ev = [MidiEvent::note_on(0, 60, 127), MidiEvent::note_on(13230, 60, 127), MidiEvent::note_off(22050, 60)];
+        let [x, _] = offline(&s, &src, &ev, 1.0);
+        assert!((x[17640] - 0.42).abs() < 0.01, "{}", x[17640]);
+        assert!(x[13000..14000].windows(2).all(|w| (w[1] - w[0]).abs() < 0.005), "a click at the change");
+        assert!(x[23000].abs() < 1e-3, "still sounds");
+        s.legato = false;
+        assert!((offline(&s, &src, &ev, 1.0)[0][17640] - 0.18).abs() < 0.01);
+    }
+
+    #[test]
+    fn envelopes_hold_and_drive() {
+        let src = tone(44100, 3.0);
+        let on = [MidiEvent::note_on(0, 60, 127)];
+        let mut s = clean();
+        s.pitch_env = ModEnv { on: true, amount: 12.0, attack_ms: 0.0, decay_ms: 300.0, sustain: 0.0, release_ms: 0.0 };
+        let [x, _] = offline(&s, &src, &on, 1.0);
+        assert!(zero_cross_hz(&x, 0.0, 0.03) > 460.0 && (zero_cross_hz(&x, 0.5, 0.9) / 261.63 - 1.0).abs() < 0.02);
+        // held at full level, then down
+        let s = SamplerSettings { hold_ms: 300.0, decay_ms: 100.0, sustain: 0.0, ..clean() };
+        let [x, _] = offline(&s, &src, &on, 1.0);
+        assert!(peak(&x, 44100.0, 200.0, 290.0) > 0.45 && peak(&x, 44100.0, 450.0, 600.0) < 1e-3);
+        // the filter opens for the start of the note only
+        let mut s = clean();
+        s.filter = SamplerFilter { on: true, cutoff_hz: 40.0, steep: true, ..Default::default() };
+        let [x, _] = offline(&s, &src, &on, 1.0);
+        let shut = peak(&x, 44100.0, 10.0, 60.0);
+        s.filter_env = ModEnv { on: true, amount: 6.0, decay_ms: 200.0, ..Default::default() };
+        let [x, _] = offline(&s, &src, &on, 1.0);
+        assert!(peak(&x, 44100.0, 10.0, 60.0) > 5.0 * shut && peak(&x, 44100.0, 600.0, 900.0) < 0.05);
+        // drive keeps half level where it was and adds harmonics
+        let s = SamplerSettings { drive: 0.6, ..clean() };
+        let [x, _] = offline(&s, &src, &on, 0.5);
+        assert!((peak(&x, 44100.0, 100.0, 400.0) - 0.5).abs() < 0.03);
+        let rms = (x[8000..16000].iter().map(|v| v * v).sum::<f32>() / 8000.0).sqrt();
+        assert!(rms > 0.42, "squarer than a sine: {rms}");
+    }
+
+    /// The jump of a loop that doesn't fit is gone with a crossfade, also when the loop is
+    /// the whole sample; leaving the loop plays the end.
+    #[test]
+    fn loops_fade_and_let_go() {
+        let n = 22050;
+        let src = AudioBuf { channels: vec![(0..n).map(|i| i as f32 / n as f32 - 0.5).collect()], sample_rate: 44100 };
+        let on = [MidiEvent::note_on(0, 60, 127), MidiEvent::note_off(66150, 60)];
+        let jump = |s: &SamplerSettings| offline(s, &src, &on, 1.4)[0][500..].windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+        for (a, b) in [(0.0, 1.0), (0.3, 0.8)] {
+            let mut s = SamplerSettings { loop_mode: LoopMode::Forward, loop_start: a, loop_end: b, ..clean() };
+            assert!(jump(&s) > 0.3);
+            s.loop_fade = 0.3;
+            assert!(jump(&s) < 0.01, "{a}-{b}: {}", jump(&s));
+        }
+        let s = SamplerSettings { loop_mode: LoopMode::Forward, loop_start: 0.2, loop_end: 0.4, loop_exit: true, release_ms: 5000.0, ..clean() };
+        let [x, _] = offline(&s, &src, &[MidiEvent::note_on(0, 60, 127), MidiEvent::note_off(22050, 60)], 1.4);
+        assert!(x[..22050].iter().all(|v| *v <= 0.0), "past the loop before the key was let go");
+        assert!(x[22050..].iter().any(|v| *v > 0.3), "the end never played");
+    }
+
+    /// A ping-pong loop turns without a corner when it fades, from its first pass on, also when
+    /// the loop is the whole sample and when it is left.
+    #[test]
+    fn ping_pong_turns_smoothly() {
+        let n = 22050;
+        let src = AudioBuf { channels: vec![(0..n).map(|i| i as f32 / n as f32 - 0.5).collect()], sample_rate: 44100 };
+        for (a, b) in [(0.0, 1.0), (0.3, 0.6)] {
+            for exit in [false, true] {
+                let mut s = SamplerSettings { loop_mode: LoopMode::PingPong, loop_start: a, loop_end: b, loop_exit: exit, release_ms: 5000.0, ..clean() };
+                let on = [MidiEvent::note_on(0, 60, 127), MidiEvent::note_off(40000, 60)];
+                // the sharpest change of direction (the start's own fade and the let-go aside)
+                let corner = |s: &SamplerSettings| {
+                    let x = &offline(s, &src, &on, 0.88)[0];
+                    x[200..].windows(3).map(|w| (w[2] - 2.0 * w[1] + w[0]).abs()).fold(0.0, f32::max)
+                };
+                let sharp = corner(&s);
+                s.loop_fade = 0.2;
+                let round = corner(&s);
+                assert!(sharp > 5e-5 && round < sharp / 10.0, "{a}-{b} exit {exit}: {sharp} -> {round}");
+            }
+        }
+    }
+
+    /// Unison spreads and counts as one note; chance differs from note to note and repeats.
+    #[test]
+    fn unison_voices_and_chance() {
+        let src = tone(44100, 2.0);
+        let mut s = clean();
+        s.unison = Unison { voices: 4, detune_cents: 30.0, width: 1.0 };
+        s.max_voices = 1;
+        let on = [MidiEvent::note_on(0, 60, 127)];
+        let [l, r] = offline(&s, &src, &on, 1.0);
+        assert!(l.iter().zip(&r).any(|(a, b)| (a - b).abs() > 0.05), "not wide");
+        assert!(peak(&l, 44100.0, 500.0, 900.0) > 0.1);
+        let mut s = clean();
+        s.chance = Chance { volume_db: 12.0, ..Default::default() };
+        let ev: Vec<MidiEvent> = (0..4).flat_map(|i| [MidiEvent::note_on(i * 11025, 60, 127), MidiEvent::note_off(i * 11025 + 8000, 60)]).collect();
+        let [x, _] = offline(&s, &src, &ev, 1.0);
+        let p: Vec<f32> = (0..4).map(|i| peak(&x, 44100.0, i as f64 * 250.0 + 50.0, i as f64 * 250.0 + 150.0)).collect();
+        assert!(p.windows(2).any(|w| (w[0] / w[1] - 1.0).abs() > 0.05), "{p:?}");
+        assert_eq!(x, offline(&s, &src, &ev, 1.0)[0]);
+    }
+
+    /// Settings no one would choose (projects and MCP can hold them) make no NaN and no panic.
+    #[test]
+    fn wild_settings() {
+        let src = tone(44100, 0.3);
+        for w in [f64::NAN, f64::INFINITY, -1e12, 1e12] {
+            let mut s = clean();
+            (s.drive, s.loop_fade, s.hold_ms, s.fade_in, s.fade_out) = (w, w, w, w, w);
+            s.pitch_env = ModEnv { on: true, amount: w.clamp(-96.0, 96.0), attack_ms: w, decay_ms: w, sustain: w, release_ms: w };
+            s.unison = Unison { voices: 1000, detune_cents: 50.0, width: w };
+            s.chance = Chance { pitch_cents: w, start_ms: w, volume_db: w, pan: w };
+            s.stretch.mode = StretchMode::Beats;
+            s.stretch.beats = w;
+            s.loop_mode = LoopMode::Forward;
+            let [x, _] = offline(&s, &src, &[MidiEvent::note_on(0, 60, 127), MidiEvent::note_off(9000, 60)], 0.4);
+            assert!(x.iter().all(|v| v.is_finite()), "{w}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod speed {
+    use super::*;
+
+    /// How long keys take (`KARVUS_BENCH=FILE`: a real sample): one key, then two octaves.
+    /// `cargo test --release render_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn render_speed() {
+        let buf = std::env::var("KARVUS_BENCH").ok().and_then(|p| crate::audio::load_file(std::path::Path::new(&p)).ok()).map(|x| x.0).unwrap_or_else(|| {
+            let x: Vec<f32> = (0..44100).map(|i| (1..12).map(|h| (i as f32 * 220.0 * h as f32 * std::f32::consts::TAU / 44100.0).sin() / h as f32).sum::<f32>() * 0.2).collect();
+            AudioBuf { channels: vec![x.clone(), x], sample_rate: 44100 }
+        });
+        println!("{:.2} s, {} channels, the same: {}", buf.duration_secs(), buf.num_channels(), buf.channels.windows(2).all(|c| c[0] == c[1]));
+        let wait = |rt: &SamplerRt| {
+            while rt.pending() > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        for algo in PitchAlgo::ALL {
+            for per_note in [false, true] {
+                let mut s = SamplerSettings { root: 60.0, ..Default::default() };
+                s.pitch.algo = algo;
+                if per_note {
+                    s.stretch.mode = StretchMode::Note;
+                }
+                if !s.needs_render() {
+                    continue;
+                }
+                let rt = SamplerRt::new(s.clone(), prepare_source(&buf, &s));
+                let ask = |k: u8| rt.request_note(k, if per_note { 0.3 + (k % 5) as f64 * 0.17 } else { 0.0 }, 0.5, 0, 0.0, Rank::Needed);
+                let t = std::time::Instant::now();
+                ask(64);
+                wait(&rt);
+                let one = t.elapsed();
+                let t = std::time::Instant::now();
+                for k in 48..72 {
+                    ask(k);
+                }
+                wait(&rt);
+                println!("{:<28}{:<10} one {:>6.0} ms   24 keys {:>6.0} ms", algo.label(), if per_note { "per note" } else { "" }, one.as_secs_f64() * 1e3, t.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        for engine in 0..5 {
+            let mut s = SamplerSettings { root: 60.0, flatten: true, ..Default::default() };
+            s.prep.engine = engine;
+            s.pitch.algo = PitchAlgo::RubberBand;
+            let t = std::time::Instant::now();
+            let _ = prepare_source(&buf, &s);
+            println!("flatten {:<28} {:>6.0} ms", Prep::ENGINES[engine as usize], t.elapsed().as_secs_f64() * 1e3);
+        }
     }
 }

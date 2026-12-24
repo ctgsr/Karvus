@@ -40,7 +40,7 @@ pub fn bottom(app: &mut App, ui: &mut Ui) {
     if open {
         egui::Panel::bottom("daw_dock")
             .resizable(true)
-            .default_size((full * 0.45).clamp(220.0, 460.0))
+            .default_size((full * 0.5).clamp(220.0, 540.0))
             .size_range(TAB_H + 80.0..=(full - 80.0).max(TAB_H + 120.0))
             .frame(frame)
             .show(ui, |ui| contents(app, ui));

@@ -58,6 +58,20 @@ pub fn exe_name(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
+/// This thread's work can wait for the sound's and the window's (threads it starts too on Linux).
+pub fn low_priority() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        // (0: the calling thread)
+        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
 /// Set up the main thread: on Windows, COM in a single-threaded apartment, which many
 /// plugins expect of the thread that loads them (the GUI's event loop agrees with it, and
 /// the CLIs and the `--describe-plugin` child get it too). Also takes the current folder

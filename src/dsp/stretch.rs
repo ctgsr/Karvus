@@ -27,13 +27,29 @@ pub enum StretchAlgo {
     /// Pitch-synchronous OLA: two-period grains at the sound's own period, so pitched sounds
     /// keep their pitch and timbre exactly.
     Psola,
+    // (saved by name, and by index in effects: only append)
+    /// Fixed cycles repeated or skipped: the sound of early hardware samplers.
+    Cyclic,
+    /// Hits keep their speed and move; the tone between them is stretched.
+    HitsTone,
+    /// A phase vocoder with long frames for lows and short ones for highs.
+    MultiRes,
+    /// Cut at the hits: each piece keeps its speed, gaps are filled from its tail.
+    Slices,
+    /// Voice: the WORLD vocoder (pitch, throat and breath stretched apart).
+    VoiceWorld,
+    /// Voice: grains that follow the voice's changing pitch.
+    VoiceGrains,
+    /// Voice: the vowels stretch, consonants keep nearly their length.
+    VoiceSpeech,
 }
 
 impl StretchAlgo {
-    pub const ALL: [StretchAlgo; 10] = [
+    pub const ALL: [StretchAlgo; 17] = [
         StretchAlgo::Resample, StretchAlgo::Ola, StretchAlgo::Wsola, StretchAlgo::PhaseVocoder,
         StretchAlgo::PhaseLocked, StretchAlgo::PvTransient, StretchAlgo::PaulStretch, StretchAlgo::Granular,
-        StretchAlgo::RubberBand, StretchAlgo::Psola,
+        StretchAlgo::RubberBand, StretchAlgo::Psola, StretchAlgo::Cyclic, StretchAlgo::HitsTone, StretchAlgo::MultiRes,
+        StretchAlgo::Slices, StretchAlgo::VoiceWorld, StretchAlgo::VoiceGrains, StretchAlgo::VoiceSpeech,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -47,6 +63,13 @@ impl StretchAlgo {
             StretchAlgo::Granular => "Granular",
             StretchAlgo::RubberBand => "Rubber Band (studio quality)",
             StretchAlgo::Psola => "TD-PSOLA (pitched sounds, exact timbre)",
+            StretchAlgo::Cyclic => "Cyclic (old hardware sampler)",
+            StretchAlgo::HitsTone => "Hits + tone (drums stay sharp)",
+            StretchAlgo::MultiRes => "Multi-resolution vocoder (full mixes)",
+            StretchAlgo::Slices => "Slices (cut at the hits)",
+            StretchAlgo::VoiceWorld => "Voice: WORLD vocoder",
+            StretchAlgo::VoiceGrains => "Voice: grains that follow the pitch",
+            StretchAlgo::VoiceSpeech => "Voice: keep consonants short",
         }
     }
     pub fn from_index(i: usize) -> Self {
@@ -103,7 +126,7 @@ pub fn stretch(buf: &AudioBuf, factor: f64, p: &StretchParams) -> AudioBuf {
         StretchAlgo::Ola | StretchAlgo::Wsola => {
             let n = ((p.window_ms / 1000.0 * sr) as usize).max(64);
             let search = if p.algo == StretchAlgo::Wsola { ((n as f32 / 2.0) * p.jitter.clamp(0.05, 1.0)) as usize } else { 0 };
-            wsola(buf, factor, n, search, out_len)
+            wsola_map(buf, &|t| t as f64 / factor, n, search, out_len)
         }
         StretchAlgo::PhaseVocoder | StretchAlgo::PhaseLocked | StretchAlgo::PvTransient => {
             let mode = match p.algo {
@@ -128,6 +151,19 @@ pub fn stretch(buf: &AudioBuf, factor: f64, p: &StretchParams) -> AudioBuf {
             let hz = super::pitch_detect::analyze(&buf.mono(), buf.sample_rate, &st).summary(super::pitch_detect::Summary::Median);
             let period = hz.map(|h| sr / h).unwrap_or(sr * 0.01).max(16.0);
             buf.map_channels(|_, c| td_psola(c, factor, period, out_len))
+        }
+        StretchAlgo::Cyclic => super::elastic::cyclic(buf, factor, (p.window_ms / 1000.0 * sr) as usize, out_len),
+        StretchAlgo::HitsTone => super::elastic::hits_tone(buf, factor, p.fft_size, p.transient, out_len),
+        StretchAlgo::MultiRes => super::elastic::multi_resolution(buf, factor, p.fft_size, p.transient, out_len),
+        StretchAlgo::Slices => super::elastic::slices(buf, factor, &super::elastic::onsets(&buf.mono(), buf.sample_rate, p.transient), out_len),
+        StretchAlgo::VoiceWorld => {
+            let s = super::voice::Shape { formant: 0.0, breath: 1.0, harmonics: false };
+            super::voice::world(buf, factor, &|_| 1.0, s).unwrap_or_else(|| super::voice::plain_stretch(buf, factor, out_len))
+        }
+        StretchAlgo::VoiceGrains => super::pitch::psola_stretch(buf, factor),
+        StretchAlgo::VoiceSpeech => {
+            let n = ((p.window_ms / 1000.0 * sr) as usize).max(64);
+            super::voice::keep_consonants(buf, factor, n, n / 2, out_len)
         }
     };
     out.resize(out_len);
@@ -187,8 +223,9 @@ fn get(x: &[f32], i: isize) -> f32 {
     if i < 0 || i as usize >= x.len() { 0.0 } else { x[i as usize] }
 }
 
-/// OLA/WSOLA, shared alignment over all channels (keeps stereo image intact).
-fn wsola(buf: &AudioBuf, factor: f64, n: usize, search: usize, out_len: usize) -> AudioBuf {
+/// OLA/WSOLA, shared alignment over all channels (keeps stereo image intact); `at` gives the
+/// input position of an output position.
+pub(super) fn wsola_map(buf: &AudioBuf, at: &dyn Fn(usize) -> f64, n: usize, search: usize, out_len: usize) -> AudioBuf {
     let hs = n / 2;
     let win = hann(n);
     let mono = buf.mono();
@@ -201,7 +238,7 @@ fn wsola(buf: &AudioBuf, factor: f64, n: usize, search: usize, out_len: usize) -
         if out_pos >= out_len {
             break;
         }
-        let nominal = (out_pos as f64 / factor) as isize;
+        let nominal = at(out_pos) as isize;
         let mut best = nominal;
         if search > 0 && k > 0 {
             // natural continuation of previous grain
@@ -251,13 +288,13 @@ fn wsola(buf: &AudioBuf, factor: f64, n: usize, search: usize, out_len: usize) -
 }
 
 #[derive(Clone, Copy)]
-enum PvMode {
+pub(super) enum PvMode {
     Plain,
     Locked,
     Transient(f32),
 }
 
-fn phase_vocoder(x: &[f32], factor: f64, n: usize, overlap: usize, mode: PvMode, out_len: usize) -> Vec<f32> {
+pub(super) fn phase_vocoder(x: &[f32], factor: f64, n: usize, overlap: usize, mode: PvMode, out_len: usize) -> Vec<f32> {
     let n = n.next_power_of_two().max(256);
     let hs = n / overlap;
     let win = hann(n);

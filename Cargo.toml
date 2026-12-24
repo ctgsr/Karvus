@@ -102,3 +102,5 @@ serde_json = "1"
 [patch.crates-io]
 # made to build without LLVM or a download, and to open a single driver
 asio-sys = { path = "third_party/asio-sys" }
+# made to work on several threads at once
+rsworld-sys = { path = "third_party/rsworld-sys" }

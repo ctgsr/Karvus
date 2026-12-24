@@ -3,6 +3,7 @@
 //! (`<device id>/<name>.json` and `video/<name>.json`). Device presets store parameters
 //! by name, like project files, so they survive new parameters.
 
+use crate::daw::sampler::SamplerSettings;
 use crate::plugins::builtin::Shared;
 use crate::video::fx::{VideoFx, VideoFxType};
 use anyhow::{anyhow, Result};
@@ -150,6 +151,110 @@ pub fn delete_device(device: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------- samplers
+
+/// How a sampler plays, without what belongs to its sample.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SamplerPreset {
+    pub name: String,
+    /// Settings by name; any not listed take their default.
+    pub settings: serde_json::Value,
+    #[serde(skip)]
+    pub user: bool,
+}
+
+/// Settings that belong to the sample: presets leave them as they are.
+const OF_THE_SAMPLE: [&str; 13] = ["root", "transpose", "fine_cents", "start", "end", "reverse", "loop_start", "loop_end", "syllables", "channels", "fade_in", "fade_out", "volume_db"];
+
+/// `patch` put into `v`, objects field by field.
+pub fn merge(v: &mut serde_json::Value, patch: &serde_json::Value) {
+    match (v, patch) {
+        (serde_json::Value::Object(a), serde_json::Value::Object(b)) => {
+            for (k, x) in b {
+                merge(a.entry(k.clone()).or_insert(serde_json::Value::Null), x);
+            }
+        }
+        (v, x) => *v = x.clone(),
+    }
+}
+
+pub fn factory_samplers() -> Vec<SamplerPreset> {
+    use serde_json::json;
+    let p = |name: &str, settings: serde_json::Value| SamplerPreset { name: name.into(), settings, user: false };
+    let rb = json!({ "algo": "RubberBand" });
+    vec![
+        p("Plain sample", json!({})),
+        p("Fit every note", json!({ "pitch": rb, "stretch": { "mode": "Note" } })),
+        p("YTPMV lead (flat, legato glide)", json!({ "pitch": rb, "flatten": true, "mono": true, "legato": true, "glide_mode": "Overlap", "glide_shape": "EvenTime", "glide_ms": 70.0 })),
+        p("Voice: clear words", json!({ "pitch": { "algo": "VoiceClear" }, "stretch": { "mode": "Note", "engine": { "algo": "VoiceSpeech" } } })),
+        p("Voice: smooth singer", json!({ "pitch": { "algo": "VoiceWorld" }, "stretch": { "mode": "Note", "engine": { "algo": "VoiceWorld" } }, "vibrato": { "on": true, "depth_cents": 25.0, "rate_hz": 5.5, "delay_ms": 350.0 } })),
+        p("Voice: whisper", json!({ "pitch": { "algo": "VoiceWorld", "breath": 3.0 } })),
+        p("Voice: giant", json!({ "pitch": { "algo": "VoiceFilter", "formant_shift": -5.0 } })),
+        p("Voice: tiny", json!({ "pitch": { "algo": "VoiceWorld", "formant_shift": 5.0 } })),
+        p("Gliding bass", json!({ "mono": true, "legato": true, "glide_mode": "Always", "glide_ms": 90.0, "drive": 0.35, "filter": { "on": true, "cutoff_hz": 700.0, "reso": 0.3, "steep": true, "keytrack": 0.5 }, "filter_env": { "on": true, "amount": 2.0, "decay_ms": 250.0 } })),
+        p("Drum with a pitch drop", json!({ "one_shot": true, "cut_itself": true, "pitch_env": { "on": true, "amount": 24.0, "decay_ms": 90.0 } })),
+        p("Scoop up into the note", json!({ "pitch_env": { "on": true, "amount": -5.0, "decay_ms": 110.0 } })),
+        p("Wide pad", json!({ "unison": { "voices": 6, "detune_cents": 28.0, "width": 1.0 }, "loop_mode": "Forward", "loop_fade": 0.35, "attack_ms": 350.0, "release_ms": 900.0 })),
+        p("Super stack lead", json!({ "unison": { "voices": 7, "detune_cents": 45.0, "width": 0.9 }, "drive": 0.15 })),
+        p("Plucks", json!({ "decay_ms": 220.0, "sustain": 0.0, "filter": { "on": true, "cutoff_hz": 500.0, "reso": 0.25 }, "filter_env": { "on": true, "amount": 4.5, "decay_ms": 160.0 } })),
+        p("Old hardware stretch", json!({ "stretch": { "mode": "Note", "engine": { "algo": "Cyclic", "window_ms": 45.0 } } })),
+        p("Human repeats", json!({ "chance": { "pitch_cents": 9.0, "start_ms": 4.0, "volume_db": 2.5, "pan": 0.12 } })),
+    ]
+}
+
+fn sampler_dir() -> PathBuf {
+    dir().join("sampler")
+}
+
+pub fn samplers() -> Vec<SamplerPreset> {
+    let mut v = factory_samplers();
+    let mut user: Vec<SamplerPreset> = std::fs::read_dir(sampler_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .filter_map(|t| serde_json::from_str::<SamplerPreset>(&t).ok())
+        .map(|c| SamplerPreset { user: true, ..c })
+        .collect();
+    user.sort_by_key(|c| c.name.to_lowercase());
+    v.extend(user);
+    v
+}
+
+/// The preset's sound with `s`'s own sample settings.
+pub fn apply_sampler(s: &mut SamplerSettings, p: &SamplerPreset) -> Result<()> {
+    let own = serde_json::to_value(&*s)?;
+    let mut v = serde_json::to_value(SamplerSettings::default())?;
+    merge(&mut v, &p.settings);
+    for k in OF_THE_SAMPLE {
+        if let Some(x) = own.get(k) {
+            v[k] = x.clone();
+        }
+    }
+    if own.get("syllables").is_none() {
+        v.as_object_mut().map(|o| o.remove("syllables"));
+    }
+    *s = serde_json::from_value(v)?;
+    s.sync_interp();
+    Ok(())
+}
+
+pub fn save_sampler(name: &str, s: &SamplerSettings) -> Result<()> {
+    std::fs::create_dir_all(sampler_dir())?;
+    let mut settings = serde_json::to_value(s)?;
+    if let Some(o) = settings.as_object_mut() {
+        o.retain(|k, _| !OF_THE_SAMPLE.contains(&k.as_str()));
+    }
+    let p = SamplerPreset { name: name.trim().into(), settings, user: true };
+    std::fs::write(sampler_dir().join(file_name(name)?), serde_json::to_string_pretty(&p)?)?;
+    Ok(())
+}
+
+pub fn delete_sampler(name: &str) -> Result<()> {
+    std::fs::remove_file(sampler_dir().join(file_name(name)?))?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------- video chains
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -229,6 +334,29 @@ pub fn delete_chain(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every factory sampler preset names real settings, and leaves the sample's own alone.
+    #[test]
+    fn sampler_presets_are_valid() {
+        let own = SamplerSettings { root: 48.5, end: 0.7, volume_db: -3.0, mono: true, ..Default::default() };
+        let all = serde_json::to_value(SamplerSettings::default()).unwrap();
+        fn known(a: &serde_json::Value, b: &serde_json::Value, at: &str) {
+            if let (Some(a), Some(b)) = (a.as_object(), b.as_object()) {
+                for (k, v) in b {
+                    known(a.get(k).unwrap_or_else(|| panic!("no setting {at}{k}")), v, &format!("{at}{k}."));
+                }
+            }
+        }
+        for p in factory_samplers() {
+            known(&all, &p.settings, "");
+            let mut s = own.clone();
+            apply_sampler(&mut s, &p).unwrap_or_else(|e| panic!("{}: {e}", p.name));
+            assert_eq!((s.root, s.end, s.volume_db), (48.5, 0.7, -3.0));
+            if p.name != "Plain sample" {
+                assert_ne!(s, SamplerSettings { root: 48.5, end: 0.7, volume_db: -3.0, ..Default::default() }, "{} does nothing", p.name);
+            }
+        }
+    }
 
     /// Every factory preset names real parameters.
     #[test]

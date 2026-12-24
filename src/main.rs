@@ -88,6 +88,10 @@ fn main() {
         .with_app_id("karvus")
         .with_inner_size([1400.0, 860.0])
         .with_min_inner_size([900.0, 560.0]);
+    // GUI checks on a virtual screen, where nothing makes a window full size: KARVUS_SIZE=1920x1080
+    if let Some((w, h)) = std::env::var("KARVUS_SIZE").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)))) {
+        viewport = viewport.with_inner_size([w, h]);
+    }
     viewport = match settings::load().window {
         settings::WindowMode::Fullscreen => viewport.with_fullscreen(true),
         settings::WindowMode::Maximized => viewport.with_maximized(true),
@@ -347,6 +351,31 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
                 if let Some(o) = args.get(2) {
                     let path = format!("{o}_{:?}.wav", algo);
                     audio::save_wav(std::path::Path::new(&path), &out, audio::WavFormat::Pcm16, &Default::default())?;
+                }
+            }
+            // every stretch engine, fitting the sample to a note: does it end there, on pitch?
+            println!("fitted to a note of 1.5 s:");
+            for algo in dsp::stretch::StretchAlgo::ALL {
+                let mut st = SamplerSettings { root, release_ms: 5.0, ..Default::default() };
+                st.stretch.mode = daw::voicing::StretchMode::Note;
+                st.stretch.engine.algo = algo;
+                let key = root.round() as u8;
+                let rt = SamplerRt::new(st.clone(), prepare_source(&buf, &st));
+                let mut p = Project { bpm: 120.0, ..Default::default() };
+                let tid = p.add_track(TrackKind::Instrument, "s");
+                let t = p.track_mut(tid).unwrap();
+                t.instruments = vec![InstSlot::new(77, InstKind::Sampler(Box::new(Sampler { rt: Some(rt), ..Default::default() })))];
+                let notes = vec![Note { start: 0.0, len: 3.0, key, vel: 127, ..Default::default() }];
+                t.clips.push(Clip { id: 99, name: "note".into(), start: 0.0, len: 4.0, data: ClipData::Midi(notes), ..Default::default() });
+                let t0 = std::time::Instant::now();
+                let out = daw::engine::Shared::offline(sr).render_offline(&p.snapshot(), sr as u64 * 2, &|_| {});
+                let ms = t0.elapsed().as_millis();
+                let x = out.mono();
+                let end = x.iter().rposition(|v| v.abs() > 0.01 * out.peak()).unwrap_or(0) as f64 / sr as f64;
+                let cents = dsp::pitch_detect::analyze(&x, sr, &Default::default()).summary(dsp::pitch_detect::Summary::Median).map(|h| format!("{:+.1}c", (dsp::notes::hz_to_midi(h as f64, 440.0) - key as f64) * 100.0));
+                println!("{:<40} {ms:>5} ms, sounds until {end:.2} s, {}, peak {:.2}", algo.label(), cents.unwrap_or("no pitch".into()), out.peak());
+                if let Some(o) = args.get(2) {
+                    audio::save_wav(std::path::Path::new(&format!("{o}_fit_{algo:?}.wav")), &out, audio::WavFormat::Pcm16, &Default::default())?;
                 }
             }
             if let Some(plug) = args.get(3) {

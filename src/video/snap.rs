@@ -437,6 +437,8 @@ impl VideoSnap {
                                 Speed::FollowPitch => true,
                                 Speed::Still => false,
                             };
+                            // events of notes that may carry on where the last one was: (event, the note's end)
+                            let mut legato: Vec<(usize, f64)> = Vec::new();
                             for c in t.clips.iter().filter(|c| !c.muted) {
                                 if !c.is_midi() {
                                     continue;
@@ -453,6 +455,19 @@ impl VideoSnap {
                                             None => n.key as f64 + slot.transpose as f64 - 60.0,
                                         };
                                         e.rate = 2f64.powf(semis / 12.0);
+                                    }
+                                    // a stretched sample: its picture is slower or faster by as much
+                                    if let (true, Some(dur), Some(sm)) = (matches!(v.speed, Speed::Auto | Speed::FollowPitch), dur, sm) {
+                                        let st = &sm.settings;
+                                        let whole = dur * (st.end - st.start).abs();
+                                        let (fa, fb) = st.syllable_span(n.syl);
+                                        let spb = 60.0 / tm.bpm(c.start + n.start).max(1.0);
+                                        if let Some(f) = st.stretch.fixed() {
+                                            e.rate /= f;
+                                        } else if let Some(f) = st.stretch.factor(end - start, spb, (fb - fa) * (1.0 - n.syl_off.clamp(0.0, 1.0) as f64) * whole, whole) {
+                                            // (made to the length whatever the key)
+                                            e.rate = if st.pitch.algo == PitchAlgo::Resample { 1.0 } else { e.rate } / f;
+                                        }
                                     }
                                     if let (true, Some(dur), Some(sm)) = (v.sync_sampler, dur, sm) {
                                         let st = &sm.settings;
@@ -485,7 +500,20 @@ impl VideoSnap {
                                         e.rate = 0.0;
                                         e.mods = None;
                                     }
+                                    if sm.is_some_and(|s| s.settings.mono && s.settings.legato && !s.settings.scratch.active()) && v.sync_sampler {
+                                        legato.push((events.len(), if n.syl == 0 && n.syl_off <= 0.0 { end } else { -end }));
+                                    }
                                     events.push(e);
+                                }
+                            }
+                            // legato: an overlapping note shows the picture on from where it was
+                            // (one that picks a syllable starts there: its end is negative here)
+                            legato.sort_by(|a, b| events[a.0].start.total_cmp(&events[b.0].start));
+                            for w in legato.windows(2) {
+                                let ((p, p_end), (i, i_end)) = (w[0], w[1]);
+                                let at = events[i].start;
+                                if i_end > 0.0 && p_end.abs() > at + 1e-6 && at > events[p].start {
+                                    events[i].src_start = events[p].src_time(at);
                                 }
                             }
                         }
@@ -585,6 +613,41 @@ mod tests {
         ];
         tr.clips.push(Clip { id: 99, name: "c".into(), start: 4.0, len: 4.0, data: ClipData::Midi(notes), muted: false, pattern: 0, ..Default::default() });
         (p, t)
+    }
+
+    /// A stretched sample slows its picture by as much; legato carries the picture on.
+    #[test]
+    fn stretch_and_legato_reach_the_video() {
+        use crate::daw::voicing::StretchMode;
+        let (mut p, t) = project();
+        let set = |p: &mut Project, f: &dyn Fn(&mut crate::daw::sampler::SamplerSettings)| f(&mut p.track_mut(t).unwrap().instruments[0].sampler_mut().unwrap().settings);
+        let ev = |p: &Project| VideoSnap::build(p).layer(t).unwrap().events.to_vec();
+        // the notes last 0.5 and 0.25 s, the sample 1 s: both keys show all of it
+        set(&mut p, &|s| s.stretch.mode = StretchMode::Note);
+        assert_eq!(ev(&p).iter().map(|e| e.rate).collect::<Vec<_>>(), vec![2.0, 4.0]);
+        set(&mut p, &|s| {
+            s.stretch.mode = StretchMode::Amount;
+            s.stretch.amount = 2.0;
+        });
+        // resampled keys follow the pitch too: an octave up is twice as fast
+        assert_eq!(ev(&p).iter().map(|e| e.rate).collect::<Vec<_>>(), vec![0.5, 1.0]);
+        set(&mut p, &|s| {
+            s.stretch.mode = StretchMode::Beats;
+            s.stretch.beats = 4.0;
+            s.reverse = true;
+        });
+        assert_eq!(ev(&p)[0].rate, -0.5);
+        set(&mut p, &|s| {
+            *s = Default::default();
+            (s.mono, s.legato) = (true, true);
+        });
+        if let ClipData::Midi(n) = &mut p.track_mut(t).unwrap().clips[0].data {
+            n[1].start = 0.5;
+        }
+        let e = ev(&p);
+        assert!((e[1].src_start - 0.25).abs() < 1e-9, "{}", e[1].src_start);
+        set(&mut p, &|s| s.legato = false);
+        assert_eq!(ev(&p)[1].src_start, 0.0);
     }
 
     /// An audio clip's fades reach its picture: a note fade as long as each, in seconds.

@@ -2,9 +2,11 @@
 pub mod bend;
 pub mod clean;
 pub mod effects;
+pub mod elastic;
 pub mod fft;
 pub mod harmonic;
 pub mod loudness;
+pub mod memo;
 pub mod notes;
 pub mod pitch;
 pub mod pitch_detect;
@@ -15,4 +17,5 @@ pub mod shape;
 pub mod shaper;
 pub mod stretch;
 pub mod tune;
+pub mod voice;
 pub mod world;

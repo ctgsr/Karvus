@@ -136,6 +136,19 @@ pub fn knob(ui: &mut Ui, v: &mut f32, min: f32, max: f32, zero: f32, size: f32) 
         *v = zero;
         r.mark_changed();
     }
+    // right-click: type it, as L / R for one around a centre, else in percent
+    let mut x = *v as f64;
+    let (a, b) = (min as f64, max as f64);
+    let text = |v: f64| match min < 0.0 {
+        true if v.abs() < 0.005 => "C".into(),
+        true if v < 0.0 => format!("L{:.0}", -v * 100.0),
+        true => format!("R{:.0}", v * 100.0),
+        false => format!("{:.0}%", v * 100.0),
+    };
+    if crate::ui::widgets::type_in(ui, &r, &mut x, a, b, &|t| a + (b - a) * t, &text) {
+        *v = x as f32;
+        r.mark_changed();
+    }
     let p = ui.painter();
     let c = rect.center();
     let scale = size;

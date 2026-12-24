@@ -2,6 +2,7 @@
 //! `DawState` (the open project in a running Karvus, or one loaded headless) and is one undo
 //! step. Tracks are named by id or by name, notes by MIDI number or note name.
 
+use crate::presets::merge;
 use super::song;
 use crate::daw::project::{ClipData, InstKind, Note, TrackKind};
 use crate::daw::DawState;
@@ -192,15 +193,15 @@ pub fn all() -> &'static [Tool] {
         },
         Tool {
             name: "get_sampler",
-            description: "A sampler's settings (the track's first sampler, or instrument id; sub 0 = the main sample, 1.. = a sub-sampler): root, flatten (autotune the sample flat onto its root), loop_mode (Off, Forward, PingPong) with loop_start / loop_end (0..1 of the region), start / end (region, 0..1), one_shot, cut_itself, attack_ms / decay_ms / sustain / release_ms, volume_db, pan, keytrack, pitch (pitch engine), vibrato, scratch, filter…",
+            description: "A sampler's settings (the track's first sampler, or instrument id; sub 0 = the main sample, 1.. = a sub-sampler): root, flatten (autotune the sample flat onto its root), loop_mode (Off, Forward, PingPong) with loop_start / loop_end (0..1 of the region), start / end (region, 0..1), one_shot, cut_itself, attack_ms / decay_ms / sustain / release_ms, volume_db, pan, keytrack, pitch (pitch engine: algo, formant_shift in semitones, breath), stretch, glide_mode, legato, pitch_env, filter_env, unison, vibrato, scratch, filter… (set_sampler explains them)",
             schema: || obj(json!({ "track": track_arg(), "instrument": { "type": "integer" }, "sub": { "type": "integer" } }), &["track"]),
             run: get_sampler,
             edits: false,
         },
         Tool {
             name: "set_sampler",
-            description: "Change a sampler's settings: settings is an object with the fields to change, as get_sampler shows them (nested objects merge), e.g. {\"flatten\": true, \"loop_mode\": \"PingPong\", \"loop_start\": 0.3, \"loop_end\": 0.8, \"release_ms\": 80}. sub: 0 = the main sample (default), 1.. = a sub-sampler, \"all\" = every one. Settings that change the rendered sound (flatten, pitch engine, region…) re-render in the background.",
-            schema: || obj(json!({ "track": track_arg(), "instrument": { "type": "integer" }, "sub": { "type": ["integer", "string"] }, "settings": { "type": "object" } }), &["track", "settings"]),
+            description: "Change a sampler's settings: settings is an object with the fields to change, as get_sampler shows them (nested objects merge), e.g. {\"flatten\": true, \"loop_mode\": \"PingPong\", \"loop_start\": 0.3, \"loop_end\": 0.8, \"release_ms\": 80}. sub: 0 = the main sample (default), 1.. = a sub-sampler, \"all\" = every one. preset: start from a sampler preset by name (a wrong name lists them); settings then change it. stretch: {mode: Off | Amount (amount times as long) | Beats (beats long, follows the tempo) | Note (as long as each note), engine: {algo, …}}: the pitch stays and the video follows. Stretch algos: Resample, Ola, Wsola, PhaseVocoder, PhaseLocked, PvTransient, PaulStretch, Granular, RubberBand, Psola, Cyclic (old hardware), HitsTone, MultiRes, Slices, VoiceWorld, VoiceGrains, VoiceSpeech (vowels stretch, consonants stay short). Pitch algos: Resample, StretchResample, Psola, Spectral, FrequencyShift, RubberBand, Harmonic, ZeroPadded, and for voices VoiceWorld, VoiceHarmonics, VoiceFilter, VoiceClear (consonants left alone). glide_mode: Off | Always | Sounding | Overlap, glide_shape: Smooth | EvenTime | EvenSpeed, glide_ms; mono with legato carries on through the sample. hold_ms; pitch_env (amount in semitones) and filter_env (octaves): {on, amount, attack_ms, decay_ms, sustain, release_ms}. unison {voices 1-8, detune_cents, width}, chance {pitch_cents, start_ms, volume_db, pan} (random per note), drive (0-1), loop_fade (0-0.5 of the loop), loop_exit (letting go plays the end), fade_in / fade_out (shares of the region), channels: Stereo | Mono | Left | Right | Swap | Sides. Settings that change the rendered sound (flatten, pitch engine, region…) re-render in the background.",
+            schema: || obj(json!({ "track": track_arg(), "instrument": { "type": "integer" }, "sub": { "type": ["integer", "string"] }, "settings": { "type": "object" }, "preset": { "type": "string" } }), &["track"]),
             run: set_sampler,
             edits: true,
         },
@@ -936,26 +937,22 @@ fn unknown_key(base: &Value, patch: &Value, at: &str) -> Option<String> {
     })
 }
 
-/// `patch` merged into `base`: objects key by key, anything else replaced.
-fn merge(base: &mut Value, patch: &Value) {
-    match (base, patch) {
-        (Value::Object(b), Value::Object(p)) => {
-            for (k, v) in p {
-                match b.get_mut(k) {
-                    Some(old) => merge(old, v),
-                    None => {
-                        b.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-        }
-        (b, p) => *b = p.clone(),
-    }
-}
-
 fn set_sampler(c: &mut Ctx, a: &Value) -> Result<Value> {
     let (t, slot) = sampler_slot(c.daw, a)?;
-    let patch = a.get("settings").filter(|v| v.is_object()).ok_or_else(|| anyhow!("settings must be an object"))?;
+    let none = json!({});
+    let patch = match a.get("settings").filter(|v| !v.is_null()) {
+        Some(v) if v.is_object() => v,
+        Some(_) => bail!("settings must be an object"),
+        None if a.get("preset").is_some() => &none,
+        None => bail!("give settings (an object), a preset, or both"),
+    };
+    let preset = match str_arg(a, "preset") {
+        Some(n) => {
+            let all = crate::presets::samplers();
+            Some(all.iter().find(|p| p.name.eq_ignore_ascii_case(n)).cloned().ok_or_else(|| anyhow!("no sampler preset {n}: there are {}", all.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")))?)
+        }
+        None => None,
+    };
     if let Some(Value::Object(p)) = Some(patch) {
         if p.contains_key("syllables") {
             bail!("syllables are set in the sampler panel");
@@ -971,7 +968,11 @@ fn set_sampler(c: &mut Ctx, a: &Value) -> Result<Value> {
     let mut new = Vec::new();
     for &u in &units {
         let unit = s.unit(u).ok_or_else(|| anyhow!("no sub-sampler {u}"))?;
-        let mut v = serde_json::to_value(&unit.settings)?;
+        let mut base = unit.settings.clone();
+        if let Some(p) = &preset {
+            crate::presets::apply_sampler(&mut base, p)?;
+        }
+        let mut v = serde_json::to_value(&base)?;
         if let Some(k) = unknown_key(&v, patch, "") {
             bail!("a sampler has no setting {k}");
         }

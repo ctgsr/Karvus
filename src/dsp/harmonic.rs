@@ -9,8 +9,8 @@
 //!
 //! Both finish with a short-term loudness match to the input.
 
-use super::fft::{hann, Fft, C32};
-use super::pitch_detect::{analyze, DetectSettings, PitchTrack};
+use super::fft::{size, hann, Fft, C32};
+use super::pitch_detect::{analyze_kept, DetectSettings, PitchTrack};
 use std::f32::consts::PI;
 
 const TAU: f32 = 2.0 * PI;
@@ -57,20 +57,26 @@ fn match_loudness(orig: &[f32], y: &[f32], win: usize, hop: usize, gmax: f64) ->
 }
 
 /// Voicing per position: the pitch track's frame at `pos` is voiced.
-fn track_for(x: &[f32], sr: u32) -> PitchTrack {
+pub fn track_for(x: &[f32], sr: u32) -> std::sync::Arc<PitchTrack> {
     let st = DetectSettings { min_hz: 50.0, max_hz: 2000.0, ..Default::default() };
-    analyze(x, sr, &st)
+    analyze_kept(x, sr, &st)
 }
 
 /// Peak-region (harmonic) pitch shift. `ratio_at(pos)` is the frequency ratio at an input
 /// sample; unvoiced frames pass through.
-pub fn harmonic_shift(x: &[f32], sr: u32, ratio_at: &dyn Fn(usize) -> f64, preserve_formants: bool) -> Vec<f32> {
+pub fn harmonic_shift(x: &[f32], sr: u32, ratio_at: &(dyn Fn(usize) -> f64 + Sync), preserve_formants: bool) -> Vec<f32> {
+    harmonic_shift_as(x, &track_for(x, sr), sr, ratio_at, preserve_formants)
+}
+
+/// `harmonic_shift` with the pitch from elsewhere: for a part of a voice (its source without
+/// the formants) that has too little left to tell.
+pub fn harmonic_shift_as(x: &[f32], voice: &PitchTrack, sr: u32, ratio_at: &(dyn Fn(usize) -> f64 + Sync), preserve_formants: bool) -> Vec<f32> {
     let (n, hop) = (2048usize, 128usize);
     let len = x.len();
     if len < 256 {
         return x.to_vec();
     }
-    let track = track_for(x, sr);
+    let track = voice;
     let win = hann(n);
     let mut fft = Fft::new(n);
     let mut efft = Fft::new(n);
@@ -80,7 +86,10 @@ pub fn harmonic_shift(x: &[f32], sr: u32, ratio_at: &dyn Fn(usize) -> f64, prese
     let mut ifr = vec![0.0f32; n];
     let mut out = vec![0.0f32; len + 2 * n];
     let mut norm = vec![0.0f32; len + 2 * n];
-    let mut prev_phase = vec![0.0f32; bins];
+    // (angles are only worked out at the peaks: they cost more than the FFTs)
+    let mut prev = vec![C32::new(0.0, 0.0); bins];
+    let mut mag = vec![0.0f32; bins];
+    let mut new_spec = vec![C32::new(0.0, 0.0); bins];
     let mut prev_peaks: Vec<(usize, f32)> = Vec::new(); // (dest bin, synthesis phase)
     let mut center: isize = 0;
     let bin_hz = sr as f32 / n as f32;
@@ -91,21 +100,20 @@ pub fn harmonic_shift(x: &[f32], sr: u32, ratio_at: &dyn Fn(usize) -> f64, prese
             frame[i] = if j >= 0 && (j as usize) < len { x[j as usize] * win[i] } else { 0.0 };
         }
         fft.forward(&frame, &mut spec);
-        let mag: Vec<f32> = spec.iter().map(|c| c.norm()).collect();
-        let phase: Vec<f32> = spec.iter().map(|c| c.arg()).collect();
+        for (m, c) in mag.iter_mut().zip(&spec) {
+            *m = size(c);
+        }
         let pos = center.clamp(0, len as isize - 1) as usize;
         let f0 = track.hz_at(pos);
         let r = ratio_at(pos).clamp(0.05, 20.0) as f32;
-        let mut new_spec = vec![C32::new(0.0, 0.0); bins];
+        new_spec.fill(C32::new(0.0, 0.0));
         let mut peaks_now = Vec::new();
         if let (Some(f0), true) = (f0, (r - 1.0).abs() > 1e-4) {
-            // true frequency (bins) per bin from the phase advance
-            let tb: Vec<f32> = (0..bins)
-                .map(|b| {
-                    let expected = TAU * b as f32 * hop as f32 / n as f32;
-                    b as f32 + princarg(phase[b] - prev_phase[b] - expected) * n as f32 / (TAU * hop as f32)
-                })
-                .collect();
+            // true frequency (bins) of a bin from its phase advance
+            let true_bin = |b: usize| {
+                let expected = TAU * b as f32 * hop as f32 / n as f32;
+                b as f32 + princarg(spec[b].arg() - prev[b].arg() - expected) * n as f32 / (TAU * hop as f32)
+            };
             let env_ratio: Option<Vec<f32>> = preserve_formants.then(|| cepstral_envelope(&mut efft, &mag, sr as f32 / (2.5 * f0)));
             // peaks and their valley-to-valley regions
             let thresh = mag.iter().cloned().fold(0.0f32, f32::max) * 1e-5;
@@ -122,7 +130,7 @@ pub fn harmonic_shift(x: &[f32], sr: u32, ratio_at: &dyn Fn(usize) -> f64, prese
             bounds.push(bins);
             for (i, &p) in pk.iter().enumerate() {
                 let (lo, hi) = (bounds[i], bounds[i + 1]);
-                let pf = tb[p].max(0.0);
+                let pf = true_bin(p).max(0.0);
                 let shift = ((r - 1.0) * pf).round() as isize;
                 let dest_peak = p as isize + shift;
                 if dest_peak < 0 || dest_peak as usize >= bins {
@@ -135,30 +143,30 @@ pub fn harmonic_shift(x: &[f32], sr: u32, ratio_at: &dyn Fn(usize) -> f64, prese
                     .min_by_key(|(b, _)| (*b as isize - dest_peak).unsigned_abs())
                     .filter(|(b, _)| (*b as isize - dest_peak).unsigned_abs() <= 3)
                     .map(|(_, ph)| ph + adv)
-                    .unwrap_or(phase[p]);
+                    .unwrap_or(spec[p].arg());
                 peaks_now.push((dest_peak as usize, base));
+                // the whole region turns with its peak
+                let turn = C32::from_polar(1.0, base) * spec[p].conj() / mag[p].max(1e-30);
                 for b in lo..hi {
                     let d = b as isize + shift;
                     if d < 0 || d as usize >= bins {
                         continue;
                     }
                     let d = d as usize;
-                    let mut m = mag[b];
+                    let mut g = 1.0;
                     if let Some(e) = &env_ratio {
-                        let g = (e[d] / e[b].max(1e-12)).clamp(1e-3, 15.85);
-                        m *= g;
+                        g = (e[d] / e[b].max(1e-12)).clamp(1e-3, 15.85);
                     }
-                    let ph = base + (phase[b] - phase[p]);
-                    new_spec[d] += C32::from_polar(m, ph);
+                    new_spec[d] += spec[b] * turn * g;
                 }
             }
         } else {
             new_spec.copy_from_slice(&spec);
             // keep peaks' phases so the next voiced frame starts continuous
-            peaks_now = (1..bins - 1).filter(|&b| mag[b] > mag[b - 1] && mag[b] >= mag[b + 1]).map(|b| (b, phase[b])).collect();
+            peaks_now = (1..bins - 1).filter(|&b| mag[b] > mag[b - 1] && mag[b] >= mag[b + 1]).map(|b| (b, spec[b].arg())).collect();
         }
         let _ = bin_hz;
-        prev_phase.copy_from_slice(&phase);
+        prev.copy_from_slice(&spec);
         prev_peaks = peaks_now;
         fft.inverse(&mut new_spec, &mut ifr);
         for i in 0..n {
@@ -197,9 +205,45 @@ fn lanczos3(v: &[f32], x: f32) -> f32 {
     if wsum.abs() > 1e-6 { acc / wsum } else { 0.0 }
 }
 
+/// `lanczos3` of many arrays at the same places: the weights once.
+struct Lanczos {
+    ratio: f32,
+    /// First index and weights for each output bin (None: near an end, or past it).
+    at: Vec<Option<(usize, [f32; 6])>>,
+}
+
+impl Lanczos {
+    fn new(ratio: f32, bins: usize) -> Self {
+        let at = (0..bins)
+            .map(|k| {
+                let x = k as f32 / ratio;
+                let i0 = x.floor() as usize;
+                if i0 < 2 || i0 + 3 >= bins {
+                    return None;
+                }
+                let mut w = [0.0f32; 6];
+                for (j, w) in w.iter_mut().enumerate() {
+                    let d = x - (i0 + j - 2) as f32;
+                    let a = PI * d;
+                    *w = if d.abs() < 1e-6 { 1.0 } else if d.abs() >= 3.0 { 0.0 } else { 3.0 * a.sin() * (a / 3.0).sin() / (a * a) };
+                }
+                let sum: f32 = w.iter().sum();
+                Some((i0 - 2, w.map(|v| v / sum)))
+            })
+            .collect();
+        Self { ratio, at }
+    }
+    fn read(&self, v: &[f32], k: usize) -> f32 {
+        match &self.at[k] {
+            Some((i, w)) => v[*i..*i + 6].iter().zip(w).map(|(a, b)| a * b).sum(),
+            None => lanczos3(v, k as f32 / self.ratio),
+        }
+    }
+}
+
 /// Zero-padded phase vocoder shift. Unvoiced parts keep the input (blended by a smoothed
 /// voicing weight).
-pub fn zeropad_shift(x: &[f32], sr: u32, ratio_at: &dyn Fn(usize) -> f64, preserve_formants: bool) -> Vec<f32> {
+pub fn zeropad_shift(x: &[f32], sr: u32, ratio_at: &(dyn Fn(usize) -> f64 + Sync), preserve_formants: bool) -> Vec<f32> {
     let (w, n, hop) = (1024usize, 4096usize, 256usize);
     let len = x.len();
     if len < 256 {
@@ -218,6 +262,7 @@ pub fn zeropad_shift(x: &[f32], sr: u32, ratio_at: &dyn Fn(usize) -> f64, preser
     let mut out = vec![0.0f32; len + 2 * w];
     let mut norm = vec![0.0f32; len + 2 * w];
     let mut center: isize = 0;
+    let mut weights = Lanczos::new(1.0, bins);
     while center < (len + w / 2) as isize {
         let start = center - (w / 2) as isize;
         frame.iter_mut().for_each(|v| *v = 0.0);
@@ -228,7 +273,7 @@ pub fn zeropad_shift(x: &[f32], sr: u32, ratio_at: &dyn Fn(usize) -> f64, preser
         fft.forward(&frame, &mut spec);
         let pos = center.clamp(0, len as isize - 1) as usize;
         let r = ratio_at(pos).clamp(0.05, 20.0) as f32;
-        let mag: Vec<f32> = spec.iter().map(|c| c.norm()).collect();
+        let mag: Vec<f32> = spec.iter().map(size).collect();
         let phase: Vec<f32> = spec.iter().map(|c| c.arg()).collect();
         // instantaneous frequency in bins
         let inst: Vec<f32> = (0..bins)
@@ -243,9 +288,12 @@ pub fn zeropad_shift(x: &[f32], sr: u32, ratio_at: &dyn Fn(usize) -> f64, preser
         } else {
             None
         };
+        if weights.ratio != r {
+            weights = Lanczos::new(r, bins);
+        }
         for k in 0..bins {
             let src = k as f32 / r;
-            let (m, f) = if src <= (bins - 1) as f32 { (lanczos3(&mag, src).max(0.0), lanczos3(&inst, src) * r) } else { (0.0, k as f32) };
+            let (m, f) = if src <= (bins - 1) as f32 { (weights.read(&mag, k).max(0.0), weights.read(&inst, k) * r) } else { (0.0, k as f32) };
             let m = match &env {
                 Some(e) => m * (e[k] / lerp(e, src).max(1e-12)).clamp(1e-3, 15.85),
                 None => m,
@@ -309,7 +357,7 @@ mod tests {
     fn both_shifters_hit_the_ratio() {
         let sr = 44100;
         let x = tone(sr, 220.0, 0.8);
-        for (name, f) in [("harmonic", harmonic_shift as fn(&[f32], u32, &dyn Fn(usize) -> f64, bool) -> Vec<f32>), ("zeropad", zeropad_shift)] {
+        for (name, f) in [("harmonic", harmonic_shift as fn(&[f32], u32, &(dyn Fn(usize) -> f64 + Sync), bool) -> Vec<f32>), ("zeropad", zeropad_shift)] {
             for formants in [false, true] {
                 let y = f(&x, sr, &|_| 2f64.powf(5.0 / 12.0), formants);
                 assert_eq!(y.len(), x.len());

@@ -70,10 +70,10 @@ pub(crate) const fn toggle(name: &'static str, default: bool) -> ParamDesc {
 
 const STRETCH_ALGOS: &[&str] = &[
     "Resample (tape)", "OLA", "WSOLA", "Phase vocoder", "PV phase-locked", "PV + transients", "PaulStretch", "Granular",
-    "Rubber Band", "TD-PSOLA",
+    "Rubber Band", "TD-PSOLA", "Cyclic", "Hits + tone", "Multi-resolution", "Slices", "Voice: WORLD", "Voice: grains", "Voice: keep consonants",
 ];
 const RB_ENGINES: &[&str] = &["R3 finer (best)", "R2 faster"];
-const PITCH_ALGOS: &[&str] = &["Resample (len changes)", "Stretch+resample", "PSOLA", "Spectral", "Frequency shift", "Rubber Band", "Harmonic shift", "Zero-padded vocoder"];
+const PITCH_ALGOS: &[&str] = &["Resample (len changes)", "Stretch+resample", "PSOLA", "Spectral", "Frequency shift", "Rubber Band", "Harmonic shift", "Zero-padded vocoder", "Voice: WORLD", "Voice: harmonics + breath", "Voice: source + filter", "Voice: keep consonants"];
 const INTERPS: &[&str] = &["Nearest (crunchy)", "Linear", "Cubic", "Sinc (HQ)"];
 const FFT_SIZES: &[&str] = &["512", "1024", "2048", "4096", "8192", "16384", "32768"];
 const CURVES: &[&str] = &["Linear", "Exponential", "Logarithmic", "S-curve"];

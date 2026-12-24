@@ -24,9 +24,12 @@ pub struct Fft {
 
 impl Fft {
     pub fn new(n: usize) -> Self {
-        let mut p = RealFftPlanner::<f32>::new();
+        // (a plan takes longer to make than to use: they are kept)
+        static PLANS: std::sync::OnceLock<parking_lot::Mutex<RealFftPlanner<f32>>> = std::sync::OnceLock::new();
+        let mut p = PLANS.get_or_init(|| parking_lot::Mutex::new(RealFftPlanner::new())).lock();
         let fwd = p.plan_fft_forward(n);
         let inv = p.plan_fft_inverse(n);
+        drop(p);
         let scratch_f = fwd.make_scratch_vec();
         let scratch_i = inv.make_scratch_vec();
         Self { n, fwd, inv, time: vec![0.0; n], scratch_f, scratch_i }
@@ -51,6 +54,11 @@ impl Fft {
             *s *= k;
         }
     }
+}
+
+/// The size of a bin (`norm` guards against overflow, which costs a lot here).
+pub fn size(c: &Complex32) -> f32 {
+    (c.re * c.re + c.im * c.im).sqrt()
 }
 
 pub fn princarg(p: f32) -> f32 {

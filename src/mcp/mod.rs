@@ -869,6 +869,14 @@ mod tests {
         assert!((s.settings.filter.reso - 0.5).abs() < 1e-9 && s.settings.filter.cutoff_hz > 1000.0, "a nested field merges");
         let (_, v) = tool(&mut daw, &mut db, "get_sampler", json!({ "track": tid, "sub": 1 }));
         assert_eq!(v["settings"]["loop_mode"], "PingPong", "{v}");
+        // a preset, changed: the unit keeps its root
+        let (err, v) = tool(&mut daw, &mut db, "set_sampler", json!({ "track": tid, "sub": 1, "preset": "Voice: clear words", "settings": { "stretch": { "mode": "Beats", "beats": 2.0 }, "glide_mode": "Always" } }));
+        assert!(!err, "{v}");
+        let u = daw.project.track(tid).unwrap().instruments[0].sampler().unwrap().subs[0].s.settings.clone();
+        assert!((u.root - 48.5).abs() < 1e-3 && u.glide_mode == crate::daw::voicing::GlideMode::Always && !u.flatten);
+        assert_eq!((u.pitch.algo, u.stretch.engine.algo, u.stretch.beats), (crate::dsp::pitch::PitchAlgo::VoiceClear, crate::dsp::stretch::StretchAlgo::VoiceSpeech, 2.0));
+        let (err, v) = tool(&mut daw, &mut db, "set_sampler", json!({ "track": tid, "preset": "nope" }));
+        assert!(err && v.to_string().contains("Wide pad"), "{v}");
         for bad in [json!({ "loopmode": "Forward" }), json!({ "loop_mode": "Sideways" }), json!({ "filter": { "mix": 0.5 } })] {
             let (err, _) = tool(&mut daw, &mut db, "set_sampler", json!({ "track": tid, "settings": bad }));
             assert!(err, "a wrong setting is an error");

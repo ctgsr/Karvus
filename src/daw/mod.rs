@@ -21,8 +21,10 @@ pub mod stems;
 pub mod transcribe;
 pub mod project;
 pub mod render;
+pub mod renderpool;
 pub mod sampler;
 pub mod voicemod;
+pub mod voicing;
 
 use crate::audio::AudioBuf;
 use crate::plugins::{self, PluginRef, BLOCK};
@@ -513,6 +515,9 @@ pub struct DawState {
     /// The audio device settings the engine was opened with.
     pub audio_applied: crate::audio_dev::AudioSettings,
     pub snap_dirty: bool,
+    /// Notes changed under a held mouse button: samplers that fit the notes are asked for the
+    /// new lengths once it's up.
+    fit_later: bool,
     /// The video preview's snapshot, reused while nothing changes (see `video_snap`).
     video_snap: Option<(Arc<crate::video::snap::VideoSnap>, std::time::Instant)>,
     /// The song's sound as last listened to, for effects that draw it.
@@ -751,6 +756,7 @@ impl DawState {
             engine: Engine::new(),
             audio_applied: crate::settings::get().audio,
             snap_dirty: true,
+            fit_later: false,
             video_snap: None,
             song_sound: None,
             listen_job: None,
@@ -2408,7 +2414,7 @@ impl DawState {
     pub fn sync_samplers(&mut self, pointer_down: bool) {
         while let Ok(job) = self.sampler_rx.try_recv() {
             if let Some(t) = self.project.track_mut(job.track) {
-                let clips = t.clips.clone();
+                let clips = &t.clips;
                 if let Some(sl) = t.instruments.iter_mut().find(|s| s.id == job.slot) {
                     let range = (sl.key_lo, sl.key_hi, sl.transpose);
                     let Some(s) = sl.sampler_mut().and_then(|s| s.unit_mut(job.sub)) else { continue };
@@ -2417,7 +2423,7 @@ impl DawState {
                     }
                     if s.settings.render_key() == job.key {
                         let rt = job.result.with_play_settings(s.settings.clone());
-                        request_keys(&rt, &clips, range, job.sub);
+                        request_keys(&rt, clips.iter(), range, job.sub);
                         s.rt = Some(rt);
                         self.snap_dirty = true;
                     }
@@ -2457,7 +2463,7 @@ impl DawState {
                         let settings = s.settings.clone();
                         let rt = SamplerRt::new(settings.clone(), prepare_source(&sample, &settings));
                         let rt = rt.with_play_settings(settings);
-                        request_keys(&rt, clips, range, sub);
+                        request_keys(&rt, clips.iter(), range, sub);
                         s.rt = Some(rt);
                         s.building = None;
                         self.snap_dirty = true;
@@ -2996,16 +3002,10 @@ impl DawState {
             self.video_snap = None;
             self.engine.shared.set_snap(self.live_snapshot());
             self.snap_dirty = false;
-            for t in &self.project.tracks {
-                for sl in &t.instruments {
-                    let Some(s) = sl.sampler() else { continue };
-                    for u in 0..=s.subs.len() {
-                        if let Some(rt) = s.unit(u).and_then(|s| s.rt.as_ref()) {
-                            request_keys(rt, &t.clips, (sl.key_lo, sl.key_hi, sl.transpose), u);
-                        }
-                    }
-                }
-            }
+            self.request_all(pointer_down);
+        }
+        if self.fit_later && !pointer_down {
+            self.request_all(false);
         }
         // the engine has the new snapshot now: free plugins nobody references any more
         self.graveyard.retain(|p| Arc::strong_count(p) > 1);
@@ -3043,6 +3043,43 @@ impl DawState {
         busy || self.engine.shared.is_playing() || self.export.is_some() || self.render.is_some() || self.master_meter[0] > 0.001 || falling
     }
 
+    /// Ask every sampler for the renders its track's notes need.
+    fn request_all(&mut self, pointer_down: bool) {
+        self.fit_later = false;
+        let tempo = self.project.tempo();
+        for t in &self.project.tracks {
+            for sl in &t.instruments {
+                let Some(s) = sl.sampler() else { continue };
+                for u in 0..=s.subs.len() {
+                    let Some(rt) = s.unit(u).and_then(|s| s.rt.as_ref()) else { continue };
+                    let range = (sl.key_lo, sl.key_hi, sl.transpose);
+                    let slots = t.slots.iter().flatten().map(|s| &s.clip);
+                    if !rt.settings().stretch.per_note() {
+                        request_keys(rt, t.clips.iter().chain(slots), range, u);
+                    } else if pointer_down {
+                        self.fit_later = true;
+                    } else {
+                        request_notes(rt, t.clips.iter().chain(slots), range, u, &tempo);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Have the keys around the selected track's samples ready before they are played.
+    pub fn request_ahead(&self) {
+        let Some(t) = self.selected_track.and_then(|t| self.project.track(t)).filter(|t| t.frozen.is_none()) else { return };
+        for sl in &t.instruments {
+            let Some(s) = sl.sampler() else { continue };
+            for rt in (0..=s.subs.len()).filter_map(|i| s.unit(i)).filter_map(|u| u.rt.as_ref()) {
+                let root = rt.settings().root.clamp(0.0, 127.0) as i32;
+                let lo = (sl.key_lo.min(sl.key_hi) as i32 + sl.transpose).clamp(0, 127);
+                let hi = (sl.key_hi.max(sl.key_lo) as i32 + sl.transpose).clamp(0, 127);
+                rt.request_ahead((root - 12).clamp(lo, hi) as u8, (root + 12).clamp(lo, hi) as u8, 60.0 / self.project.tempo().bpm(self.position_beats()).max(1.0));
+            }
+        }
+    }
+
     /// Live note from the UI (keyboard / piano roll) on the selected track.
     /// Ask the track's samplers to render `key` (for live notes), on the piano roll's sub-sampler.
     pub fn request_key(&self, track: u64, key: u8) {
@@ -3052,7 +3089,8 @@ impl DawState {
                 let s = sl.sampler();
                 let rt = s.and_then(|s| s.unit(sub as usize)).and_then(|u| u.rt.as_ref()).or_else(|| s.and_then(|s| s.rt.as_ref()));
                 if let Some(rt) = rt {
-                    rt.request((key as i32 + sl.transpose).clamp(0, 127) as u8);
+                    let key = (key as i32 + sl.transpose).clamp(0, 127) as u8;
+                    rt.request_note(key, 0.0, 60.0 / self.project.tempo().bpm(self.position_beats()).max(1.0), 0, 0.0, renderpool::Rank::Now);
                 }
             }
         }
@@ -3221,9 +3259,25 @@ impl DawState {
     }
 }
 
+/// Ask a sampler that fits its sample to the notes for each length they need.
+fn request_notes<'a>(rt: &SamplerRt, clips: impl Iterator<Item = &'a Clip>, slot: (u8, u8, i32), sub: usize, tempo: &tempo::Tempo) {
+    let mut asked = std::collections::HashSet::new();
+    for c in clips.filter(|c| c.is_midi()) {
+        for n in c.played_notes().iter().filter(|n| !n.slide && n.sub as usize == sub && (slot.0..=slot.1).contains(&n.key)) {
+            let at = c.start + n.start;
+            let len = tempo.dur(at, c.start + (n.start + n.len).min(c.len));
+            let spb = 60.0 / tempo.bpm(at).max(1.0);
+            let key = (n.key as i32 + slot.2).clamp(0, 127) as u8;
+            if asked.insert((key, (len * 1000.0).round() as u64, spb.to_bits(), n.syl, n.syl_off.to_bits())) {
+                rt.request_note(key, len, spb, n.syl, n.syl_off, renderpool::Rank::Needed);
+            }
+        }
+    }
+}
+
 /// Ask a sampler (sub-sampler `sub`) to render the keys the clips play on it.
-fn request_keys(rt: &SamplerRt, clips: &[Clip], slot: (u8, u8, i32), sub: usize) {
-    if !rt.settings().needs_render() {
+fn request_keys<'a>(rt: &SamplerRt, clips: impl Iterator<Item = &'a Clip>, slot: (u8, u8, i32), sub: usize) {
+    if !rt.settings().needs_render() || rt.settings().stretch.per_note() {
         return;
     }
     let mut keys = [false; 128];

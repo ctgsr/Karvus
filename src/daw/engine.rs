@@ -390,6 +390,8 @@ impl Rt {
             }
             // arrangement notes, or the launched session clips' (a track plays one or the other)
             if playing {
+                // a sampler that fits its sample to the notes needs their lengths
+                let fits = t.insts.iter().any(|s| matches!(&s.inst, InstSnap::Sampler(u) if u.iter().flatten().any(|rt| rt.settings().stretch.per_note())));
                 let session = snap.session_only || t.launch.iter().any(|l| l.live(b0, b1));
                 if session != trt.session {
                     trt.session = session;
@@ -424,7 +426,7 @@ impl Rt {
                             if note.sub > 0 {
                                 trt.events.push(MidiEvent::sub((on - p) as u32, note.key, note.sub));
                             }
-                            if note.syl > 0 || note.syl_off > 0.0 {
+                            if note.syl > 0 || note.syl_off > 0.0 || fits {
                                 let len = tm.secs(c_start + (note.start + note.len).min(c_len)) - tm.secs(c_start + note.start);
                                 trt.events.push(MidiEvent::slice((on - p) as u32, note.key, note.syl, note.syl_off, len));
                             }

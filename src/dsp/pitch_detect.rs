@@ -223,6 +223,13 @@ pub fn analyze(x: &[f32], sr: u32, st: &DetectSettings) -> PitchTrack {
     PitchTrack { frames, hop }
 }
 
+/// `analyze`, kept for the next time the same sound is asked about (a sampler's other keys).
+pub fn analyze_kept(x: &[f32], sr: u32, st: &DetectSettings) -> std::sync::Arc<PitchTrack> {
+    use super::memo::{Key, Memo};
+    static KEPT: Memo<PitchTrack> = Memo::new(16 << 20);
+    KEPT.get(Key::new("track").text(&format!("{st:?}")).num(sr as u64).sound(x), |t| t.frames.len() * size_of::<PitchFrame>() + 64, || analyze(x, sr, st))
+}
+
 /// Convenience: one-shot detection on a whole buffer.
 pub fn detect_hz(x: &[f32], sr: u32, st: &DetectSettings, summary: Summary) -> Option<f32> {
     analyze(x, sr, st).summary(summary)

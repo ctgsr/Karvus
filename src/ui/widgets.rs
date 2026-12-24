@@ -125,14 +125,155 @@ pub fn reset_button(ui: &mut Ui, differs: bool) -> egui::Response {
     resp.hint("Reset to the default")
 }
 
-/// Rotary knob: drag up/down (Shift = fine), double-click resets, wheel nudges.
+/// A number out of a knob's text: the value, what its unit multiplies by (if it has one that
+/// comes in sizes: Hz / kHz, ms / s) and its decimals. "L30" is -30, "R30" 30, "C" 0.
+fn read_number(text: &str) -> Option<(f64, Option<f64>, i32)> {
+    let t: String = text.trim().to_lowercase().replace(['−', '–'], "-").replace(',', ".").replace('±', "");
+    let (sign, t) = match t.as_bytes() {
+        b"c" => return Some((0.0, None, 0)),
+        [b'l', d, ..] if d.is_ascii_digit() => (-1.0, &t[1..]),
+        [b'r', d, ..] if d.is_ascii_digit() => (1.0, &t[1..]),
+        _ => (1.0, t.trim_start_matches(['×', ' '])),
+    };
+    let n = t.char_indices().take_while(|(i, c)| c.is_ascii_digit() || *c == '.' || (*i == 0 && matches!(c, '+' | '-'))).count();
+    let (num, unit) = t.split_at(n);
+    let v: f64 = num.parse().ok()?;
+    let mult = match unit.trim() {
+        "khz" | "k" => Some(1000.0),
+        "hz" => Some(1.0),
+        "s" | "sec" => Some(1000.0),
+        "ms" => Some(1.0),
+        _ => None,
+    };
+    Some((sign * v, mult, num.split_once('.').map_or(0, |d| d.1.len() as i32)))
+}
+
+/// What a typed text means on a knob that shows its values with `fmt`: "50%", "-6 dB", "1.2 s",
+/// "2.5k", "L30", "off". Without a unit it is read in the one shown now, or the one that fits.
+fn typed_value(text: &str, now: f64, min: f64, max: f64, from_t: &dyn Fn(f64) -> f64, fmt: &dyn Fn(f64) -> String) -> Option<f64> {
+    let shown = |v: f64| read_number(&fmt(v)).map(|(n, m, d)| (n * m.unwrap_or(1.0), m.unwrap_or(1.0), d));
+    if let Some((n, unit, _)) = read_number(text).filter(|n| n.0.is_finite()) {
+        let probes: Vec<(f64, f64, f64, i32)> = [1.0, 0.9, 0.75, 0.6, 0.4, 0.25, 0.1].iter().filter_map(|t| shown(from_t(*t)).map(|(n, m, d)| (from_t(*t), n, m, d))).collect();
+        if probes.len() >= 2 {
+            // most texts show the value times something: then what was typed counts in full
+            let scale = [1.0, 100.0, 1000.0, 10.0, 0.1, 0.01, 0.001, -1.0, -100.0].into_iter().find(|s| probes.iter().all(|(v, n, m, d)| (n - s * v).abs() <= 0.51 * 0.1f64.powi(*d) * m + 1e-6 * n.abs() + 1e-9));
+            let find = |n: f64| -> Option<f64> {
+                if let Some(s) = scale {
+                    // (a "-" that is only part of the text)
+                    return Some(if s < 0.0 { n.abs() / s.abs() } else { n / s });
+                }
+                // else look for the place that shows it
+                let g = |t: f64| shown(from_t(t)).map(|x| x.0);
+                let (a, b) = (g(1e-3).or(g(0.1))?, g(1.0)?);
+                if n < a.min(b) || n > a.max(b) {
+                    return None;
+                }
+                let (mut lo, mut hi) = (0.0, 1.0);
+                for _ in 0..50 {
+                    let mid = 0.5 * (lo + hi);
+                    if (g(mid)? < n) == (a < b) { lo = mid } else { hi = mid }
+                }
+                Some(from_t(0.5 * (lo + hi)))
+            };
+            let units = match unit {
+                Some(u) => vec![u],
+                None => {
+                    let mut u = vec![shown(now).map_or(1.0, |x| x.1)];
+                    u.extend(probes.iter().map(|p| p.2));
+                    u
+                }
+            };
+            let fits: Vec<f64> = units.iter().filter_map(|u| find(n * u)).collect();
+            if let Some(v) = fits.iter().find(|v| (min..=max).contains(*v)).or(fits.first()) {
+                return Some(v.clamp(min, max));
+            }
+        }
+    }
+    // a word or a note: the first place that shows it
+    let t = text.trim().to_lowercase();
+    let at = |ok: &dyn Fn(&str) -> bool| (0..=2000).map(|i| from_t(i as f64 / 2000.0)).find(|v| ok(&fmt(*v).trim().to_lowercase()));
+    if t.is_empty() { None } else { at(&|x| x == t).or_else(|| at(&|x| x.starts_with(&t))) }
+}
+
+fn type_id(knob: egui::Id, what: &str) -> egui::Id {
+    knob.with(("type_a_value", what))
+}
+
+/// A box to type a knob's value into, for the knob's right-click menu.
+fn value_box(ui: &mut Ui, knob: egui::Id) {
+    let id = type_id(knob, "text");
+    let Some(mut text) = ui.data(|d| d.get_temp::<String>(id)) else { return };
+    let mut out = egui::TextEdit::singleline(&mut text).desired_width(110.0).show(ui);
+    if ui.data_mut(|d| d.remove_temp::<bool>(type_id(knob, "fresh"))).is_some() {
+        // ready to type over
+        out.response.request_focus();
+        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
+        out.state.cursor.set_char_range(Some(all));
+        out.state.store(ui.ctx(), out.response.id);
+    }
+    if out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        ui.data_mut(|d| d.insert_temp(type_id(knob, "done"), text.clone()));
+        ui.close();
+    }
+    ui.data_mut(|d| d.insert_temp(id, text));
+}
+
+/// A knob's right-click menu with more in it than the box for its value.
+pub fn knob_menu(resp: &egui::Response, more: impl FnOnce(&mut Ui)) {
+    // (tells the knob not to show its own)
+    resp.ctx.data_mut(|d| d.insert_temp(type_id(resp.id, "own"), true));
+    egui::Popup::context_menu(resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        value_box(ui, resp.id);
+        ui.separator();
+        more(ui);
+    });
+}
+
+/// Right-click on a knob: type its value. True when `v` was set.
+pub fn type_in(ui: &Ui, resp: &egui::Response, v: &mut f64, min: f64, max: f64, from_t: &dyn Fn(f64) -> f64, fmt: &dyn Fn(f64) -> String) -> bool {
+    if resp.secondary_clicked() {
+        ui.data_mut(|d| {
+            d.insert_temp(type_id(resp.id, "text"), fmt(*v));
+            d.insert_temp(type_id(resp.id, "fresh"), true);
+        });
+    }
+    if !ui.data(|d| d.get_temp::<bool>(type_id(resp.id, "own"))).unwrap_or(false) {
+        egui::Popup::context_menu(resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| value_box(ui, resp.id));
+    }
+    let done: Option<String> = ui.data_mut(|d| d.remove_temp(type_id(resp.id, "done")));
+    match done.and_then(|t| typed_value(&t, *v, min, max, from_t, fmt)) {
+        Some(x) => {
+            *v = x;
+            true
+        }
+        None => false,
+    }
+}
+
+thread_local! {
+    static BARS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The size of a knob drawn as a bar.
+pub const BAR: egui::Vec2 = egui::vec2(46.0, 26.0);
+
+/// Knobs drawn in `add` are small bars (`BAR`) that work the same: for low or narrow panels.
+pub fn bars<R>(add: impl FnOnce() -> R) -> R {
+    let was = BARS.replace(true);
+    let r = add();
+    BARS.set(was);
+    r
+}
+
+/// Rotary knob: drag up/down (Shift = fine), double-click resets, right-click types a value.
 /// `log` maps the range logarithmically (min must be > 0 for that).
 pub fn knob(ui: &mut Ui, v: &mut f64, min: f64, max: f64, default: f64, log: bool, label: &str, fmt: impl Fn(f64) -> String) -> egui::Response {
     use egui::{pos2, vec2, Sense, Stroke};
     // larger labels move down and take more room
     let room = label_room();
     let (y_value, y_label) = (32.0 + 12.0 * room, 32.0 + 25.0 * room);
-    let size = vec2(54.0 * room, 32.0 + 34.0 * room);
+    let bar = BARS.get();
+    let size = if bar { BAR * room } else { vec2(54.0 * room, 32.0 + 34.0 * room) };
     let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let to_t = |x: f64| -> f64 {
         if log {
@@ -182,7 +323,24 @@ pub fn knob(ui: &mut Ui, v: &mut f64, min: f64, max: f64, default: f64, log: boo
         t = to_t(*v);
         resp.mark_changed();
     }
+    if type_in(ui, &resp, v, min, max, &from_t, &fmt) {
+        t = to_t(*v);
+        resp.mark_changed();
+    }
     let p = ui.painter();
+    if bar {
+        let on = resp.hovered() || resp.dragged();
+        p.rect_filled(rect, cr(3.0), pal::knob_track());
+        let zero = if min < 0.0 && max > 0.0 && !log { to_t(0.0) as f32 } else { 0.0 };
+        let x = |t: f32| rect.left() + t * rect.width();
+        let line = egui::Rect::from_min_max(pos2(x(zero.min(t as f32)), rect.bottom() - 2.5), pos2(x(zero.max(t as f32)), rect.bottom()));
+        p.rect_filled(line, 0.0, if on { pal::knob_hover() } else { pal::knob_value() });
+        // (clipped: a long value must not run into its neighbour)
+        let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+        p.text(pos2(rect.center().x, rect.top() + 7.5 * room), egui::Align2::CENTER_CENTER, fmt(*v), fmono(9.5), pal::knob_text());
+        p.text(pos2(rect.center().x, rect.top() + 17.5 * room), egui::Align2::CENTER_CENTER, label, fid(8.5), pal::knob_label());
+        return resp.hint(format!("{label}: {}\nDrag up/down (Shift = fine), double-click = reset, right-click = type a value", fmt(*v)));
+    }
     let c = pos2(rect.center().x, rect.top() + 22.0);
     let r = 17.0;
     let a0 = std::f32::consts::PI * 0.75;
@@ -208,7 +366,7 @@ pub fn knob(ui: &mut Ui, v: &mut f64, min: f64, max: f64, default: f64, log: boo
     }
     p.text(pos2(c.x, rect.top() + y_value), egui::Align2::CENTER_CENTER, fmt(*v), fmono(10.0), pal::knob_text());
     p.text(pos2(c.x, rect.top() + y_label), egui::Align2::CENTER_CENTER, label, fid(10.0), pal::knob_label());
-    resp.hint(format!("{label}: {}\nDrag up/down (Shift = fine), double-click = reset", fmt(*v)))
+    resp.hint(format!("{label}: {}\nDrag up/down (Shift = fine), double-click = reset, right-click = type a value", fmt(*v)))
 }
 
 /// Drag to reorder a row or column of items. Give each item's response (it must sense
@@ -335,6 +493,85 @@ mod tests {
         frame(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }], &mut items);
         frame(vec![], &mut items);
         assert_eq!(items, vec!["b", "c", "a"]);
+    }
+
+    /// What people type at a knob, in the ways knobs show their values.
+    #[test]
+    fn typed_values() {
+        let lin = |a: f64, b: f64| move |t: f64| a + (b - a) * t;
+        let log = |a: f64, b: f64| move |t: f64| (a.ln() + (b.ln() - a.ln()) * t).exp();
+        let near = |got: Option<f64>, want: f64, what: &str| assert!(got.is_some_and(|g| (g - want).abs() < 1e-6 * want.abs().max(1.0)), "{what}: {got:?}, not {want}");
+        let pct = |v: f64| format!("{:.0}%", v * 100.0);
+        for (t, want) in [("50", 0.5), ("33.3%", 0.333), ("250", 1.0), ("0", 0.0)] {
+            near(typed_value(t, 0.0, 0.0, 1.0, &lin(0.0, 1.0), &pct), want, t);
+        }
+        let db = |v: f64| format!("{v:+.1}dB");
+        for (t, want) in [("-6", -6.0), ("-6.25 dB", -6.25), ("3,5", 3.5), ("+99", 12.0)] {
+            near(typed_value(t, 0.0, -48.0, 12.0, &lin(-48.0, 12.0), &db), want, t);
+        }
+        let hz = |v: f64| if v < 1000.0 { format!("{v:.0} Hz") } else { format!("{:.2} kHz", v / 1000.0) };
+        for (t, now, want) in [("800", 20000.0, 800.0), ("2.5", 20000.0, 2500.0), ("2.5k", 300.0, 2500.0), ("440 hz", 9000.0, 440.0), ("90", 300.0, 90.0)] {
+            near(typed_value(t, now, 20.0, 20000.0, &log(20.0, 20000.0), &hz), want, t);
+        }
+        let ms = |v: f64| if v < 1000.0 { format!("{v:.0}ms") } else { format!("{:.2}s", v / 1000.0) };
+        for (t, want) in [("250", 250.0), ("1.2 s", 1200.0), ("0", 0.1)] {
+            near(typed_value(t, 40.0, 0.1, 10000.0, &log(0.1, 10000.0), &ms), want, t);
+        }
+        let secs = |v: f64| if v < 1.0 { format!("{:.0} ms", v * 1000.0) } else { format!("{v:.2} s") };
+        near(typed_value("1.5 s", 0.2, 0.0, 4.0, &lin(0.0, 4.0), &secs), 1.5, "seconds");
+        let pan = |v: f64| if v.abs() < 0.01 { "C".into() } else if v < 0.0 { format!("L{:.0}", -v * 100.0) } else { format!("R{:.0}", v * 100.0) };
+        for (t, want) in [("L30", -0.3), ("R45", 0.45), ("c", 0.0), ("-20", -0.2)] {
+            near(typed_value(t, 0.0, -1.0, 1.0, &lin(-1.0, 1.0), &pan), want, t);
+        }
+        // a minus that is only written, a curved scale, words
+        near(typed_value("6", 0.0, 0.0, 24.0, &lin(0.0, 24.0), &|v| format!("-{v:.1}dB")), 6.0, "minus");
+        let curved = typed_value("400", 0.0, 0.0, 1.0, &lin(0.0, 1.0), &|t| format!("{:.1} ms", 1000.0 * t * t)).unwrap();
+        assert!((1000.0 * curved * curved - 400.0).abs() < 0.2, "{curved}");
+        let copies = |v: f64| if v < 1.5 { "Off".into() } else { format!("{}", v.round() as i32) };
+        near(typed_value("3", 1.0, 1.0, 8.0, &lin(1.0, 8.0), &copies), 3.0, "copies");
+        near(typed_value("off", 5.0, 1.0, 8.0, &lin(1.0, 8.0), &copies), 1.0, "off");
+        for t in ["", "hello", "nan", "-", "1e999"] {
+            let v = typed_value(t, 0.0, 0.0, 1.0, &lin(0.0, 1.0), &pct);
+            assert!(v.is_none_or(|v| (0.0..=1.0).contains(&v)), "{t}: {v:?}");
+        }
+    }
+
+    /// Right-click, type, Enter; also in a menu that holds more. Escape leaves it alone.
+    #[test]
+    fn right_click_types_a_value() {
+        for own in [false, true] {
+            let ctx = egui::Context::default();
+            let (mut v, mut t) = (0.5f64, 0.0);
+            let mut frame = |events: Vec<Event>, v: &mut f64| {
+                t += 1.0 / 60.0;
+                let input = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 300.0))), time: Some(t), events, ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| {
+                    let r = knob(ui, v, 0.0, 1.0, 0.0, false, "K", |v| format!("{:.0}%", v * 100.0));
+                    if own {
+                        knob_menu(&r, |ui| {
+                            let _ = ui.button("More");
+                        });
+                    }
+                });
+            };
+            let at = pos2(25.0, 25.0);
+            let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+            for (typed, end, want) in [("75", egui::Key::Enter, 0.75), ("20", egui::Key::Escape, 0.75), ("12.5 %", egui::Key::Enter, 0.125)] {
+                frame(vec![Event::PointerMoved(at)], &mut v);
+                for pressed in [true, false] {
+                    frame(vec![Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Default::default() }], &mut v);
+                }
+                for _ in 0..3 {
+                    frame(vec![], &mut v);
+                }
+                frame(vec![Event::Text(typed.into())], &mut v);
+                frame(vec![key(end)], &mut v);
+                for _ in 0..3 {
+                    frame(vec![], &mut v);
+                }
+                assert_eq!(v, want, "typed {typed}, own menu: {own}");
+            }
+        }
     }
 
     /// A slow drag on an integer knob (the caller rounds every frame) still walks through its

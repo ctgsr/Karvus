@@ -90,10 +90,14 @@ pub enum SParam {
     VibratoDepth,
     VibratoRate,
     Glide,
+    PitchEnv,
+    FilterEnv,
+    Detune,
+    Drive,
 }
 
 impl SParam {
-    pub const ALL: [SParam; 13] = [
+    pub const ALL: [SParam; 17] = [
         SParam::Volume,
         SParam::Pan,
         SParam::Pitch,
@@ -107,8 +111,12 @@ impl SParam {
         SParam::VibratoDepth,
         SParam::VibratoRate,
         SParam::Glide,
+        SParam::PitchEnv,
+        SParam::FilterEnv,
+        SParam::Detune,
+        SParam::Drive,
     ];
-    pub const COUNT: usize = 13;
+    pub const COUNT: usize = 17;
 
     pub fn of(i: u8) -> Option<SParam> {
         Self::ALL.get(i as usize).copied()
@@ -131,6 +139,10 @@ impl SParam {
             SParam::VibratoDepth => "Vibrato depth",
             SParam::VibratoRate => "Vibrato rate",
             SParam::Glide => "Glide",
+            SParam::PitchEnv => "Pitch envelope",
+            SParam::FilterEnv => "Filter envelope",
+            SParam::Detune => "Unison detune",
+            SParam::Drive => "Drive",
         }
     }
     /// Normalised 0..1 -> the parameter's own unit (dB, -1..1, semitones, Hz, ms, 0..1, cents).
@@ -146,6 +158,10 @@ impl SParam {
             SParam::VibratoDepth => n * 1200.0,
             SParam::VibratoRate => 0.1 + n * n * 19.9,
             SParam::Glide => n * n * 2000.0,
+            SParam::PitchEnv => n * 96.0 - 48.0,
+            SParam::FilterEnv => n * 16.0 - 8.0,
+            SParam::Detune => n * n * 200.0,
+            SParam::Drive => n,
         }
     }
     pub fn to_norm(self, v: f64) -> f32 {
@@ -159,6 +175,10 @@ impl SParam {
             SParam::VibratoDepth => v / 1200.0,
             SParam::VibratoRate => ((v - 0.1).max(0.0) / 19.9).sqrt(),
             SParam::Glide => (v.max(0.0) / 2000.0).sqrt(),
+            SParam::PitchEnv => (v + 48.0) / 96.0,
+            SParam::FilterEnv => (v + 8.0) / 16.0,
+            SParam::Detune => (v.max(0.0) / 200.0).sqrt(),
+            SParam::Drive => v,
         };
         n.clamp(0.0, 1.0) as f32
     }
@@ -178,6 +198,10 @@ impl SParam {
             SParam::VibratoDepth => s.vibrato.depth_cents,
             SParam::VibratoRate => s.vibrato.rate_hz,
             SParam::Glide => s.glide_ms,
+            SParam::PitchEnv => s.pitch_env.amount,
+            SParam::FilterEnv => s.filter_env.amount,
+            SParam::Detune => s.unison.detune_cents,
+            SParam::Drive => s.drive,
         }
     }
     /// Set the sampler's own value (the inverse of `base`; Pitch and Start have none).
@@ -195,6 +219,10 @@ impl SParam {
             SParam::VibratoDepth => s.vibrato.depth_cents = v,
             SParam::VibratoRate => s.vibrato.rate_hz = v,
             SParam::Glide => s.glide_ms = v,
+            SParam::PitchEnv => s.pitch_env.amount = v,
+            SParam::FilterEnv => s.filter_env.amount = v,
+            SParam::Detune => s.unison.detune_cents = v,
+            SParam::Drive => s.drive = v,
         }
     }
     pub fn text(self, v: f64) -> String {
@@ -203,9 +231,11 @@ impl SParam {
             SParam::Pan => {
                 if v.abs() < 0.01 { "C".into() } else if v < 0.0 { format!("L{:.0}", -v * 100.0) } else { format!("R{:.0}", v * 100.0) }
             }
-            SParam::Pitch => format!("{v:+.2} st"),
+            SParam::Pitch | SParam::PitchEnv => format!("{v:+.2} st"),
+            SParam::FilterEnv => format!("{v:+.1} oct"),
+            SParam::Detune => format!("{v:.0} c"),
             SParam::Cutoff => if v >= 1000.0 { format!("{:.2} kHz", v / 1000.0) } else { format!("{v:.0} Hz") },
-            SParam::Resonance | SParam::Sustain | SParam::Start => format!("{:.0}%", v * 100.0),
+            SParam::Resonance | SParam::Sustain | SParam::Start | SParam::Drive => format!("{:.0}%", v * 100.0),
             SParam::Attack | SParam::Decay | SParam::Release | SParam::Glide => format!("{v:.0} ms"),
             SParam::VibratoDepth => format!("{v:.0} c"),
             SParam::VibratoRate => format!("{v:.2} Hz"),

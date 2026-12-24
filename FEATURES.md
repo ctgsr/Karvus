@@ -121,8 +121,9 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Patterns window listing every pattern with a preview, its track and its number of copies. Drag a pattern onto a track to place it.
 
 ### Automation and modulators
-- Automation lanes for master volume, track volume / pan, rack-slot volume / pan, any plugin parameter (clip effects too), any video effect parameter, and the Karvus Sampler's volume, pan, pitch, filter cutoff and resonance, attack, decay, sustain, release, sample start, vibrato depth and rate, and glide.
-- Right-click a sampler knob: Automation lane, or modulate it with a new LFO, envelope or step sequence.
+- Automation lanes for master volume, track volume / pan, rack-slot volume / pan, any plugin parameter (clip effects too), any video effect parameter, and the Karvus Sampler's volume, pan, pitch, filter cutoff and resonance, attack, decay, sustain, release, sample start, vibrato depth and rate, glide, pitch and filter envelope amounts, unison detune and drive.
+- Right-click any knob to type its value (`50%`, `-6 dB`, `1.2 s`, `2.5k`, `L30`).
+- Right-click a sampler knob: also Automation lane, or modulate it with a new LFO, envelope or step sequence.
 - Automation clips: a stretch of automation as a clip on its lane ("+ Clip", or a lane's right-click menu), named, looped, trimmed, muted, copied and moved like other clips. Clips of the same pattern are linked: editing one changes all, Make unique separates one. Turn points into a clip and back. Between clips the lane's own points count.
 - Session clips can carry automation patterns that play along when they are launched and are written into the arrangement with them (video effects follow the arrangement's automation only).
 - Points with bendable curves, or keyframe easing per segment (right-click a segment: linear, ease in / out / in-out, overshoot, bounce, elastic, steps). Video effect lanes are keyframes: Zoom / pan / rotate for position, scale and rotation, Opacity, Mask and every other effect parameter.
@@ -137,18 +138,24 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Gains are ramped across each block, so automation has no zipper noise.
 
 ### Karvus Sampler
-- Per-key pitching with any algorithm: resample / varispeed, stretch + resample (WSOLA, phase vocoder, PaulStretch, granular, Rubber Band…), PSOLA, spectral with formant control, frequency shift, Rubber Band.
-- Keys are rendered in the background and cached, with an optional resampled preview while they render. Song renders wait for every key.
-- Root note from pitch detection, set by hand, or read from the WAV `smpl` chunk.
+- Per-key pitching with any algorithm: resample / varispeed, stretch + resample (with any stretch engine), PSOLA, spectral with formant control, frequency shift, Rubber Band, and engines made for voices: Keep consonants (words stay clear), WORLD vocoder (with breath control), Harmonics + breath, Source + filter.
+- Stretch without changing the pitch: by an amount, to a number of beats (follows the tempo), or to fit each note, so the sample ends where the note does. Any stretch engine, also for resampled keys. The video slows down or speeds up with it.
+- Glide with every pitch engine: always, from notes that still sound, or only between overlapping notes; smooth, even over a set time, or at a set speed. Legato carries on through the sample (and its video) at the new pitch.
+- Volume envelope with hold; a pitch envelope (drops, scoops, rises) and a filter envelope.
+- Unison: up to 8 copies of each note, detuned and spread. Drive. A little random pitch, start, volume and pan for each note, the same in every render.
+- Presets: ready-made sounds and your own. The sample, its root and region stay.
+- Keys are rendered in the background, many at once on all but two of the processor's cores, and cached, with an optional resampled preview while they render. A key you play goes first, the two octaves around the root of the selected track's sampler are made ahead of time, and going back to earlier settings (undo, trying engines) brings their renders back at once. Song renders wait for every key.
+- Root note from pitch detection, read from the WAV `smpl` chunk, or set by hand: right-click a key on the keyboard, step, drag, or type it (`C#5`, `A4 -20`, `440 Hz`).
 - Optional flatten (autotune) of the sample before mapping, with the pitch shifter or one of the WORLD vocoder engines (hard, soft, vocal tract, harmonic + noise) with formant shift and breathiness.
 - Clean-up before mapping, as in the sample editor: smart low cut, cleanliness, harmonic limiter and normalize.
-- Filter on every voice: low-pass, high-pass or band-pass, with cutoff and resonance (automatable without re-rendering).
+- Filter on every voice: low-pass, high-pass, band-pass or notch, 12 or 24 dB per octave, with cutoff and resonance (automatable without re-rendering), following the keys and the velocity.
 - Sub-samplers: up to 15 more samples (each with its own settings and video) in one sampler. Pick one for notes in the piano roll with Shift+0–9 or the toolbar's Sample menu; notes show it in colour.
-- Waveform with start / end / loop handles. Drop a file to replace the sample.
+- Waveform with start / end / loop / fade handles that snap to zero crossings, and playheads. Ctrl+wheel zooms at the pointer down to single samples, the wheel or a drag moves along, buttons show the region or the loop, and a small overview shows where you are. Drop a file to replace the sample.
 - Syllables, for sentence mixing: split the sample into numbered parts with text (double-click the waveform to add a marker, drag it, right-click to remove, or Auto-split at word and syllable starts). Each note plays its syllable (or the whole region), optionally from part-way in; the syllable is its own loop. The video follows.
 - Vibrato like a wobbling turntable: depth in cents, rate in Hz or synced to the tempo, five shapes, phase and a fade-in delay.
 - Scratch: a curve of playback speed over each note (below 0 = backwards), timed by the note's length, seconds or beats, with silence, wrap or ping-pong when it runs off the part. Presets: normal, stop, reverse, baby scratch (any number of strokes over 1/16 to 1/2), tape stop, chirp and rewind. A curve that starts backwards starts from the end. The video scrubs along.
-- ADSR graph, knobs, reverse, loop (forward / ping-pong), one-shot, cut-itself, mono + glide, velocity, key tracking.
+- Envelope graphs to drag (volume, pitch, filter; the volume envelope's is beside its knobs, or on the Envelopes tab in low panels), knobs, reverse, loop (forward / ping-pong, both with a crossfade, Find a loop, and leaving the loop when the note is let go), one-shot, cut-itself, mono, velocity, key tracking, and which channels to use (left, right, mono, swapped, sides).
+- The panel fits itself to its room. Wide: flatten, root, the pitch engine and all its options in one column, stretch with all its options in the next, and the waveform, loop, filter, volume envelope, notes and glide beside them; tabs only hold finer things (a dot marks the ones in use). Narrow or low: the same common controls in compact rows that stay in view, with the waveform and the finer settings on tabs above them. Maximised: everything at once, no tabs.
 - Keyboard strip showing the root and the rendered keys, which auditions the whole rack.
 - Send the sample to the sample editor, send it as a clip, or convert it to MIDI.
 
@@ -350,8 +357,8 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
   - Loop finder: the period comes from autocorrelation; a template from the middle of the sound is matched in quarter-period steps, the end nudged within a period, and the jump crossfaded (equal power, gain-matched) so it is seamless.
   - Quick export next to the source as `NAME_NOTE_tuned.wav` (never overwrites).
   - Multisample: renders the tuned sample at every note of a range (any step, by default the source note ±2 octaves, in parallel), with a start trim, optionally finding a loop in each note and running the built-in effects chain on each, as WAVs with root notes plus an SFZ map. Runs in the background with progress and cancel.
-- Time stretch: resample / tape, OLA, WSOLA, phase vocoder, phase-locked PV, PV with transients, PaulStretch, granular, TD-PSOLA (pitched sounds, exact timbre), and Rubber Band (R3 / R2 with every option). Stretch by a factor, to a length, or to beats at a BPM.
-- Pitch shift: resample (nearest / linear / cubic / sinc), stretch + resample, PSOLA, spectral with formant preservation and shift, harmonic shift (moves each harmonic peak with its phase, optional formants), a zero-padded phase vocoder (fine frequency resolution for low notes), frequency shift, Rubber Band. All but stretch + resample can follow an autotune curve.
+- Time stretch: resample / tape, OLA, WSOLA, phase vocoder, phase-locked PV, PV with transients, PaulStretch, granular, TD-PSOLA (pitched sounds, exact timbre), cyclic (early hardware samplers), hits + tone (hits stay sharp), multi-resolution vocoder, slices (cut at the hits), three for voices (WORLD, pitch grains, and keep consonants short), and Rubber Band (R3 / R2 with every option). Stretch by a factor, to a length, or to beats at a BPM.
+- Pitch shift: resample (nearest / linear / cubic / sinc), stretch + resample, PSOLA, spectral with formant preservation and shift, harmonic shift (moves each harmonic peak with its phase, optional formants), a zero-padded phase vocoder (fine frequency resolution for low notes), frequency shift, Rubber Band, and four for voices (WORLD vocoder, harmonics + breath, source + filter, keep consonants). All but stretch + resample can follow an autotune curve.
 - Effects chain: 47 built-in effects mixed freely with VST2 / VST3 / CLAP / LV2 / LADSPA / JSFX plugins, each with dry/wet, bypass and tail length. Native editors or generic sliders.
   - Shaping: Stack (pitched copies by resampling, linear or ×1.5 spacing, mirrored below, linear / exponential taper), oversampled Saturation (soft, hard, tube; 2× / 4× / 8×), Noise blur (white / pink / brown noise shaped by the sound's envelope, with a tail, width and tone), and a Resonance suppressor (dynamic spectral notches with depth, sharpness, selectivity, attack / release, and a "listen to what's removed" switch with its own gain).
   - The Compressor has mix and lookahead; the Frequency shifter shifts in Hz (inharmonic) or in cents (resampled).

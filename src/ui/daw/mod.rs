@@ -15,6 +15,7 @@ pub mod mixer;
 pub mod patterns;
 pub mod pianoroll;
 pub mod render;
+pub mod sampler;
 pub mod session;
 pub mod share;
 pub mod strip;

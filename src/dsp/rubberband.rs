@@ -235,7 +235,7 @@ pub fn process(buf: &AudioBuf, time_ratio: f64, pitch_scale: f64, o: &RbOptions)
 }
 
 /// Time-varying pitch (keeps length) using the realtime engine, chunk by chunk.
-pub fn pitch_curve(buf: &AudioBuf, ratio_at: &dyn Fn(usize) -> f64, o: &RbOptions) -> AudioBuf {
+pub fn pitch_curve(buf: &AudioBuf, ratio_at: &(dyn Fn(usize) -> f64 + Sync), o: &RbOptions) -> AudioBuf {
     let n = buf.len();
     let nch = buf.num_channels().max(1);
     if n == 0 {
@@ -314,7 +314,7 @@ fn fallback(buf: &AudioBuf, time_ratio: f64, pitch_scale: f64, o: &RbOptions) ->
     out
 }
 
-fn fallback_curve(buf: &AudioBuf, ratio_at: &dyn Fn(usize) -> f64, o: &RbOptions) -> AudioBuf {
+fn fallback_curve(buf: &AudioBuf, ratio_at: &(dyn Fn(usize) -> f64 + Sync), o: &RbOptions) -> AudioBuf {
     use crate::dsp::pitch::{shift_curve, PitchAlgo, PitchParams};
     let formant_shift = if (o.formant_scale - 1.0).abs() > 1e-6 { (12.0 * o.formant_scale.log2()) as f32 } else { 0.0 };
     let p = PitchParams { algo: PitchAlgo::Spectral, preserve_formants: o.preserve_formants, formant_shift, ..Default::default() };

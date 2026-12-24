@@ -37,6 +37,46 @@ impl OctaveConvention {
     pub fn note_to_midi(self, pitch_class: usize, octave: i32) -> i32 {
         (octave - self.offset()) * 12 + pitch_class as i32
     }
+    /// A typed note as a MIDI number with cents: "C#5", "bb4", "A4 -20", "a" (in `octave`),
+    /// "440 Hz".
+    pub fn parse(self, text: &str, octave: i32) -> Option<f64> {
+        let t: String = text.trim().to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+        if let Some(hz) = t.strip_suffix("hz") {
+            let hz: f64 = hz.parse().ok()?;
+            return (hz.is_finite() && hz > 0.0).then(|| hz_to_midi(hz, 440.0));
+        }
+        let mut rest = t.chars();
+        let letter = rest.next()?;
+        let mut pc = match letter {
+            'c' => 0,
+            'd' => 2,
+            'e' => 4,
+            'f' => 5,
+            'g' => 7,
+            'a' => 9,
+            'b' | 'h' => 11,
+            _ => return None,
+        };
+        let mut rest = rest.as_str();
+        while let Some(c) = rest.chars().next().filter(|c| matches!(c, '#' | '♯' | 'b' | '♭')) {
+            pc += if matches!(c, '#' | '♯') { 1 } else { -1 };
+            rest = &rest[c.len_utf8()..];
+        }
+        // the octave (it may be negative), then cents with their sign
+        let digits = |s: &str| s.chars().take_while(|c| c.is_ascii_digit()).count();
+        let sign = rest.starts_with('-') as usize;
+        let n = digits(&rest[sign..]);
+        let (octave, cents) = if n == 0 { (octave, rest) } else { (rest[..sign + n].parse().ok()?, &rest[sign + n..]) };
+        let cents: f64 = match cents.trim_end_matches("cents").trim_end_matches("ct").trim_end_matches('c') {
+            "" => 0.0,
+            c if c.starts_with(['+', '-']) => c.parse().ok()?,
+            _ => return None,
+        };
+        if !(-20..=20).contains(&octave) || !(-100.0..=100.0).contains(&cents) {
+            return None;
+        }
+        Some(self.note_to_midi(0, octave) as f64 + pc as f64 + cents / 100.0)
+    }
     pub fn midi_octave(self, midi: i32) -> i32 {
         midi.div_euclid(12) + self.offset()
     }
@@ -154,5 +194,25 @@ mod tests {
         assert!((midi_to_hz(69.0, 440.0) - 440.0).abs() < 1e-9);
         assert_eq!(Scale::Major.snap(60.4, 0), 60.0);
         assert_eq!(Scale::Major.snap(61.6, 0), 62.0);
+    }
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::*;
+
+    #[test]
+    fn typed_notes() {
+        let c = OctaveConvention::FlStudio;
+        for (t, want) in [("C5", 60.0), (" c#5 ", 61.0), ("Db5", 61.0), ("bb4", 58.0), ("B4", 59.0), ("Cb5", 59.0), ("a", 69.0), ("C5 +12", 60.12), ("c5-50c", 59.5), ("A5", 69.0), ("440 Hz", 69.0), ("f#", 66.0)] {
+            let got = c.parse(t, 5).unwrap_or_else(|| panic!("{t}"));
+            assert!((got - want).abs() < 1e-6, "{t}: {got}");
+        }
+        for t in ["", "x", "C5x", "5", "hz", "-3 hz", "C99999999999", "é", "C5 +9999", "nanhz"] {
+            assert_eq!(c.parse(t, 5), None, "{t}");
+        }
+        for k in 0..128 {
+            assert_eq!(c.parse(&c.midi_to_name(k), 5), Some(k as f64));
+        }
     }
 }
