@@ -251,7 +251,8 @@ pub fn bake(src: &Path, map: &TimeMap, sr: u32, out: &Path) -> Result<()> {
     }
     let tmp = out.with_extension("part.mp4");
     let r = Command::new(super::tool("ffmpeg"))
-        .args(["-v", "error", "-y", "-nostdin", "-protocol_whitelist", "file", "-ss", &format!("{lo:.6}"), "-to", &format!("{hi:.6}"), "-i"])
+        .args(super::media::LOCAL_ONLY)
+        .args(["-v", "error", "-y", "-nostdin", "-ss", &format!("{lo:.6}"), "-to", &format!("{hi:.6}"), "-i"])
         .arg(super::media::local_input(src)?)
         .args(["-filter_complex", &fc, "-map", "[out]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-f", "mp4", "-protocol_whitelist", "file"])
         .arg(super::local_output(&tmp)?)

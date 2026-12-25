@@ -192,6 +192,9 @@ pub struct Vst2Plugin {
     max_block: usize,
     in_bufs: Vec<Vec<f32>>,
     out_bufs: Vec<Vec<f32>>,
+    /// A pointer to each of those buffers, as many as the plugin has channels.
+    in_ptrs: Vec<*mut f32>,
+    out_ptrs: Vec<*mut f32>,
     midi: Box<[VstMidiEvent; MAX_EVENTS]>,
     events: Box<VstEvents>,
     /// Notes it sent in the last block.
@@ -231,6 +234,8 @@ impl Vst2Plugin {
                 max_block: 0,
                 in_bufs: Vec::new(),
                 out_bufs: Vec::new(),
+                in_ptrs: Vec::new(),
+                out_ptrs: Vec::new(),
                 midi: Box::new([zero; MAX_EVENTS]),
                 events: Box::new(VstEvents { num_events: 0, reserved: 0, events: [std::ptr::null_mut(); MAX_EVENTS] }),
                 made: Vec::with_capacity(super::MAX_MADE),
@@ -308,9 +313,16 @@ impl Plugin for Vst2Plugin {
         Some(ParamInfo { name, value, default: value, steps: 0 })
     }
     fn set_param(&mut self, index: usize, normalized: f64) {
+        // (the index can come from a project, and many plugins write to it unchecked)
+        if index >= self.param_count() {
+            return;
+        }
         unsafe { ((*self.effect).set_parameter)(self.effect, index as i32, normalized as f32) }
     }
     fn param_text(&mut self, index: usize) -> String {
+        if index >= self.param_count() {
+            return String::new();
+        }
         let d = self.get_string(EFF_GET_PARAM_DISPLAY, index as i32);
         let l = self.get_string(EFF_GET_PARAM_LABEL, index as i32);
         if l.is_empty() { d } else { format!("{d} {l}") }
@@ -345,6 +357,8 @@ impl Plugin for Vst2Plugin {
         let (nin, nout) = self.main_channels();
         self.in_bufs = vec![vec![0.0; max_block]; nin];
         self.out_bufs = vec![vec![0.0; max_block]; nout];
+        self.in_ptrs = vec![std::ptr::null_mut(); nin];
+        self.out_ptrs = vec![std::ptr::null_mut(); nout];
         self.active = true;
         Ok(())
     }
@@ -399,18 +413,13 @@ impl Plugin for Vst2Plugin {
         for b in self.out_bufs.iter_mut() {
             b[..frames].fill(0.0);
         }
-        let mut ip: [*mut f32; 16] = [std::ptr::null_mut(); 16];
-        let mut op: [*mut f32; 16] = [std::ptr::null_mut(); 16];
-        for (i, b) in self.in_bufs.iter_mut().take(16).enumerate() {
-            ip[i] = b.as_mut_ptr();
-        }
-        for (i, b) in self.out_bufs.iter_mut().take(16).enumerate() {
-            op[i] = b.as_mut_ptr();
+        for (p, b) in self.in_ptrs.iter_mut().zip(&mut self.in_bufs).chain(self.out_ptrs.iter_mut().zip(&mut self.out_bufs)) {
+            *p = b.as_mut_ptr();
         }
         MADE.with(|m| m.borrow_mut().clear());
         unsafe {
             if let Some(f) = (*self.effect).process_replacing {
-                f(self.effect, ip.as_mut_ptr(), op.as_mut_ptr(), frames as i32);
+                f(self.effect, self.in_ptrs.as_mut_ptr(), self.out_ptrs.as_mut_ptr(), frames as i32);
             }
         }
         MADE.with(|m| std::mem::swap(&mut self.made, &mut *m.borrow_mut()));
@@ -504,5 +513,57 @@ impl Drop for Vst2Plugin {
         self.close_editor();
         self.deactivate();
         self.dispatch(EFF_CLOSE, 0, 0, std::ptr::null_mut(), 0.0);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// A small plugin (made with the C compiler that builds Karvus) with 2 parameters and 40
+    /// outputs. It counts wrong parameter numbers, and its last output says how many.
+    const SOURCE: &str = r#"
+#include <stdint.h>
+#include <string.h>
+typedef struct A A;
+struct A { int32_t magic; intptr_t (*d)(A*, int32_t, int32_t, intptr_t, void*, float); void* p; void (*sp)(A*, int32_t, float);
+    float (*gp)(A*, int32_t); int32_t programs, params, ins, outs, flags; intptr_t r1, r2; int32_t delay, q, o; float io;
+    void *object, *user; int32_t id, version; void (*run)(A*, float**, float**, int32_t); void* pd; char future[56]; };
+static float par[2]; static int wrong;
+static intptr_t d(A* a, int32_t op, int32_t i, intptr_t v, void* p, float o) { if (op == 7 && (i < 0 || i > 1)) wrong++; if (p && op == 45) strcpy(p, "test"); return 0; }
+static void sp(A* a, int32_t i, float v) { if (i < 0 || i > 1) wrong++; else par[i] = v; }
+static float gp(A* a, int32_t i) { return i < 0 || i > 1 ? -1 : par[i]; }
+static void run(A* a, float** in, float** out, int32_t n) {
+    for (int c = 0; c < 40; c++) for (int i = 0; i < n; i++) out[c][i] = c == 0 ? par[1] : c == 1 ? (float)wrong : (float)c; }
+static A a = { .magic = 0x56737450, .d = d, .sp = sp, .gp = gp, .params = 2, .ins = 2, .outs = 40, .flags = 16, .id = 1, .version = 1, .run = run };
+A* VSTPluginMain(void* host) { return &a; }
+"#;
+
+    /// Parameter numbers a plugin doesn't have never reach it, and it gets a buffer for every
+    /// channel it has.
+    #[test]
+    fn numbers_and_channels_stay_in_bounds() {
+        let dir = std::env::temp_dir().join(format!("karvus_vst2_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (c, so) = (dir.join("p.c"), dir.join("p.so"));
+        std::fs::write(&c, SOURCE).unwrap();
+        let cc = std::env::var("CC").unwrap_or("cc".into());
+        if !std::process::Command::new(cc).args(["-shared", "-fPIC", "-o"]).arg(&so).arg(&c).status().is_ok_and(|s| s.success()) {
+            eprintln!("no C compiler: skipped");
+            return;
+        }
+        let mut p = Vst2Plugin::load(&so, 48000.0).unwrap();
+        for i in [2, 5, 305_419_896, u32::MAX as usize, usize::MAX] {
+            p.set_param(i, 0.75);
+            assert_eq!(p.param_text(i), "");
+        }
+        p.set_param(1, 0.5);
+        p.activate(48000.0, 64).unwrap();
+        let (mut l, mut r) = ([9.0f32; 64], [9.0f32; 64]);
+        p.process_block([&[0.0; 64], &[0.0; 64]], [&mut l, &mut r], &[]);
+        assert_eq!(l, [0.5; 64]);
+        assert_eq!(r, [0.0; 64], "wrong parameter numbers reached the plugin");
+        assert!(p.out_bufs.len() == 40 && p.out_bufs.iter().enumerate().skip(2).all(|(c, b)| b.iter().all(|x| *x == c as f32)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

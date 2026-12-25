@@ -425,6 +425,9 @@ pub struct ClapPlugin {
     max_block: usize,
     in_bufs: Vec<Vec<f32>>,
     out_bufs: Vec<Vec<f32>>,
+    /// A pointer to each of those buffers, as many as the plugin has channels.
+    in_ptrs: Vec<*mut f32>,
+    out_ptrs: Vec<*mut f32>,
     note_store: Vec<clap_event_note>,
     midi_store: Vec<clap_event_midi>,
     /// Its note input takes plain MIDI too.
@@ -503,6 +506,8 @@ impl ClapPlugin {
                 max_block: 0,
                 in_bufs: Vec::new(),
                 out_bufs: Vec::new(),
+                in_ptrs: Vec::new(),
+                out_ptrs: Vec::new(),
                 note_store: Vec::with_capacity(512),
                 midi_store: Vec::with_capacity(512),
                 hears_midi: false,
@@ -697,6 +702,8 @@ impl Plugin for ClapPlugin {
         self.sr_cache = sample_rate;
         self.in_bufs = vec![vec![0.0; max_block]; nin];
         self.out_bufs = vec![vec![0.0; max_block]; nout];
+        self.in_ptrs = vec![std::ptr::null_mut(); nin];
+        self.out_ptrs = vec![std::ptr::null_mut(); nout];
         self.max_block = max_block;
         self.active = true;
         self.started = false;
@@ -789,18 +796,13 @@ impl Plugin for ClapPlugin {
         headers.extend(self.expr_store.iter().map(|e| &e.header as *const _));
         headers.sort_by_key(|h| unsafe { (**h).time });
         let ev = InEvents { headers };
-        let mut ip: [*mut f32; 16] = [std::ptr::null_mut(); 16];
-        let mut op: [*mut f32; 16] = [std::ptr::null_mut(); 16];
-        for (i, b) in self.in_bufs.iter_mut().take(16).enumerate() {
-            ip[i] = b.as_mut_ptr();
-        }
-        for (i, b) in self.out_bufs.iter_mut().take(16).enumerate() {
-            op[i] = b.as_mut_ptr();
+        for (p, b) in self.in_ptrs.iter_mut().zip(&mut self.in_bufs).chain(self.out_ptrs.iter_mut().zip(&mut self.out_bufs)) {
+            *p = b.as_mut_ptr();
         }
         let nin = self.in_bufs.len();
         let nout = self.out_bufs.len();
-        let inbuf = clap_audio_buffer { data32: ip.as_mut_ptr(), data64: std::ptr::null_mut(), channel_count: nin as u32, latency: 0, constant_mask: 0 };
-        let mut outbuf = clap_audio_buffer { data32: op.as_mut_ptr(), data64: std::ptr::null_mut(), channel_count: nout as u32, latency: 0, constant_mask: 0 };
+        let inbuf = clap_audio_buffer { data32: self.in_ptrs.as_mut_ptr(), data64: std::ptr::null_mut(), channel_count: nin as u32, latency: 0, constant_mask: 0 };
+        let mut outbuf = clap_audio_buffer { data32: self.out_ptrs.as_mut_ptr(), data64: std::ptr::null_mut(), channel_count: nout as u32, latency: 0, constant_mask: 0 };
         let inl = clap_input_events { ctx: &ev as *const _ as *mut c_void, size: Some(in_size), get: Some(in_get) };
         self.made.clear();
         let outl = clap_output_events { ctx: &mut self.made as *mut Vec<MidiEvent> as *mut c_void, try_push: Some(out_notes) };

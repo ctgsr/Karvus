@@ -42,9 +42,19 @@ fn parse_rate(s: &str) -> f64 {
     }
 }
 
+/// The kinds of files ffmpeg may read. Playlists and scripts (HLS, DASH, concat, IMF, AviSynth…)
+/// are left out: they name other files, also on other machines, and ffmpeg knows some of them by
+/// their contents, whatever the file is called.
+const FORMATS: &str = "mov,matroska,webm,avi,flv,live_flv,asf,asf_o,mpeg,mpegts,mpegvideo,m4v,h264,hevc,av1,obu,ivf,mjpeg,dv,mxf,nut,rm,wtv,yuv4mpegpipe,\
+image2,png_pipe,apng,jpeg_pipe,webp_pipe,webp_anim,bmp_pipe,gif,gif_pipe,tiff_pipe,jpegxl_pipe,jpegxl_anim,\
+wav,w64,aiff,caf,au,flac,mp3,ogg,aac,ac3,eac3,dts,amr,ape,wv,tta,mpc,mpc8";
+
+/// ffmpeg / ffprobe arguments that go before every `-i` of a `local_input`.
+pub const LOCAL_ONLY: [&str; 4] = ["-protocol_whitelist", "file", "-format_whitelist", FORMATS];
+
 /// An ffmpeg input for a local file. Paths come from project files, so only existing
 /// regular files are accepted, and they are passed with the `file:` protocol (used together
-/// with `-protocol_whitelist file`) so they can't be read as a URL or an option.
+/// with `LOCAL_ONLY`) so they can't be read as a URL or an option.
 pub fn local_input(path: &Path) -> Result<String> {
     if crate::platform::is_network_path(path) {
         return Err(anyhow!("{} is a network path", path.display()));
@@ -89,7 +99,8 @@ pub fn read_local(path: &Path, max: u64) -> Result<Vec<u8>> {
 pub fn probe(path: &Path) -> Result<Info> {
     let input = local_input(path)?;
     let out = Command::new(super::tool("ffprobe"))
-        .args(["-v", "error", "-protocol_whitelist", "file", "-show_entries", "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,start_time:format=duration,start_time", "-of", "json", "-i"])
+        .args(LOCAL_ONLY)
+        .args(["-v", "error", "-show_entries", "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,start_time:format=duration,start_time", "-of", "json", "-i"])
         .arg(&input)
         .stdin(Stdio::null())
         .output()
@@ -139,7 +150,9 @@ pub fn extract_audio(path: &Path, budget: Option<&mut crate::audio::Budget>) -> 
     }
     let input = local_input(path)?;
     let out = Command::new(super::tool("ffmpeg"))
-        .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i"])
+        .args(["-v", "error", "-nostdin"])
+        .args(LOCAL_ONLY)
+        .arg("-i")
         .arg(&input)
         .args(&limit)
         .args(["-vn", "-ac", "2", "-ar", &SR.to_string(), "-f", "f32le", "-"])
@@ -163,7 +176,8 @@ pub fn extract_audio_range(path: &Path, start: f64, dur: f64) -> Result<AudioBuf
     const SR: u32 = 48_000;
     let input = local_input(path)?;
     let out = Command::new(super::tool("ffmpeg"))
-        .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-ss", &format!("{:.6}", start.max(0.0)), "-i"])
+        .args(LOCAL_ONLY)
+        .args(["-v", "error", "-nostdin", "-ss", &format!("{:.6}", start.max(0.0)), "-i"])
         .arg(&input)
         .args(["-t", &format!("{:.6}", dur.max(0.001)), "-vn", "-ac", "2", "-ar", &SR.to_string(), "-f", "f32le", "-"])
         .stdin(Stdio::null())
@@ -189,7 +203,8 @@ pub fn grab_frame(path: &Path, secs: f64, w: u32, h: u32) -> Result<Image> {
     let input = local_input(path)?;
     let vf = format!("scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2");
     let out = Command::new(super::tool("ffmpeg"))
-        .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-ss", &format!("{:.3}", secs.max(0.0)), "-i"])
+        .args(LOCAL_ONLY)
+        .args(["-v", "error", "-nostdin", "-ss", &format!("{:.3}", secs.max(0.0)), "-i"])
         .arg(&input)
         .args(["-frames:v", "1", "-an", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
         .stdin(Stdio::null())
@@ -612,7 +627,9 @@ impl Source {
             Err(e) => return fail(&self, format!("{e:#}")),
         };
         let child = Command::new(super::tool("ffmpeg"))
-            .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i"])
+            .args(["-v", "error", "-nostdin"])
+            .args(LOCAL_ONLY)
+            .arg("-i")
             .arg(&input)
             .args(["-an", "-sn", "-vf", &format!("fps={fps},scale=-2:{h}:flags=area"), "-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe", "-"])
             .stdin(Stdio::null())
@@ -922,6 +939,60 @@ mod tests {
         let i = local_input(&f).unwrap();
         let _ = std::fs::remove_file(&f);
         assert!(i.starts_with("file:") && std::path::Path::new(&i[5..]).is_absolute(), "{i}");
+    }
+
+    /// A playlist can't make ffmpeg open the files it names, whatever it is called.
+    #[test]
+    fn playlists_are_refused() {
+        let tmp = crate::video::TempFile::new("karvus_playlist", "d").unwrap();
+        let dir = tmp.0.with_extension("dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ts = dir.join("other.ts");
+        let made = Command::new(crate::video::tool("ffmpeg")).args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=64x64:d=1", "-c:v", "mpeg2video"]).arg(&ts).status();
+        if !made.is_ok_and(|s| s.success()) {
+            eprintln!("no ffmpeg: skipped");
+            return;
+        }
+        assert!(probe(&ts).unwrap().has_video);
+        let name = ts.display();
+        let hls = format!("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.0,\n{name}\n#EXT-X-ENDLIST\n");
+        let dash = format!(r#"<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT1S" profiles="urn:mpeg:dash:profile:full:2011"><Period><AdaptationSet mimeType="video/mp4"><Representation id="1" bandwidth="1" width="64" height="64"><BaseURL>{name}</BaseURL></Representation></AdaptationSet></Period></MPD>"#);
+        let concat = "ffconcat version 1.0\nfile other.ts\n".to_string();
+        for (file, text) in [("a.m3u8", &hls), ("a.mp4", &dash), ("a.mpd", &dash), ("b.mp4", &concat)] {
+            let p = dir.join(file);
+            std::fs::write(&p, text).unwrap();
+            assert!(probe(&p).is_err(), "{file} was probed");
+            assert!(grab_frame(&p, 0.0, 16, 16).is_err(), "{file} was decoded");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Everything the file dialogs offer still opens.
+    #[test]
+    fn media_files_are_accepted() {
+        let tmp = crate::video::TempFile::new("karvus_media", "d").unwrap();
+        let dir = tmp.0.with_extension("dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tried = 0;
+        for ext in crate::video::picture_ext().into_iter().chain(["wav", "aif", "aiff", "flac", "mp3", "ogg", "oga", "opus", "m4a", "caf"]) {
+            let p = dir.join(format!("x.{ext}"));
+            let sound = !crate::video::picture_ext().contains(&ext);
+            let mut c = Command::new(crate::video::tool("ffmpeg"));
+            c.args(["-v", "error", "-y", "-f", "lavfi", "-i", if sound { "sine=d=1:r=48000" } else { "testsrc=s=64x64:d=1:r=25" }]);
+            if crate::video::is_image(&p) {
+                c.args(["-frames:v", "1"]);
+            }
+            // (an ffmpeg without this encoder: nothing to try)
+            if !c.arg(&p).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+                eprintln!("{ext}: not made, skipped");
+                continue;
+            }
+            let i = probe(&p).unwrap_or_else(|e| panic!("{ext}: {e:#}"));
+            assert!(if sound { i.has_audio } else { i.has_video }, "{ext}");
+            tried += 1;
+        }
+        eprintln!("{tried} kinds of files opened");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

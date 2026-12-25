@@ -164,7 +164,7 @@ impl Stream {
                 }
             };
             let mut cmd = Command::new(super::tool("ffmpeg"));
-            cmd.args(["-v", "error", "-nostdin", "-protocol_whitelist", "file"]);
+            cmd.args(["-v", "error", "-nostdin"]).args(super::media::LOCAL_ONLY);
             if c > 0 {
                 // a little early, so rounding can't skip the piece's first frame
                 cmd.args(["-ss", &format!("{:.6}", ((c * n) as f64 - 0.25) / fps)]);

@@ -922,7 +922,9 @@ fn run(path: &Path, d: &Detect, use_cache: bool, progress: &AtomicU32, phase: &M
     }
     let input = crate::video::media::local_input(path)?;
     let mut child = std::process::Command::new(crate::video::tool("ffmpeg"))
-        .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i"])
+        .args(["-v", "error", "-nostdin"])
+        .args(crate::video::media::LOCAL_ONLY)
+        .arg("-i")
         .arg(&input)
         .args(["-vn", "-ac", "1", "-ar", &SR.to_string(), "-f", "f32le", "-"])
         .stdin(std::process::Stdio::null())

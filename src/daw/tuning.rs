@@ -269,7 +269,7 @@ pub fn free_key(pitch: f64, held: impl Fn(u8) -> Option<f64>, ranges: &[(u8, u8)
 /// engine bends them back to their pitch. Notes without a bend keep their key. `ranges`: the
 /// key ranges of the track's instruments; a note stays inside the ones its own key is in.
 pub fn playing_keys(notes: &[Note], ranges: &[(u8, u8)], tail: f64) -> Vec<u8> {
-    let mut keys: Vec<u8> = notes.iter().map(|n| n.key).collect();
+    let mut keys: Vec<u8> = notes.iter().map(|n| n.key.min(127)).collect();
     let mut order: Vec<usize> = (0..notes.len()).filter(|&i| notes[i].is_bent()).collect();
     if order.is_empty() {
         return keys;
@@ -282,11 +282,11 @@ pub fn playing_keys(notes: &[Note], ranges: &[(u8, u8)], tail: f64) -> Vec<u8> {
     let mut rows: Vec<[Row; 2]> = (0..128).map(|_| Default::default()).collect();
     for i in plain {
         let n = &notes[i];
-        rows[n.key as usize & 127][0].push(n.start, n.start + n.len, i);
+        rows[n.key.min(127) as usize][0].push(n.start, n.start + n.len, i);
     }
     for i in order {
         let n = &notes[i];
-        let own = n.key as i32;
+        let own = n.key.min(127) as i32;
         let up = if n.tune >= 0.0 { 1 } else { -1 };
         let near = near_keys(own, up, ranges);
         let clash = |j: usize| {

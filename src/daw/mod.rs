@@ -4427,6 +4427,28 @@ mod tests {
         assert_eq!(pats.iter().map(|p| p.count).collect::<Vec<_>>(), vec![2, 1], "links kept");
     }
 
+    /// Note keys a file can't mean are brought into range.
+    #[test]
+    fn wild_note_keys_are_clamped() {
+        let mut d = DawState::new();
+        let dir = std::env::temp_dir().join(format!("karvus_keys_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.karvus");
+        file::save(&d, &path).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let clip = serde_json::json!({ "name": "c", "start": 0.0, "len": 4.0, "muted": false, "kind": { "Midi": { "notes": [{ "start": 0.0, "len": 1.0, "key": 200, "vel": 90, "tune": 30.0 }] } } });
+        v["tracks"][0]["clips"] = serde_json::json!([clip]);
+        std::fs::write(&path, v.to_string()).unwrap();
+        file::load(&mut d, &path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let ClipData::Midi(notes) = d.project.tracks[0].clips[0].data.clone() else { panic!("not a MIDI clip") };
+        assert_eq!(notes[0].key, 127);
+        d.project.snapshot();
+        // (and the table itself holds, whatever comes in)
+        let wild = [Note { key: 200, ..notes[0].clone() }];
+        assert!(tuning::playing_keys(&wild, &[], 0.0)[0] < 128);
+    }
+
     /// A project naming a plugin file outside the plugin folders (and never loaded by the
     /// user) doesn't load it: opening a project must not run code it points at.
     #[test]

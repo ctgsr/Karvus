@@ -5,7 +5,7 @@
 use super::film::{Film, FilmClip, FilmKind, Op};
 use super::fxlib::LibId;
 use super::mask::{flatten, Pt};
-use super::media::local_input;
+use super::media::{local_input, LOCAL_ONLY};
 use super::model::{Ease, Fit};
 use super::motion::Prop;
 use crate::daw::tempo::Tempo;
@@ -305,7 +305,8 @@ impl Ask {
         // (a face is told apart by its colour)
         let color = self.how.is_face();
         let mut child = Command::new(super::tool("ffmpeg"))
-            .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-ss", &format!("{:.4}", from.max(0.0)), "-t", &format!("{:.4}", (to - from).max(1.0 / self.fps)), "-i"])
+            .args(LOCAL_ONLY)
+            .args(["-v", "error", "-nostdin", "-ss", &format!("{:.4}", from.max(0.0)), "-t", &format!("{:.4}", (to - from).max(1.0 / self.fps)), "-i"])
             .arg(local_input(&self.path)?)
             .args(["-an", "-vf", &format!("fps={:.4},scale={w}:{h}", self.fps), "-f", "rawvideo", "-pix_fmt", if color { "rgb24" } else { "gray" }, "-"])
             .stdin(Stdio::null())

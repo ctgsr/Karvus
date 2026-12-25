@@ -240,7 +240,8 @@ fn load_clip(d: &mut DawState, cf: &ClipFile, l: &mut ClipLoad) -> (Option<Clip>
     let ids = cfx.iter().map(|s| s.as_ref().map(|s| s.id)).collect::<Vec<_>>();
     let cfx: Vec<PluginSlot> = cfx.into_iter().flatten().collect();
     let data = match &cf.kind {
-        ClipKind::Midi { notes } => ClipData::Midi(notes.clone()),
+        // (keys go up to 127: tables are looked up by them)
+        ClipKind::Midi { notes } => ClipData::Midi(notes.iter().map(|n| Note { key: n.key.min(127), ..n.clone() }).collect()),
         ClipKind::Audio { file, offset, gain, video, video_at, fade_in, fade_out, moves } => {
             let buf = match l.audio.get(file) {
                 Some(b) => b.clone(),
