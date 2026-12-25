@@ -560,13 +560,13 @@ mod sfz {
         if deep > 16 {
             bail!("files that include each other");
         }
-        let p = crate::video::media::local_file(path, MAX_TEXT as u64)?;
         spent.files += 1;
-        spent.bytes = spent.bytes.saturating_add(std::fs::metadata(&p)?.len() as usize);
-        if spent.files > MAX_INCLUDES || spent.bytes > MAX_TEXT {
+        if spent.files > MAX_INCLUDES {
             bail!("the instrument includes too much");
         }
-        let raw = String::from_utf8_lossy(&std::fs::read(&p)?).into_owned();
+        let b = crate::video::media::read_local(path, (MAX_TEXT - spent.bytes) as u64)?;
+        spent.bytes += b.len();
+        let raw = String::from_utf8_lossy(&b).into_owned();
         // block comments
         let mut t = String::with_capacity(raw.len());
         let mut rest = raw.as_str();

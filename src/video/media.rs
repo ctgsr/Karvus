@@ -73,6 +73,19 @@ pub fn local_file(path: &Path, max: u64) -> Result<PathBuf> {
     Ok(p)
 }
 
+/// The bytes of a small `local_file`, never more than `max`, whatever size it claims to have
+/// (files in /proc say 0).
+pub fn read_local(path: &Path, max: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let p = local_file(path, max)?;
+    let mut b = Vec::new();
+    std::fs::File::open(&p)?.take(max.saturating_add(1)).read_to_end(&mut b)?;
+    if b.len() as u64 > max {
+        return Err(anyhow!("{} is too big", p.display()));
+    }
+    Ok(b)
+}
+
 pub fn probe(path: &Path) -> Result<Info> {
     let input = local_input(path)?;
     let out = Command::new(super::tool("ffprobe"))
@@ -853,6 +866,18 @@ impl VideoCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_files_are_read_within_bounds() {
+        let p = std::env::temp_dir().join(format!("karvus-bounds-{}", std::process::id()));
+        std::fs::write(&p, [7; 100]).unwrap();
+        assert_eq!(read_local(&p, 100).unwrap().len(), 100);
+        assert!(read_local(&p, 99).is_err());
+        let _ = std::fs::remove_file(p);
+        // says it is empty
+        #[cfg(target_os = "linux")]
+        assert!(read_local(Path::new("/proc/self/status"), 10).is_err());
+    }
 
     /// Frames of all files share one budget: the ones not used for longest go, and a closed file's.
     #[test]
