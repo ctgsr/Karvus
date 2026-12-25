@@ -59,11 +59,11 @@
       <p>That installs ffmpeg, for video. Then unzip Karvus and open <code>karvus.exe</code>. It isn’t signed, so Windows may warn that it doesn’t know the program. For Windows 10 and 11.</p>
     </div>
     <div class="how-nix">
-      <pre tabindex="0"><code>git clone https://github.com/ctgsr/Karvus
-cd Karvus
-nix-shell --run 'cargo build --release'
-./target/release/karvus</code></pre>
-      <p>The shell brings every dependency, ffmpeg and Rubber Band included. The library paths are built in, so Karvus then runs outside it.</p>
+      <pre tabindex="0"><code>nix run github:ctgsr/Karvus#release</code></pre>
+      <p>Builds and opens the newest release; without <code>#release</code>, the newest commit. To install it, add these to your flake’s inputs and your packages (<code>release</code> or <code>latest</code>):</p>
+<pre tabindex="0"><code>inputs.karvus.url = "github:ctgsr/Karvus";
+inputs.karvus.packages.x86_64-linux.release</code></pre>
+      <p>Or build it in a clone of the repository with <code>nix-shell --run 'cargo build --release'</code>. <a href="https://github.com/ctgsr/Karvus/blob/main/BUILDING.md#nixos--nix">More about Nix</a></p>
     </div>
     <div class="how-source">
       <pre tabindex="0"><code>git clone https://github.com/ctgsr/Karvus
