@@ -74,7 +74,7 @@ impl SincTable {
 
 /// The sum of `x` times `c`, in lanes the compiler makes vectors of.
 #[inline(always)]
-fn dot(x: &[f32], c: &[f32]) -> f32 {
+pub fn dot(x: &[f32], c: &[f32]) -> f32 {
     const L: usize = 8;
     let n = x.len().min(c.len());
     let (x, c) = (&x[..n], &c[..n]);

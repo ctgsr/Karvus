@@ -33,6 +33,30 @@ impl Smoother {
     }
 }
 
+/// Tells when an effect has nothing left to do: nothing has come in and its tail has faded.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Rest {
+    quiet: usize,
+}
+
+impl Rest {
+    /// (-180 dB)
+    const FLOOR: f32 = 1e-9;
+    /// Whether this block can be left out: silence in, and nothing heard for `hold` samples (as
+    /// long as anything can stay hidden inside the effect).
+    pub fn now(&mut self, input: [&[f32]; 2], hold: usize) -> bool {
+        if input.iter().any(|c| c.iter().any(|v| *v != 0.0)) {
+            self.quiet = 0;
+        }
+        self.quiet >= hold
+    }
+    /// What came out of a block that was worked out.
+    pub fn heard(&mut self, out: [&[f32]; 2]) {
+        let n = out[0].len();
+        self.quiet = if out.iter().all(|c| peak(c) < Self::FLOOR) { self.quiet.saturating_add(n) } else { 0 };
+    }
+}
+
 /// DC blocker (first-order high-pass around 10 Hz).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DcBlock {
@@ -66,7 +90,17 @@ pub fn gain_to_db(g: f32) -> f32 {
 
 /// Peak of a block.
 pub fn peak(x: &[f32]) -> f32 {
-    x.iter().fold(0.0f32, |m, v| m.max(v.abs()))
+    // (lanes the compiler makes vectors of; what isn't a number is passed over)
+    let more = |m: f32, v: f32| if v.abs() > m { v.abs() } else { m };
+    let mut top = [0.0f32; 8];
+    let parts = x.chunks_exact(8);
+    let rest = parts.remainder();
+    for p in parts {
+        for (m, v) in top.iter_mut().zip(p) {
+            *m = more(*m, *v);
+        }
+    }
+    top.iter().chain(rest).fold(0.0, |m, v| more(m, *v))
 }
 
 /// Biquad coefficients (b0, b1, b2, a1, a2), normalised; see `effects::biquad_coeffs`.
@@ -443,6 +477,8 @@ impl Scope {
 #[derive(Clone, Debug, Default)]
 pub struct DelayLine {
     buf: Vec<f32>,
+    /// The longest delay there is room for.
+    most: f32,
     w: usize,
 }
 
@@ -450,10 +486,11 @@ impl DelayLine {
     /// Room for `max` samples of delay. Allocates: call from `reset`.
     pub fn resize(&mut self, max: usize) {
         self.buf = vec![0.0; max + 4];
+        self.most = max.min(1 << 30) as f32;
         self.w = 0;
     }
     pub fn max_delay(&self) -> f32 {
-        self.buf.len().saturating_sub(4) as f32
+        self.most
     }
     pub fn clear(&mut self) {
         self.buf.iter_mut().for_each(|v| *v = 0.0);
@@ -479,16 +516,28 @@ impl DelayLine {
     #[inline]
     pub fn read(&self, d: f32) -> f32 {
         let n = self.buf.len();
-        let d = d.clamp(1.0, self.max_delay().max(1.0));
-        let i = d as usize;
+        // (what isn't a number becomes 1)
+        let d = if d > 1.0 { d.min(self.most.max(1.0)) } else { 1.0 };
+        // SAFETY: from 1 to `most`, which is at most 2^30
+        let i: i32 = unsafe { d.to_int_unchecked() };
         let t = d - i as f32;
+        let i = i as usize;
         // Hermite over the samples around the read point (as `at`, without its conversions)
         let base = self.w + n - 1;
+        // nearly always the four lie in a row
+        let k = base - (i + 1).min(base);
+        let k = if k >= n { k - n } else { k };
+        if i >= 2 && let Some(&[x2, x1, x0, xm1]) = self.buf.get(k..k + 4) {
+            return Self::hermite([xm1, x0, x1, x2], t);
+        }
         let get = |back: usize| {
             let k = base - back.min(n - 1);
             self.buf[if k >= n { k - n } else { k }]
         };
-        let (xm1, x0, x1, x2) = (get(i.saturating_sub(2)), get(i - 1), get(i), get(i + 1));
+        Self::hermite([get(i.saturating_sub(2)), get(i - 1), get(i), get(i + 1)], t)
+    }
+    #[inline]
+    fn hermite([xm1, x0, x1, x2]: [f32; 4], t: f32) -> f32 {
         let c1 = 0.5 * (x1 - xm1);
         let c2 = xm1 - 2.5 * x0 + 2.0 * x1 - 0.5 * x2;
         let c3 = 0.5 * (x2 - xm1) + 1.5 * (x0 - x1);

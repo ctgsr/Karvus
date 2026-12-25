@@ -8,7 +8,7 @@ use crate::audio::AudioBuf;
 use crate::plugins::rawmidi::RawMidi;
 use crate::plugins::{Expr, MidiEvent, BLOCK};
 use anyhow::{anyhow, Result};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -213,7 +213,6 @@ struct Rt {
     offline: bool,
     tracks: HashMap<u64, TrackRt>,
     was_playing: bool,
-    zeros: Vec<f32>,
     /// Sidechain keys of the track being processed (`MAX_KEYS`).
     keys: Vec<[Vec<f32>; 2]>,
     ml: Vec<f32>,
@@ -243,14 +242,27 @@ struct Rt {
     mod_v: [Vec<f32>; 2],
 }
 
+static ZEROS: [f32; BLOCK] = [0.0; BLOCK];
+
+/// A block's place and values, worked out before its tracks play.
+struct Moment {
+    /// Automation values at its start and end, per target.
+    av: Vec<[f32; 2]>,
+    tp: crate::plugins::Transport,
+    n: usize,
+    p: u64,
+    b: [f64; 2],
+}
+
 /// What every track shares in a block.
 struct Now<'a> {
     snap: &'a Snap,
     /// Automation values at the block's start and end, per target.
     av: &'a [[f32; 2]],
-    zeros: &'a [f32],
     tp: crate::plugins::Transport,
     offline: bool,
+    /// Tracks run side by side: others' plugins take turns.
+    side: bool,
     sr: f64,
     n: usize,
     /// The block's place in the song: samples, and beats.
@@ -261,7 +273,7 @@ struct Now<'a> {
 /// One track's block, from its notes (`TrackRt::events`) and what came into it (`gl` / `gr`) to
 /// its output (`ol` / `or`). It touches nothing of the other tracks.
 fn track_block(t: &TrackSnap, trt: &mut TrackRt, keys: &[[Vec<f32>; 2]], now: &Now) {
-    let &Now { snap, av, zeros, ref tp, offline, sr, n, p, b: [b0, b1] } = now;
+    let &Now { snap, av, ref tp, offline, side, sr, n, p, b: [b0, b1] } = now;
     let (auto, tm, playing, bpm, p_end) = (&snap.auto, &*snap.tempo, tp.playing, tp.bpm, p + n as u64);
     let smp = |b: f64| tm.secs(b) * sr;
     let ramp = |i: usize, g: [[f32; 2]; 2], k: usize| g[0][k] + (g[1][k] - g[0][k]) * (i as f32 / n as f32);
@@ -346,10 +358,11 @@ fn track_block(t: &TrackSnap, trt: &mut TrackRt, keys: &[[Vec<f32>; 2]], now: &N
                 InstSnap::Plugin(pl) => {
                     // syllable choices are for samplers only
                     ev2.retain(|e| !e.is_sampler_only());
+                    let _turn = side.then(|| turn(pl)).flatten();
                     let mut g = pl.lock();
                     apply_params(auto, av, sent, slot.id, &mut **g);
                     g.set_transport(tp);
-                    g.process_block([&zeros[..n], &zeros[..n]], [&mut il[..n], &mut ir[..n]], ev2);
+                    g.process_block([&ZEROS[..n], &ZEROS[..n]], [&mut il[..n], &mut ir[..n]], ev2);
                     if slot.feeds {
                         // (what ends all notes reaches those after it too)
                         ev2.clear();
@@ -366,9 +379,10 @@ fn track_block(t: &TrackSnap, trt: &mut TrackRt, keys: &[[Vec<f32>; 2]], now: &N
                 slot_delay.entry(slot.id).or_default().run(&mut il[..n], &mut ir[..n], slot.delay);
             }
             let g = ramp_gains(slot.volume, slot.pan, auto_val(auto, av, Target::SlotVolume(t.id, slot.id)), auto_val(auto, av, Target::SlotPan(t.id, slot.id)));
-            for i in 0..n {
-                l[i] += il[i] * ramp(i, g, 0);
-                r[i] += ir[i] * ramp(i, g, 1);
+            for (k, (to, x)) in [(&mut l[..n], &il[..n]), (&mut r[..n], &ir[..n])].into_iter().enumerate() {
+                for (i, (to, x)) in to.iter_mut().zip(x).enumerate() {
+                    *to += x * ramp(i, g, k);
+                }
             }
         }
     }
@@ -440,6 +454,7 @@ fn track_block(t: &TrackSnap, trt: &mut TrackRt, keys: &[[Vec<f32>; 2]], now: &N
             if has_fx {
                 for fx in c.fx.iter().filter(|f| f.enabled) {
                     {
+                        let _turn = side.then(|| turn(&fx.plugin)).flatten();
                         let mut g = fx.plugin.lock();
                         apply_params(auto, av, sent, fx.id, &mut **g);
                         g.set_transport(tp);
@@ -447,10 +462,8 @@ fn track_block(t: &TrackSnap, trt: &mut TrackRt, keys: &[[Vec<f32>; 2]], now: &N
                         g.process_block([&cl[..n], &cr[..n]], [&mut ctl[..n], &mut ctr[..n]], if fx.notes { events } else { &[] });
                     }
                     let m = fx.mix;
-                    for i in 0..n {
-                        cl[i] = cl[i] * (1.0 - m) + ctl[i] * m;
-                        cr[i] = cr[i] * (1.0 - m) + ctr[i] * m;
-                    }
+                    blend(&mut cl[..n], &ctl[..n], m);
+                    blend(&mut cr[..n], &ctr[..n], m);
                 }
                 for i in 0..n {
                     tl_[i] += cl[i];
@@ -466,6 +479,7 @@ fn track_block(t: &TrackSnap, trt: &mut TrackRt, keys: &[[Vec<f32>; 2]], now: &N
             continue;
         }
         {
+            let _turn = side.then(|| turn(&fx.plugin)).flatten();
             let mut g = fx.plugin.lock();
             apply_params(auto, av, &mut trt.sent, fx.id, &mut **g);
             g.set_transport(tp);
@@ -481,29 +495,38 @@ fn track_block(t: &TrackSnap, trt: &mut TrackRt, keys: &[[Vec<f32>; 2]], now: &N
             g.process_block([&trt.l[..n], &trt.r[..n]], [&mut trt.tl[..n], &mut trt.tr[..n]], if fx.notes { &trt.events } else { &[] });
         }
         let m = fx.mix;
-        for i in 0..n {
-            trt.l[i] = trt.l[i] * (1.0 - m) + trt.tl[i] * m;
-            trt.r[i] = trt.r[i] * (1.0 - m) + trt.tr[i] * m;
-        }
+        blend(&mut trt.l[..n], &trt.tl[..n], m);
+        blend(&mut trt.r[..n], &trt.tr[..n], m);
     }
     let g = ramp_gains(t.volume, t.pan, auto_val(auto, av, Target::TrackVolume(t.id)), auto_val(auto, av, Target::TrackPan(t.id)));
     let sign = if t.invert { -1.0 } else { 1.0 };
-    let mut pk = [0.0f32; 2];
-    for i in 0..n {
-        trt.ol[i] = trt.l[i] * ramp(i, g, 0) * sign;
-        trt.or[i] = trt.r[i] * ramp(i, g, 1) * sign;
+    for (k, (to, x)) in [(&mut trt.ol[..n], &trt.l[..n]), (&mut trt.or[..n], &trt.r[..n])].into_iter().enumerate() {
+        for (i, (to, x)) in to.iter_mut().zip(x).enumerate() {
+            *to = x * ramp(i, g, k) * sign;
+        }
     }
     if t.delay > 0 {
         let TrackRt { ol, or, delay, .. } = &mut *trt;
         delay.run(&mut ol[..n], &mut or[..n], t.delay);
     }
     if t.audible {
-        for i in 0..n {
-            pk[0] = pk[0].max(trt.ol[i].abs());
-            pk[1] = pk[1].max(trt.or[i].abs());
-        }
+        let peak = crate::dsp::rt::peak;
+        trt.peak = [trt.peak[0].max(peak(&trt.ol[..n])), trt.peak[1].max(peak(&trt.or[..n]))];
     }
-    trt.peak = [trt.peak[0].max(pk[0]), trt.peak[1].max(pk[1])];
+}
+
+/// Adds `amount` of `x`.
+fn mix(to: &mut [f32], x: &[f32], amount: f32) {
+    for (to, x) in to.iter_mut().zip(x) {
+        *to += x * amount;
+    }
+}
+
+/// `x` with `m` of what an effect made of it. (Slices of one length become vector code.)
+fn blend(x: &mut [f32], wet: &[f32], m: f32) {
+    for (x, w) in x.iter_mut().zip(wet) {
+        *x = *x * (1.0 - m) + w * m;
+    }
 }
 
 /// The outputs `t`'s sidechains listen to, as the tracks they come from last left them.
@@ -535,29 +558,186 @@ fn foreign(p: &crate::plugins::SharedPlugin) -> bool {
     inner.iter().any(foreign)
 }
 
-/// Runs the tracks of an offline render on all cores, the ones that wait for others after them.
-/// What comes out is, to the bit, what they give one after another: everything is summed in the
-/// tracks' order.
+/// Held while a plugin that isn't Karvus's own sets its place in the song and plays, when tracks
+/// run side by side. (Taken before the plugin's own lock.)
+fn turn(p: &crate::plugins::SharedPlugin) -> Option<parking_lot::MutexGuard<'static, ()>> {
+    static TURN: Mutex<()> = Mutex::new(());
+    foreign(p).then(|| TURN.lock())
+}
+
+/// Blocks an offline render works out at a time, and how many of them a track plays in a row.
+const AHEAD: usize = 64;
+const RUN: usize = 4;
+
+/// Runs the tracks of an offline render on all cores. The notes and values of many blocks are
+/// worked out first; then every track plays on as far as the tracks it hears have got, without
+/// waiting for the rest. What comes out is, to the bit, what they give one after another:
+/// everything is summed in the tracks' order.
 struct SideBySide {
-    /// Tracks (indices into `Snap::tracks`) that can run at the same time.
-    steps: Vec<Vec<Lane>>,
-    /// Tracks that go straight to the master.
+    /// In the order they play (`Snap::order`).
+    lanes: Vec<Lane>,
+    /// Lanes that go straight to the master.
     master: Vec<usize>,
+    /// Blocks in a run (one, when sidechains go in a circle: they hear the block before).
+    run: usize,
 }
 
 struct Lane {
     track: usize,
-    /// Tracks that play into this one, in order.
+    /// Lanes that play into this one, in order.
     from: Vec<usize>,
-    keys: Vec<[Vec<f32>; 2]>,
-    /// Stays on the calling thread.
-    here: bool,
-    /// Its state, while it runs.
+    /// What each sidechain listens to, and whether that plays after this one (so its last block
+    /// is heard). None: a track that isn't there.
+    keyed: Vec<Option<(usize, bool)>>,
+    /// Lanes that wait for this one, and whether it is their next block that does.
+    to: Vec<(usize, bool)>,
+    /// Whether what it has before the fader is wanted too.
+    pre: bool,
+    /// Its output in the last block of the blocks before.
+    last: [Vec<f32>; 2],
+    state: Mutex<LaneState>,
+    /// What each run gave: the output, and before the fader.
+    outs: Vec<RwLock<[Vec<f32>; 4]>>,
+}
+
+#[derive(Default)]
+struct LaneState {
     rt: TrackRt,
+    keys: Vec<[Vec<f32>; 2]>,
+    /// Its notes in each block.
+    notes: Vec<Vec<MidiEvent>>,
+}
+
+/// Runs that are ready for the master (they come in order), and whether something went wrong.
+#[derive(Default)]
+struct Waiting {
+    ready: Mutex<(usize, bool)>,
+    more: Condvar,
+}
+
+impl Waiting {
+    /// Waits until run `run` can go to the master; false once something went wrong.
+    fn wait(&self, run: usize) -> bool {
+        let mut r = self.ready.lock();
+        while r.0 <= run && !r.1 {
+            self.more.wait(&mut r);
+        }
+        !r.1
+    }
+}
+
+/// Wakes the calling thread if the work it waits for panics (the scope then passes the panic on).
+struct Alarm<'a>(&'a Waiting);
+
+impl Drop for Alarm<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.ready.lock().1 = true;
+            self.0.more.notify_one();
+        }
+    }
+}
+
+/// One round of `SideBySide`.
+struct Round<'a> {
+    lanes: &'a [Lane],
+    snap: &'a Snap,
+    moments: &'a [Moment],
+    sr: f64,
+    run: usize,
+    runs: usize,
+    /// How many others each run of each lane still waits for; then the master's.
+    left: Vec<AtomicU32>,
+    /// Lanes the master waits for.
+    ends: &'a [usize],
+    waiting: Waiting,
+}
+
+impl<'a> Round<'a> {
+    /// Counts one down; whether that was the last.
+    fn ready(&self, lane: usize, run: usize) -> bool {
+        self.left[lane * self.runs + run].fetch_sub(1, Ordering::AcqRel) == 1
+    }
+
+    /// Plays one run of a lane.
+    fn play(&self, lane: usize, run: usize) {
+        let l = &self.lanes[lane];
+        let t = &self.snap.tracks[l.track];
+        let mut st = l.state.lock();
+        let LaneState { rt, keys, notes } = &mut *st;
+        let mut out = l.outs[run].write();
+        let from: Vec<_> = l.from.iter().map(|&i| (&self.snap.tracks[self.lanes[i].track], self.lanes[i].outs[run].read())).collect();
+        for (at, k) in (run * self.run..self.moments.len()).take(self.run).enumerate() {
+            let m = &self.moments[k];
+            let (n, at) = (m.n, at * BLOCK);
+            rt.gl[..n].fill(0.0);
+            rt.gr[..n].fill(0.0);
+            for (s, o) in &from {
+                let mut add = |a: &[f32], b: &[f32], amount: f32| {
+                    mix(&mut rt.gl[..n], &a[at..at + n], amount);
+                    mix(&mut rt.gr[..n], &b[at..at + n], amount);
+                };
+                for &(_, amount, pre) in s.sends.iter().filter(|x| x.0 == t.id) {
+                    if pre { add(&o[2], &o[3], amount) } else { add(&o[0], &o[1], amount) }
+                }
+                if s.parent == Some(t.id) {
+                    add(&o[0], &o[1], 1.0);
+                }
+            }
+            for (key, [kl, kr]) in l.keyed.iter().zip(keys.iter_mut()) {
+                let mut hear = |a: &[f32], b: &[f32]| {
+                    kl[..n].copy_from_slice(&a[..n]);
+                    kr[..n].copy_from_slice(&b[..n]);
+                };
+                match *key {
+                    None => hear(&ZEROS, &ZEROS),
+                    // (then a run is one block)
+                    Some((s, true)) if run == 0 => hear(&self.lanes[s].last[0], &self.lanes[s].last[1]),
+                    Some((s, late)) => {
+                        let o = self.lanes[s].outs[run - late as usize].read();
+                        hear(&o[0][at..], &o[1][at..]);
+                    }
+                }
+            }
+            std::mem::swap(&mut rt.events, &mut notes[k]);
+            track_block(t, rt, keys, &Now { snap: self.snap, av: &m.av, tp: m.tp, offline: true, side: true, sr: self.sr, n, p: m.p, b: m.b });
+            out[0][at..at + n].copy_from_slice(&rt.ol[..n]);
+            out[1][at..at + n].copy_from_slice(&rt.or[..n]);
+            if l.pre {
+                out[2][at..at + n].copy_from_slice(&rt.l[..n]);
+                out[3][at..at + n].copy_from_slice(&rt.r[..n]);
+            }
+        }
+    }
+
+    /// The lanes whose turn it is after that run of `lane`.
+    fn after(&self, lane: usize, run: usize) -> Vec<(usize, usize)> {
+        for _ in self.ends.iter().filter(|&&e| e == lane) {
+            // (a lane's runs end in order, so those of the master are ready in order)
+            if self.ready(self.lanes.len(), run) {
+                self.waiting.ready.lock().0 += 1;
+                self.waiting.more.notify_one();
+            }
+        }
+        let next = std::iter::once((lane, run + 1)).chain(self.lanes[lane].to.iter().map(|&(to, late)| (to, run + late as usize)));
+        next.filter(|&(to, run)| run < self.runs && self.ready(to, run)).collect()
+    }
+
+    /// Plays that run and what follows from it, sharing out all but one of the ways on.
+    fn go<'s>(&'s self, s: &rayon::Scope<'s>, mut at: (usize, usize)) {
+        let _alarm = Alarm(&self.waiting);
+        loop {
+            self.play(at.0, at.1);
+            let mut free = self.after(at.0, at.1).into_iter();
+            let Some(next) = free.next() else { return };
+            free.for_each(|x| s.spawn(move |s| self.go(s, x)));
+            at = next;
+        }
+    }
 }
 
 impl SideBySide {
-    /// None: nothing in `snap` can run at the same time.
+    /// None: there is but one track.
     fn new(snap: &Snap) -> Option<Self> {
         let ts = &snap.tracks;
         let idx = |id: u64| ts.iter().position(|t| t.id == id);
@@ -566,30 +746,41 @@ impl SideBySide {
             *place.get_mut(i)? = at;
         }
         let feeds = |s: usize, to: usize| s != to && ts[s].audible && !ts[s].silent && (ts[s].parent == Some(ts[to].id) || ts[s].sends.iter().any(|x| x.0 == ts[to].id));
-        let mut step = vec![0usize; ts.len()];
-        let mut steps: Vec<Vec<Lane>> = Vec::new();
+        let mut lanes: Vec<Lane> = Vec::new();
         for (at, &i) in snap.order.iter().enumerate() {
             let t = &ts[i];
-            let keyed: Vec<usize> = t.fx.iter().filter(|f| f.enabled).filter_map(|f| f.sidechain).collect::<Vec<_>>().into_iter().filter_map(idx).collect();
-            let from: Vec<usize> = snap.order[..at].iter().copied().filter(|&s| feeds(s, i)).collect();
-            // after those it hears; in a loop, not before one that hears its last block
-            let after = from.iter().chain(keyed.iter().filter(|&&s| place[s] < at)).map(|&s| step[s] + 1);
-            let heard = snap.order[..at].iter().filter(|&&r| ts[r].fx.iter().any(|f| f.enabled && f.sidechain == Some(t.id))).map(|&r| step[r]);
-            step[i] = after.chain(heard).max().unwrap_or(0);
-            let clip_fx = t.clips.iter().chain(t.launch.iter().map(|l| &l.clip)).flat_map(|c| &c.fx);
-            let here = t.insts.iter().any(|s| matches!(&s.inst, InstSnap::Plugin(p) if foreign(p))) || t.fx.iter().chain(clip_fx).any(|f| foreign(&f.plugin));
-            let keys = t.fx.iter().filter(|f| f.enabled && f.sidechain.is_some()).take(MAX_KEYS).map(|_| [vec![0.0; BLOCK], vec![0.0; BLOCK]]).collect();
-            if steps.len() <= step[i] {
-                steps.resize_with(step[i] + 1, Vec::new);
-            }
-            steps[step[i]].push(Lane { track: i, from, keys, here, rt: TrackRt::default() });
+            let keyed: Vec<_> = t.fx.iter().filter(|f| f.enabled).filter_map(|f| f.sidechain).take(MAX_KEYS).map(|id| idx(id).map(|s| place[s]).filter(|p| *p < ts.len()).map(|p| (p, p >= at))).collect();
+            lanes.push(Lane {
+                track: i,
+                from: (0..at).filter(|&s| feeds(snap.order[s], i)).collect(),
+                keyed,
+                to: Vec::new(),
+                pre: t.sends.iter().any(|x| x.2) || snap.tap.is_some_and(|x| x.0 == t.id),
+                last: Default::default(),
+                state: Default::default(),
+                outs: Vec::new(),
+            });
         }
-        if steps.iter().all(|s| s.len() < 2 || s.iter().filter(|l| !l.here).count() == 0) {
+        if lanes.len() < 2 {
             return None;
         }
+        for i in 0..lanes.len() {
+            let hears: Vec<_> = lanes[i].from.iter().map(|&s| (s, false)).chain(lanes[i].keyed.iter().flatten().copied()).collect();
+            for (s, late) in hears {
+                lanes[s].to.push((i, late));
+            }
+        }
+        let run = if lanes.iter().any(|l| l.keyed.iter().flatten().any(|k| k.1)) { 1 } else { RUN };
+        for l in &mut lanes {
+            let room = |wanted: bool| vec![0.0; if wanted { run * BLOCK } else { 0 }];
+            l.outs = (0..AHEAD.div_ceil(run)).map(|_| RwLock::new([room(true), room(true), room(l.pre), room(l.pre)])).collect();
+            let st = l.state.get_mut();
+            st.keys = l.keyed.iter().map(|_| [vec![0.0; BLOCK], vec![0.0; BLOCK]]).collect();
+            st.notes = vec![Vec::new(); AHEAD];
+        }
         // into a group that isn't there: the master
-        let master = snap.order.iter().copied().filter(|&i| ts[i].audible && !ts[i].silent && ts[i].parent.and_then(idx).is_none()).collect();
-        Some(Self { steps, master })
+        let master = (0..lanes.len()).filter(|&i| Some(&ts[lanes[i].track]).is_some_and(|t| t.audible && !t.silent && t.parent.and_then(idx).is_none())).collect();
+        Some(Self { lanes, master, run })
     }
 
     /// Threads of their own: a sampler may wait for a key that rayon's others are rendering.
@@ -598,49 +789,70 @@ impl SideBySide {
         POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().thread_name(|i| format!("mixdown-{i}")).build().ok()).as_ref()
     }
 
-    fn run(&mut self, tracks: &mut HashMap<u64, TrackRt>, now: &Now, master: [&mut Vec<f32>; 2]) {
-        let (ts, n) = (&now.snap.tracks, now.n);
-        for step in &mut self.steps {
-            for l in step.iter_mut() {
-                let t = &ts[l.track];
-                fill_keys(t, tracks, &mut l.keys, n);
-                l.rt = std::mem::take(tracks.get_mut(&t.id).expect("added above"));
-                for s in l.from.iter().map(|&s| &ts[s]) {
-                    let from = &tracks[&s.id];
-                    let mut add = |[a, b]: [&[f32]; 2], amount: f32| {
-                        for i in 0..n {
-                            l.rt.gl[i] += a[i] * amount;
-                            l.rt.gr[i] += b[i] * amount;
-                        }
-                    };
-                    for &(_, amount, pre) in s.sends.iter().filter(|x| x.0 == t.id) {
-                        add(if pre { [&from.l, &from.r] } else { [&from.ol, &from.or] }, amount);
+    /// Plays up to `AHEAD` blocks from `p` on.
+    fn round(&mut self, rt: &mut Rt, pool: &rayon::ThreadPool, snap: &Snap, p: u64, out: [&mut [f32]; 2]) {
+        let total = out[0].len();
+        let mut moments = Vec::with_capacity(AHEAD);
+        for at in (0..total).step_by(BLOCK) {
+            moments.push(rt.prepare(snap, true, p + at as u64, (total - at).min(BLOCK), &[]));
+            for l in &mut self.lanes {
+                let trt = rt.tracks.get_mut(&snap.tracks[l.track].id).expect("prepared");
+                std::mem::swap(&mut trt.events, &mut l.state.get_mut().notes[at / BLOCK]);
+            }
+        }
+        for l in &mut self.lanes {
+            let trt = rt.tracks.get_mut(&snap.tracks[l.track].id).expect("prepared");
+            if self.run == 1 {
+                l.last = [trt.ol.clone(), trt.or.clone()];
+            }
+            l.state.get_mut().rt = std::mem::take(trt);
+        }
+        // the master waits for all that play into it, and for the track a tap listens to
+        let tapped = snap.tap.and_then(|(id, pt)| Some((self.lanes.iter().position(|l| snap.tracks[l.track].id == id)?, pt)));
+        let ends: Vec<usize> = self.master.iter().copied().chain(tapped.map(|t| t.0)).collect();
+        let runs = moments.len().div_ceil(self.run);
+        let mut left = Vec::with_capacity((self.lanes.len() + 1) * runs);
+        for l in &self.lanes {
+            let late = l.keyed.iter().flatten().filter(|k| k.1).count();
+            let now = l.from.len() + l.keyed.iter().flatten().count() - late;
+            left.extend((0..runs).map(|r| AtomicU32::new((now + if r > 0 { 1 + late } else { 0 }) as u32)));
+        }
+        left.extend((0..runs).map(|_| AtomicU32::new(ends.len() as u32)));
+        let round = Round { lanes: &self.lanes, snap, moments: &moments, sr: rt.sr, run: self.run, runs, left, ends: &ends, waiting: Waiting::default() };
+        let first: Vec<usize> = (0..self.lanes.len()).filter(|&l| round.left[l * runs].load(Ordering::Relaxed) == 0).collect();
+        let [out_l, out_r] = out;
+        pool.in_place_scope(|s| {
+            let round = &round;
+            for l in first {
+                s.spawn(move |s| round.go(s, (l, 0)));
+            }
+            for run in 0..runs {
+                if !ends.is_empty() && !round.waiting.wait(run) {
+                    return;
+                }
+                let from: Vec<_> = self.master.iter().map(|&i| round.lanes[i].outs[run].read()).collect();
+                for (at, k) in (run * round.run..moments.len()).take(round.run).enumerate() {
+                    let (m, at) = (&moments[k], at * BLOCK);
+                    let n = m.n;
+                    rt.ml[..n].fill(0.0);
+                    rt.mr[..n].fill(0.0);
+                    for o in &from {
+                        mix(&mut rt.ml[..n], &o[0][at..at + n], 1.0);
+                        mix(&mut rt.mr[..n], &o[1][at..at + n], 1.0);
                     }
-                    if s.parent == Some(t.id) {
-                        add([&from.ol, &from.or], 1.0);
+                    let (l, r) = (&mut out_l[k * BLOCK..][..n], &mut out_r[k * BLOCK..][..n]);
+                    rt.finish(snap, m, true, l, r);
+                    if let Some((lane, pt)) = tapped {
+                        let o = round.lanes[lane].outs[run].read();
+                        let c = if pt == super::project::TapPoint::PreFader { 2 } else { 0 };
+                        l.copy_from_slice(&o[c][at..at + n]);
+                        r.copy_from_slice(&o[c + 1][at..at + n]);
                     }
                 }
             }
-            match Self::pool().filter(|_| step.len() > 1) {
-                Some(pool) => pool.in_place_scope(|s| {
-                    let (here, there): (Vec<_>, Vec<_>) = step.iter_mut().partition(|l| l.here);
-                    for l in there {
-                        s.spawn(|_| track_block(&ts[l.track], &mut l.rt, &l.keys, now));
-                    }
-                    here.into_iter().for_each(|l| track_block(&ts[l.track], &mut l.rt, &l.keys, now));
-                }),
-                None => step.iter_mut().for_each(|l| track_block(&ts[l.track], &mut l.rt, &l.keys, now)),
-            }
-            for l in step.iter_mut() {
-                *tracks.get_mut(&ts[l.track].id).expect("added above") = std::mem::take(&mut l.rt);
-            }
-        }
-        let [ml, mr] = master;
-        for from in self.master.iter().map(|&i| &tracks[&ts[i].id]) {
-            for i in 0..n {
-                ml[i] += from.ol[i];
-                mr[i] += from.or[i];
-            }
+        });
+        for l in &mut self.lanes {
+            *rt.tracks.get_mut(&snap.tracks[l.track].id).expect("prepared") = std::mem::take(&mut l.state.get_mut().rt);
         }
     }
 }
@@ -692,7 +904,6 @@ impl Rt {
             offline: false,
             tracks: HashMap::new(),
             was_playing: false,
-            zeros: vec![0.0; BLOCK],
             keys: (0..MAX_KEYS).map(|_| [vec![0.0; BLOCK], vec![0.0; BLOCK]]).collect(),
             ml: vec![0.0; BLOCK],
             mr: vec![0.0; BLOCK],
@@ -726,9 +937,9 @@ impl Rt {
         self.process_with(snap, playing, pos, live, out_l, out_r, use_loop, None)
     }
 
-    /// `process`, with the tracks `side` by side.
+    /// `process`, with the tracks `side` by side (for offline renders: no loop, nothing live).
     #[allow(clippy::too_many_arguments)]
-    fn process_with(&mut self, snap: &Snap, playing: bool, mut pos: u64, live: &[(u64, MidiEvent)], out_l: &mut [f32], out_r: &mut [f32], use_loop: bool, mut side: Option<&mut SideBySide>) -> u64 {
+    fn process_with(&mut self, snap: &Snap, playing: bool, mut pos: u64, live: &[(u64, MidiEvent)], out_l: &mut [f32], out_r: &mut [f32], use_loop: bool, side: Option<&mut SideBySide>) -> u64 {
         if self.was_playing && !playing {
             self.release_all(true);
         }
@@ -736,6 +947,14 @@ impl Rt {
         let tm = snap.tempo.clone();
         let loop_s = if use_loop { snap.loop_range.map(|(a, b)| ((tm.secs(a) * self.sr) as u64, (tm.secs(b) * self.sr) as u64)) } else { None };
         let total = out_l.len();
+        if let Some((side, pool)) = side.zip(SideBySide::pool()) {
+            for (l, r) in out_l.chunks_mut(AHEAD * BLOCK).zip(out_r.chunks_mut(AHEAD * BLOCK)) {
+                let n = l.len() as u64;
+                side.round(self, pool, snap, pos, [l, r]);
+                pos += n;
+            }
+            return pos;
+        }
         let mut done = 0;
         let mut first = true;
         while done < total {
@@ -752,7 +971,7 @@ impl Rt {
             }
             let n = n.max(1).min(total - done);
             let at = pos;
-            self.block(snap, playing, pos, if first { live } else { &[] }, &mut out_l[done..done + n], &mut out_r[done..done + n], side.as_deref_mut());
+            self.block(snap, playing, pos, if first { live } else { &[] }, &mut out_l[done..done + n], &mut out_r[done..done + n]);
             if playing && self.taking {
                 for t in snap.tracks.iter().filter(|t| t.insts.iter().any(|s| s.feeds)) {
                     let Some(trt) = self.tracks.get(&t.id) else { continue };
@@ -778,15 +997,39 @@ impl Rt {
         pos
     }
 
-    fn block(&mut self, snap: &Snap, playing: bool, p: u64, live: &[(u64, MidiEvent)], out_l: &mut [f32], out_r: &mut [f32], side: Option<&mut SideBySide>) {
+    fn block(&mut self, snap: &Snap, playing: bool, p: u64, live: &[(u64, MidiEvent)], out_l: &mut [f32], out_r: &mut [f32]) {
         let n = out_l.len();
+        let m = self.prepare(snap, playing, p, n, live);
+        self.in_turn(snap, &m);
+        self.finish(snap, &m, false, out_l, out_r);
+        // a tap: one track's signal instead of the master
+        if let Some((id, pt)) = snap.tap {
+            match self.tracks.get(&id).filter(|t| t.l.len() >= n) {
+                Some(t) => {
+                    let (l, r) = match pt {
+                        super::project::TapPoint::PreFader => (&t.l, &t.r),
+                        super::project::TapPoint::PostFader => (&t.ol, &t.or),
+                    };
+                    out_l.copy_from_slice(&l[..n]);
+                    out_r.copy_from_slice(&r[..n]);
+                }
+                None => {
+                    out_l.fill(0.0);
+                    out_r.fill(0.0);
+                }
+            }
+        }
+        self.auto_vals = m.av;
+    }
+
+    /// Every track's notes in a block, the modulators and the automation. (All that needs the
+    /// tracks' notes, and nothing that needs their sound.)
+    fn prepare(&mut self, snap: &Snap, playing: bool, p: u64, n: usize, live: &[(u64, MidiEvent)]) -> Moment {
         let sr = self.sr;
         let tm = &*snap.tempo;
         // beats -> song samples, and back
         let smp = |b: f64| tm.secs(b) * sr;
         let beat_of = |s: f64| tm.beat(s / sr);
-        self.ml[..n].fill(0.0);
-        self.mr[..n].fill(0.0);
         let p_end = p + n as u64;
         // automation and LFOs: values at the block's start and end
         let mut av = std::mem::take(&mut self.auto_vals);
@@ -983,12 +1226,16 @@ impl Rt {
             av.push([snap.auto.value_with(i, b0, &m0), snap.auto.value_with(i, b1, &m1)]);
         }
         self.mod_v = [m0, m1];
-        let now = Now { snap, av: &av, zeros: &self.zeros, tp, offline: self.offline, sr, n, p, b: [b0, b1] };
-        let one_by_one = side.is_none();
-        if let Some(side) = side {
-            side.run(&mut self.tracks, &now, [&mut self.ml, &mut self.mr]);
-        }
-        for &ti in snap.order.iter().filter(|_| one_by_one) {
+        Moment { av, tp, n, p, b: [b0, b1] }
+    }
+
+    /// The tracks one after another, into the master.
+    fn in_turn(&mut self, snap: &Snap, m: &Moment) {
+        let n = m.n;
+        self.ml[..n].fill(0.0);
+        self.mr[..n].fill(0.0);
+        let now = Now { snap, av: &m.av, tp: m.tp, offline: self.offline, side: false, sr: self.sr, n, p: m.p, b: m.b };
+        for &ti in &snap.order {
             let Some(t) = snap.tracks.get(ti) else { continue };
             // sidechain keys: the source tracks' outputs (this block's, as sources run
             // first; the previous block's in a loop)
@@ -1025,8 +1272,15 @@ impl Rt {
                 (trt.ol, trt.or) = (ol, or);
             }
         }
+    }
+
+    /// The metronome, the master's effects and its volume, from what the tracks left in `ml` / `mr`.
+    fn finish(&mut self, snap: &Snap, m: &Moment, side: bool, out_l: &mut [f32], out_r: &mut [f32]) {
+        let &Moment { ref av, tp, n, p, .. } = m;
+        let (sr, tm) = (self.sr, &*snap.tempo);
+        let beat_of = |s: f64| tm.beat(s / sr);
         // metronome
-        if playing && snap.metronome {
+        if tp.playing && snap.metronome {
             let mut prev = beat_of(p as f64 - 1.0);
             for i in 0..n {
                 let beat = beat_of((p + i as u64) as f64);
@@ -1053,38 +1307,20 @@ impl Rt {
                 continue;
             }
             {
+                let _turn = side.then(|| turn(&fx.plugin)).flatten();
                 let mut g = fx.plugin.lock();
-                apply_params(&snap.auto, &av, &mut self.sent, fx.id, &mut **g);
+                apply_params(&snap.auto, av, &mut self.sent, fx.id, &mut **g);
                 g.set_transport(&tp);
                 g.process_block([&self.ml[..n], &self.mr[..n]], [&mut self.mtl[..n], &mut self.mtr[..n]], &[]);
             }
             let m = fx.mix;
-            for i in 0..n {
-                self.ml[i] = self.ml[i] * (1.0 - m) + self.mtl[i] * m;
-                self.mr[i] = self.mr[i] * (1.0 - m) + self.mtr[i] * m;
-            }
+            blend(&mut self.ml[..n], &self.mtl[..n], m);
+            blend(&mut self.mr[..n], &self.mtr[..n], m);
         }
-        // a tap: one track's signal instead of the master
-        if let Some((id, pt)) = snap.tap {
-            self.auto_vals = av;
-            match self.tracks.get(&id).filter(|t| t.l.len() >= n) {
-                Some(t) => {
-                    let (l, r) = match pt {
-                        super::project::TapPoint::PreFader => (&t.l, &t.r),
-                        super::project::TapPoint::PostFader => (&t.ol, &t.or),
-                    };
-                    out_l.copy_from_slice(&l[..n]);
-                    out_r.copy_from_slice(&r[..n]);
-                }
-                None => {
-                    out_l.fill(0.0);
-                    out_r.fill(0.0);
-                }
-            }
+        if snap.tap.is_some() {
             return;
         }
-        let mv = auto_val(&snap.auto, &av, Target::MasterVolume).map(|a| [norm_to_vol(a[0]), norm_to_vol(a[1])]).unwrap_or([snap.master_volume; 2]);
-        self.auto_vals = av;
+        let mv = auto_val(&snap.auto, av, Target::MasterVolume).map(|a| [norm_to_vol(a[0]), norm_to_vol(a[1])]).unwrap_or([snap.master_volume; 2]);
         for i in 0..n {
             let mv = mv[0] + (mv[1] - mv[0]) * (i as f32 / n as f32);
             out_l[i] = self.ml[i] * mv;
@@ -1346,7 +1582,7 @@ impl Shared {
         rt.offline = true;
         let mut out = AudioBuf::new(2, len as usize, self.sample_rate);
         let mut pos = 0u64;
-        let chunk = BLOCK * 16;
+        let chunk = BLOCK * AHEAD;
         while pos < len {
             let n = chunk.min((len - pos) as usize);
             let (l, r) = out.channels.split_at_mut(1);
@@ -1639,7 +1875,7 @@ mod tests {
             let mut out = Vec::new();
             for b in 0..150usize {
                 let ev: Vec<(u64, MidiEvent)> = live.iter().filter(|e| e.0 == b).map(|e| (t, e.1)).collect();
-                rt.block(&snap, playing, b as u64 * 480, &ev, &mut l, &mut r, None);
+                rt.block(&snap, playing, b as u64 * 480, &ev, &mut l, &mut r);
                 out.extend(rt.tracks[&t].events.iter().filter(|e| e.is_note_on() || e.is_note_off()).map(|e| (b, e.d1, e.is_note_on())));
             }
             assert!(rt.tracks[&t].runs.held.is_empty(), "nothing hangs");
@@ -1830,8 +2066,9 @@ mod side_by_side_tests {
     use crate::plugins::builtin;
 
     /// Samplers and sounds through effects, groups in groups, sends and sidechains (two of them
-    /// in a circle). Effects go on from what they played last, so every render gets its own.
-    fn song() -> DawState {
+    /// in a circle, if wanted). Effects go on from what they played last, so every render gets
+    /// its own.
+    fn song(circle: bool) -> DawState {
         let sr = 48_000u32;
         let mut d = DawState::new();
         d.project.bpm = 140.0;
@@ -1865,7 +2102,7 @@ mod side_by_side_tests {
         for (t, r) in [(ids[0], &delay), (ids[2], &comp), (ids[3], &comp), (ids[6], &comp), (inner, &verb), (outer, &comp), (bus, &verb)] {
             d.add_fx(Some(t), r);
         }
-        for (t, key) in [(ids[2], ids[3]), (ids[3], ids[2]), (ids[6], bus), (outer, ids[5])] {
+        for (t, key) in [(ids[2], ids[3]), (ids[3], ids[2]), (ids[6], bus), (outer, ids[5])].into_iter().skip(!circle as usize) {
             d.project.track_mut(t).unwrap().fx[0].sidechain = Some(key);
         }
         for (n, (t, to, pre)) in [(ids[2], bus, true), (ids[4], bus, false), (ids[1], bus, false)].into_iter().enumerate() {
@@ -1873,6 +2110,11 @@ mod side_by_side_tests {
         }
         d.project.track_mut(ids[1]).unwrap().volume = 0.6;
         d.project.track_mut(ids[4]).unwrap().pan = -0.4;
+        // (the samplers are silent until they are built)
+        d.settle();
+        // (that let the live engine have the song too: it mustn't play through the same effects)
+        d.engine.shared.suspended.store(true, Ordering::SeqCst);
+        drop(d.engine.shared.rt.lock());
         d
     }
 
@@ -1880,24 +2122,49 @@ mod side_by_side_tests {
     #[test]
     fn same_sound_as_in_turn() {
         let len = 48_000 * 3;
-        let render = |side: bool| Shared::offline(48_000).render_offline_as(&song().project.snapshot(), 700, len, &|_| {}, side);
-        let turn = render(false);
-        assert!(turn.channels.iter().all(|c| c.iter().any(|x| x.abs() > 0.05)), "there is something to hear");
-        for _ in 0..2 {
-            assert!(render(true).channels == turn.channels);
+        for circle in [true, false] {
+            let render = |side: bool| Shared::offline(48_000).render_offline_as(&song(circle).project.snapshot(), 700, len, &|_| {}, side);
+            let turn = render(false);
+            assert!(turn.channels.iter().all(|c| c.iter().any(|x| x.abs() > 0.05)), "there is something to hear");
+            for _ in 0..2 {
+                assert!(render(true).channels == turn.channels);
+            }
+            let side = SideBySide::new(&song(circle).project.snapshot()).expect("there are tracks that run at once");
+            assert_eq!(side.run, if circle { 1 } else { RUN });
         }
-        // some tracks kept on this thread, as those with others' plugins are
-        let (d, mut rt) = (song(), Rt::new(48_000.0));
-        let snap = d.project.snapshot();
-        let mut side = SideBySide::new(&snap).expect("there are tracks that run at once");
-        assert!(side.steps.len() > 2 && side.steps.iter().flatten().count() == snap.tracks.len());
-        side.steps.iter_mut().flatten().step_by(2).for_each(|l| l.here = true);
-        rt.offline = true;
-        let (mut l, mut r) = (vec![0.0; len as usize], vec![0.0; len as usize]);
-        // (a render lets the effects run for a block first)
-        Rt::new(48_000.0).process(&snap, false, 0, &[], &mut l[..BLOCK], &mut r[..BLOCK], false);
-        rt.process_with(&snap, true, 700, &[], &mut l, &mut r, false, Some(&mut side));
-        assert!([l, r].iter().zip(&turn.channels).all(|(a, b)| a == b));
+    }
+
+    /// One track taken out of the mix, before and after its fader, is the same too.
+    #[test]
+    fn taps_are_the_same_as_in_turn() {
+        let tracks = song(false).project.tracks.len();
+        for pt in [crate::daw::project::TapPoint::PreFader, crate::daw::project::TapPoint::PostFader] {
+            let mut heard = Vec::new();
+            for i in 0..tracks {
+                let render = |side: bool| {
+                    let d = song(false);
+                    let mut snap = d.project.snapshot();
+                    snap.tap = Some((snap.tracks[i].id, pt));
+                    (Shared::offline(48_000).render_offline_as(&snap, 0, 48_000, &|_| {}, side), d.project.tracks[i].name.clone())
+                };
+                let (turn, name) = render(false);
+                assert!(render(true).0.channels == turn.channels, "{name} {pt:?}");
+                heard.push((name, crate::dsp::rt::peak(&turn.channels[0])));
+            }
+            assert!(heard.iter().filter(|h| h.1 > 0.05).count() >= 10, "{pt:?}: {heard:?}");
+        }
+    }
+
+    /// A track that panics ends the render, rather than leaving it waiting.
+    #[test]
+    fn a_panic_is_passed_on() {
+        let mut snap = song(false).project.snapshot();
+        let sound = Arc::new(AudioBuf::new(0, 0, 48_000));
+        let broken = AudioBuf { channels: vec![vec![0.5; 48_000], Vec::new()], ..(*sound).clone() };
+        let t = snap.tracks.iter_mut().find(|t| t.audible && t.parent.is_none()).unwrap();
+        t.frozen = Some(Arc::new(broken));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Shared::offline(48_000).render_offline(&snap, 48_000, &|_| {})));
+        assert!(r.is_err());
     }
 
     /// One track after another is all there is: no threads for that.

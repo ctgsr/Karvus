@@ -74,11 +74,7 @@ impl Convolver {
         self.past[self.pos + PART] = x;
         self.block[PART + self.pos] = x;
         let now = &self.past[self.pos + 1..self.pos + 1 + PART - 1];
-        let mut y = first[PART - 1] * x;
-        for (a, b) in first[..PART - 1].iter().zip(now) {
-            y += a * b;
-        }
-        y += self.tail[self.pos];
+        let y = first[PART - 1] * x + super::resample::dot(&first[..PART - 1], now) + self.tail[self.pos];
         self.pos += 1;
         if self.pos == PART {
             self.pos = 0;

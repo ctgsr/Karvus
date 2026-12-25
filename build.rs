@@ -305,7 +305,10 @@ fn build_info() {
     // rebuild the info when the commit or the working tree changes
     if let Some(dir) = git(&["rev-parse", "--git-dir"]) {
         for f in ["HEAD", "index", "packed-refs", "refs/heads"] {
-            println!("cargo:rerun-if-changed={dir}/{f}");
+            // (a file that isn't there would count as changed at every build)
+            if std::path::Path::new(&dir).join(f).exists() {
+                println!("cargo:rerun-if-changed={dir}/{f}");
+            }
         }
         for f in ["src", "build.rs", "Cargo.toml", "Cargo.lock"] {
             println!("cargo:rerun-if-changed={f}");

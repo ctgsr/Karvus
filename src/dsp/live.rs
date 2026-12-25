@@ -320,6 +320,8 @@ pub struct Live {
     fade: f64,
     fade_by: f64,
     ticks: u32,
+    /// The last pitch ratio, and how loud the buzz is at it.
+    loud: (f64, f32),
     /// Part of a tick done.
     part: f64,
     k: [f32; MAX_ORDER],
@@ -341,6 +343,7 @@ impl Live {
             fade: 0.0,
             fade_by: 0.0,
             ticks: 0,
+            loud: (1.0, 1.0),
             part: 0.0,
             k: [0.0; MAX_ORDER],
             back: [[0.0; MAX_ORDER + 1]; 2],
@@ -509,8 +512,10 @@ impl Live {
         self.ticks = self.ticks.wrapping_add(1);
         let bend = m.bend * p.usual;
         // fewer harmonics share the same buzz when it is high
-        let gain = (m.ratio.powf(0.35)).clamp(0.6, 1.8) as f32;
-        let gain = if w > 0.0 { gain } else { 1.0 };
+        if self.loud.0 != m.ratio {
+            self.loud = (m.ratio, m.ratio.powf(0.35).clamp(0.6, 1.8) as f32);
+        }
+        let gain = if w > 0.0 { self.loud.1 } else { 1.0 };
         let fade = if self.fade > 0.0 { (0.5 - 0.5 * (std::f64::consts::PI * self.fade).cos()) as f32 } else { 0.0 };
         let mut out = [0.0f32; 2];
         for c in 0..p.buzz.len() {

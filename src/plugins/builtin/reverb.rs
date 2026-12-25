@@ -10,7 +10,7 @@
 
 use super::{Cx, Desc, Dsp};
 use crate::dsp::effects::{biquad_coeffs, lin, log, toggle, ParamDesc};
-use crate::dsp::rt::{hadamard8, sane, Biquad, DelayLine, EnvFollower, Smoother};
+use crate::dsp::rt::{hadamard8, sane, Biquad, DelayLine, EnvFollower, Rest, Smoother};
 use crate::plugins::MidiEvent;
 
 const P: &[ParamDesc] = &[
@@ -127,6 +127,7 @@ struct Reverb {
     pre_s: Smoother,
     span_s: Smoother,
     env: EnvFollower,
+    rest: Rest,
     sr: f32,
 }
 
@@ -197,6 +198,17 @@ impl Dsp for Reverb {
             }
         }
         let [ol, or] = output;
+        // (once around every line it has)
+        if !freeze && self.rest.now(input, (self.sr * 0.8) as usize) {
+            ol.fill(0.0);
+            or.fill(0.0);
+            self.mod_phase = (self.mod_phase + rate * ol.len() as f32).fract();
+            (self.pre_s.value, self.span_s.value) = (p[PRE] * 0.001 * sr, size.sqrt());
+            for k in 0..8 {
+                self.len[k].value = LINES_MS[k] * size * 0.001 * sr;
+            }
+            return;
+        }
         for i in 0..ol.len() {
             let (l, r) = (input[0][i], input[1][i]);
             // pre-delay
@@ -265,6 +277,12 @@ impl Dsp for Reverb {
             ol[i] = l * (1.0 - wet) + (m + s) * wet * ducked;
             or[i] = r * (1.0 - wet) + (m - s) * wet * ducked;
         }
+        // (frozen, or turned down, it may hold a sound that isn't heard)
+        if freeze || wet * width.max(1.0) < 0.01 {
+            self.rest = Rest::default();
+        } else {
+            self.rest.heard([&*ol, &*or]);
+        }
     }
 }
 
@@ -276,6 +294,31 @@ mod tests {
     fn level_db(x: &[f32], at: f32, sr: u32) -> f32 {
         let a = (at * sr as f32) as usize;
         20.0 * rms(&x[a - 2400..a + 2400]).max(1e-12).log10()
+    }
+
+    /// After a long silence (when they rest) effects sound as they did at first.
+    #[test]
+    fn effects_wake_from_silence() {
+        let sr = 48000;
+        let mut x = AudioBuf::new(2, sr as usize * 8, sr);
+        for at in [0, sr as usize * 6] {
+            for i in 0..4800 {
+                let v = (i as f32 * 0.03).sin() * 0.5;
+                x.channels[0][at + i] = v;
+                x.channels[1][at + i] = v * 0.5;
+            }
+        }
+        for (id, set) in [("karvus.reverb", &[("Decay", 0.4), ("Mod depth", 0.0)][..]), ("karvus.amp", &[])] {
+            let y = render(id, set, &x);
+            for c in &y.channels {
+                let (a, b) = (&c[..sr as usize], &c[sr as usize * 6..sr as usize * 7]);
+                assert!(rms(a) > 0.01);
+                let off = a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                assert!(off < 2e-3, "{id}: {off}");
+                // (up to the block the second sound starts in)
+                assert!(c[sr as usize * 5..sr as usize * 6 - 512].iter().all(|v| *v == 0.0), "{id} rests");
+            }
+        }
     }
 
     #[test]

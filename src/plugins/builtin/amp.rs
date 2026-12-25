@@ -6,7 +6,7 @@ use super::{Cx, Desc, Dsp};
 use crate::audio::AudioBuf;
 use crate::dsp::conv::{Convolver, Impulse};
 use crate::dsp::effects::{biquad_coeffs, choice, lin, ParamDesc};
-use crate::dsp::rt::{db_to_gain, ms_coef, peak, Biquad, DcBlock, DelayLine, Oversampler, Smoother};
+use crate::dsp::rt::{db_to_gain, ms_coef, peak, Biquad, DcBlock, DelayLine, Oversampler, Rest, Smoother};
 use crate::plugins::MidiEvent;
 use anyhow::{anyhow, Result};
 use std::any::Any;
@@ -208,6 +208,7 @@ struct Amp {
     gate: Smoother,
     key: f32,
     own: Option<Impulse>,
+    rest: Rest,
 }
 
 impl Amp {
@@ -243,10 +244,10 @@ impl Amp {
     }
 }
 
-/// A valve stage: soft both ways, sooner on one side.
+/// A valve stage: soft both ways, sooner on one side. `rest` is `bias.tanh()`.
 #[inline]
-fn valve(x: f32, bias: f32) -> f32 {
-    (x + bias).tanh() - bias.tanh()
+fn valve(x: f32, bias: f32, rest: f32) -> f32 {
+    (x + bias).tanh() - rest
 }
 
 impl Dsp for Amp {
@@ -296,7 +297,17 @@ impl Dsp for Amp {
         let (up, fall) = (ms_coef(self.sr, 12.0), ms_coef(self.sr, 140.0));
         let gate_at = db_to_gain(p[GATE]);
         let key_c = ms_coef(self.sr, 30.0);
+        let rest = v.bias.tanh();
         let [ol, or] = output;
+        // (the longest it can hide is the cabinet's impulse and the gate's fall)
+        if self.rest.now(input, MOST + (self.sr * 0.5) as usize) {
+            ol.fill(0.0);
+            or.fill(0.0);
+            (self.gain.value, self.power.value, self.out.value) = (per, power, level);
+            cx.shared.peak_meter(0, 0.0);
+            cx.shared.peak_meter(1, 0.0);
+            return;
+        }
         for i in 0..ol.len() {
             let (g, pw, o) = (self.gain.next(per), self.power.next(power), self.out.next(level));
             let k = input[0][i].abs().max(input[1][i].abs());
@@ -308,7 +319,7 @@ impl Dsp for Amp {
                 let y = s.os.run(x, |x| {
                     let mut x = x;
                     for n in 0..v.stages {
-                        x = valve(x * g, if n % 2 == 0 { v.bias } else { -v.bias });
+                        x = if n % 2 == 0 { valve(x * g, v.bias, rest) } else { valve(x * g, -v.bias, -rest) };
                         lp[n] += (x - lp[n]) * c_lp;
                         hp[n] += (lp[n] - hp[n]) * c_hp;
                         x = lp[n] - hp[n];
@@ -346,6 +357,7 @@ impl Dsp for Amp {
                 }
             }
         }
+        self.rest.heard([&*ol, &*or]);
         cx.shared.peak_meter(0, peak(input[0]).max(peak(input[1])));
         cx.shared.peak_meter(1, peak(ol).max(peak(or)));
     }

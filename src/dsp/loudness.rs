@@ -83,7 +83,8 @@ pub struct R128 {
     hist_s: Vec<u32>,
     /// True peak: the last input samples per channel and the polyphase interpolator.
     tp_hist: [[f32; TP_TAPS]; 2],
-    tp_coef: [[f32; TP_TAPS]; TP_PHASES],
+    /// By tap, then by place between two samples.
+    tp_coef: [[f32; TP_PHASES]; TP_TAPS],
     tp: f32,
     blocks: u64,
 }
@@ -92,9 +93,9 @@ impl R128 {
     pub fn new(sr: f32) -> Self {
         let sr = sr.max(8000.0) as f64;
         // windowed-sinc interpolator: phase p gives the point p/4 of a sample after the newest
-        let mut tp_coef = [[0f32; TP_TAPS]; TP_PHASES];
-        for (p, row) in tp_coef.iter_mut().enumerate() {
-            for (j, c) in row.iter_mut().enumerate() {
+        let mut tp_coef = [[0f32; TP_PHASES]; TP_TAPS];
+        for (j, row) in tp_coef.iter_mut().enumerate() {
+            for (p, c) in row.iter_mut().enumerate() {
                 // distance (in input samples) from the interpolated point to tap j
                 let t = j as f64 - (TP_TAPS / 2) as f64 + 1.0 - p as f64 / TP_PHASES as f64;
                 let sinc = if t.abs() < 1e-9 { 1.0 } else { (std::f64::consts::PI * t).sin() / (std::f64::consts::PI * t) };
@@ -167,8 +168,14 @@ impl R128 {
         h[TP_TAPS - 1] = x;
         let mut m = x.abs();
         if self.sr < 96000.0 {
-            for row in &self.tp_coef[1..] {
-                let y: f32 = row.iter().zip(h.iter()).map(|(a, b)| a * b).sum();
+            // (all places between two samples at once)
+            let mut y = [0.0f32; TP_PHASES];
+            for (c, x) in self.tp_coef.iter().zip(h.iter()) {
+                for (y, c) in y.iter_mut().zip(c) {
+                    *y += c * x;
+                }
+            }
+            for y in &y[1..] {
                 m = m.max(y.abs());
             }
         }
