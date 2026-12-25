@@ -367,7 +367,7 @@ pub fn pitch_params_ui(ui: &mut Ui, p: &mut crate::dsp::pitch::PitchParams, id: 
         PitchAlgo::Harmonic | PitchAlgo::ZeroPadded => {
             ui.checkbox(&mut p.preserve_formants, "Preserve formants (no chipmunk)");
         }
-        PitchAlgo::VoiceWorld | PitchAlgo::VoiceHarmonics | PitchAlgo::VoiceFilter | PitchAlgo::VoiceClear => {
+        PitchAlgo::VoiceWorld | PitchAlgo::VoiceHarmonics | PitchAlgo::VoiceFilter | PitchAlgo::VoiceClear | PitchAlgo::LiveGrains | PitchAlgo::LiveFilter => {
             ui.add(egui::Slider::new(&mut p.formant_shift, -12.0..=12.0).text("Formant shift").suffix(" st")).hint("Up: a smaller, younger voice; down: a bigger one. The pitch stays");
             if matches!(p.algo, PitchAlgo::VoiceWorld | PitchAlgo::VoiceHarmonics) {
                 ui.add(egui::Slider::new(&mut p.breath, 0.0..=3.0).text("Breath")).hint("1 = as it was, 0 = none, more = whispery");

@@ -16,6 +16,9 @@ fn main() {
         "synthesis",
         "synthesisrealtime"
     ];
+    // KARVUS: built again when a source changes
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed={}", world_dir);
     for file_name in &file_names {
         cc::Build::new()
 	    .cpp(true)

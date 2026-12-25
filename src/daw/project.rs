@@ -1,13 +1,14 @@
 //! Project model (owned by the UI) and the immutable snapshot the audio engine plays.
 
 use super::sampler::{SamplerRt, SamplerSettings};
+use super::tuning::{self, StepSet};
 use crate::audio::AudioBuf;
 use crate::plugins::{PluginRef, SharedPlugin};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Note {
     /// Beats from the clip start.
     pub start: f64,
@@ -30,6 +31,71 @@ pub struct Note {
     /// Which of the sampler's sub-samplers plays it (0: the main sample).
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub sub: u8,
+    /// Not played.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mute: bool,
+    /// How fast the key is let go, 1..127 (0: as usual).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub rel: u8,
+    /// Which of the track's articulations it is played with (0: as the note before).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub art: u8,
+    /// Cents above `key` (-50..50): the exact pitch in tunings other than 12 notes an octave.
+    #[serde(default, skip_serializing_if = "is_zero_f32", deserialize_with = "super::bend::read_tune")]
+    pub tune: f32,
+    /// Its pitch curve, vibrato and expression.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::bend::read", serialize_with = "super::bend::write")]
+    pub bend: Option<Arc<super::bend::Bend>>,
+}
+
+impl Note {
+    /// The pitch it is written at, in semitones (60 = middle C).
+    pub fn pitch(&self) -> f64 {
+        self.key as f64 + self.tune as f64 / 100.0
+    }
+    /// Is its pitch anything but its key, all through?
+    pub fn is_bent(&self) -> bool {
+        !self.slide && (self.tune != 0.0 || self.bend.is_some())
+    }
+    /// The nearest key, and the cents that are left.
+    pub fn set_pitch(&mut self, semis: f64) {
+        let s = if semis.is_finite() { semis.clamp(0.0, 127.0) } else { 0.0 };
+        self.key = s.round() as u8;
+        self.tune = ((s - s.round()) * 100.0) as f32;
+    }
+    /// `n` octaves up or down, where there is room.
+    pub fn octave(&mut self, n: i32) {
+        self.key = (self.key as i32 + 12 * n).clamp(0, 127) as u8;
+    }
+    /// Cut to `len` beats, or stretched to them with its curves.
+    pub fn trim(&mut self, len: f64) {
+        if len < self.len {
+            self.bend = self.bend.take().and_then(|b| b.cut(len).0.clean()).map(Arc::new);
+        }
+        self.len = len;
+    }
+    pub fn stretch_to(&mut self, len: f64) {
+        if let Some(b) = self.bend.as_ref().filter(|_| self.len > 0.0 && len != self.len) {
+            // (LFOs keep their speed, like vibrato)
+            let lfos = super::notefn::lfos(self);
+            self.bend = Some(Arc::new(b.stretch(len / self.len)));
+            let f = len / self.len;
+            self.len = len;
+            for m in lfos {
+                super::notefn::write_lfo(self, &m.params, m.before.iter().map(|p| super::bend::Point { t: p.t * f, ..*p }).collect());
+            }
+        }
+        self.len = len;
+    }
+    /// The part from `from` beats after its start, `len` long.
+    pub fn part(&self, from: f64, len: f64) -> Note {
+        let mut n = Note { start: self.start + from, len: self.len - from, ..self.clone() };
+        if from > 0.0 {
+            n.bend = n.bend.take().and_then(|b| b.cut(from).1.clean()).map(Arc::new);
+        }
+        n.trim(len);
+        n
+    }
 }
 
 fn is_zero_u8(x: &u8) -> bool {
@@ -62,9 +128,15 @@ pub fn slide_bend(notes: &[Note], note: &Note, t: f64) -> f64 {
             break;
         }
         let from = at(ramp, s.start);
-        ramp = Some((s.start, s.start + s.len.max(1e-6), from, s.key as f64 - note.key as f64));
+        ramp = Some((s.start, s.start + s.len.max(1e-6), from, s.pitch() - note.pitch()));
     }
     at(ramp, t)
+}
+
+/// Everything that bends `note` away from its key, in semitones: its tuning, curve, vibrato
+/// and slides. `t`: beats from the clip start; `secs`: seconds since the note began.
+pub fn note_bend(notes: &[Note], note: &Note, t: f64, secs: f64) -> f64 {
+    note.tune as f64 / 100.0 + note.bend.as_ref().map_or(0.0, |b| b.at(t - note.start, secs)) + slide_bend(notes, note, t)
 }
 
 #[derive(Clone)]
@@ -80,6 +152,8 @@ pub struct AudioClip {
     pub video: Option<PathBuf>,
     /// Where in `video` the audio's first sample is.
     pub video_at: VideoAt,
+    /// Its own vibrato and scratch.
+    pub moves: super::clipmove::ClipMoves,
     pub fade_in: Fade,
     pub fade_out: Fade,
 }
@@ -104,6 +178,15 @@ impl VideoAt {
 }
 
 impl AudioClip {
+    /// The way its vibrato and scratch take through the sound, as a clip from beat `start` to
+    /// `end` (None: it just plays).
+    pub fn way(&self, start: f64, end: f64, tempo: &super::tempo::Tempo) -> Option<super::clipmove::Path> {
+        if !self.moves.active() {
+            return None;
+        }
+        let sr = self.buf.sample_rate.max(1) as f64;
+        self.moves.path(self.offset as f64 / sr, tempo.dur(start, end), self.buf.len() as f64 / sr, 60.0 / tempo.bpm(start).max(1.0))
+    }
     /// Which part of the video goes with the whole buffer.
     pub fn video_map(&self) -> crate::video::timemap::TimeMap {
         let end = self.buf.len() as f64 / self.buf.sample_rate.max(1) as f64;
@@ -182,9 +265,17 @@ pub struct Clip {
     /// the notes stay where they are in the pattern and linked copies keep theirs). Negative:
     /// empty room before the pattern's start.
     pub offset: f64,
+    /// MIDI clips: controller lanes and save points (they belong to the pattern, like its notes).
+    pub extra: Option<Arc<super::pattern::Extras>>,
+    /// This copy plays a save point of its pattern (1 = A), not the pattern as it is (0).
+    pub plays: u8,
 }
 
 impl Clip {
+    /// The save point it plays, if it has one.
+    pub fn playing_save(&self) -> Option<&super::pattern::Save> {
+        self.extra.as_ref()?.saves.get((self.plays as usize).checked_sub(1)?)?.as_ref()
+    }
     pub fn end(&self) -> f64 {
         self.start + self.len
     }
@@ -192,7 +283,7 @@ impl Clip {
     /// the ones that start before the clip or at / after its end (trimmed away).
     pub fn played_notes(&self) -> Vec<Note> {
         match &self.data {
-            ClipData::Midi(n) => window_notes(n, self.offset, self.len),
+            ClipData::Midi(n) => window_notes(self.playing_save().map_or(n, |s| &s.notes), self.offset, self.len),
             ClipData::Audio(_) => Vec::new(),
         }
     }
@@ -283,9 +374,19 @@ pub struct InstSlot {
     pub transpose: i32,
     pub key_lo: u8,
     pub key_hi: u8,
-    /// Pitch bend range of a VST2 plugin, in semitones: slide notes reach VST2 plugins as
-    /// pitch bend, so this must match the plugin's own setting.
+    /// Pitch bend range, in semitones, of a plugin without a pitch for single notes (VST2, LV2,
+    /// most VST3): bends reach it as pitch bend, so this must match the plugin's own setting.
     pub bend_range: u8,
+    /// The plugin gets every note on a channel of its own (MPE).
+    pub mpe: bool,
+    /// Copies of the plugin its notes are shared out to, each with a pitch bend of its own
+    /// (1: just the plugin). `DawState::sync_copies` makes them.
+    pub copies: u8,
+    /// It takes its tuning from MTS-ESP, so notes are only bent away from that.
+    pub mts: bool,
+    /// The notes this plugin makes (an arpeggiator, a sequencer) play the instruments below it
+    /// in the rack, in place of the track's.
+    pub feeds: bool,
     /// Video this instrument sends: the notes it plays show it. A sampler sets it from
     /// the video its sample came from; any instrument (a plugin too) can get one by hand.
     pub video: Option<PathBuf>,
@@ -293,7 +394,11 @@ pub struct InstSlot {
 
 impl InstSlot {
     pub fn new(id: u64, kind: InstKind) -> Self {
-        Self { id, kind, enabled: true, volume: 1.0, pan: 0.0, transpose: 0, key_lo: 0, key_hi: 127, bend_range: 2, video: None }
+        Self { id, kind, enabled: true, volume: 1.0, pan: 0.0, transpose: 0, key_lo: 0, key_hi: 127, bend_range: 2, mpe: false, copies: 1, mts: false, feeds: false, video: None }
+    }
+    /// Is it a plugin that could take MPE? (Karvus's own hear every note as it is.)
+    pub fn can_mpe(&self) -> bool {
+        matches!(&self.kind, InstKind::Plugin(p) if p.r.format != crate::plugins::Format::Builtin)
     }
     pub fn name(&self) -> String {
         match &self.kind {
@@ -359,6 +464,9 @@ pub struct Track {
     pub show_auto: bool,
     /// Copies of its sound sent to group tracks (buses), besides its own output.
     pub sends: Vec<TrackSend>,
+    /// Ways of playing its instruments switch between (`Note::art`, 1 = the first).
+    pub arts: Vec<super::pattern::Articulation>,
+    pub trigger: super::trigger::TriggerMode,
     /// Armed for recording: the next recording puts the audio input on this track.
     pub armed: bool,
     /// Flip the polarity of the track's output.
@@ -423,6 +531,10 @@ pub struct Project {
     pub render: super::render::RenderSettings,
     /// The song's key and scale (piano roll highlight and snap).
     pub key_scale: KeyScale,
+    /// What the rows sound at.
+    pub retune: Arc<super::retune::Retune>,
+    /// Behind the notes of the piano roll.
+    pub behind: super::behind::Behind,
     /// Tempo and time signature changes after the start (`bpm` / `beats_per_bar` hold there).
     pub tempo_map: super::tempo::TempoMap,
     /// The project bin: media and samples gathered for the project, in folders.
@@ -460,38 +572,105 @@ pub struct Marker {
 #[serde(default)]
 pub struct KeyScale {
     pub scale: crate::dsp::notes::Scale,
-    /// Pitch class of the root (0 = C).
+    /// The root's step in the octave (0 = C).
     pub root: u8,
     /// New and moved notes land on the scale.
     pub snap: bool,
+    /// Equal steps in an octave: the rows of the piano roll.
+    #[serde(skip_serializing_if = "is_twelve")]
+    pub edo: u8,
+    /// A scale by its steps, instead of `scale`.
+    #[serde(skip_serializing_if = "StepSet::is_empty")]
+    pub own: StepSet,
+    /// A keyboard plays one step per key (else the steps nearest its twelve).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub step_keys: bool,
+}
+
+fn is_twelve(x: &u8) -> bool {
+    *x == 12
 }
 
 impl Default for KeyScale {
     fn default() -> Self {
-        Self { scale: crate::dsp::notes::Scale::Chromatic, root: 0, snap: false }
+        Self { scale: crate::dsp::notes::Scale::Chromatic, root: 0, snap: false, edo: 12, own: StepSet(0), step_keys: false }
     }
 }
 
+/// Keys here are rows: steps of the tuning, the MIDI keys in 12.
 impl KeyScale {
     pub fn active(&self) -> bool {
-        self.scale != crate::dsp::notes::Scale::Chromatic
+        !self.own.is_empty() || self.scale != crate::dsp::notes::Scale::Chromatic
     }
-    pub fn contains(&self, key: i32) -> bool {
-        self.scale.intervals().contains(&(key - self.root as i32).rem_euclid(12))
+    /// What a file held, made valid.
+    pub fn clean(mut self) -> Self {
+        if !tuning::EDO_RANGE.contains(&self.edo) {
+            self.edo = 12;
+        }
+        self.root %= self.edo;
+        if !self.own.is_empty() && (!self.own.has(0) || self.own.iter().any(|s| s >= self.edo as i32)) {
+            self.own = StepSet(0);
+        }
+        self
     }
-    /// The nearest key on the scale (the lower one on a tie).
-    pub fn nearest(&self, key: i32) -> i32 {
-        (0..12).flat_map(|d| [key - d, key + d]).find(|k| self.contains(*k)).unwrap_or(key).clamp(0, 127)
+    /// Another tuning: the root goes to the nearest step, a scale with a name comes along (another
+    /// own one is dropped).
+    pub fn set_edo(&mut self, edo: u8) {
+        let edo = edo.clamp(*tuning::EDO_RANGE.start(), *tuning::EDO_RANGE.end());
+        if edo != self.edo {
+            self.root = ((self.root as f64 * edo as f64 / self.edo as f64).round() as u8) % edo;
+            let known = (!self.own.is_empty()).then(|| super::scales::of(self.edo, self.own).next()).flatten();
+            self.own = known.map_or(StepSet(0), |n| n.set(edo));
+            self.edo = edo;
+        }
     }
-    /// The next key on the scale up (`dir` > 0) or down.
-    pub fn step(&self, key: i32, dir: i32) -> i32 {
-        let s = dir.signum().max(-1);
-        let s = if s == 0 { 1 } else { s };
-        (1..=12).map(|d| key + s * d).find(|k| self.contains(*k)).unwrap_or(key + s).clamp(0, 127)
+    /// The scale by its steps, as a usual one where it is.
+    pub fn set_steps(&mut self, set: StepSet) {
+        (self.scale, self.own) = match super::scales::usual(self.edo, set) {
+            Some(s) => (s, StepSet(0)),
+            None => (self.scale, set),
+        };
     }
-    /// Snap `key` if snapping is on.
-    pub fn snap_key(&self, key: i32) -> i32 {
-        if self.snap && self.active() { self.nearest(key) } else { key }
+    /// The same notes from the scale's next (or an earlier) one: another mode of it.
+    pub fn rotate(&mut self, by: i32) {
+        let mut s = self.steps().steps(self.edo);
+        let n = s.len() as i32;
+        s.rotate_left(by.rem_euclid(n.max(1)) as usize);
+        if let Some(set) = StepSet::from_steps(&s, self.edo) {
+            self.set_steps(set);
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        if self.own.is_empty() { self.scale.label() } else { super::scales::of(self.edo, self.own).next().map_or("Own scale", |n| n.name()) }
+    }
+    /// The steps of the scale, from its root.
+    pub fn steps(&self) -> StepSet {
+        if self.own.is_empty() { tuning::scale_steps(self.scale, self.edo) } else { self.own }
+    }
+    fn on(&self, steps: StepSet, row: i32) -> bool {
+        steps.has((row - self.root as i32).rem_euclid(self.edo as i32))
+    }
+    /// The nearest row on the scale (the lower one on a tie).
+    pub fn nearest(&self, row: i32) -> i32 {
+        let s = self.steps();
+        (0..self.edo as i32).flat_map(|d| [row - d, row + d]).find(|k| self.on(s, *k)).unwrap_or(row).clamp(0, tuning::max_row(self.edo))
+    }
+    /// The next row on the scale up (`dir` > 0) or down.
+    pub fn step(&self, row: i32, dir: i32) -> i32 {
+        let by = if dir < 0 { -1 } else { 1 };
+        let s = self.steps();
+        (1..=self.edo as i32).map(|d| row + by * d).find(|k| self.on(s, *k)).unwrap_or(row + by).clamp(0, tuning::max_row(self.edo))
+    }
+    /// Snap `row` if snapping is on.
+    pub fn snap_key(&self, row: i32) -> i32 {
+        if self.snap && self.active() { self.nearest(row) } else { row }
+    }
+    /// The row a note is on, or between.
+    pub fn row_of(&self, n: &Note) -> f64 {
+        tuning::pitch_row(n.pitch(), self.edo)
+    }
+    pub fn set_row(&self, n: &mut Note, row: f64) {
+        n.set_pitch(row * 12.0 / self.edo as f64);
     }
 }
 
@@ -514,6 +693,8 @@ impl Default for Project {
             automation: Default::default(),
             render: Default::default(),
             key_scale: Default::default(),
+            retune: Default::default(),
+            behind: Default::default(),
             tempo_map: Default::default(),
             bin: Vec::new(),
             markers: Vec::new(),
@@ -558,6 +739,8 @@ impl Project {
             folded: false,
             show_auto: false,
             sends: Vec::new(),
+            arts: Vec::new(),
+            trigger: Default::default(),
             armed: false,
             invert: false,
             comment: String::new(),
@@ -704,6 +887,7 @@ impl Project {
             Target::MasterVolume => Some(vol_to_norm(self.master_volume)),
             Target::TrackVolume(tr) => self.track(tr).map(|t| vol_to_norm(t.volume)),
             Target::TrackPan(tr) => self.track(tr).map(|t| pan_to_norm(t.pan)),
+            Target::Version(tr) => self.track(tr).map(|_| 0.0),
             Target::SlotVolume(tr, s) => slot(tr, s).map(|x| vol_to_norm(x.volume)),
             Target::SlotPan(tr, s) => slot(tr, s).map(|x| pan_to_norm(x.pan)),
             Target::Param { .. } => None,
@@ -766,6 +950,7 @@ impl Project {
                 Some(t) => t.pan = norm_to_pan(v),
                 None => return false,
             },
+            Target::Version(_) => return false,
             Target::SlotVolume(tr, s) | Target::SlotPan(tr, s) => {
                 let Some(x) = self.track_mut(tr).and_then(|t| t.instruments.iter_mut().find(|x| x.id == s)) else { return false };
                 if matches!(t, Target::SlotVolume(..)) {
@@ -804,6 +989,18 @@ impl Project {
     /// A hash of what a freeze of track `id` renders from: its clips, instruments and
     /// inserts (plugins by identity), the tempo and the sample rate. Not its fader, pan or
     /// sends, which stay live.
+    /// The retuning, unless there is none.
+    pub fn tuned(&self) -> Tuned {
+        (!self.retune.is_plain()).then(|| (self.retune.clone(), self.key_scale))
+    }
+    /// The pitch of each key as synths on MTS-ESP are told it.
+    pub fn mts_keys(&self) -> [f64; 128] {
+        self.retune.keys(&self.live_tuning())
+    }
+    pub fn live_tuning(&self) -> super::tuning::LiveTuning {
+        super::tuning::LiveTuning { scale: self.key_scale, retune: self.retune.clone() }
+    }
+
     pub fn freeze_key(&self, id: u64, sample_rate: u32) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -824,12 +1021,43 @@ impl Project {
                     (Arc::as_ptr(&a.buf) as usize, a.offset, a.gain.to_bits()).hash(&mut h);
                     json(&mut h, &a.fade_in);
                     json(&mut h, &a.fade_out);
+                    json(&mut h, &a.moves);
                 }
             }
             c.fx.iter().for_each(|s| plug(&mut h, s));
+            if let Some(x) = c.extra.as_ref().filter(|x| !x.cc.is_empty()) {
+                json(&mut h, &x.cc);
+            }
+            if let Some(s) = c.playing_save() {
+                json(&mut h, &s.notes);
+                json(&mut h, &s.cc);
+            }
+        }
+        if let Some(x) = self.tuned() {
+            json(&mut h, &x);
+        }
+        if let Some(v) = self.versions().get(&id) {
+            for c in t.clips.iter().filter(|c| c.is_midi()) {
+                json(&mut h, &super::trigger::versioned(c, Some(v)).played_notes());
+            }
+        }
+        if !t.arts.is_empty() {
+            t.arts.hash(&mut h);
         }
         for sl in &t.instruments {
             (sl.id, sl.enabled, sl.volume.to_bits(), sl.pan.to_bits(), sl.transpose, sl.key_lo, sl.key_hi, sl.bend_range).hash(&mut h);
+            if sl.copies > 1 {
+                ("copies", sl.copies).hash(&mut h);
+            }
+            if sl.mpe {
+                "mpe".hash(&mut h);
+            }
+            if sl.mts {
+                "mts".hash(&mut h);
+            }
+            if sl.feeds {
+                "feeds".hash(&mut h);
+            }
             match &sl.kind {
                 InstKind::Sampler(x) => {
                     for u in 0..=x.subs.len() {
@@ -860,15 +1088,22 @@ impl Project {
 
     pub fn snapshot(&self) -> Snap {
         let any_solo = self.tracks.iter().any(|t| t.solo);
+        let tempo = Arc::new(self.tempo());
         // solo reaches the tracks inside a soloed group, and the groups a soloed track plays
         // through
         let sends_to = |from: u64, to: u64| self.track(from).is_some_and(|t| t.sends.iter().any(|x| x.enabled && self.contains(x.to, to)));
         let soloed = |id: u64| self.tracks.iter().any(|o| o.solo && (self.contains(o.id, id) || self.contains(id, o.id) || sends_to(o.id, id)));
+        let (tuned, versions) = (self.tuned(), self.versions());
+        // how far each key of a synth on MTS-ESP sounds from where it usually does
+        let s_mts = (crate::plugins::mts::on() && self.tracks.iter().any(|t| t.instruments.iter().any(|s| s.mts))).then(|| {
+            let keys = self.mts_keys();
+            Box::new(std::array::from_fn(|k| keys[k] - k as f64))
+        });
         let mut s = Snap {
             session_only: false,
             auto: super::automation::AutoSnap::build(&self.automation, self.automation.out.0.clone(), |t| self.target_base(t), |_| true),
             beats_per_bar: self.beats_per_bar,
-            tempo: Arc::new(self.tempo()),
+            tempo: tempo.clone(),
             loop_range: if self.loop_on && self.loop_end > self.loop_start { Some((self.loop_start, self.loop_end)) } else { None },
             metronome: self.metronome,
             master_volume: self.master_volume,
@@ -881,11 +1116,13 @@ impl Project {
                     volume: t.volume,
                     pan: t.pan,
                     invert: t.invert,
+                    arts: t.arts.clone(),
+                    trig: t.trig_snap(&t.key_places(tuned.clone(), None)),
                     sends: t.sends.iter().filter(|x| x.enabled && x.to != t.id && self.track(x.to).is_some_and(|g| g.kind == TrackKind::Group) && !self.contains(t.id, x.to)).map(|x| (x.to, x.amount, x.pre)).collect(),
                     delay: 0,
                     audible: !t.mute && (!any_solo || soloed(t.id)),
                     parent: self.parent_of(t.id),
-                    clips: t.clips.iter().filter(|c| !c.muted).map(clip_snap).collect(),
+                    clips: t.clips.iter().filter(|c| !c.muted).map(|c| clip_snap(c, t, &tempo, &tuned, versions.get(&t.id))).collect(),
                     launch: Vec::new(),
                     insts: t
                         .instruments
@@ -903,14 +1140,14 @@ impl Project {
                                 InstKind::Plugin(p) => InstSnap::Plugin(p.plugin.clone()),
                             };
                             let bend_range = match &s.kind {
-                                InstKind::Plugin(p) if p.r.format.bends() => s.bend_range.max(1),
+                                InstKind::Plugin(p) if !crate::plugins::caps(&p.plugin).note_pitch => s.bend_range.max(1),
                                 _ => 0,
                             };
                             let latency = match &s.kind {
                                 InstKind::Plugin(p) => p.plugin.lock().latency(),
                                 _ => 0,
                             };
-                            Some(InstSlotSnap { id: s.id, inst, volume: s.volume, pan: s.pan, transpose: s.transpose, key_lo: s.key_lo, key_hi: s.key_hi, bend_range, latency, delay: 0 })
+                            Some(InstSlotSnap { id: s.id, inst, volume: s.volume, pan: s.pan, transpose: s.transpose, key_lo: s.key_lo, key_hi: s.key_hi, bend_range, mpe: s.mpe && s.copies < 2 && s.can_mpe(), mts: s.mts && s.can_mpe() && crate::plugins::mts::on(), feeds: s.feeds && s.can_mpe(), latency, delay: 0 })
                         })
                         .collect(),
                     fx: t.fx.iter().map(FxSnap::from).collect(),
@@ -918,6 +1155,7 @@ impl Project {
                     silent: t.video_only,
                 })
                 .collect(),
+            mts: s_mts,
             order: Vec::new(),
             latency: 0,
             tap: None,
@@ -938,13 +1176,15 @@ pub struct FxSnap {
     pub sidechain: Option<u64>,
     /// Samples the plugin delays its sound by.
     pub latency: usize,
+    /// It takes the track's notes (an effect graph's envelopes).
+    pub notes: bool,
 }
 
 impl From<&PluginSlot> for FxSnap {
     fn from(p: &PluginSlot) -> Self {
         // (a short lock on the UI thread: plugins report their latency for compensation)
         let latency = if p.enabled { p.plugin.lock().latency() } else { 0 };
-        Self { id: p.id, plugin: p.plugin.clone(), enabled: p.enabled, mix: p.mix, sidechain: p.sidechain, latency }
+        Self { id: p.id, plugin: p.plugin.clone(), enabled: p.enabled, mix: p.mix, sidechain: p.sidechain, latency, notes: p.builtin.as_ref().is_some_and(|s| s.desc.id == crate::plugins::builtin::graph::ID) }
     }
 }
 
@@ -1023,28 +1263,79 @@ pub fn track_order(tracks: &[TrackSnap]) -> Vec<usize> {
 }
 
 pub enum ClipSnapData {
-    Audio { buf: Arc<AudioBuf>, offset: usize, gain: f32, fade_in: Fade, fade_out: Fade },
-    Midi(Arc<Vec<Note>>),
+    Audio { buf: Arc<AudioBuf>, offset: usize, gain: f32, fade_in: Fade, fade_out: Fade, way: Option<super::clipmove::Path> },
+    /// The notes, and the key each plays on (`tuning::playing_keys`).
+    Midi(Arc<Vec<Note>>, Arc<Vec<u8>>),
 }
 
 /// Notes of a pattern seen through a clip window starting at pattern beat `offset`, `len` long.
 pub fn window_notes(n: &[Note], offset: f64, len: f64) -> Vec<Note> {
     if offset == 0.0 {
-        return n.iter().filter(|n| n.start < len - 1e-9).copied().collect();
+        return n.iter().filter(|n| !n.mute && n.start < len - 1e-9).cloned().collect();
     }
-    n.iter().map(|x| Note { start: x.start - offset, ..*x }).filter(|n| n.start > -1e-9 && n.start < len - 1e-9).collect()
+    n.iter().filter(|n| !n.mute).map(|x| Note { start: x.start - offset, ..x.clone() }).filter(|n| n.start > -1e-9 && n.start < len - 1e-9).collect()
+}
+
+/// What decides the keys a track's notes play on.
+#[derive(Clone, Debug)]
+pub struct KeyPlaces {
+    ranges: Vec<(u8, u8)>,
+    tail: f64,
+    tuned: Tuned,
+    versions: Option<super::autoclip::Curve>,
+}
+
+/// The song's retuning, when it has one.
+pub type Tuned = Option<(Arc<super::retune::Retune>, KeyScale)>;
+
+impl Track {
+    /// Plugins bend a key's fading notes too, so theirs keep a key for a while after they
+    /// end; samplers don't.
+    pub fn key_places(&self, tuned: Tuned, versions: Option<super::autoclip::Curve>) -> KeyPlaces {
+        KeyPlaces {
+            tuned,
+            versions,
+            ranges: self.instruments.iter().map(|s| (s.key_lo, s.key_hi)).collect(),
+            tail: if self.instruments.iter().all(|s| s.sampler().is_some()) { 0.0 } else { 2.0 },
+        }
+    }
+}
+
+impl KeyPlaces {
+    /// The notes of a clip as the engine gets them, and the key each plays on.
+    pub fn notes_and_keys(&self, c: &Clip) -> (Vec<Note>, Vec<u8>) {
+        let c = &*super::trigger::versioned(c, self.versions.as_ref());
+        let n = match &c.data {
+            ClipData::Midi(n) if c.offset == 0.0 && c.plays == 0 => n.iter().filter(|n| !n.mute).cloned().collect(),
+            _ => c.played_notes(),
+        };
+        let n = match &self.tuned {
+            Some((r, ks)) => r.notes(n, ks),
+            None => n,
+        };
+        let keys = super::tuning::playing_keys(&n, &self.ranges, self.tail);
+        (n, keys)
+    }
 }
 
 /// What the engine needs of a clip.
-pub fn clip_snap(c: &Clip) -> ClipSnap {
+pub fn clip_snap(c: &Clip, t: &Track, tempo: &super::tempo::Tempo, tuned: &Tuned, versions: Option<&super::autoclip::Curve>) -> ClipSnap {
+    let c = &*super::trigger::versioned(c, versions);
     ClipSnap {
         start: c.start,
         len: c.len,
         fx: c.fx.iter().map(FxSnap::from).collect(),
+        cc: match c.playing_save() {
+            Some(s) => s.cc.clone(),
+            None => c.extra.as_ref().map_or(Vec::new(), |x| x.cc.clone()),
+        },
+        offset: c.offset,
         data: match &c.data {
-            ClipData::Audio(a) => ClipSnapData::Audio { buf: a.buf.clone(), offset: a.offset, gain: a.gain, fade_in: a.fade_in, fade_out: a.fade_out },
-            ClipData::Midi(n) if c.offset == 0.0 => ClipSnapData::Midi(Arc::new(n.clone())),
-            ClipData::Midi(_) => ClipSnapData::Midi(Arc::new(c.played_notes())),
+            ClipData::Audio(a) => ClipSnapData::Audio { buf: a.buf.clone(), offset: a.offset, gain: a.gain, fade_in: a.fade_in, fade_out: a.fade_out, way: a.way(c.start, c.end(), tempo) },
+            ClipData::Midi(_) => {
+                let (n, keys) = t.key_places(tuned.clone(), None).notes_and_keys(c);
+                ClipSnapData::Midi(Arc::new(n), Arc::new(keys))
+            }
         },
     }
 }
@@ -1055,6 +1346,9 @@ pub struct ClipSnap {
     pub data: ClipSnapData,
     /// The clip's own effects (audio clips), run before the track's.
     pub fx: Vec<FxSnap>,
+    /// The pattern's controller lanes, and the pattern beat the clip starts at.
+    pub cc: Vec<super::pattern::CcLane>,
+    pub offset: f64,
 }
 
 /// Seconds a clip's effects keep running after the clip ends (reverb and delay tails).
@@ -1074,8 +1368,11 @@ pub struct InstSlotSnap {
     pub transpose: i32,
     pub key_lo: u8,
     pub key_hi: u8,
-    /// VST2 plugin: slides are sent as pitch bend over this many semitones (0: not VST2).
+    /// Bends are sent as pitch bend over this many semitones (0: note by note).
     pub bend_range: u8,
+    pub mpe: bool,
+    pub mts: bool,
+    pub feeds: bool,
     pub latency: usize,
     /// Delay compensation: samples to delay this slot to line up with the track's slowest.
     pub delay: usize,
@@ -1090,6 +1387,8 @@ pub struct TrackSnap {
     pub invert: bool,
     /// (group track, gain, before the fader)
     pub sends: Vec<(u64, f32, bool)>,
+    pub arts: Vec<super::pattern::Articulation>,
+    pub trig: Option<Arc<super::trigger::TrigSnap>>,
     /// Delay compensation: samples to delay the output to line up with its neighbours.
     pub delay: usize,
     pub audible: bool,
@@ -1116,6 +1415,8 @@ pub struct Snap {
     pub master_volume: f32,
     pub master_fx: Vec<FxSnap>,
     pub tracks: Vec<TrackSnap>,
+    /// For slots with `mts`: how far the tuning they were told puts each key.
+    pub mts: Option<Box<[f64; 128]>>,
     /// Indices into `tracks`, in the order to run them (`track_order`).
     pub order: Vec<usize>,
     /// How late the master output is, after delay compensation (samples).
@@ -1149,7 +1450,7 @@ pub enum TapPoint {
 
 impl Default for Snap {
     fn default() -> Self {
-        Self { session_only: false, auto: Default::default(), beats_per_bar: 4, tempo: Default::default(), loop_range: None, metronome: false, master_volume: 0.8, master_fx: Vec::new(), tracks: Vec::new(), order: Vec::new(), latency: 0, tap: None }
+        Self { session_only: false, auto: Default::default(), beats_per_bar: 4, tempo: Default::default(), loop_range: None, metronome: false, master_volume: 0.8, master_fx: Vec::new(), tracks: Vec::new(), mts: None, order: Vec::new(), latency: 0, tap: None }
     }
 }
 
@@ -1164,7 +1465,7 @@ mod slide_tests {
     #[test]
     fn slide_curve() {
         let note = n(0.0, 8.0, 60, false);
-        let notes = vec![note, n(2.0, 1.0, 72, true), n(4.0, 2.0, 55, true), n(9.0, 1.0, 40, true)];
+        let notes = vec![note.clone(), n(2.0, 1.0, 72, true), n(4.0, 2.0, 55, true), n(9.0, 1.0, 40, true)];
         let b = |t| slide_bend(&notes, &note, t);
         assert_eq!(b(1.0), 0.0);
         assert!((b(2.5) - 6.0).abs() < 1e-9, "half way up");

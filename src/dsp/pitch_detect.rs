@@ -190,11 +190,14 @@ fn weighted_median(v: &[(f32, f32)]) -> f32 {
     s.last().map(|x| x.0).unwrap_or(0.0)
 }
 
+/// Samples in a frame: at least ~2.5 periods of `min_hz`.
+pub fn frame_len(sr: u32, st: &DetectSettings) -> usize {
+    let need = (2.5 * sr as f32 / st.min_hz.max(10.0)) as usize;
+    st.frame_size.max(need.next_power_of_two()).max(256)
+}
+
 pub fn analyze(x: &[f32], sr: u32, st: &DetectSettings) -> PitchTrack {
-    let sr_f = sr as f32;
-    // frame must hold at least ~2.5 periods of min_hz
-    let need = (2.5 * sr_f / st.min_hz.max(10.0)) as usize;
-    let n = st.frame_size.max(need.next_power_of_two()).max(256);
+    let n = frame_len(sr, st);
     let hop = st.hop.max(16);
     let gate = 10f32.powf(st.gate_db / 20.0);
     let mut det = Detector::new(n, sr, st.clone());

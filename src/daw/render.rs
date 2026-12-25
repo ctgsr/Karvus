@@ -353,6 +353,10 @@ pub fn start<A: FnOnce(&dyn Fn(f32)) -> AudioBuf + Send + 'static>(s: &RenderSet
     let o = out.clone();
     let report = Arc::new(parking_lot::Mutex::new(None));
     let rep = report.clone();
+    if input.video.is_some() && matches!(s.video, VideoFormat::Mp4H264 | VideoFormat::Mp4H265) && crate::settings::get().video_hw_encode {
+        // (which encoders work here is found out while the sound is made)
+        crate::video::hwenc::probe_soon();
+    }
     std::thread::spawn(move || {
         let audio_part = if input.video.is_some() { 250.0 } else { 900.0 };
         let mut buf = (input.audio)(&|f| p.store((f * audio_part) as u32, Ordering::Relaxed));

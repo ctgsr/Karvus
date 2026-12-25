@@ -157,7 +157,7 @@ impl DawState {
                     right.offset = 0.0;
                     ln.retain(|n| n.start < cut);
                     for n in ln.iter_mut() {
-                        n.len = n.len.min(cut - n.start);
+                        n.trim(n.len.min(cut - n.start));
                     }
                     rn.retain(|n| n.start >= cut);
                     for n in rn.iter_mut() {
@@ -170,6 +170,7 @@ impl DawState {
                 }
                 (ClipData::Audio(la), ClipData::Audio(ra)) => {
                     let secs = tempo.secs(at) - tempo.secs(c.start);
+                    (la.moves, ra.moves) = if la.moves.active() { la.moves.split(tempo.dur(c.start, c.end()), secs) } else { Default::default() };
                     ra.offset = la.offset + (secs * la.buf.sample_rate as f64).round() as usize;
                     la.fade_out = Default::default();
                     ra.fade_in = Default::default();
@@ -293,6 +294,9 @@ impl DawState {
         let tempo = self.project.tempo();
         let (tid, c) = self.project.tracks.iter().find_map(|t| t.clips.iter().find(|c| c.id == cid).map(|c| (t.id, c.clone()))).ok_or("no such clip")?;
         let ClipData::Audio(a) = &c.data else { return Err("only audio clips have silence to strip".into()) };
+        if a.moves.active() {
+            return Err("turn off the clip's vibrato and scratch first (or bounce it)".into());
+        }
         let sr = a.buf.sample_rate as f64;
         let ranges = sound_ranges(&c, &tempo, s);
         if ranges.is_empty() {
@@ -403,7 +407,7 @@ mod tests {
     fn audio_clip(d: &mut DawState, buf: AudioBuf, start: f64, len: f64) -> (u64, u64) {
         let tid = d.add_track(TrackKind::Audio);
         let cid = d.project.new_id();
-        let c = Clip { id: cid, name: "a".into(), start, len, data: ClipData::Audio(AudioClip { buf: Arc::new(buf), offset: 0, gain: 1.0, path: None, video: None, video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() }), ..Default::default() };
+        let c = Clip { id: cid, name: "a".into(), start, len, data: ClipData::Audio(AudioClip { buf: Arc::new(buf), offset: 0, gain: 1.0, path: None, video: None, moves: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() }), ..Default::default() };
         d.project.track_mut(tid).unwrap().clips.push(c);
         (tid, cid)
     }

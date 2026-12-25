@@ -89,6 +89,7 @@ pub fn target_label(p: &Project, t: Target) -> String {
         Target::MasterVolume => "Master volume".into(),
         Target::TrackVolume(tr) => format!("{} · volume", tn(tr)),
         Target::TrackPan(tr) => format!("{} · pan", tn(tr)),
+        Target::Version(tr) => format!("{} · version", tn(tr)),
         Target::SlotVolume(tr, s) => format!("{} · {} volume", tn(tr), sn(tr, s)),
         Target::SlotPan(tr, s) => format!("{} · {} pan", tn(tr), sn(tr, s)),
         Target::Param { track, plugin, index } => {
@@ -125,6 +126,10 @@ fn value_text(p: &Project, t: Target, v: f32) -> String {
             let p = norm_to_pan(v);
             if p.abs() < 0.01 { "C".into() } else if p < 0.0 { format!("L{:.0}", -p * 100.0) } else { format!("R{:.0}", p * 100.0) }
         }
+        Target::Version(_) => match crate::daw::trigger::version_of(v) {
+            0 => "as each clip says".into(),
+            i => format!("{} (save point)", (b'A' + i - 1) as char),
+        },
         Target::Param { .. } => format!("{:.0}%", v * 100.0),
         Target::VideoFx { track, fx, param } => match video_param(p, track, fx, param) {
             Some((_, d)) => crate::plugins::builtin::value_text(&d, crate::plugins::builtin::from_norm(&d, v as f64)),
@@ -200,6 +205,10 @@ pub fn track_targets(ui: &mut Ui, t: &crate::daw::project::Track, filter: &mut S
     }
     if ui.button("Pan").clicked() {
         out = Some(Target::TrackPan(t.id));
+        ui.close();
+    }
+    if t.kind == crate::daw::project::TrackKind::Instrument && ui.button("Version of the patterns").hint("Which save point (A to H) the track's patterns play, from the bottom up").clicked() {
+        out = Some(Target::Version(t.id));
         ui.close();
     }
     for s in &t.instruments {

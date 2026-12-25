@@ -124,6 +124,7 @@ unsafe extern "C" {
     fn ysfx_get_pdc_delay(fx: *mut c_void) -> f64;
     fn ysfx_set_time_info(fx: *mut c_void, t: *const TimeInfo);
     fn ysfx_send_midi(fx: *mut c_void, e: *const MidiOut) -> bool;
+    fn ysfx_receive_midi(fx: *mut c_void, e: *mut MidiOut) -> bool;
     fn ysfx_process_float(fx: *mut c_void, ins: *const *const f32, outs: *const *mut f32, ni: u32, no: u32, n: u32);
     fn ysfx_save_state(fx: *mut c_void) -> *mut State;
     fn ysfx_load_state(fx: *mut c_void, s: *mut State) -> bool;
@@ -374,6 +375,8 @@ pub struct JsfxPlugin {
     instrument: bool,
     serializes: bool,
     sample_rate: f64,
+    /// Notes it sent in the last block.
+    made: Vec<MidiEvent>,
     block: usize,
     active: bool,
     /// `@init` ran for these settings and nothing was played since.
@@ -481,6 +484,7 @@ impl JsfxPlugin {
                 instrument: head.instrument,
                 serializes: ysfx_has_section(p, SECTION_SERIALIZE),
                 sample_rate,
+                made: Vec::with_capacity(super::MAX_MADE),
                 block: super::BLOCK,
                 active: false,
                 fresh: false,
@@ -622,6 +626,15 @@ impl Plugin for JsfxPlugin {
                 ysfx_send_midi(self.fx.p, &MidiOut { bus: 0, offset: e.offset.min(frames as u32 - 1), size, data: data.as_ptr() });
             }
             ysfx_process_float(self.fx.p, self.in_ptrs.as_ptr(), self.out_ptrs.as_ptr(), self.ins.len() as u32, self.outs.len() as u32, frames as u32);
+            self.made.clear();
+            let mut e = MidiOut { bus: 0, offset: 0, size: 0, data: std::ptr::null() };
+            while ysfx_receive_midi(self.fx.p, &mut e) {
+                if e.data.is_null() || !(2..=3).contains(&e.size) || self.made.len() >= super::MAX_MADE {
+                    continue;
+                }
+                let d = std::slice::from_raw_parts(e.data, e.size as usize);
+                self.made.extend(super::made_event(e.offset, [d[0], d[1], d.get(2).copied().unwrap_or(0)]));
+            }
         }
         if self.passes() {
             for (o, i) in output.into_iter().zip(input) {
@@ -634,6 +647,9 @@ impl Plugin for JsfxPlugin {
         }
     }
 
+    fn made_notes(&mut self, out: &mut Vec<MidiEvent>) {
+        out.append(&mut self.made);
+    }
     fn set_transport(&mut self, t: &Transport) {
         self.transport = *t;
     }

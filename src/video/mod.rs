@@ -14,6 +14,7 @@
 //! - `film`: the Video mode's timeline (footage, text and the song's picture on tracks).
 //! - `stream`: long files decoded in pieces, as they are needed.
 //! - `export`: offline render to a video file.
+//! - `yuv`: frames as video files keep them.
 //! - `timemap`: sample-editor edits applied to the picture (cut / reverse / stretch).
 
 pub mod compose;
@@ -43,6 +44,7 @@ pub mod textfx;
 pub mod track;
 pub mod captions;
 pub mod timemap;
+pub mod yuv;
 pub mod unpack;
 
 use std::path::{Path, PathBuf};
@@ -81,6 +83,24 @@ pub fn render<'a>(snap: &snap::VideoSnap, t: f64, out: &mut media::Image, frames
     }
     compose::render(snap, t, out, frames);
     fxgpu::frame_end();
+}
+
+/// `render` for a video file, as `yuv::from_rgba` has it (both sides even).
+pub fn render_yuv<'a>(snap: &snap::VideoSnap, t: f64, (w, h): (u32, u32), out: &mut Vec<u8>, frames: impl Into<compose::Frames<'a>>) {
+    let frames = frames.into();
+    if let Some(g) = gpu::get().filter(|g| gpu_in_use() && g.takes_yuv((w, h))) {
+        match g.render_yuv(snap, t, (w, h), out, frames) {
+            Ok(()) if !GPU_FAILED.load(Ordering::Relaxed) => {
+                fxgpu::frame_end();
+                return;
+            }
+            Ok(()) => {}
+            Err(e) => gpu_failed(&e),
+        }
+    }
+    let mut img = media::Image::new(w, h);
+    render(snap, t, &mut img, frames);
+    yuv::from_rgba(&img, out);
 }
 
 pub const VIDEO_EXT: [&str; 10] = ["mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "mpg", "mpeg"];

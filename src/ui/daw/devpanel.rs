@@ -27,6 +27,17 @@ fn layout(id: &str) -> Option<&'static [(&'static str, &'static [&'static str])]
             ("Strike", &["Position", "Hardness", "Noise", "Noise decay", "Tone", "Vel → bright"]),
             ("Play", &["Release damp", "Spread", "Tune", "Fine", "Volume"]),
         ],
+        "karvus.amp" => &[
+            ("Amp", &["Amp", "Gain", "Gate"]),
+            ("Tone", &["Bass", "Middle", "Treble", "Presence"]),
+            ("Power amp", &["Power", "Sag"]),
+            ("Cabinet", &["Cabinet", "Off centre", "Distance", "Output"]),
+        ],
+        "karvus.ott" => &[
+            ("Amount", &["Depth", "Time", "Upward", "Downward"]),
+            ("Bands", &["Low split", "High split", "Low gain", "Mid gain", "High gain"]),
+            ("Level", &["Input", "Output"]),
+        ],
         "karvus.pcm" => &[
             ("Converter", &["Coding", "Bits", "Rate", "Anti-alias", "DAC error", "Drift"]),
             ("Output", &["Output filter", "Tone", "Noise floor", "Drive", "Output", "Mix"]),

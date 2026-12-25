@@ -82,20 +82,11 @@ pub fn tempo_changes(p: &Project, a: &Value) -> Result<crate::daw::tempo::TempoM
 }
 
 pub fn set_project(c: &mut Ctx, a: &Value) -> Result<Value> {
-    use crate::dsp::notes::Scale;
     let vol = within(a, "master_volume", 0.0, 2.0)?;
-    let root = a.get("key").filter(|v| !v.is_null()).map(|v| {
-        let s = v.as_str().ok_or_else(|| anyhow!("key is a note name like C or F#"))?;
-        parse_key(&json!(format!("{s}5"))).map(|k| k % 12)
-    });
-    let root = root.transpose()?;
-    let scale = str_arg(a, "scale").map(|s| Scale::ALL.into_iter().find(|x| x.label().eq_ignore_ascii_case(s.trim())).ok_or_else(|| anyhow!("no scale {s}; there are: {}", Scale::ALL.map(|x| x.label()).join(", "))));
-    let scale = scale.transpose()?;
+    let ks = super::pitch::read_scale(a, c.daw.project.key_scale)?;
     let p = &mut c.daw.project;
     p.master_volume = vol.map_or(p.master_volume, |v| v as f32);
-    p.key_scale.root = root.unwrap_or(p.key_scale.root);
-    p.key_scale.scale = scale.unwrap_or(p.key_scale.scale);
-    p.key_scale.snap = flag(a, "snap_to_scale").unwrap_or(p.key_scale.snap);
+    p.key_scale = ks;
     p.metronome = flag(a, "metronome").unwrap_or(p.metronome);
     Ok(json!("changed"))
 }
@@ -109,18 +100,33 @@ pub fn set_clip(c: &mut Ctx, a: &Value) -> Result<Value> {
     let fades = [("fade_in", "fade_in_curve"), ("fade_out", "fade_out_curve")].map(|(l, k)| Ok::<_, anyhow::Error>((within(a, l, 0.0, FAR)?, within(a, k, -1.0, 1.0)?)));
     let [fin, fout] = fades;
     let (fin, fout) = (fin?, fout?);
-    let sound = gain.is_some() || [fin, fout].iter().any(|f| f.0.is_some() || f.1.is_some());
+    let moves: Vec<(&str, &Value)> = ["vibrato", "scratch"].iter().filter_map(|k| a.get(*k).filter(|v| !v.is_null()).map(|v| (*k, v))).collect();
+    let sound = gain.is_some() || !moves.is_empty() || [fin, fout].iter().any(|f| f.0.is_some() || f.1.is_some());
     let clip = c.daw.project.clip_mut(id).ok_or_else(|| anyhow!("no clip {id}"))?;
     let len = clip.len;
     match &mut clip.data {
         ClipData::Audio(x) => {
+            if !moves.is_empty() {
+                let mut v = serde_json::to_value(&x.moves)?;
+                for (k, patch) in moves {
+                    if !patch.is_object() {
+                        bail!("{k} is an object, like {}", v[k]);
+                    }
+                    if let Some(u) = unknown_key(&v[k], patch, k) {
+                        bail!("a clip has no setting {u}");
+                    }
+                    crate::presets::merge(&mut v[k], patch);
+                }
+                x.moves = serde_json::from_value(v).map_err(|e| anyhow!("bad settings: {e}"))?;
+                x.moves.scratch.sort();
+            }
             x.gain = gain.map_or(x.gain, |g| g as f32);
             for (f, (l, k)) in [(&mut x.fade_in, fin), (&mut x.fade_out, fout)] {
                 f.len = l.unwrap_or(f.len).min(len);
                 f.curve = k.map_or(f.curve, |k| k as f32);
             }
         }
-        ClipData::Midi(_) if sound => bail!("gain and fades are for audio clips; notes have velocities"),
+        ClipData::Midi(_) if sound => bail!("gain, fades, vibrato and scratch are for audio clips; notes have velocities, and the sampler has the others"),
         ClipData::Midi(_) => {}
     }
     if let Some(n) = str_arg(a, "name") {
@@ -267,6 +273,14 @@ pub fn set_effect(c: &mut Ctx, a: &Value) -> Result<Value> {
             bail!("{} has no sidechain input", s.name);
         }
     }
+    let mut cabinet = Value::Null;
+    if str_arg(a, "cabinet").is_some() {
+        use crate::plugins::builtin::amp;
+        let Some(sh) = s.builtin.as_ref().filter(|b| b.desc.id == amp::DESC.id) else { bail!("{} has no cabinet", s.name) };
+        sh.set_data(amp::cabinet_file(&existing_path(a, "cabinet")?)?);
+        sh.set(amp::CABINET, amp::OWN as f32);
+        cabinet = json!(amp::cabinet_name(&sh.data()));
+    }
     s.sidechain = side.unwrap_or(s.sidechain);
     s.enabled = flag(a, "on").unwrap_or(s.enabled);
     s.mix = mix.map_or(s.mix, |v| v as f32);
@@ -274,7 +288,46 @@ pub fn set_effect(c: &mut Ctx, a: &Value) -> Result<Value> {
         let s = l.remove(i);
         l.insert((to as usize).min(l.len()), s);
     }
-    Ok(json!({ "chain": l.iter().map(|s| json!({ "id": s.id, "name": s.name, "on": s.enabled })).collect::<Vec<_>>() }))
+    Ok(json!({ "chain": l.iter().map(|s| json!({ "id": s.id, "name": s.name, "on": s.enabled })).collect::<Vec<_>>(), "cabinet": cabinet }))
+}
+
+pub fn set_soundfont(c: &mut Ctx, a: &Value) -> Result<Value> {
+    use crate::plugins::builtin::sfplayer::{self, Choice};
+    let (t, id) = (need_track(c.daw, a, "track")?, id_arg(a, "instrument")?);
+    let slot = c.daw.project.track(t).and_then(|t| t.instruments.iter().find(|s| s.id == id)).ok_or_else(|| anyhow!("no instrument {id} on that track"))?;
+    let sh = match &slot.kind {
+        InstKind::Plugin(p) => p.builtin.clone().filter(|s| s.desc.id == sfplayer::ID),
+        _ => None,
+    };
+    let sh = sh.ok_or_else(|| anyhow!("that instrument isn't a SoundFont player"))?;
+    let now = Choice::of(&sh.data());
+    let path = match str_arg(a, "path") {
+        Some(p) => std::path::absolute(p)?,
+        None => now.as_ref().map(|c| c.path.clone()).ok_or_else(|| anyhow!("it has no file yet: give a path"))?,
+    };
+    let bank = crate::soundfont::load(&path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    let same = now.filter(|n| n.path == path).and_then(|n| bank.programs.iter().find(|p| (p.bank, p.number) == (n.bank, n.number)));
+    let p = match str_arg(a, "program") {
+        Some(w) => {
+            let number = w.split_once(':').and_then(|(b, n)| Some((b.trim().parse::<u16>().ok()?, n.trim().parse::<u16>().ok()?)));
+            let l = w.to_lowercase();
+            let by = |f: &dyn Fn(&str) -> bool| bank.programs.iter().find(|p| f(&p.name.to_lowercase()));
+            match number {
+                Some(n) => bank.programs.iter().find(|p| (p.bank, p.number) == n),
+                None => by(&|n| n.trim() == l.trim()).or_else(|| by(&|n| n.contains(l.trim()))),
+            }
+            .ok_or_else(|| anyhow!("no instrument {w} in that file"))?
+        }
+        None => same.unwrap_or(&bank.programs[0]),
+    };
+    let to = Choice { path, bank: p.bank, number: p.number }.data();
+    if *sh.data() != to {
+        sh.set_data(to);
+        c.daw.snap_dirty = true;
+    }
+    let words = str_arg(a, "search").unwrap_or_default().to_lowercase();
+    let list: Vec<_> = bank.programs.iter().filter(|p| p.name.to_lowercase().contains(&words)).take(300).map(|p| format!("{}:{} {}", p.bank, p.number, p.name)).collect();
+    Ok(json!({ "plays": format!("{}:{} {}", p.bank, p.number, p.name), "instruments": list, "in_all": bank.programs.len(), "missing_samples": bank.missing.len() }))
 }
 
 pub fn set_instrument(c: &mut Ctx, a: &Value) -> Result<Value> {
@@ -291,6 +344,37 @@ pub fn set_instrument(c: &mut Ctx, a: &Value) -> Result<Value> {
         bail!("key_low is above key_high");
     }
     (s.key_lo, s.key_hi) = (lo, hi);
+    if let Some(m) = flag(a, "mpe") {
+        if !s.can_mpe() {
+            bail!("mpe is for plugins; Karvus's own instruments follow every note's pitch as it is");
+        }
+        s.mpe = m;
+    }
+    if let Some(n) = within(a, "copies", 1.0, crate::plugins::copies::MOST as f64)? {
+        if n > 1.0 && !s.can_mpe() {
+            bail!("copies are for plugins; Karvus's own instruments follow every note's pitch as it is");
+        }
+        s.copies = n as u8;
+        s.mpe &= s.copies < 2;
+    }
+    if let Some(r) = within(a, "bend_range", 1.0, 48.0)? {
+        s.bend_range = r as u8;
+    }
+    if let Some(m) = flag(a, "makes_notes") {
+        if m && !s.can_mpe() {
+            bail!("makes_notes is for plugins that send MIDI");
+        }
+        s.feeds = m;
+    }
+    if let Some(m) = flag(a, "mts_esp") {
+        if !s.can_mpe() {
+            bail!("mts_esp is for plugins; Karvus's own instruments follow every note's pitch as it is");
+        }
+        if m && !crate::plugins::mts::installed() {
+            bail!("MTS-ESP isn't installed on this computer");
+        }
+        s.mts = m;
+    }
     s.enabled = flag(a, "on").unwrap_or(s.enabled);
     s.volume = vol.map_or(s.volume, |v| v as f32);
     s.pan = pan.map_or(s.pan, |v| v as f32);
@@ -317,7 +401,7 @@ pub fn target_arg() -> Value {
     json!({
         "type": "object",
         "description": "What moves: {\"kind\": \"master_volume\"} | {\"kind\": \"track_volume\" or \"track_pan\", \"track\"} | {\"kind\": \"instrument_volume\" or \"instrument_pan\", \"track\", \"instrument\"} | {\"kind\": \"param\", \"device\" (an effect or plugin instrument), \"param\" (name or index)} | {\"kind\": \"sampler\", \"track\", \"instrument\" (default the first sampler), \"param\": Volume, Pan, Pitch, Filter cutoff, Filter resonance, Attack, Decay, Sustain, Release, Sample start, Vibrato depth, Vibrato rate or Glide} | {\"kind\": \"video_fx\", \"track\", \"effect\", \"param\"}",
-        "properties": { "kind": { "type": "string", "enum": ["master_volume", "track_volume", "track_pan", "instrument_volume", "instrument_pan", "param", "sampler", "video_fx"] }, "track": { "type": ["integer", "string"] }, "instrument": { "type": "integer" }, "device": { "type": "integer" }, "effect": { "type": "integer" }, "param": { "type": ["integer", "string"] } },
+        "properties": { "kind": { "type": "string", "enum": ["master_volume", "track_volume", "track_pan", "track_version", "instrument_volume", "instrument_pan", "param", "sampler", "video_fx"] }, "track": { "type": ["integer", "string"] }, "instrument": { "type": "integer" }, "device": { "type": "integer" }, "effect": { "type": "integer" }, "param": { "type": ["integer", "string"] } },
         "required": ["kind"]
     })
 }
@@ -338,6 +422,7 @@ fn target(d: &DawState, v: &Value) -> Result<Target> {
     Ok(match str_arg(v, "kind").unwrap_or("") {
         "master_volume" => Target::MasterVolume,
         "track_volume" => Target::TrackVolume(need_track(d, v, "track")?),
+        "track_version" => Target::Version(need_track(d, v, "track")?),
         "track_pan" => Target::TrackPan(need_track(d, v, "track")?),
         "instrument_volume" => need_track(d, v, "track").and_then(|t| Ok(Target::SlotVolume(t, slot(t)?)))?,
         "instrument_pan" => need_track(d, v, "track").and_then(|t| Ok(Target::SlotPan(t, slot(t)?)))?,
@@ -370,6 +455,7 @@ fn describe(p: &Project, t: Target) -> Value {
     match t {
         Target::MasterVolume => json!({ "kind": "master_volume" }),
         Target::TrackVolume(t) => json!({ "kind": "track_volume", "track": t }),
+        Target::Version(t) => json!({ "kind": "track_version", "track": t }),
         Target::TrackPan(t) => json!({ "kind": "track_pan", "track": t }),
         Target::SlotVolume(t, s) => json!({ "kind": "instrument_volume", "track": t, "instrument": s }),
         Target::SlotPan(t, s) => json!({ "kind": "instrument_pan", "track": t, "instrument": s }),
@@ -390,6 +476,7 @@ fn norm(p: &Project, t: Target, v: f64) -> Result<f32> {
     let dev = crate::plugins::builtin::to_norm;
     Ok(match t {
         Target::MasterVolume | Target::TrackVolume(_) | Target::SlotVolume(..) => vol_to_norm(v as f32),
+        Target::Version(_) => crate::daw::trigger::version_norm(v.clamp(0.0, 8.0) as u8),
         Target::TrackPan(_) | Target::SlotPan(..) => pan_to_norm(v as f32),
         Target::Param { track, plugin, index } => {
             let s = p.plugin_slot(track, plugin).ok_or_else(|| anyhow!("no such device"))?;
@@ -713,6 +800,10 @@ pub fn clip_extras(o: &mut Value, clip: &crate::daw::project::Clip) {
     }
     if let ClipData::Audio(x) = &clip.data {
         o["gain"] = json!(x.gain);
+        if x.moves.active() {
+            o["vibrato"] = json!(x.moves.vibrato);
+            o["scratch"] = json!(x.moves.scratch);
+        }
         for (k, f) in [("fade_in", x.fade_in), ("fade_out", x.fade_out)] {
             if f.len > 0.0 {
                 o[k] = json!(f.len);

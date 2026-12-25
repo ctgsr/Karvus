@@ -496,7 +496,7 @@ impl DawState {
                                         }
                                     };
                                     let id = self.project.new_id();
-                                    let data = ClipData::Audio(AudioClip { buf, offset: 0, gain: 1.0, path: None, video: None, video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() });
+                                    let data = ClipData::Audio(AudioClip { buf, offset: 0, gain: 1.0, path: None, video: None, moves: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() });
                                     if let Some(tr) = self.project.track_mut(tid) {
                                         tr.clips.push(Clip { id, name: c.name.clone(), data, ..Default::default() });
                                     }

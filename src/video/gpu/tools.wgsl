@@ -148,3 +148,22 @@ fn merge(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 fn copy(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return textureLoad(a, vec2<i32>(pos.xy), 0);
 }
+
+// A picture as video files keep it (`yuv::from_rgba`): the brightness of every pixel, below it the
+// two colour planes at half the size, each going on where the last row ended.
+@fragment
+fn yuv(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let at = vec2<i32>(pos.xy);
+    let size = vec2<i32>(textureDimensions(a));
+    if (at.y < size.y) {
+        let c = textureLoad(a, at, 0).rgb;
+        return vec4<f32>((16.0 + dot(c, vec3<f32>(65.481, 128.553, 24.966))) / 255.0, 0.0, 0.0, 1.0);
+    }
+    let half = size / 2;
+    let i = (at.y - size.y) * size.x + at.x;
+    let n = half.x * half.y;
+    let q = vec2<i32>((i % n) % half.x, (i % n) / half.x) * 2;
+    let c = (textureLoad(a, q, 0).rgb + textureLoad(a, q + vec2<i32>(1, 0), 0).rgb + textureLoad(a, q + vec2<i32>(0, 1), 0).rgb + textureLoad(a, q + vec2<i32>(1, 1), 0).rgb) / 4.0;
+    let to = select(vec3<f32>(112.0, -93.786, -18.214), vec3<f32>(-37.797, -74.203, 112.0), i < n);
+    return vec4<f32>((128.0 + dot(c, to)) / 255.0, 0.0, 0.0, 1.0);
+}

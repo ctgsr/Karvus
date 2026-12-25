@@ -9,11 +9,22 @@ pub mod devices;
 pub mod devpanel;
 pub mod dock;
 pub mod files;
+pub mod graph;
 pub mod inspector;
 pub mod instrument;
 pub mod mixer;
 pub mod patterns;
 pub mod pianoroll;
+pub mod cclane;
+pub mod behind;
+pub mod maker;
+pub mod chordbar;
+pub mod voice;
+pub mod linetools;
+pub mod rollview;
+pub mod pitchlines;
+pub mod scalepick;
+pub mod exprlane;
 pub mod render;
 pub mod sampler;
 pub mod session;
@@ -21,6 +32,7 @@ pub mod share;
 pub mod strip;
 pub mod stems;
 pub mod transcribe;
+pub mod chains;
 pub mod chorus;
 pub mod video;
 
@@ -117,6 +129,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         windows(app, ui);
     }
     transcribe::window(app, ui);
+    voice::window(app, ui);
     stems::window(app, ui);
     chorus::window(app, ui);
     share::window(app, ui);
@@ -725,7 +738,8 @@ pub fn shortcuts(app: &mut App, ui: &mut Ui) {
         app.daw.delete_auto_clip(c);
     } else if on(ui, Cmd::Delete) {
         let has_sel_notes = app.daw.selected_notes_mut().map(|n| n.iter().any(|n| n.selected)).unwrap_or(false);
-        if pr_focus && has_sel_notes {
+        if pr_focus && linetools::delete_points(&mut app.daw) {
+        } else if pr_focus && has_sel_notes {
             app.daw.push_undo();
             if let Some(n) = app.daw.selected_notes_mut() {
                 n.retain(|n| !n.selected);
@@ -785,17 +799,18 @@ fn computer_keyboard(app: &mut App, ui: &mut Ui) {
         )
     });
     for m in pressed {
-        if (0..128).contains(&m) && !app.daw.held_live.contains(&(track, m as u8)) {
-            app.daw.live_note(track, m as u8, true);
-            app.daw.held_live.push((track, m as u8));
+        if (0..128).contains(&m) && !app.daw.held_live.iter().any(|h| (h.0, h.1) == (track, m as u8)) {
+            let pitch = crate::daw::tuning::live_pitch(m as u8, &app.daw.live_tuning());
+            app.daw.live_pitch(track, pitch, true);
+            app.daw.held_live.push((track, m as u8, pitch));
         }
     }
     for m in released {
-        let held: Vec<(u64, u8)> = app.daw.held_live.iter().filter(|(_, k)| *k as i32 == m).copied().collect();
-        for (t, k) in held {
-            app.daw.live_note(t, k, false);
+        let held: Vec<(u64, u8, f64)> = app.daw.held_live.iter().filter(|h| h.1 as i32 == m).copied().collect();
+        for (t, _, p) in held {
+            app.daw.live_pitch(t, p, false);
         }
-        app.daw.held_live.retain(|(_, k)| *k as i32 != m);
+        app.daw.held_live.retain(|h| h.1 as i32 != m);
     }
 }
 

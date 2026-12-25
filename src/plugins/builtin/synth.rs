@@ -1,7 +1,7 @@
 //! Pieces shared by Karvus's own instruments: the event loop that splits a block at each
 //! MIDI event, an ADSR, per-key tuning (slide notes) and pitch bend.
 
-use crate::plugins::{MidiEvent, TUNING};
+use crate::plugins::{Expr, MidiEvent, TUNING};
 
 /// A polyphonic device: handles one event, renders a stretch of samples (added into the
 /// buffers, which start zeroed).
@@ -44,6 +44,8 @@ pub enum Ev {
     Bend(f32),
     /// Per-key offset in cents (slide notes).
     Tune(u8, f32),
+    /// Expression of a key.
+    Touch(u8, Expr, f64),
     /// All notes off / sound off.
     Panic,
     Other,
@@ -52,6 +54,9 @@ pub enum Ev {
 pub fn parse(e: &MidiEvent) -> Ev {
     if e.status == TUNING {
         return Ev::Tune(e.d1.min(127), e.tuning as f32 / 100.0);
+    }
+    if let Some((x, v)) = e.expr_info() {
+        return Ev::Touch(e.d1.min(127), x, v);
     }
     match e.status & 0xF0 {
         0x90 if e.d2 > 0 => Ev::On(e.d1.min(127), e.d2 as f32 / 127.0),

@@ -2851,6 +2851,7 @@ impl Halcyon {
         let k = e.d1.min(127) as i32;
         match e.status & 0xf0 {
             0x90 if e.d2 > 0 => {
+                self.tune[k as usize] = 0.0;
                 let vel = (e.d2 as f64 / 127.0).clamp(0.0, 1.0);
                 // velocity to volume: Final.Vol = (11^(1.28·v) - 1) / 10 when on
                 let vf = if self.eng.p.p[37] > 0 { (11f64.powf(1.28 * vel) - 1.0) / 10.0 } else { 1.0 };

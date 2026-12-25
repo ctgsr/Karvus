@@ -2,9 +2,13 @@
 
 pub mod autoclip;
 pub mod automation;
+pub mod behind;
+pub mod bend;
+pub mod chords;
 pub mod chorus;
 pub mod chorusbuild;
 pub mod cleanup;
+pub mod clipmove;
 pub mod session;
 pub mod edit;
 pub mod engine;
@@ -16,11 +20,19 @@ pub mod meter;
 pub mod midi_import;
 pub mod notation;
 pub mod notefn;
+pub mod noteshape;
+pub mod notescript;
+pub mod trigger;
+pub mod pattern;
 pub mod tempo;
 pub mod stems;
+pub mod trace;
 pub mod transcribe;
+pub mod scales;
+pub mod tuning;
 pub mod project;
 pub mod render;
+pub mod retune;
 pub mod renderpool;
 pub mod sampler;
 pub mod voicemod;
@@ -281,8 +293,10 @@ pub struct Notation {
 pub struct PianoRoll {
     pub view_beat: f64,
     pub px_per_beat: f32,
-    /// Key shown at the top edge (float for smooth scroll).
+    /// Row shown at the top edge (float for smooth scroll), in steps of `edo`.
     pub top_key: f32,
+    /// The tuning `top_key` was set in.
+    pub edo: u8,
     pub key_h: f32,
     pub snap: f64,
     pub last_len: f64,
@@ -293,9 +307,43 @@ pub struct PianoRoll {
     pub sub: u8,
     /// New notes are slide notes.
     pub slide: bool,
+    /// The pointer edits the notes' pitch lines.
+    pub pitch: bool,
+    /// Lines traced from sounds, by clip, shown behind its notes: (beat, pitch).
+    pub traced: HashMap<u64, Vec<(f64, f32)>>,
+    pub show_traced: bool,
+    pub line_drag: Option<crate::ui::daw::pitchlines::LineDrag>,
+    pub lines: crate::ui::daw::linetools::LineTools,
+    /// The other tracks' notes show behind.
+    pub ghosts: bool,
+    pub chord_names: bool,
+    pub maker: Option<crate::ui::daw::maker::Maker>,
+    pub maker_last: Option<crate::ui::daw::maker::Last>,
+    pub behind: crate::ui::daw::behind::BehindUi,
+    pub camera: crate::ui::daw::rollview::Camera,
+    /// Where notes really go on an instrument that bends them together.
+    pub shadows: bool,
+    /// Only the notes, lit as they play.
+    pub show: bool,
+    pub chords: crate::ui::daw::chordbar::ChordBar,
+    /// Only the scale's rows show, and the rows as they were shown last (`top_key` counts them).
+    pub fold: bool,
+    pub shown_fold: tuning::Fold,
+    /// Rows are named by their degree in the scale.
+    pub degrees: bool,
+    pub colours: crate::ui::daw::rollview::Colours,
+    /// Notes are as thick as their expression where they are coloured by it.
+    pub widths: bool,
+    /// What the lane under the notes shows, and the drag in it.
+    pub lane: crate::ui::daw::cclane::Lane,
+    pub cc_drag: Option<crate::ui::daw::cclane::CcDrag>,
+    /// Articulation of new notes.
+    pub art: u8,
+    pub expr_drag: Option<crate::ui::daw::exprlane::ExprDrag>,
     pub drag: Option<NoteDrag>,
     pub box_sel: Option<(egui::Pos2, egui::Pos2)>,
-    pub sounding: Option<u8>,
+    /// The note heard while it is drawn or moved: (track, pitch).
+    pub sounding: Option<(u64, f64)>,
     pub clipboard: Vec<Note>,
     /// Release time of a note auditioned with the arrow keys.
     pub key_release_at: Option<f64>,
@@ -390,9 +438,21 @@ pub struct BakeJob {
 pub struct MidiTake {
     pub start_beat: f64,
     pub tracks: Vec<u64>,
-    /// Keys down: (key, start beat, velocity).
-    held: Vec<(u8, f64, u8)>,
+    /// Keys down.
+    held: Vec<HeldTake>,
     notes: Vec<Note>,
+    /// What the tracks' note-making plugins played: (track, notes, the ones that still sound
+    /// with their tuning).
+    made: Vec<(u64, Vec<Note>, Vec<Note>)>,
+}
+
+struct HeldTake {
+    ch: u8,
+    key: u8,
+    start: f64,
+    vel: u8,
+    /// (beats from the start, value) of its pitch, pressure, slide and pan.
+    lines: [Vec<(f64, f32)>; 4],
 }
 
 /// Where a bounce takes a track's sound.
@@ -442,6 +502,15 @@ pub struct ExportJob {
     pub progress: Arc<AtomicU32>,
 }
 
+/// A place with a chain of audio effects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainAt {
+    /// A track or group (None: the master).
+    Track(Option<u64>),
+    /// An audio clip.
+    Clip(u64),
+}
+
 /// A copied effect: which plugin, its bypass / mix and its state.
 #[derive(Clone)]
 pub struct FxCopy {
@@ -454,17 +523,23 @@ pub struct FxCopy {
 
 impl FxCopy {
     pub fn of(s: &PluginSlot) -> Self {
-        let mut p = s.plugin.lock();
+        Self { enabled: s.enabled, mix: s.mix, ..Self::of_plugin(&s.r, &s.plugin) }
+    }
+    pub fn of_plugin(r: &PluginRef, plugin: &plugins::SharedPlugin) -> Self {
+        let mut p = plugin.lock();
         let state = p.save_state();
         let params = (0..p.param_count()).filter_map(|i| p.param_info(i).map(|x| x.value)).collect();
-        Self { r: s.r.clone(), enabled: s.enabled, mix: s.mix, state, params }
+        Self { r: r.clone(), enabled: true, mix: 1.0, state, params }
     }
 
     /// Give a freshly loaded instance this copy's settings (like loading a project).
     pub fn apply(&self, slot: &mut PluginSlot) {
         slot.enabled = self.enabled;
         slot.mix = self.mix;
-        let mut p = slot.plugin.lock();
+        self.restore(&slot.plugin);
+    }
+    pub fn restore(&self, plugin: &plugins::SharedPlugin) {
+        let mut p = plugin.lock();
         let restored = self.state.as_ref().is_some_and(|d| p.load_state(d));
         if !restored {
             for (i, v) in self.params.iter().enumerate() {
@@ -515,6 +590,8 @@ pub struct DawState {
     /// The audio device settings the engine was opened with.
     pub audio_applied: crate::audio_dev::AudioSettings,
     pub snap_dirty: bool,
+    /// Why synths can't be told the tuning by MTS-ESP.
+    pub mts_error: Option<String>,
     /// Notes changed under a held mouse button: samplers that fit the notes are asked for the
     /// new lengths once it's up.
     fit_later: bool,
@@ -581,7 +658,11 @@ pub struct DawState {
     /// MIDI learn: the next controller moved maps to this.
     pub learning: Option<automation::Target>,
     pub kb_octave: i32,
-    pub held_live: Vec<(u64, u8)>,
+    pub held_live: Vec<(u64, u8, f64)>,
+    /// Keys held on MIDI inputs.
+    pub midi_held: Vec<u8>,
+    /// Notes played by hand: (track, pitch, the key it plays on).
+    live_keys: Vec<(u64, f64, u8)>,
     /// Undo / redo: whole-project states (see `checkpoint`).
     pub undo: Vec<UndoState>,
     pub redo: Vec<UndoState>,
@@ -595,6 +676,8 @@ pub struct DawState {
     /// Removed plugins wait here until the audio thread has let go of them, so they are
     /// always destroyed on the UI thread.
     pub graveyard: Vec<plugins::SharedPlugin>,
+    /// SoundFonts being read, and the track each is for.
+    sound_fonts: Vec<(crate::soundfont::Reading, Option<u64>)>,
     /// Decoded video, shared by the preview and exports.
     pub video_cache: Arc<crate::video::media::VideoCache>,
     /// The render (Render window) running in the background, and the last one's result.
@@ -619,6 +702,7 @@ pub struct DawState {
     pub auto_ui: crate::ui::daw::automation::AutoUi,
     /// The "Convert to MIDI" window.
     pub transcribe: crate::ui::daw::transcribe::TranscribeUi,
+    pub voice: crate::ui::daw::voice::VoiceUi,
     pub stems: crate::ui::daw::stems::StemsUi,
     /// Separate stems on the GPU (starts as Settings say).
     pub stems_gpu: bool,
@@ -670,7 +754,53 @@ pub struct PatternInfo {
 pub struct UndoState {
     project: Project,
     /// Built-in devices' parameter values (they live outside the project model).
-    builtin: Vec<(Arc<crate::plugins::builtin::Shared>, Vec<f32>)>,
+    builtin: Vec<BuiltinState>,
+}
+
+/// A built-in device's settings, for undo.
+#[derive(Clone)]
+struct BuiltinState {
+    sh: Arc<crate::plugins::builtin::Shared>,
+    values: Vec<f32>,
+    data: Arc<Vec<u8>>,
+    /// An effect graph, with the settings of Karvus's own effects in it.
+    graph: Option<(crate::plugins::builtin::graph::Graph, Vec<BuiltinState>)>,
+}
+
+impl BuiltinState {
+    fn of(sh: &Arc<crate::plugins::builtin::Shared>) -> Self {
+        let graph = sh.graph().map(|g| {
+            let inner = g.effects().filter_map(|f| f.builtin.as_ref()).map(Self::of).collect();
+            (g, inner)
+        });
+        Self { sh: sh.clone(), values: sh.values(), data: sh.data(), graph }
+    }
+
+    fn hash(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        (Arc::as_ptr(&self.sh) as usize).hash(h);
+        self.data.hash(h);
+        for x in &self.values {
+            x.to_bits().hash(h);
+        }
+        if let Some((g, inner)) = &self.graph {
+            g.hash(h);
+            inner.iter().for_each(|s| s.hash(h));
+        }
+    }
+
+    fn restore(self) {
+        for (i, x) in self.values.into_iter().enumerate() {
+            self.sh.set(i, x);
+        }
+        if self.data != self.sh.data() {
+            self.sh.set_data(self.data);
+        }
+        if let Some((g, inner)) = self.graph {
+            inner.into_iter().for_each(|s| s.restore());
+            let _ = self.sh.set_graph(g);
+        }
+    }
 }
 
 fn all_plugins(p: &Project) -> Vec<plugins::SharedPlugin> {
@@ -756,6 +886,7 @@ impl DawState {
             engine: Engine::new(),
             audio_applied: crate::settings::get().audio,
             snap_dirty: true,
+            mts_error: None,
             fit_later: false,
             video_snap: None,
             song_sound: None,
@@ -780,6 +911,7 @@ impl DawState {
                 view_beat: 0.0,
                 px_per_beat: 80.0,
                 top_key: 84.0,
+                edo: 12,
                 key_h: 14.0,
                 snap: 0.25,
                 last_len: 1.0,
@@ -787,6 +919,29 @@ impl DawState {
                 syl: 0,
                 sub: 0,
                 slide: false,
+                pitch: false,
+                traced: HashMap::new(),
+                show_traced: true,
+                line_drag: None,
+                lines: Default::default(),
+                ghosts: false,
+                chord_names: false,
+                maker: None,
+                maker_last: None,
+                behind: Default::default(),
+                camera: Default::default(),
+                shadows: true,
+                show: false,
+                chords: Default::default(),
+                fold: false,
+                shown_fold: Default::default(),
+                degrees: false,
+                colours: Default::default(),
+                widths: false,
+                lane: Default::default(),
+                cc_drag: None,
+                art: 0,
+                expr_drag: None,
                 drag: None,
                 box_sel: None,
                 sounding: None,
@@ -824,6 +979,8 @@ impl DawState {
             learning: None,
             kb_octave: 0,
             held_live: Vec::new(),
+            midi_held: Vec::new(),
+            live_keys: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
             undo_base: None,
@@ -832,6 +989,7 @@ impl DawState {
             ctx_clip: None,
             status: None,
             graveyard: Vec::new(),
+            sound_fonts: Vec::new(),
             video_cache: Default::default(),
             render: None,
             last_render: None,
@@ -845,6 +1003,7 @@ impl DawState {
             session_slots: (0, Vec::new()),
             auto_ui: Default::default(),
             transcribe: Default::default(),
+            voice: Default::default(),
             stems: Default::default(),
             stems_gpu: crate::settings::get().transcribe_gpu,
             chorus: Default::default(),
@@ -1013,60 +1172,148 @@ impl DawState {
         if tracks.is_empty() {
             return false;
         }
-        self.midi_take = Some(MidiTake { start_beat: beat, tracks, held: Vec::new(), notes: Vec::new() });
+        self.midi_take = Some(MidiTake { start_beat: beat, tracks, held: Vec::new(), notes: Vec::new(), made: Vec::new() });
+        self.engine.shared.made.lock().clear();
+        self.engine.shared.made_on.store(true, std::sync::atomic::Ordering::Relaxed);
         true
     }
 
     /// A MIDI message at song beat `beat` into the take.
     pub fn take_midi(&mut self, beat: f64, m: crate::midi_in::MidiMsg) {
         use crate::midi_in::MidiMsg;
+        let ch_key = |h: &HeldTake, ch: u8, key: u8| (h.ch, h.key) == (ch, key);
         let Some(t) = &mut self.midi_take else { return };
-        let close = |t: &mut MidiTake, key: u8, end: f64| {
-            if let Some(i) = t.held.iter().position(|h| h.0 == key) {
-                let (key, start, vel) = t.held.remove(i);
-                t.notes.push(Note { key, start, len: (end - start).max(1.0 / 64.0), vel, ..Default::default() });
+        let ended = match m {
+            MidiMsg::NoteOn { ch, key, vel } => {
+                let was = t.held.iter().position(|h| ch_key(h, ch, key)).map(|i| t.held.remove(i));
+                t.held.push(HeldTake { ch, key, start: beat, vel, lines: Default::default() });
+                was.map(|h| (h, 0))
             }
+            MidiMsg::NoteOff { ch, key, vel } => {
+                let i = t.held.iter().position(|h| ch_key(h, ch, key)).or_else(|| t.held.iter().position(|h| h.key == key));
+                i.map(|i| (t.held.remove(i), if vel == 64 { 0 } else { vel.max(1) }))
+            }
+            MidiMsg::Note { ch, key, what, value } => {
+                if let Some(h) = t.held.iter_mut().find(|h| ch_key(h, ch, key)) {
+                    let line = &mut h.lines[match what {
+                        crate::midi_in::What::Pitch => 0,
+                        crate::midi_in::What::Expr(e) => 1 + e as usize,
+                    }];
+                    if line.len() < 200_000 {
+                        line.push(((beat - h.start).max(0.0), value));
+                    }
+                }
+                None
+            }
+            _ => None,
         };
-        match m {
-            MidiMsg::NoteOn { key, vel } => {
-                close(t, key, beat);
-                t.held.push((key, beat, vel));
+        if let Some((h, rel)) = ended {
+            let n = self.taken(h, beat, rel);
+            if let Some(t) = &mut self.midi_take {
+                t.notes.push(n);
             }
-            MidiMsg::NoteOff { key } => close(t, key, beat),
-            _ => {}
         }
+    }
+
+    /// Take in what note-making plugins played since the last time.
+    pub fn take_made(&mut self) {
+        let Some(t) = &mut self.midi_take else { return };
+        let list = std::mem::take(&mut *self.engine.shared.made.lock());
+        for (track, beat, e) in list {
+            if !t.tracks.contains(&track) {
+                continue;
+            }
+            let i = t.made.iter().position(|m| m.0 == track).unwrap_or_else(|| {
+                t.made.push((track, Vec::new(), Vec::new()));
+                t.made.len() - 1
+            });
+            let (_, notes, on) = &mut t.made[i];
+            if e.is_tuning() {
+                if let Some(n) = on.iter_mut().find(|n| n.key == e.d1 && n.start >= beat - 1e-3) {
+                    n.tune = (e.semitones() * 100.0) as f32;
+                }
+                continue;
+            }
+            if let Some(i) = on.iter().position(|n| n.key == e.d1) {
+                let mut n = on.remove(i);
+                n.len = (beat - n.start).max(1.0 / 64.0);
+                notes.push(n);
+            }
+            if e.is_note_on() {
+                on.push(Note { start: beat, len: 0.25, key: e.d1, vel: e.d2, ..Default::default() });
+            }
+        }
+    }
+
+    /// A recorded note, at the pitch the song's tuning gave it, its movement as curves.
+    fn taken(&self, h: HeldTake, end: f64, rel: u8) -> Note {
+        let mut n = Note { start: h.start, len: (end - h.start).max(1.0 / 64.0), vel: h.vel, rel, ..Default::default() };
+        n.set_pitch(tuning::live_pitch(h.key, &self.live_tuning()));
+        let mut b = bend::Bend::default();
+        let [pitch, rest @ ..] = &h.lines;
+        b.points = bend::from_steps(pitch, n.len, 4.0);
+        for (e, l) in plugins::Expr::ALL.into_iter().zip(rest) {
+            *b.curve_mut(e) = bend::from_steps(l, n.len, 1.0);
+        }
+        n.bend = b.clean().map(Arc::new);
+        noteshape::settle(&mut n, &self.project.key_scale, crate::settings::get().midi.pull as f64);
+        n
     }
 
     /// End the take at `end`: held notes end there, and the notes become a clip on each
     /// armed track, from the bar the take started in to the bar line after the last note.
     pub fn finish_midi_take(&mut self, end: f64) {
+        self.take_made();
+        self.engine.shared.made_on.store(false, std::sync::atomic::Ordering::Relaxed);
         let Some(mut t) = self.midi_take.take() else { return };
-        for (key, start, vel) in std::mem::take(&mut t.held) {
-            t.notes.push(Note { key, start, len: (end - start).max(1.0 / 64.0), vel, ..Default::default() });
+        for (_, notes, on) in &mut t.made {
+            notes.extend(on.drain(..).map(|n| Note { len: (end - n.start).max(1.0 / 64.0), ..n }));
         }
-        if t.notes.is_empty() {
+        t.made.retain(|m| !m.1.is_empty());
+        for h in std::mem::take(&mut t.held) {
+            t.notes.push(self.taken(h, end, 0));
+        }
+        if t.notes.is_empty() && t.made.is_empty() {
             return;
         }
         let tempo = self.project.tempo();
-        let first = t.notes.iter().map(|n| n.start).fold(t.start_beat, f64::min);
-        let last = t.notes.iter().map(|n| n.start + n.len).fold(0.0, f64::max);
+        let all = || t.notes.iter().chain(t.made.iter().flat_map(|m| &m.1));
+        let first = all().map(|n| n.start).fold(t.start_beat, f64::min);
+        let last = all().map(|n| n.start + n.len).fold(0.0, f64::max);
         let a = tempo.bar_at(first).1;
         let (lb, ls) = tempo.bar_at(last);
         let b = if last - ls > 1e-9 { tempo.bar_start(lb + 1) } else { ls };
         self.push_undo();
         let k = self.project.tracks.iter().flat_map(|t| t.clips.iter()).filter(|c| c.name.starts_with("Recording")).count() + 1;
-        let mut notes: Vec<Note> = t.notes.iter().map(|n| Note { start: n.start - a, ..*n }).collect();
+        let mut notes: Vec<Note> = t.notes.iter().map(|n| Note { start: n.start - a, ..n.clone() }).collect();
         notes.sort_by(|x, y| x.start.total_cmp(&y.start));
         let mut ids = Vec::new();
-        for tid in t.tracks {
+        let mut count = 0;
+        for &tid in &t.tracks {
             let (id, pattern) = (self.project.new_id(), self.project.new_id());
             if let Some(tr) = self.project.track_mut(tid) {
-                tr.clips.push(Clip { id, name: format!("Recording {k}"), start: a, len: (b - a).max(1.0), data: ClipData::Midi(notes.clone()), muted: false, pattern, ..Default::default() });
+                // a note maker's own notes, not the keys it was given (it is switched off for
+                // them to be heard as they are)
+                let notes = match t.made.iter().find(|m| m.0 == tid) {
+                    Some(m) => {
+                        tr.instruments.iter_mut().filter(|s| s.feeds).for_each(|s| s.enabled = false);
+                        let mut v: Vec<Note> = m.1.iter().map(|n| Note { start: n.start - a, ..n.clone() }).collect();
+                        v.sort_by(|x, y| x.start.total_cmp(&y.start));
+                        v
+                    }
+                    None => trigger::expand(tr, notes.clone()),
+                };
+                if notes.is_empty() {
+                    continue;
+                }
+                count = count.max(notes.len());
+                let end = notes.iter().map(|n| n.start + n.len).fold(b - a, f64::max);
+                tr.clips.push(Clip { id, name: format!("Recording {k}"), start: a, len: end.max(1.0), data: ClipData::Midi(notes), muted: false, pattern, ..Default::default() });
                 ids.push(id);
             }
         }
         self.select_clips(ids);
-        self.status = Some(format!("Recorded {} notes", notes.len()));
+        self.status = Some(format!("Recorded {count} notes"));
         self.snap_dirty = true;
     }
 
@@ -1186,13 +1433,13 @@ impl DawState {
             });
             for p in slots.chain(&t.fx).chain(t.clips.iter().flat_map(|c| c.fx.iter())) {
                 if let Some(sh) = &p.builtin {
-                    builtin.push((sh.clone(), sh.values()));
+                    builtin.push(BuiltinState::of(sh));
                 }
             }
         }
         for p in &self.project.master_fx {
             if let Some(sh) = &p.builtin {
-                builtin.push((sh.clone(), sh.values()));
+                builtin.push(BuiltinState::of(sh));
             }
         }
         UndoState { project: self.project.clone(), builtin }
@@ -1203,12 +1450,7 @@ impl DawState {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         file::edit_fingerprint(self).hash(&mut h);
-        for (sh, v) in &st.builtin {
-            (Arc::as_ptr(sh) as usize).hash(&mut h);
-            for x in v {
-                x.to_bits().hash(&mut h);
-            }
-        }
+        st.builtin.iter().for_each(|b| b.hash(&mut h));
         h.finish()
     }
 
@@ -1292,11 +1534,7 @@ impl DawState {
         for g in gone {
             self.bury(g);
         }
-        for (sh, v) in builtin {
-            for (i, x) in v.into_iter().enumerate() {
-                sh.set(i, x);
-            }
-        }
+        builtin.into_iter().for_each(|b| b.restore());
         // selections that point at things that no longer exist
         if self.selected_track.is_some_and(|t| self.project.track(t).is_none()) {
             self.selected_track = self.project.tracks.first().map(|t| t.id);
@@ -1488,7 +1726,7 @@ impl DawState {
                 name: name.to_string(),
                 start: beat.max(0.0),
                 len,
-                data: ClipData::Audio(AudioClip { buf, offset: 0, gain: 1.0, video: path.clone().filter(|p| crate::video::is_video(p)), path, video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() }),
+                data: ClipData::Audio(AudioClip { buf, offset: 0, gain: 1.0, video: path.clone().filter(|p| crate::video::is_video(p)), path, moves: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() }),
                 muted: false,
                 pattern: 0,
                 ..Default::default()
@@ -1646,6 +1884,7 @@ impl DawState {
     /// move all of them, from the bar the first one starts in.
     pub fn transform_clips(&mut self, f: notefn::NoteFn, params: &[f32], main: u64, others: &[u64], grid: f64) {
         let tempo = self.project.tempo();
+        let ks = self.project.key_scale;
         // linked copies get the notes the first copy got (main's pattern: what main has now)
         let mut done: Vec<(u64, Vec<Note>)> = Vec::new();
         if let Some((_, c)) = self.project.clip(main).filter(|(_, c)| c.pattern != 0 && !others.contains(&main)) {
@@ -1660,8 +1899,8 @@ impl DawState {
             let notes = match done.iter().find(|d| c.pattern != 0 && d.0 == c.pattern) {
                 Some(d) => d.1.clone(),
                 None => {
-                    let ns: Vec<Note> = ns.iter().map(|n| Note { selected: false, ..*n }).collect();
-                    let out = notefn::apply(f, params, &ns, grid, bps);
+                    let ns: Vec<Note> = ns.iter().map(|n| Note { selected: false, ..n.clone() }).collect();
+                    let out = notefn::apply(f, params, &ns, grid, bps, &ks);
                     if c.pattern != 0 {
                         done.push((c.pattern, out.clone()));
                     }
@@ -1712,19 +1951,19 @@ impl DawState {
         if c.pattern == 0 {
             return;
         }
-        let (pat, name) = (c.pattern, c.name.clone());
+        let (pat, name, extra) = (c.pattern, c.name.clone(), c.extra.clone());
         // everything a note carries but the selection (a sub, slide or syllable change alone must
         // reach the copies too)
         let same = |a: &[Note], b: &[Note]| {
             a.len() == b.len()
-                && a.iter().zip(b).all(|(x, y)| x.start == y.start && x.len == y.len && x.key == y.key && x.vel == y.vel && x.slide == y.slide && x.syl == y.syl && x.syl_off == y.syl_off && x.sub == y.sub)
+                && a.iter().zip(b).all(|(x, y)| x.start == y.start && x.len == y.len && x.key == y.key && x.vel == y.vel && x.slide == y.slide && x.syl == y.syl && x.syl_off == y.syl_off && x.sub == y.sub && x.mute == y.mute && x.rel == y.rel && x.art == y.art && x.tune == y.tune && x.bend == y.bend)
         };
         let mut fresh: Option<Vec<Note>> = None;
         let mut changed = false;
         for t in self.project.tracks.iter() {
             for o in t.clips.iter().chain(t.slots.iter().flatten().map(|s| &s.clip)).filter(|o| o.pattern == pat && o.id != cid) {
                 if let ClipData::Midi(on) = &o.data {
-                    if !same(on, notes) || o.name != name {
+                    if !same(on, notes) || o.name != name || o.extra != extra {
                         changed = true;
                     }
                 }
@@ -1733,11 +1972,12 @@ impl DawState {
         if !changed {
             return;
         }
-        let src: Vec<Note> = notes.iter().map(|n| Note { selected: false, ..*n }).collect();
+        let src: Vec<Note> = notes.iter().map(|n| Note { selected: false, ..n.clone() }).collect();
         for t in self.project.tracks.iter_mut() {
             for o in t.clips.iter_mut().chain(t.slots.iter_mut().flatten().map(|s| &mut s.clip)).filter(|o| o.pattern == pat && o.id != cid) {
                 o.data = ClipData::Midi(fresh.get_or_insert_with(|| src.clone()).clone());
                 o.name = name.clone();
+                o.extra.clone_from(&extra);
             }
         }
         self.snap_dirty = true;
@@ -2268,15 +2508,34 @@ impl DawState {
         }
     }
 
+    /// The effects at a place that has a chain.
+    pub fn fx_at(&self, at: ChainAt) -> Option<&Vec<PluginSlot>> {
+        match at {
+            ChainAt::Track(t) => self.fx_list(t),
+            ChainAt::Clip(c) => self.project.clip(c).filter(|(_, c)| !c.is_midi()).map(|(_, c)| &c.fx),
+        }
+    }
+
     /// Snapshot effects for pasting: `fx_id`, or the whole chain with None.
     pub fn copy_fx(&self, track: Option<u64>, fx_id: Option<u64>) -> Vec<FxCopy> {
-        let Some(list) = self.fx_list(track) else { return Vec::new() };
+        self.copy_fx_at(ChainAt::Track(track), fx_id)
+    }
+
+    pub fn copy_fx_at(&self, at: ChainAt, fx_id: Option<u64>) -> Vec<FxCopy> {
+        let Some(list) = self.fx_at(at) else { return Vec::new() };
         list.iter().filter(|s| fx_id.is_none_or(|id| s.id == id)).map(FxCopy::of).collect()
     }
 
     /// Add copies of `fx` to the end of a chain (or in place of it, with `replace`).
     /// Returns how many could be loaded.
     pub fn paste_fx(&mut self, track: Option<u64>, fx: &[FxCopy], replace: bool) -> usize {
+        self.paste_fx_at(ChainAt::Track(track), fx, replace)
+    }
+
+    pub fn paste_fx_at(&mut self, at: ChainAt, fx: &[FxCopy], replace: bool) -> usize {
+        if self.fx_at(at).is_none() {
+            return 0;
+        }
         let mut slots = Vec::new();
         for c in fx {
             match self.load_plugin(&c.r) {
@@ -2288,22 +2547,50 @@ impl DawState {
             }
         }
         let n = slots.len();
-        if replace {
-            let old: Vec<u64> = self.fx_list(track).map(|l| l.iter().map(|s| s.id).collect()).unwrap_or_default();
+        // (nothing could be loaded: what is there stays)
+        if replace && (n > 0 || fx.is_empty()) {
+            let old: Vec<u64> = self.fx_at(at).map(|l| l.iter().map(|s| s.id).collect()).unwrap_or_default();
             for id in old {
-                self.remove_fx(track, id);
+                match at {
+                    ChainAt::Track(t) => self.remove_fx(t, id),
+                    ChainAt::Clip(c) => self.remove_clip_fx(c, id),
+                }
             }
         }
-        let list = match track {
-            Some(id) => match self.project.track_mut(id) {
-                Some(t) => &mut t.fx,
-                None => return 0,
-            },
-            None => &mut self.project.master_fx,
+        let list = match at {
+            ChainAt::Track(Some(id)) => self.project.track_mut(id).map(|t| &mut t.fx),
+            ChainAt::Track(None) => Some(&mut self.project.master_fx),
+            ChainAt::Clip(c) => self.clip_fx_mut(c),
         };
-        list.extend(slots);
+        if let Some(list) = list {
+            list.extend(slots);
+        }
         self.snap_dirty = true;
         n
+    }
+
+    /// Load a saved chain. Chain files can come from others, so like projects they may only
+    /// name installed plugins. Returns how many effects were loaded.
+    pub fn load_fx_chain(&mut self, at: ChainAt, c: &crate::presets::FxChain, replace: bool) -> Result<usize, String> {
+        if self.fx_at(at).is_none() {
+            return Err("there is no effect chain".into());
+        }
+        let (fx, not): (Vec<_>, Vec<_>) = c.fx.iter().partition(|f| plugins::is_trusted(&f.plugin));
+        let fx: Vec<FxCopy> = fx.into_iter().map(|f| f.copy()).collect();
+        if fx.is_empty() {
+            return Err(format!("{}: none of its effects are installed ({})", c.name, not.iter().map(|f| f.plugin.name.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        self.push_undo();
+        let n = self.paste_fx_at(at, &fx, replace);
+        if n == 0 {
+            return Err(self.status.clone().unwrap_or_else(|| "nothing could be loaded".into()));
+        }
+        let missing = c.fx.len() - n;
+        self.status = Some(match missing {
+            0 => format!("Loaded the chain \"{}\"", c.name),
+            m => format!("Loaded the chain \"{}\" without {m} effect{} (not installed here)", c.name, if m == 1 { "" } else { "s" }),
+        });
+        Ok(n)
     }
 
     pub fn remove_fx(&mut self, track: Option<u64>, fx_id: u64) {
@@ -2320,6 +2607,79 @@ impl DawState {
             self.bury(slot.plugin);
             self.snap_dirty = true;
         }
+    }
+
+    /// Make the copies the instruments ask for (`InstSlot::copies`): after a change, an undo or
+    /// opening a project.
+    pub fn sync_copies(&mut self) {
+        let sr = self.sr();
+        let mut said = None;
+        for s in self.project.tracks.iter_mut().flat_map(|t| &mut t.instruments) {
+            let can = s.can_mpe();
+            let InstKind::Plugin(p) = &s.kind else { continue };
+            let want = if can { s.copies.clamp(1, plugins::copies::MOST) } else { 1 };
+            let (have, range) = plugins::caps(&p.plugin).copies;
+            if want == have && (want == 1 || range == s.bend_range.max(1)) {
+                continue;
+            }
+            let make = || {
+                let mut q = plugins::load(&p.r, sr)?;
+                q.activate(sr, BLOCK)?;
+                Ok(q)
+            };
+            // (those too many are dropped here)
+            if let Err(e) = plugins::copies::Copies::set(&p.plugin, want, s.bend_range, sr, make) {
+                said = Some(format!("No more copies of {}: {e:#}", p.name));
+                s.copies = have;
+            }
+            self.snap_dirty = true;
+        }
+        if said.is_some() {
+            self.status = said;
+        }
+    }
+
+    /// Add a SoundFont or SFZ file to a track's rack (None: a new track), once it is read.
+    pub fn add_soundfont(&mut self, path: PathBuf, track: Option<u64>) {
+        self.status = Some(format!("Reading {}…", path.display()));
+        self.sound_fonts.push((crate::soundfont::Reading::new(path), track));
+    }
+
+    fn take_soundfonts(&mut self) -> bool {
+        let mut k = 0;
+        while k < self.sound_fonts.len() {
+            let Some(r) = self.sound_fonts[k].0.poll() else {
+                k += 1;
+                continue;
+            };
+            let (read, track) = self.sound_fonts.remove(k);
+            let name = read.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let bank = match r {
+                Ok(b) => b,
+                Err(e) => {
+                    self.status = Some(format!("Could not open {name}: {e}"));
+                    continue;
+                }
+            };
+            self.push_undo();
+            let inst = track.filter(|t| self.project.track(*t).is_some_and(|t| t.kind == TrackKind::Instrument));
+            let tid = inst.unwrap_or_else(|| {
+                let t = self.add_track(TrackKind::Instrument);
+                if let Some(t) = self.project.track_mut(t) {
+                    t.name = name.chars().take(24).collect();
+                }
+                t
+            });
+            let Some(sid) = self.add_instrument_plugin(tid, &plugins::builtin::plugin_ref(&&plugins::builtin::sfplayer::DESC)) else { continue };
+            let sh = self.project.track(tid).and_then(|t| t.instruments.iter().find(|s| s.id == sid)).and_then(|s| if let InstKind::Plugin(p) = &s.kind { p.builtin.clone() } else { None });
+            if let (Some(sh), Some(p)) = (sh, bank.programs.first()) {
+                sh.set_data(plugins::builtin::sfplayer::Choice { path: read.path, bank: p.bank, number: p.number }.data());
+            }
+            let n = bank.programs.len();
+            self.status = Some(format!("{name}: {n} instrument{}{}", if n == 1 { "" } else { "s" }, if bank.missing.is_empty() { String::new() } else { format!(", {} of its samples are missing", bank.missing.len()) }));
+            self.snap_dirty = true;
+        }
+        !self.sound_fonts.is_empty()
     }
 
     pub fn bury(&mut self, p: plugins::SharedPlugin) {
@@ -2412,8 +2772,11 @@ impl DawState {
     /// Keep each sampler's realtime state in sync with its settings (rebuilds in the
     /// background) and collect finished rebuilds.
     pub fn sync_samplers(&mut self, pointer_down: bool) {
+        let (tuned, versions) = (self.project.tuned(), self.project.versions());
         while let Ok(job) = self.sampler_rx.try_recv() {
             if let Some(t) = self.project.track_mut(job.track) {
+                let places = t.key_places(tuned.clone(), versions.get(&t.id).cloned());
+                let trig = t.trigger_clips();
                 let clips = &t.clips;
                 if let Some(sl) = t.instruments.iter_mut().find(|s| s.id == job.slot) {
                     let range = (sl.key_lo, sl.key_hi, sl.transpose);
@@ -2423,7 +2786,7 @@ impl DawState {
                     }
                     if s.settings.render_key() == job.key {
                         let rt = job.result.with_play_settings(s.settings.clone());
-                        request_keys(&rt, clips.iter(), range, job.sub);
+                        request_keys(&rt, &places, clips.iter().chain(&trig), range, job.sub);
                         s.rt = Some(rt);
                         self.snap_dirty = true;
                     }
@@ -2432,6 +2795,8 @@ impl DawState {
         }
         for t in self.project.tracks.iter_mut() {
             let track = t.id;
+            let places = t.key_places(tuned.clone(), versions.get(&t.id).cloned());
+            let trig = t.trigger_clips();
             let clips = &t.clips;
             for slot in t.instruments.iter_mut() {
                 let sid = slot.id;
@@ -2463,7 +2828,7 @@ impl DawState {
                         let settings = s.settings.clone();
                         let rt = SamplerRt::new(settings.clone(), prepare_source(&sample, &settings));
                         let rt = rt.with_play_settings(settings);
-                        request_keys(&rt, clips.iter(), range, sub);
+                        request_keys(&rt, &places, clips.iter().chain(&trig), range, sub);
                         s.rt = Some(rt);
                         s.building = None;
                         self.snap_dirty = true;
@@ -2769,7 +3134,7 @@ impl DawState {
                 (t.volume, t.pan) = (1.0, 0.0);
             }
             let buf = Arc::new(audio);
-            t.clips.push(Clip { id: cid, name: name.clone(), start: beat, len, data: ClipData::Audio(AudioClip { buf, offset: 0, gain: 1.0, video: None, path: None, video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() }), muted: false, pattern: 0, ..Default::default() });
+            t.clips.push(Clip { id: cid, name: name.clone(), start: beat, len, data: ClipData::Audio(AudioClip { buf, offset: 0, gain: 1.0, video: None, path: None, moves: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() }), muted: false, pattern: 0, ..Default::default() });
         }
         if video_only {
             if let Some(t) = self.project.track_mut(id) {
@@ -2968,6 +3333,7 @@ impl DawState {
 
     /// Pump plugin editors, collect jobs, push a new snapshot when the project changed.
     pub fn update(&mut self, pointer_down: bool) -> bool {
+        self.take_made();
         let pp = crate::prof::scope("u: session, recording, plugin idle");
         self.session_tick();
         let mut busy = self.recording.is_some() || self.launcher.is_active();
@@ -2975,9 +3341,11 @@ impl DawState {
         if busy && !self.engine.shared.is_playing() {
             self.finish_recording();
         }
+        busy |= self.take_soundfonts();
+        self.sync_copies();
         // never wait for the audio thread here: a plugin it is running gets its idle call
         // next frame (and asks for one)
-        for_each_plugin(&mut self.project, |slot| match slot.plugin.try_lock() {
+        let mut idle = |p: &plugins::SharedPlugin| match p.try_lock() {
             Some(mut p) => {
                 if p.editor_open() {
                     p.idle();
@@ -2985,7 +3353,25 @@ impl DawState {
                 }
             }
             None => busy = true,
+        };
+        let on = plugins::mts::on();
+        if on || self.project.tracks.iter().any(|t| t.instruments.iter().any(|s| s.mts)) {
+            let wanted = self.project.tracks.iter().any(|t| t.instruments.iter().any(|s| s.mts && s.can_mpe()));
+            let keys = self.project.mts_keys();
+            let name = self.project.retune.table.as_ref().map_or_else(|| format!("{} EDO", self.project.key_scale.edo), |t| t.name.clone());
+            self.mts_error = plugins::mts::tell(wanted.then_some((&keys, name.as_str()))).err();
+            self.snap_dirty |= on != plugins::mts::on();
+        }
+        let mut changed = false;
+        for_each_plugin(&mut self.project, |slot| {
+            idle(&slot.plugin);
+            if let Some(sh) = &slot.builtin {
+                changed |= sh.take_changed();
+                sh.collect();
+                sh.inner().iter().for_each(&mut idle);
+            }
         });
+        self.snap_dirty |= changed;
         drop(pp);
         let pp = crate::prof::scope("u: sync_patterns");
         self.sync_patterns();
@@ -3046,8 +3432,10 @@ impl DawState {
     /// Ask every sampler for the renders its track's notes need.
     fn request_all(&mut self, pointer_down: bool) {
         self.fit_later = false;
-        let tempo = self.project.tempo();
+        let (tempo, tuned, versions) = (self.project.tempo(), self.project.tuned(), self.project.versions());
         for t in &self.project.tracks {
+            let places = t.key_places(tuned.clone(), versions.get(&t.id).cloned());
+            let trig = t.trigger_clips();
             for sl in &t.instruments {
                 let Some(s) = sl.sampler() else { continue };
                 for u in 0..=s.subs.len() {
@@ -3055,11 +3443,11 @@ impl DawState {
                     let range = (sl.key_lo, sl.key_hi, sl.transpose);
                     let slots = t.slots.iter().flatten().map(|s| &s.clip);
                     if !rt.settings().stretch.per_note() {
-                        request_keys(rt, t.clips.iter().chain(slots), range, u);
+                        request_keys(rt, &places, t.clips.iter().chain(slots).chain(&trig), range, u);
                     } else if pointer_down {
                         self.fit_later = true;
                     } else {
-                        request_notes(rt, t.clips.iter().chain(slots), range, u, &tempo);
+                        request_notes(rt, &places, t.clips.iter().chain(slots).chain(&trig), range, u, &tempo);
                     }
                 }
             }
@@ -3160,6 +3548,8 @@ impl DawState {
         for (_, m) in msgs {
             match *m {
                 MidiMsg::Cc { ch, cc, value } => self.midi_cc(ch, cc, value as f32 / 127.0),
+                MidiMsg::NoteOn { key, .. } if self.midi_held.len() < 128 && !self.midi_held.contains(&key) => self.midi_held.push(key),
+                MidiMsg::NoteOff { key, .. } => self.midi_held.retain(|k| *k != key),
                 MidiMsg::Bend { ch, value } if self.learning.is_some() || self.project.midi_map.iter().any(|x| x.cc == BEND_CC) => self.midi_cc(ch, BEND_CC, value as f32 / 16383.0),
                 _ => {}
             }
@@ -3175,16 +3565,157 @@ impl DawState {
     }
 
     pub fn live_note(&mut self, track: u64, key: u8, on: bool) {
-        let e = if on { plugins::MidiEvent::note_on(0, key, self.pr.last_vel) } else { plugins::MidiEvent::note_off(0, key) };
-        let sub = self.pr.sub;
-        if on {
-            self.request_key(track, key);
-            // samplers play it on the sub-sampler picked in the piano roll
-            if sub > 0 {
-                self.engine.shared.send_live(track, plugins::MidiEvent::sub(0, key, sub));
+        self.live_pitch(track, key as f64, on);
+    }
+
+    /// Play (`on`) or end a note at any pitch.
+    pub fn live_pitch(&mut self, track: u64, pitch: f64, on: bool) {
+        let send = |e| self.engine.shared.send_live(track, e);
+        if !on {
+            let i = self.live_keys.iter().position(|k| k.0 == track && k.1 == pitch);
+            let key = i.map_or(pitch.round().clamp(0.0, 127.0) as u8, |i| self.live_keys.remove(i).2);
+            send(plugins::MidiEvent::note_off(0, key));
+            return;
+        }
+        let ranges: Vec<(u8, u8)> = self.project.track(track).map(|t| t.instruments.iter().map(|s| (s.key_lo, s.key_hi)).collect()).unwrap_or_default();
+        let (r, ks) = (self.project.retune.clone(), self.project.key_scale);
+        let sound = r.live(pitch, self.live_keys.iter().filter(|x| x.0 == track).map(|x| x.1), &ks);
+        // (a key that is held already sounds at another pitch)
+        let (key, by) = tuning::free_key(sound, |k| self.live_keys.iter().find(|x| x.0 == track && x.2 == k).map(|x| if x.1 == pitch { sound } else { f64::NAN }), &ranges);
+        self.live_keys.push((track, pitch, key));
+        self.request_key(track, key);
+        // samplers play it on the sub-sampler picked in the piano roll
+        if self.pr.sub > 0 {
+            send(plugins::MidiEvent::sub(0, key, self.pr.sub));
+        }
+        send(plugins::MidiEvent::note_on(0, key, self.pr.last_vel));
+        if by != 0.0 {
+            send(plugins::MidiEvent::tuning(0, key, by));
+        }
+    }
+
+    /// The note the piano roll lets you hear: this one, or none any more.
+    pub fn sound_note(&mut self, note: Option<(u64, f64)>) {
+        if self.pr.sounding != note {
+            if let Some((t, p)) = std::mem::replace(&mut self.pr.sounding, note) {
+                self.live_pitch(t, p, false);
+            }
+            if let Some((t, p)) = note {
+                self.live_pitch(t, p, true);
             }
         }
-        self.engine.shared.send_live(track, e);
+    }
+
+    pub fn live_tuning(&self) -> tuning::LiveTuning {
+        self.project.live_tuning()
+    }
+
+    /// What the rows sound at: a reference pitch, a scale from a file, just intonation. A scale
+    /// brings its own number of rows.
+    pub fn set_retune(&mut self, r: retune::Retune) {
+        let r = r.clean();
+        if *self.project.retune == r {
+            return;
+        }
+        self.push_undo();
+        if let Some(t) = &r.table {
+            let edo = t.cents.len() as u8;
+            if edo != self.project.key_scale.edo {
+                self.project.key_scale.set_edo(edo);
+                self.project.key_scale.step_keys = edo != 12;
+            }
+        }
+        self.project.retune = Arc::new(r);
+        self.fit_later = true;
+        self.snap_dirty = true;
+    }
+
+    /// Reads a Scala scale (and a keyboard mapping) as the song's tuning.
+    pub fn load_scala(&mut self, scl: &Path, kbm: Option<&Path>) -> Result<(), String> {
+        let read = |p: &Path| {
+            let b = std::fs::read(p).map_err(|e| e.to_string())?;
+            if b.len() > 1 << 20 {
+                return Err("the file is too big for a scale".to_string());
+            }
+            Ok(String::from_utf8_lossy(&b).into_owned())
+        };
+        let (name, scale) = retune::read_scl(&read(scl)?)?;
+        let map = kbm.map(|p| retune::read_kbm(&read(p)?)).transpose()?.unwrap_or_default();
+        let name = if name.is_empty() { scl.file_stem().unwrap_or_default().to_string_lossy().into_owned() } else { name };
+        let t = retune::table(&name, &scale, &map)?;
+        // (the file says where its notes are)
+        self.set_retune(retune::Retune { a4: 440.0, table: Some(t), just: None });
+        Ok(())
+    }
+
+    /// A MIDI clip as an MPE file, as it sounds: the bytes, how many notes share a channel, its name.
+    pub fn mpe_file(&self, clip: u64) -> Option<(Vec<u8>, usize, String)> {
+        let c = self.project.clip(clip)?.1;
+        if !c.is_midi() {
+            return None;
+        }
+        let (t, _) = self.project.clip(clip)?;
+        let mut notes = trigger::versioned(c, self.project.versions().get(&t.id)).played_notes();
+        if let Some((r, ks)) = self.project.tuned() {
+            notes = r.notes(notes, &ks);
+        }
+        let (b, shared) = midi_import::write_mpe(&notes, self.project.tempo().bpm(c.start), 480);
+        Some((b, shared, c.name.clone()))
+    }
+
+    /// Writes the retuning into all notes; the song sounds the same without it.
+    pub fn bake_retune(&mut self) -> usize {
+        let Some((r, ks)) = self.project.tuned() else { return 0 };
+        self.push_undo();
+        let mut count = 0;
+        for t in &mut self.project.tracks {
+            for c in t.clips.iter_mut().chain(t.slots.iter_mut().flatten().map(|s| &mut s.clip)) {
+                if let ClipData::Midi(n) = &mut c.data {
+                    count += n.len();
+                    *n = r.notes(std::mem::take(n), &ks);
+                }
+                pattern::edit_saves(c, |n| r.notes(n, &ks));
+            }
+        }
+        self.project.retune = Default::default();
+        self.snap_dirty = true;
+        count
+    }
+
+    /// Another tuning for the song. Its notes stay at their pitch.
+    pub fn set_edo(&mut self, edo: u8) {
+        if edo != self.project.key_scale.edo {
+            self.push_undo();
+            self.project.key_scale.set_edo(edo);
+        }
+    }
+
+    /// Move the notes of these clips (and their linked copies) to the nearest steps of the
+    /// tuning. Returns how many moved.
+    pub fn fit_to_tuning(&mut self, clips: &[u64]) -> usize {
+        let patterns: Vec<u64> = clips.iter().filter_map(|&c| self.project.clip(c)).map(|(_, c)| c.pattern).filter(|p| *p != 0).collect();
+        let ks = self.project.key_scale;
+        let mut moved = 0;
+        self.push_undo();
+        for t in &mut self.project.tracks {
+            for c in t.clips.iter_mut().chain(t.slots.iter_mut().flatten().map(|s| &mut s.clip)) {
+                if !clips.contains(&c.id) && !patterns.contains(&c.pattern) {
+                    continue;
+                }
+                let first = clips.contains(&c.id);
+                if let ClipData::Midi(ns) = &mut c.data {
+                    for n in ns {
+                        let r = ks.row_of(n);
+                        if r != r.round() {
+                            ks.set_row(n, r.round());
+                            moved += first as usize;
+                        }
+                    }
+                }
+            }
+        }
+        self.snap_dirty |= moved > 0;
+        moved
     }
 
     /// Add an empty sub-sampler to a sampler slot and show it. Returns its number (1..).
@@ -3260,14 +3791,15 @@ impl DawState {
 }
 
 /// Ask a sampler that fits its sample to the notes for each length they need.
-fn request_notes<'a>(rt: &SamplerRt, clips: impl Iterator<Item = &'a Clip>, slot: (u8, u8, i32), sub: usize, tempo: &tempo::Tempo) {
+fn request_notes<'a>(rt: &SamplerRt, places: &project::KeyPlaces, clips: impl Iterator<Item = &'a Clip>, slot: (u8, u8, i32), sub: usize, tempo: &tempo::Tempo) {
     let mut asked = std::collections::HashSet::new();
     for c in clips.filter(|c| c.is_midi()) {
-        for n in c.played_notes().iter().filter(|n| !n.slide && n.sub as usize == sub && (slot.0..=slot.1).contains(&n.key)) {
+        let (notes, keys) = places.notes_and_keys(c);
+        for (n, &key) in notes.iter().zip(&keys).filter(|(n, k)| n.start < c.len && !n.slide && n.sub as usize == sub && (slot.0..=slot.1).contains(*k)) {
             let at = c.start + n.start;
             let len = tempo.dur(at, c.start + (n.start + n.len).min(c.len));
             let spb = 60.0 / tempo.bpm(at).max(1.0);
-            let key = (n.key as i32 + slot.2).clamp(0, 127) as u8;
+            let key = (key as i32 + slot.2).clamp(0, 127) as u8;
             if asked.insert((key, (len * 1000.0).round() as u64, spb.to_bits(), n.syl, n.syl_off.to_bits())) {
                 rt.request_note(key, len, spb, n.syl, n.syl_off, renderpool::Rank::Needed);
             }
@@ -3276,15 +3808,16 @@ fn request_notes<'a>(rt: &SamplerRt, clips: impl Iterator<Item = &'a Clip>, slot
 }
 
 /// Ask a sampler (sub-sampler `sub`) to render the keys the clips play on it.
-fn request_keys<'a>(rt: &SamplerRt, clips: impl Iterator<Item = &'a Clip>, slot: (u8, u8, i32), sub: usize) {
+fn request_keys<'a>(rt: &SamplerRt, places: &project::KeyPlaces, clips: impl Iterator<Item = &'a Clip>, slot: (u8, u8, i32), sub: usize) {
     if !rt.settings().needs_render() || rt.settings().stretch.per_note() {
         return;
     }
     let mut keys = [false; 128];
     for c in clips {
-        if let ClipData::Midi(n) = &c.data {
-            for n in n.iter().filter(|n| !n.slide && n.sub as usize == sub) {
-                keys[n.key as usize & 127] = true;
+        if c.is_midi() {
+            let (notes, on) = places.notes_and_keys(c);
+            for (_, k) in notes.iter().zip(on).filter(|(n, _)| !n.slide && n.sub as usize == sub) {
+                keys[k as usize & 127] = true;
             }
         }
     }
@@ -3304,7 +3837,7 @@ pub fn for_each_plugin(p: &mut Project, mut f: impl FnMut(&mut PluginSlot)) {
                 f(s);
             }
         }
-        for s in t.fx.iter_mut() {
+        for s in t.fx.iter_mut().chain(t.clips.iter_mut().flat_map(|c| c.fx.iter_mut())) {
             f(s);
         }
     }
@@ -3319,6 +3852,61 @@ mod tests {
     use super::*;
     use crate::daw::project::{Note, TrackKind};
     use crate::daw::sampler::SamplerSettings;
+
+    /// A SoundFont from the browser becomes a track that plays, is undone and is saved.
+    #[test]
+    fn soundfonts_onto_tracks() {
+        let dir = std::env::temp_dir().join(format!("karvus_sf_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sf = dir.join("Small one.sf2");
+        std::fs::write(&sf, crate::soundfont::tests::small(48_000)).unwrap();
+        let mut d = DawState::new();
+        let had = d.project.tracks.len();
+        let wait = |d: &mut DawState| (0..500).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            !d.take_soundfonts()
+        });
+        d.add_soundfont(dir.join("none.sf2"), None);
+        assert!(wait(&mut d) && d.project.tracks.len() == had && d.status.as_ref().unwrap().contains("Could not open"));
+        d.add_soundfont(sf.clone(), None);
+        assert!(wait(&mut d));
+        let t = d.project.tracks.last().unwrap();
+        assert_eq!((d.project.tracks.len(), t.name.as_str(), t.instruments.len()), (had + 1, "Small one", 1));
+        let id = t.id;
+        let c = d.add_midi_clip(id, 0.0, 2.0).unwrap();
+        if let Some((_, c)) = d.project.clip(c) {
+            assert!(c.is_midi());
+        }
+        d.selected_clip = Some(c);
+        d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 2.0, key: 69, vel: 100, ..Default::default() });
+        d.sync_patterns();
+        let file = dir.join("song.karvus");
+        file::save(&mut d, &file).unwrap();
+        let mut e = DawState::new();
+        file::load(&mut e, &file).unwrap();
+        for d in [&d, &e] {
+            let out = d.engine.shared.render_offline(&d.project.snapshot(), 48_000, &|_| {});
+            assert!(out.channels[0].iter().fold(0.0f32, |m, v| m.max(v.abs())) > 0.01, "it sounds");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Copies of a synth are made when the rack asks for them; one that can't be loaded again
+    /// stays as it is.
+    #[test]
+    fn copies_that_cannot_be_made() {
+        let mut d = DawState::new();
+        let t = d.add_track(TrackKind::Instrument);
+        let plugin = plugins::share(plugins::copies::tests::plain(0.5));
+        let r = PluginRef { format: plugins::Format::Vst2, path: "/nowhere/none.so".into(), sub_id: None, name: "Plain".into() };
+        let slot = PluginSlot { id: 900, plugin, r, name: "Plain".into(), enabled: true, mix: 1.0, builtin: None, sidechain: None };
+        let mut s = InstSlot::new(901, InstKind::Plugin(slot));
+        s.copies = 4;
+        d.project.track_mut(t).unwrap().instruments = vec![s];
+        d.sync_copies();
+        assert_eq!(d.project.track(t).unwrap().instruments[0].copies, 1);
+        assert!(d.status.as_ref().unwrap().contains("No more copies"));
+    }
 
     fn peak(x: &[f32], sr: f64, a: f64, b: f64) -> f32 {
         x[(a * sr / 1000.0) as usize..(b * sr / 1000.0) as usize].iter().fold(0.0f32, |m, v| m.max(v.abs()))
@@ -3342,6 +3930,163 @@ mod tests {
     }
 
     /// Automation lanes and LFOs change the rendered audio.
+    /// Bends go through save / load, linked copies, splitting and the note tools.
+    /// The tuning is saved; a file without one is in 12, and a broken one too.
+    #[test]
+    fn edo_saves() {
+        use project::KeyScale;
+        let ks = KeyScale { edo: 31, root: 10, own: scales::NAMED[0].set(31), step_keys: true, snap: true, ..Default::default() };
+        let j = serde_json::to_string(&ks).unwrap();
+        assert_eq!(serde_json::from_str::<KeyScale>(&j).unwrap().clean(), ks);
+        // in 12 the file is as it always was
+        assert_eq!(serde_json::to_string(&KeyScale::default()).unwrap(), r#"{"scale":"Chromatic","root":0,"snap":false}"#);
+        for (j, edo) in [(r#"{"scale":"Major","root":2,"snap":true}"#, 12), (r#"{"edo":0}"#, 12), (r#"{"edo":200,"root":99}"#, 12), (r#"{"edo":19,"own":[3,250,40]}"#, 19)] {
+            let k = serde_json::from_str::<KeyScale>(j).unwrap().clean();
+            assert_eq!(k.edo, edo, "{j}");
+            assert!(k.root < k.edo && k.own.is_empty() && k.nearest(40) >= 0);
+        }
+    }
+
+    /// Notes played by hand sound in the song's tuning, end when let go, and are recorded so.
+    #[test]
+    fn played_by_hand_in_31() {
+        let mut d = DawState::new();
+        let t = d.project.tracks.iter().find(|t| t.kind == TrackKind::Instrument).unwrap().id;
+        d.project.key_scale = project::KeyScale { edo: 31, step_keys: true, ..Default::default() };
+        let (a, b) = (60.0, tuning::live_pitch(61, &d.live_tuning()));
+        d.engine.shared.live.lock().clear();
+        for (p, on) in [(a, true), (b, true), (a, false), (b, false)] {
+            d.live_pitch(t, p, on);
+        }
+        let ev: Vec<plugins::MidiEvent> = std::mem::take(&mut *d.engine.shared.live.lock()).into_iter().map(|e| e.1).collect();
+        assert_eq!(ev.iter().map(|e| (e.is_note_on(), e.is_tuning(), e.d1)).collect::<Vec<_>>(), [(true, false, 60), (true, false, 61), (false, true, 61), (false, false, 60), (false, false, 61)]);
+        assert!((61.0 + ev[2].semitones() - b).abs() < 1e-3);
+        d.project.track_mut(t).unwrap().armed = true;
+        assert!(d.start_midi_take(0.0));
+        d.take_midi(0.0, crate::midi_in::MidiMsg::NoteOn { ch: 0, key: 61, vel: 90 });
+        d.take_midi(1.0, crate::midi_in::MidiMsg::NoteOff { ch: 0, key: 61, vel: 64 });
+        d.finish_midi_take(1.0);
+        let c = d.project.track(t).unwrap().clips.last().unwrap();
+        let ClipData::Midi(n) = &c.data else { panic!() };
+        assert_eq!(tuning::pitch_row(n[0].pitch(), 31), 156.0);
+    }
+
+    /// Retuning reaches what plays, is saved and undone, and can be written into the notes.
+    #[test]
+    fn retuning_the_song() {
+        let mut d = DawState::new();
+        let t = d.project.tracks.iter().find(|t| t.kind == project::TrackKind::Instrument).unwrap().id;
+        let c = d.add_midi_clip(t, 0.0, 4.0).unwrap();
+        d.project.clip_mut(c).unwrap().data = ClipData::Midi([60u8, 64, 67].map(|key| Note { len: 1.0, key, vel: 100, ..Default::default() }).to_vec());
+        let heard = |d: &DawState| -> Vec<f64> {
+            let s = d.project.snapshot();
+            let project::ClipSnapData::Midi(n, _) = &s.tracks.iter().find(|x| x.id == t).unwrap().clips[0].data else { panic!() };
+            n.iter().map(|n| (n.pitch() * 1000.0).round() / 1000.0).collect()
+        };
+        assert_eq!(heard(&d), [60.0, 64.0, 67.0]);
+        d.set_retune(retune::Retune { just: Some(retune::Just { limit: 0, key: false }), ..Default::default() });
+        assert_eq!(heard(&d), [60.0, 63.863, 67.02]);
+        let dir = std::env::temp_dir().join(format!("karvus_retune_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.scl"), "seven\n7\n9/8\n5/4\n4/3\n3/2\n5/3\n15/8\n2/1\n").unwrap();
+        std::fs::write(dir.join("b.scl"), "broken\n7\n9/8\n").unwrap();
+        assert!(d.load_scala(&dir.join("b.scl"), None).is_err());
+        d.load_scala(&dir.join("a.scl"), None).unwrap();
+        assert!((d.project.key_scale.edo, d.project.key_scale.step_keys) == (7, true));
+        let ks = d.project.key_scale;
+        if let Some(ClipData::Midi(n)) = d.project.clip_mut(c).map(|c| &mut c.data) {
+            for (n, row) in n.iter_mut().zip([35, 37, 39]) {
+                ks.set_row(n, row as f64);
+            }
+        }
+        assert_eq!(heard(&d), [60.0, 63.863, 67.02]);
+        let path = dir.join("r.karvus");
+        file::save(&mut d, &path).unwrap();
+        let mut e = DawState::new();
+        file::load(&mut e, &path).unwrap();
+        assert_eq!((&e.project.retune, e.project.key_scale), (&d.project.retune, ks));
+        assert_eq!(d.bake_retune(), 3);
+        assert!(d.project.tuned().is_none());
+        assert_eq!(heard(&d), [60.0, 63.863, 67.02]);
+        d.undo();
+        assert_eq!((heard(&d), d.project.tuned().is_some()), (vec![60.0, 63.863, 67.02], true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bends_save_and_link() {
+        use bend::{Bend, Point};
+        let mut d = DawState::new();
+        let t = d.project.tracks.iter().find(|t| t.kind == project::TrackKind::Instrument).unwrap().id;
+        let a = d.add_midi_clip(t, 0.0, 4.0).unwrap();
+        let note = Note { start: 0.0, len: 4.0, key: 60, vel: 100, tune: 38.5, ..Default::default() };
+        d.project.clip_mut(a).unwrap().data = ClipData::Midi(vec![note.clone()]);
+        let mut copy = d.project.clip(a).unwrap().1.clone();
+        copy.id = d.project.new_id();
+        copy.start = 8.0;
+        let b = copy.id;
+        d.project.track_mut(t).unwrap().clips.push(copy);
+        d.selected_clip = Some(a);
+        d.project.behind.layers.push(behind::SoundLayer { track: t, hue: 30.0, ..Default::default() });
+        d.mark_saved();
+        assert!(!d.unsaved());
+        let line = Bend { points: vec![Point { t: 0.0, semis: 0.0, curve: 0.0 }, Point { t: 4.0, semis: 8.0, curve: 0.0 }], ..Default::default() }.clean().map(Arc::new);
+        let notes = |d: &DawState, id| if let ClipData::Midi(n) = &d.project.clip(id).unwrap().1.data { n.clone() } else { panic!() };
+        if let ClipData::Midi(n) = &mut d.project.clip_mut(a).unwrap().data {
+            n[0].bend = line.clone();
+        }
+        pattern::set_lane(d.project.clip_mut(a).unwrap(), 74, vec![Point { t: 1.0, semis: 0.5, curve: 0.0 }]);
+        d.save_point(a, 7);
+        d.project.clip_mut(b).unwrap().plays = 8;
+        d.project.track_mut(t).unwrap().arts = vec![pattern::Articulation { name: "Short".into(), key: 25, cc: None }];
+        d.sync_patterns();
+        let mode = trigger::TriggerMode { on: true, mono: true, sync: 0.5 };
+        d.project.track_mut(t).unwrap().trigger = mode;
+        pattern::edit(d.project.clip_mut(a).unwrap(), |x| x.triggers = vec![trigger::Trigger::default()]);
+        d.sync_patterns();
+        let (extra, arts) = (d.project.clip(a).unwrap().1.extra.clone(), d.project.track(t).unwrap().arts.clone());
+        assert!(extra.is_some() && d.project.clip(b).unwrap().1.extra == extra, "lanes and save points belong to the pattern");
+        assert_eq!(notes(&d, b)[0].bend, line, "the linked copy follows");
+        assert!(d.unsaved(), "a bend alone is a change");
+        let dir = std::env::temp_dir().join(format!("karvus_bend_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bend.karvus");
+        if let Some(s) = d.project.track_mut(t).unwrap().instruments.first_mut() {
+            s.mpe = true;
+            s.copies = 4;
+        }
+        let racks = d.project.tracks.iter().flat_map(|t| &t.instruments).filter(|s| s.mpe).count();
+        file::save(&mut d, &path).unwrap();
+        let mut e = DawState::new();
+        file::load(&mut e, &path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(e.project.tracks.iter().flat_map(|t| &t.instruments).filter(|s| s.mpe && s.copies == 4).count(), racks);
+        let back: Vec<Note> = e.project.tracks.iter().flat_map(|t| t.clips.iter()).flat_map(|c| if let ClipData::Midi(n) = &c.data { n.clone() } else { vec![] }).collect();
+        assert_eq!(back.len(), 2);
+        assert!(back.iter().all(|n| n.bend == line && n.tune == 38.5));
+        let et = e.project.tracks.iter().find(|t| t.clips.len() == 2).unwrap();
+        let behind = &e.project.behind.layers[0];
+        assert!(behind.track == et.id && behind.hue == 30.0);
+        assert!(et.arts == arts && et.trigger == mode && et.clips.iter().all(|c| c.extra == extra) && et.clips.iter().any(|c| c.plays == 8));
+
+        // cutting the clip keeps the pitch heard at every moment
+        let c = d.project.clip(a).unwrap().1.clone();
+        d.split_one(t, &c, 1.0);
+        let left = d.project.track(t).unwrap().clips.iter().find(|c| c.start == 0.0).unwrap().played_notes();
+        assert_eq!(left[0].bend.as_ref().unwrap().at(1.0, 0.0), 2.0);
+        // chopped: each piece goes on where the last one was
+        let mut whole = note.clone();
+        whole.bend = line.clone();
+        let cut = notefn::apply(notefn::NoteFn::Chop, &[], &[whole.clone()], 0.25, 2.0, &project::KeyScale::default());
+        assert!(cut.len() > 1);
+        for n in &cut {
+            assert!((n.bend.as_ref().unwrap().at(0.0, 0.0) - n.start * 2.0).abs() < 1e-5, "{n:?}");
+        }
+        // twice as slow: the same pitches at twice the time
+        let slow = notefn::apply(notefn::NoteFn::Stretch, &[200.0, 1.0], &[whole], 0.25, 2.0, &project::KeyScale::default());
+        assert!((slow[0].bend.as_ref().unwrap().at(4.0, 0.0) - 4.0).abs() < 1e-6);
+    }
+
     #[test]
     fn slide_notes_render() {
         let sr = 44100u32;
@@ -3385,6 +4130,147 @@ mod tests {
         let n: Vec<Note> = d.project.tracks.iter().flat_map(|t| t.clips.iter()).filter_map(|c| if let ClipData::Midi(n) = &c.data { Some(n.clone()) } else { None }).flatten().collect();
         assert_eq!(n.iter().filter(|n| n.slide).count(), 1);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A song with one sine sample, for measuring exact pitches.
+    fn sine_song() -> (DawState, impl Fn(&DawState, f64) -> Vec<f32>) {
+        let sr = 44100u32;
+        let ch: Vec<f32> = (0..sr as usize * 6).map(|i| (i as f64 * std::f64::consts::TAU * 261.6256 / sr as f64).sin() as f32 * 0.5).collect();
+        let mut d = DawState::new();
+        d.project.bpm = 120.0;
+        let tid = d.project.tracks.iter().find(|t| t.kind == TrackKind::Instrument).unwrap().id;
+        d.load_sample_into(tid, None, Arc::new(AudioBuf { channels: vec![ch], sample_rate: sr }), "tone", None, Some((60, 0.0)));
+        d.add_midi_clip(tid, 0.0, 16.0).unwrap();
+        d.update(false);
+        let render = move |d: &DawState, secs: f64| engine::Shared::offline(sr).render_offline(&d.project.snapshot(), (sr as f64 * secs) as u64, &|_| {}).channels[0].clone();
+        (d, render)
+    }
+
+    /// Cents between the pitch `x` has from `a` to `b` seconds and `pitch`, from the times of
+    /// its first and last upward crossings.
+    fn cents_off(x: &[f32], a: f64, b: f64, pitch: f64) -> f64 {
+        let w = &x[(a * 44100.0) as usize..(b * 44100.0) as usize];
+        let up: Vec<f64> = w.windows(2).enumerate().filter(|(_, p)| p[0] < 0.0 && p[1] >= 0.0).map(|(i, p)| i as f64 + (p[0] / (p[0] - p[1])) as f64).collect();
+        assert!(up.len() > 2, "nothing sounds from {a} to {b}");
+        let hz = (up.len() - 1) as f64 / (up[up.len() - 1] - up[0]) * 44100.0;
+        1200.0 * (hz / 440.0).log2() + 6900.0 - pitch * 100.0
+    }
+
+    /// How much of the sine `pitch` is in `x`.
+    fn level_of(x: &[f32], a: f64, b: f64, pitch: f64) -> f64 {
+        let hz = 440.0 * 2f64.powf((pitch - 69.0) / 12.0);
+        let w = &x[(a * 44100.0) as usize..(b * 44100.0) as usize];
+        let n = w.len() as f64;
+        let (c, s) = w.iter().enumerate().fold((0.0, 0.0), |(c, s), (i, v)| {
+            let p = i as f64 * std::f64::consts::TAU * hz / 44100.0;
+            let v = *v as f64 * (0.5 - 0.5 * (i as f64 / n * std::f64::consts::TAU).cos());
+            (c + v * p.cos(), s + v * p.sin())
+        });
+        c.hypot(s) / n
+    }
+
+    #[test]
+    fn tuned_notes_sound_in_tune() {
+        let (mut d, render) = sine_song();
+        let step = 12.0 / 31.0;
+        let ns = d.selected_notes_mut().unwrap();
+        for i in 0..=31 {
+            let mut n = Note { start: i as f64 * 0.5, len: 0.5, vel: 127, ..Default::default() };
+            n.set_pitch(60.0 + i as f64 * step);
+            ns.push(n);
+        }
+        let o = render(&d, 8.0);
+        for i in 0..=31 {
+            let a = i as f64 * 0.25;
+            let off = cents_off(&o, a + 0.05, a + 0.22, 60.0 + i as f64 * step);
+            assert!(off.abs() < 2.5, "step {i}: {off:.2} cents off");
+        }
+        // two neighbours at once: both are there, and nothing in between
+        let ns = d.selected_notes_mut().unwrap();
+        ns.clear();
+        for i in 0..2 {
+            let mut n = Note { start: 0.0, len: 4.0, vel: 127, ..Default::default() };
+            n.set_pitch(60.0 + i as f64 * step);
+            ns.push(n);
+        }
+        let o = render(&d, 2.0);
+        let (a, m, b) = (level_of(&o, 0.2, 1.8, 60.0), level_of(&o, 0.2, 1.8, 60.0 + step / 2.0), level_of(&o, 0.2, 1.8, 60.0 + step));
+        assert!(a > 10.0 * m && b > 10.0 * m, "{a} {m} {b}");
+    }
+
+    #[test]
+    fn curves_are_heard() {
+        use bend::{Bend, Point};
+        let (mut d, render) = sine_song();
+        let p = |t, semis| Point { t, semis, curve: 0.0 };
+        let line = Bend { points: vec![p(2.0, 0.0), p(4.0, 2.0)], ..Default::default() }.clean().map(Arc::new);
+        d.selected_notes_mut().unwrap().push(Note { start: 0.0, len: 8.0, key: 60, vel: 127, bend: line, ..Default::default() });
+        let o = render(&d, 4.0);
+        for (a, b, pitch) in [(0.3, 0.9, 60.0), (1.45, 1.55, 61.0), (2.1, 2.9, 62.0)] {
+            let off = cents_off(&o, a, b, pitch);
+            assert!(off.abs() < 5.0, "{pitch}: {off:.2} cents off");
+        }
+        // a slide note on top adds to it
+        d.selected_notes_mut().unwrap().push(Note { start: 6.0, len: 0.5, key: 65, vel: 100, slide: true, ..Default::default() });
+        let off = cents_off(&render(&d, 4.0), 3.4, 3.9, 67.0);
+        assert!(off.abs() < 5.0, "with a slide: {off:.2}");
+    }
+
+    /// Pressure is loudness, pan goes left and right, slide closes the filter; each note alone.
+    #[test]
+    fn expression_is_heard() {
+        use crate::plugins::Expr;
+        use bend::{with_curve, Point};
+        let (mut d, _) = sine_song();
+        let p = |t, semis| Point { t, semis, curve: 0.0 };
+        let note = |start: f64, key: u8| Note { start, len: 4.0, key, vel: 127, ..Default::default() };
+        let mut play = |ns: Vec<Note>| {
+            *d.selected_notes_mut().unwrap() = ns;
+            engine::Shared::offline(44100).render_offline(&d.project.snapshot(), 44100 * 3, &|_| {})
+        };
+        let rms = |o: &AudioBuf, c: usize, a: f64, b: f64| {
+            let x = &o.channels[c][(a * o.sample_rate as f64) as usize..(b * o.sample_rate as f64) as usize];
+            (x.iter().map(|v| (v * v) as f64).sum::<f64>() / x.len() as f64).sqrt()
+        };
+        let plain = play(vec![note(0.0, 60)]);
+        let full = rms(&plain, 0, 0.9, 1.1);
+        assert!(full > 0.01);
+        // from full to silent over the note's two seconds
+        let with = |e, points| Note { bend: with_curve(&note(0.0, 60), e, points), ..note(0.0, 60) };
+        let o = play(vec![with(Expr::Pressure, vec![p(0.0, 1.0), p(4.0, 0.0)])]);
+        assert!((rms(&o, 0, 0.98, 1.02) / full - 0.5).abs() < 0.03 && rms(&o, 0, 1.85, 1.9) < 0.1 * full);
+        let o = play(vec![with(Expr::Pan, vec![p(0.0, -1.0), p(2.0, -1.0), p(2.0, 1.0)])]);
+        assert!(rms(&o, 1, 0.3, 0.9) < 1e-3 * full && (rms(&o, 0, 0.3, 0.9) / full - 1.0).abs() < 0.03);
+        assert!(rms(&o, 0, 1.1, 1.7) < 1e-3 * full && rms(&o, 1, 1.1, 1.7) > 0.9 * full);
+        // open changes nothing much; closed (1250 Hz) takes the top off a high note
+        let hi = |v: Option<f32>| {
+            let n = note(0.0, 96);
+            Note { bend: v.and_then(|v| with_curve(&n, Expr::Slide, vec![p(0.0, v)])), ..n }
+        };
+        let (a, b, c) = (play(vec![hi(None)]), play(vec![hi(Some(0.5))]), play(vec![hi(Some(0.0))]));
+        let (a, b, c) = (rms(&a, 0, 0.1, 0.3), rms(&b, 0, 0.1, 0.3), rms(&c, 0, 0.1, 0.3));
+        assert!((b / a - 1.0).abs() < 0.05 && c < 0.6 * a, "{a} {b} {c}");
+        // the note after an expressed one, on the same key, starts afresh
+        let quiet = Note { len: 1.0, ..with(Expr::Pressure, vec![p(0.0, 0.0)]) };
+        let o = play(vec![quiet, Note { len: 2.0, ..note(2.0, 60) }]);
+        assert!(rms(&o, 0, 0.1, 0.4) < 1e-3 * full && (rms(&o, 0, 1.1, 1.8) / full - 1.0).abs() < 0.03);
+    }
+
+    /// A note that rings out keeps its pitch when its key is used again with another tuning.
+    #[test]
+    fn tails_keep_their_pitch() {
+        let (mut d, render) = sine_song();
+        let tid = d.selected_track.unwrap();
+        let st = &mut d.project.track_mut(tid).unwrap().instruments[0].sampler_mut().unwrap().settings;
+        (st.release_ms, st.cut_itself, st.vel_sens) = (2000.0, false, 1.0);
+        d.snap_dirty = true;
+        d.update(false);
+        let ns = d.selected_notes_mut().unwrap();
+        ns.push(Note { start: 0.0, len: 1.0, key: 60, vel: 127, ..Default::default() });
+        ns.push(Note { start: 1.0, len: 0.25, key: 60, vel: 1, tune: 40.0, ..Default::default() });
+        let o = render(&d, 1.2);
+        let (kept, moved) = (level_of(&o, 0.55, 1.1, 60.0), level_of(&o, 0.55, 1.1, 60.4));
+        assert!(kept > 5.0 * moved, "{kept} {moved}");
     }
 
     #[test]
@@ -3837,6 +4723,53 @@ mod tests {
         assert!((crate::video::snap::VideoSnap::build(&d.project).end_secs - 7.0).abs() < 1e-9);
     }
 
+    /// An envelope inside an effect graph is opened by the track's notes; undo brings a graph
+    /// back; the graph is part of the sound that is kept from before.
+    #[test]
+    fn notes_open_a_graphs_envelope() {
+        use crate::plugins::builtin::{self, graph};
+        let sr = 48_000u32;
+        let mut d = DawState::new();
+        d.project.bpm = 120.0;
+        let t = d.project.add_track(TrackKind::Instrument, "T");
+        d.add_instrument_plugin(t, &builtin::plugin_ref(&builtin::find("karvus.trio").unwrap()));
+        let note = |at: f64| Note { start: at, len: 1.9, key: 60, vel: 110, ..Default::default() };
+        d.project.track_mut(t).unwrap().clips.push(Clip { id: 9001, len: 8.0, data: ClipData::Midi(vec![note(0.0), note(4.0)]), ..Default::default() });
+        d.add_fx(Some(t), &builtin::plugin_ref(&&builtin::graph::DESC));
+        let sh = d.project.track(t).unwrap().fx[0].builtin.clone().unwrap();
+        d.checkpoint();
+        let plain = sh.graph().unwrap();
+        let mut g = plain.clone();
+        let fx = graph::load_fx(&builtin::plugin_ref(&&builtin::utility::DESC), sr as f64).unwrap();
+        let id = g.add(graph::Kind::Fx(fx), (100.0, 0.0), Some(0)).unwrap();
+        g.set_param(id, 0, 0.0);
+        let m = g.add_mod(graph::ModKind::Envelope { notes: true, threshold: 0.0, attack: 1.0, decay: 100.0, sustain: 0.0, release: 20.0 }).unwrap();
+        g.link(graph::Source::Mod(m), id, 0, 0.7).unwrap();
+        sh.set_graph(g).unwrap();
+        d.checkpoint();
+        // (seconds; 120 bpm: notes at 0 and 2)
+        let level = |d: &mut DawState| {
+            d.settle();
+            let out = engine::Shared::offline(sr).render_offline(&d.project.snapshot(), sr as u64 * 3, &|_| {});
+            move |a: f64, b: f64| {
+                let x = &out.channels[0][(a * sr as f64) as usize..(b * sr as f64) as usize];
+                (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
+            }
+        };
+        let l = level(&mut d);
+        for at in [0.0, 2.0] {
+            let (hit, later) = (l(at + 0.01, at + 0.05), l(at + 0.6, at + 0.8));
+            assert!(hit > 0.005 && later < hit * 0.1, "note at {at}: {hit}, then {later}");
+        }
+        d.undo();
+        let l = level(&mut d);
+        assert!(l(0.6, 0.8) > l(0.01, 0.05) * 0.3, "without the graph the note goes on");
+        assert_eq!(d.project.track(t).unwrap().fx[0].builtin.as_ref().unwrap().graph().unwrap().nodes.len(), plain.nodes.len());
+        d.redo();
+        let l = level(&mut d);
+        assert!(l(0.6, 0.8) < l(0.01, 0.05) * 0.1);
+    }
+
     #[test]
     fn group_tracks_mix_through_the_group() {
         let sr = 48_000u32;
@@ -3969,7 +4902,7 @@ mod tests {
     fn track_order_runs_keys_first() {
         use project::{track_order, FxSnap, TrackSnap};
         let pl = crate::plugins::share(crate::plugins::builtin::create("karvus.gate", 48000.0).unwrap());
-        let t = |id: u64, key: Option<u64>| TrackSnap { id, launch: vec![], parent: None, volume: 1.0, pan: 0.0, invert: false, sends: vec![], delay: 0, audible: true, clips: vec![], insts: vec![], fx: key.map(|k| FxSnap { id: 100 + id, plugin: pl.clone(), enabled: true, mix: 1.0, latency: 0, sidechain: Some(k) }).into_iter().collect(), frozen: None, silent: false };
+        let t = |id: u64, key: Option<u64>| TrackSnap { id, launch: vec![], parent: None, volume: 1.0, pan: 0.0, invert: false, sends: vec![], delay: 0, audible: true, clips: vec![], insts: vec![], arts: vec![], trig: None, fx: key.map(|k| FxSnap { id: 100 + id, plugin: pl.clone(), enabled: true, mix: 1.0, latency: 0, notes: false, sidechain: Some(k) }).into_iter().collect(), frozen: None, silent: false };
         assert_eq!(track_order(&[t(1, Some(3)), t(2, None), t(3, Some(2))]), vec![1, 2, 0]);
         // a loop still runs every track once
         let o = track_order(&[t(1, Some(2)), t(2, Some(1)), t(3, None)]);
@@ -4473,6 +5406,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A clip's vibrato and scratch: heard, saved, kept by a split, followed by the picture.
+    #[test]
+    fn clip_vibrato_and_scratch() {
+        let mut d = DawState::new();
+        d.project.bpm = 120.0;
+        d.project.master_volume = 1.0;
+        let a = d.project.add_track(TrackKind::Audio, "A");
+        d.project.track_mut(a).unwrap().volume = 1.0;
+        let sr = d.engine.sample_rate();
+        let s = sr as usize;
+        // a ramp: what is heard says where in the sound it is
+        let ramp = Arc::new(crate::audio::AudioBuf::from_channels(vec![(0..s * 3).map(|i| i as f32 / (s * 3) as f32 * 0.5).collect()], sr));
+        let c = d.add_audio_clip(Some(a), 0.0, ramp, "ramp", Some("/nowhere/a.mp4".into()));
+        let render = |d: &DawState| engine::Shared::offline(sr).render_offline(&d.project.snapshot(), sr as u64 * 3, &|_| {}).channels[0].clone();
+        let plain = render(&d);
+        let set = |d: &mut DawState, f: &dyn Fn(&mut clipmove::ClipMoves)| {
+            let (t, i) = d.project.find_clip_mut(c).unwrap();
+            let ClipData::Audio(x) = &mut t.clips[i].data else { panic!() };
+            f(&mut x.moves);
+        };
+        // backwards over the whole clip
+        set(&mut d, &|m| m.scratch = voicemod::Scratch { on: true, points: vec![(0.0, -1.0)], ..Default::default() });
+        let back = render(&d);
+        for t in [0.5, 1.0, 2.0] {
+            let i = (t * sr as f64) as usize;
+            assert!((back[i] - plain[3 * s - 1 - i]).abs() < 0.003, "{t}: {} {}", back[i], plain[3 * s - 1 - i]);
+        }
+        // the picture goes the same way
+        let v = crate::video::snap::VideoSnap::build(&d.project);
+        let e = v.layers.iter().flat_map(|l| l.events.iter()).next().expect("the clip's picture");
+        assert!((e.src_time(0.5) - 2.5).abs() < 0.01, "{}", e.src_time(0.5));
+        // a split sounds like the whole (away from the cut's short fade)
+        set(&mut d, &|m| m.vibrato = voicemod::Vibrato { on: true, depth_cents: 200.0, rate_hz: 4.0, ..Default::default() });
+        let whole = render(&d);
+        d.select_clips(vec![c]);
+        assert_eq!(d.split_clips_at(2.0), 1);
+        let cut = render(&d);
+        for t in [0.3, 0.9, 1.1, 1.7, 2.5] {
+            let i = (t * sr as f64) as usize;
+            assert!((whole[i] - cut[i]).abs() < 0.002, "{t}: {} {}", whole[i], cut[i]);
+        }
+        // saved and loaded
+        let dir = std::env::temp_dir().join(format!("karvus_moves_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.karvus");
+        file::save(&d, &path).unwrap();
+        file::load(&mut d, &path).unwrap();
+        let again = render(&d);
+        assert!(again.iter().zip(&cut).all(|(a, b)| (a - b).abs() < 1e-3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A chain goes through its file format onto a track and a clip; strangers' plugins don't.
+    #[test]
+    fn saved_chains_load_anywhere() {
+        let mut d = DawState::new();
+        let a = d.project.add_track(TrackKind::Audio, "A");
+        let c = d.add_audio_clip(Some(a), 0.0, tone(48000, 1.0), "one", None);
+        let r = crate::plugins::builtin::plugin_ref(&&crate::plugins::builtin::utility::DESC);
+        d.add_fx(Some(a), &r);
+        d.project.track_mut(a).unwrap().fx[0].builtin.as_ref().unwrap().set(0, -9.0);
+        d.project.track_mut(a).unwrap().fx[0].mix = 0.5;
+        let fx: Vec<crate::presets::ChainFx> = d.copy_fx(Some(a), None).iter().map(Into::into).collect();
+        let j = serde_json::to_string(&crate::presets::FxChain { name: "x".into(), fx, user: true }).unwrap();
+        let mut chain: crate::presets::FxChain = serde_json::from_str(&j).unwrap();
+        for at in [ChainAt::Clip(c), ChainAt::Track(None)] {
+            assert_eq!(d.load_fx_chain(at, &chain, false), Ok(1));
+            let f = d.fx_at(at).unwrap().last().unwrap();
+            assert_eq!((f.builtin.as_ref().unwrap().get(0), f.mix), (-9.0, 0.5));
+        }
+        // in place of what is there, as one undo step
+        d.load_fx_chain(ChainAt::Clip(c), &chain, true).unwrap();
+        assert_eq!(d.fx_at(ChainAt::Clip(c)).unwrap().len(), 1);
+        // a chain that names a file which isn't an installed plugin loads nothing, removes nothing
+        chain.fx[0].plugin = crate::plugins::PluginRef { path: "/tmp/not-installed.so".into(), format: crate::plugins::Format::Vst2, ..r.clone() };
+        assert!(d.load_fx_chain(ChainAt::Clip(c), &chain, true).is_err());
+        assert_eq!(d.fx_at(ChainAt::Clip(c)).unwrap().len(), 1);
+        for f in crate::presets::factory_fx_chains() {
+            assert_eq!(d.load_fx_chain(ChainAt::Track(Some(a)), &f, true), Ok(f.fx.len()), "{}", f.name);
+        }
+    }
+
     /// A launched session clip plays in place of the track's arrangement, loops, and is saved.
     #[test]
     fn launched_clips_replace_the_arrangement() {
@@ -4671,7 +5686,7 @@ mod tests {
         d.sync_patterns();
         let (_, ca) = d.project.clip(a).unwrap();
         assert_eq!(ca.played_notes().iter().map(|n| (n.start, n.key)).collect::<Vec<_>>(), vec![(0.0, 62), (1.0, 63)]);
-        assert!(matches!(&project::clip_snap(ca).data, project::ClipSnapData::Midi(n) if n.len() == 2 && n[0].start == 0.0));
+        assert!(matches!(&project::clip_snap(ca, &d.project.tracks[0], &d.project.tempo(), &None, None).data, project::ClipSnapData::Midi(n, _) if n.len() == 2 && n[0].start == 0.0));
         // the linked copy still plays all four
         assert_eq!(d.project.clip(b).unwrap().1.played_notes().len(), 4);
         // the video: no note before the clip
@@ -5022,10 +6037,10 @@ mod tests {
         use crate::midi_in::MidiMsg;
         let (mut d, t) = midi_take_project();
         assert!(d.start_midi_take(5.0));
-        d.take_midi(5.5, MidiMsg::NoteOn { key: 60, vel: 100 });
-        d.take_midi(6.0, MidiMsg::NoteOff { key: 60 });
-        d.take_midi(7.25, MidiMsg::NoteOn { key: 64, vel: 80 });
-        d.take_midi(7.5, MidiMsg::NoteOff { key: 64 });
+        d.take_midi(5.5, MidiMsg::NoteOn { ch: 0, key: 60, vel: 100 });
+        d.take_midi(6.0, MidiMsg::NoteOff { ch: 0, key: 60, vel: 64 });
+        d.take_midi(7.25, MidiMsg::NoteOn { ch: 0, key: 64, vel: 80 });
+        d.take_midi(7.5, MidiMsg::NoteOff { ch: 0, key: 64, vel: 64 });
         d.finish_midi_take(8.0);
         let n = take_notes(&d, t);
         assert_eq!(n.len(), 2);
@@ -5041,13 +6056,37 @@ mod tests {
         assert!(d.project.track(t).unwrap().clips.is_empty(), "one undo step");
     }
 
+    /// What a keyboard says about single notes becomes their curves.
+    #[test]
+    fn expression_is_recorded() {
+        use crate::midi_in::{MidiMsg, What};
+        let (mut d, t) = midi_take_project();
+        d.start_midi_take(0.0);
+        d.take_midi(0.0, MidiMsg::NoteOn { ch: 1, key: 60, vel: 100 });
+        d.take_midi(0.0, MidiMsg::NoteOn { ch: 2, key: 60, vel: 80 });
+        for i in 0..=100 {
+            let t = i as f64 / 100.0;
+            d.take_midi(t, MidiMsg::Note { ch: 1, key: 60, what: What::Pitch, value: 2.0 * t as f32 });
+            d.take_midi(t, MidiMsg::Note { ch: 2, key: 60, what: What::Expr(plugins::Expr::Pressure), value: t as f32 });
+        }
+        d.take_midi(2.0, MidiMsg::NoteOff { ch: 1, key: 60, vel: 30 });
+        d.take_midi(2.0, MidiMsg::NoteOff { ch: 2, key: 60, vel: 64 });
+        d.finish_midi_take(2.0);
+        let ClipData::Midi(n) = &d.project.track(t).unwrap().clips[0].data else { panic!() };
+        assert_eq!((n.len(), n[0].rel, n[1].rel), (2, 30, 0));
+        let (a, b) = (n[0].bend.as_ref().unwrap(), n[1].bend.as_ref().unwrap());
+        let p = |t: f64| n[0].pitch() + a.at(t, 0.0);
+        assert!(n[0].key == 62 && (p(0.5) - 61.0).abs() < 0.05 && (p(1.9) - 62.0).abs() < 0.01 && a.points.len() < 6, "{:?}", a.points);
+        assert!(b.points.is_empty() && (bend::value(&b.pressure, 0.5).unwrap() - 0.5).abs() < 0.02 && b.pressure.len() < 6);
+    }
+
     /// Notes still held when recording stops end there.
     #[test]
     fn sustain_and_stop_close_notes() {
         use crate::midi_in::MidiMsg;
         let (mut d, t) = midi_take_project();
         d.start_midi_take(0.0);
-        d.take_midi(1.0, MidiMsg::NoteOn { key: 60, vel: 100 });
+        d.take_midi(1.0, MidiMsg::NoteOn { ch: 0, key: 60, vel: 100 });
         d.finish_midi_take(2.5);
         let n = take_notes(&d, t);
         assert_eq!(n.len(), 1);

@@ -103,6 +103,7 @@ fn rack(app: &mut App, ui: &mut Ui, tid: u64) {
 /// The layer cards. Clicking a card selects it; its own controls (on/off, sliders, move,
 /// remove) get their clicks first because the card's click area is registered below them.
 fn rack_cards(d: &mut crate::daw::DawState, conv: OctaveConvention, ui: &mut Ui, tid: u64, col: Color32, actions: &mut Vec<RackAction>) {
+    let mts_error = d.mts_error.clone();
     let Some(t) = d.project.track_mut(tid) else { return };
     let sel = t.sel_inst;
     let n = t.instruments.len();
@@ -160,15 +161,47 @@ fn rack_cards(d: &mut crate::daw::DawState, conv: OctaveConvention, ui: &mut Ui,
                         actions.push(RackAction::Changed);
                     }
                 });
-                if matches!(&slot.kind, InstKind::Plugin(p) if p.r.format.bends()) {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Bend").small().color(pal::text_dim()));
-                        if ui
-                            .add(egui::DragValue::new(&mut slot.bend_range).range(1..=48).suffix(" st"))
-                            .hint("Pitch bend range of this plugin. Slide notes reach plugins of this format as pitch bend: set this to the plugin's own bend range")
-                            .changed()
-                        {
+                if slot.can_mpe() {
+                    let together = slot.copies > 1 || matches!(&slot.kind, InstKind::Plugin(p) if !crate::plugins::caps(&p.plugin).note_pitch);
+                    ui.horizontal_wrapped(|ui| {
+                        if together {
+                            ui.label(RichText::new("Bend").small().color(pal::text_dim()));
+                            if ui
+                                .add_enabled(!slot.mpe, egui::DragValue::new(&mut slot.bend_range).range(1..=48).suffix(" st"))
+                                .hint("Pitch bend range of this plugin. Slides, pitch lines and tuned notes reach it as pitch bend: set this to the plugin's own bend range")
+                                .changed()
+                            {
+                                actions.push(RackAction::Changed);
+                            }
+                        }
+                        let why = if together { "This plugin bends all its notes together. With MPE every note has a channel of its own, and so its own pitch, pressure and slide" } else { "Every note on a channel of its own, for a plugin that doesn't follow the pitch or expression of notes by itself" };
+                        if together {
+                            let was = slot.copies;
+                            let text = if was > 1 { format!("{was} copies") } else { "Copies: off".into() };
+                            egui::ComboBox::from_id_salt(("copies", slot.id)).selected_text(text).width(92.0).show_ui(ui, |ui| {
+                                for n in [1u8, 2, 3, 4, 6, 8, 12, 16] {
+                                    ui.selectable_value(&mut slot.copies, n, if n == 1 { "Off".to_string() } else { format!("{n} copies") });
+                                }
+                            }).response.hint("Copies of this synth that share the notes out, one each, so every note has a pitch bend, pressure and slide of its own without MPE. They follow this one's settings. As many notes sound at once as there are copies, and each costs as much as the synth: best with it set to one voice");
+                            if slot.copies != was {
+                                slot.mpe &= slot.copies < 2;
+                                actions.push(RackAction::Changed);
+                            }
+                        }
+                        if ui.add_enabled(slot.copies < 2, egui::Checkbox::new(&mut slot.mpe, "MPE")).hint(format!("{why}. For plugins that know MPE: turn it on in the plugin too, with a bend range of 48")).changed() {
                             actions.push(RackAction::Changed);
+                        }
+                        if ui.checkbox(&mut slot.feeds, "Makes notes").hint("For arpeggiators, sequencers and other plugins that send MIDI: their notes play the instruments below in this rack, in place of the track's. Arm the track and record to get those notes as a clip").changed() {
+                            actions.push(RackAction::Changed);
+                        }
+                        if crate::plugins::mts::installed() || slot.mts {
+                            let r = ui.checkbox(&mut slot.mts, "MTS-ESP").hint("For synths that take their tuning from MTS-ESP: they are told the song's tuning, and notes only bend away from it");
+                            if r.changed() {
+                                actions.push(RackAction::Changed);
+                            }
+                            if let Some(e) = mts_error.as_ref().filter(|_| slot.mts) {
+                                ui.label(RichText::new(e).small().color(pal::warn()));
+                            }
                         }
                     });
                 }

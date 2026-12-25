@@ -31,7 +31,7 @@ pub fn window(app: &mut App, ui: &mut Ui) {
 
 /// Save changed settings once the pointer is up (not on every frame of a drag), and apply
 /// the ones that only apply then (the UI scale).
-pub(super) fn commit(app: &mut App, ui: &Ui) {
+pub(crate) fn commit(app: &mut App, ui: &Ui) {
     if app.prefs != crate::settings::get() && !ui.input(|i| i.pointer.any_down()) {
         app.prefs.sanitize();
         if let Err(e) = crate::settings::save(&app.prefs) {
@@ -388,8 +388,9 @@ fn midi_inputs(app: &mut App, ui: &mut Ui) {
                 let lit = app.midi.as_ref().is_some_and(|x| x.active(p));
                 let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
                 ui.painter().circle_filled(r.center(), 4.0, if lit { pal::accent() } else if open.contains(p) { pal::bg_raised() } else { pal::bg() });
-                ui.add_enabled_ui(!m.all, |ui| {
-                    let mut on = m.all || m.inputs.contains(p);
+                let apart = crate::midi2::is_port(p);
+                ui.add_enabled_ui(!m.all || apart, |ui| {
+                    let mut on = m.all && !apart || m.inputs.contains(p);
                     if ui.checkbox(&mut on, p).changed() {
                         m.inputs.retain(|x| x != p);
                         if on {
@@ -398,6 +399,17 @@ fn midi_inputs(app: &mut App, ui: &mut Ui) {
                     }
                 });
             });
+        }
+        if ports.iter().any(|p| crate::midi2::is_port(p)) {
+            ui.label(RichText::new("A device with MIDI 2.0 is in the list twice: use one of the two.").small().color(pal::text_dim()));
+        }
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut m.mpe, "MPE").hint("The keyboard has a channel for each note, with its own bend, pressure and slide (Seaboard, LinnStrument, Osmose…). One that says so itself is heard that way without this");
+            ui.add_enabled(m.mpe, egui::DragValue::new(&mut m.mpe_range).range(1.0..=96.0).prefix("bend range ").suffix(" st")).hint("As set in the keyboard (48 as usual)");
+        });
+        let mut pull = m.pull * 100.0;
+        if ui.add(egui::Slider::new(&mut pull, 0.0..=100.0).suffix(" %").max_decimals(0).text("pull recorded notes into the key")).hint("Notes recorded with bends are written at the pitch they settle on; this moves it to the nearest note of the key, and leaves slides and vibrato").changed() {
+            m.pull = pull / 100.0;
         }
         ui.label(RichText::new("Notes play the selected track, or the armed instrument tracks (R) and record into them. The sustain pedal works on every instrument.").small().color(pal::text_dim()));
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));

@@ -354,6 +354,8 @@ struct Unpacked {
     map: HashMap<(u64, usize), (Slot, u64, usize)>,
     bytes: usize,
     tick: u64,
+    /// Bytes it may take besides `UNPACKED_BYTES`.
+    more: usize,
 }
 
 type Slot = Arc<OnceLock<Option<Arc<Image>>>>;
@@ -381,8 +383,11 @@ impl Unpacked {
     fn filled(&mut self, key: (u64, usize), bytes: usize) {
         let Some(e) = self.map.get_mut(&key) else { return };
         self.bytes += bytes - std::mem::replace(&mut e.2, bytes);
-        while self.bytes > UNPACKED_BYTES {
-            let Some(old) = self.map.iter().filter(|(k, e)| e.2 > 0 && **k != key).min_by_key(|(_, e)| e.1).map(|(k, _)| *k) else { break };
+        self.fit(Some(key));
+    }
+    fn fit(&mut self, but: Option<(u64, usize)>) {
+        while self.bytes > UNPACKED_BYTES + self.more {
+            let Some(old) = self.map.iter().filter(|(k, e)| e.2 > 0 && Some(**k) != but).min_by_key(|(_, e)| e.1).map(|(k, _)| *k) else { break };
             self.bytes -= self.map.remove(&old).map_or(0, |e| e.2);
         }
     }
@@ -394,6 +399,36 @@ impl Unpacked {
             }
             k.0 != id
         });
+    }
+}
+
+/// While an export runs: the same frames come again and again (a note plays its clip from the
+/// start), so more of them are kept, unpacked and on the card. How much depends on the memory
+/// that is free.
+pub struct Roomy;
+
+impl Roomy {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        let room = (crate::platform::free_memory().unwrap_or(0) / 4).clamp(UNPACKED_BYTES as u64, 2 << 30);
+        unpacked().lock().more = room as usize - UNPACKED_BYTES;
+        Self::on_card(room);
+        Roomy
+    }
+    fn on_card(room: u64) {
+        if let Some(g) = super::gpu::get().filter(|_| super::gpu_in_use()) {
+            g.set_room(room);
+        }
+    }
+}
+
+impl Drop for Roomy {
+    fn drop(&mut self) {
+        let mut u = unpacked().lock();
+        u.more = 0;
+        u.fit(None);
+        drop(u);
+        Self::on_card(0);
     }
 }
 
@@ -831,6 +866,20 @@ mod tests {
             assert!(u.bytes <= UNPACKED_BYTES);
         }
         assert_eq!(u.map.len(), 10);
+        // more room for a while
+        u.more = part * 5;
+        for i in 30..50 {
+            u.slot((i % 3, i as usize));
+            u.filled((i % 3, i as usize), part);
+        }
+        assert_eq!(u.map.len(), 15);
+        u.more = 0;
+        u.slot((0, 0));
+        u.filled((0, 0), part);
+        u.slot((2, 29));
+        u.filled((2, 29), part);
+        assert_eq!(u.map.len(), 10);
+        u.fit(None);
         assert!(u.map.contains_key(&(0, 0)) && u.map.contains_key(&(2, 29)) && !u.map.contains_key(&(1, 1)));
         for id in 0..3 {
             u.forget(id);

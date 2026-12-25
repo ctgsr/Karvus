@@ -36,10 +36,11 @@ pub enum Kind {
     Video,
     Pictures,
     Projects,
+    SoundFonts,
 }
 
 impl Kind {
-    const ALL: [(Kind, &'static str); 5] = [(Kind::All, "All"), (Kind::Audio, "Audio"), (Kind::Video, "Video"), (Kind::Pictures, "Pictures"), (Kind::Projects, "Projects")];
+    const ALL: [(Kind, &'static str); 6] = [(Kind::All, "All"), (Kind::Audio, "Audio"), (Kind::Video, "Video"), (Kind::Pictures, "Pictures"), (Kind::Projects, "Projects"), (Kind::SoundFonts, "SoundFonts")];
     fn takes(self, p: &Path) -> bool {
         let video = crate::video::is_video(p);
         match self {
@@ -48,6 +49,7 @@ impl Kind {
             Kind::Video => video,
             Kind::Pictures => crate::video::is_image(p),
             Kind::Projects => is_project(p),
+            Kind::SoundFonts => crate::soundfont::is_soundfont(p),
         }
     }
 }
@@ -107,7 +109,7 @@ impl FilesUi {
                                 return None;
                             }
                             let dir = p.is_dir();
-                            if !(dir || is_audio(&p) || is_project(&p) || crate::video::is_image(&p)) {
+                            if !(dir || crate::soundfont::is_soundfont(&p) || is_audio(&p) || is_project(&p) || crate::video::is_image(&p)) {
                                 return None;
                             }
                             let meta = e.metadata().ok();
@@ -145,6 +147,8 @@ enum Act {
     Preview(PathBuf),
     OpenProject(PathBuf),
     AddTracks(PathBuf),
+    /// Into a track's rack (None: a new track).
+    SoundFont(PathBuf, Option<u64>),
     /// An audio clip at the playhead: on this track (None: the selected one, else a new track).
     ToTrack(PathBuf, Option<u64>),
     /// Into a sampler: track, slot, sub-sampler (0 = the main one).
@@ -263,6 +267,7 @@ pub fn selected_sampler(d: &crate::daw::DawState) -> Option<(u64, u64, usize)> {
 pub fn view(app: &mut App, ui: &mut Ui) {
     let selected = selected_sampler(&app.daw);
     let track = app.daw.selected_track.and_then(|t| app.daw.project.track(t)).map(|t| t.name.clone());
+    let inst = app.daw.selected_track.and_then(|t| app.daw.project.track(t)).filter(|t| t.kind == crate::daw::project::TrackKind::Instrument).map(|t| (t.id, t.name.clone()));
     let samplers = sampler_spots(&app.daw);
     let audio_tracks: Vec<(u64, String)> = app.daw.project.tracks.iter().filter(|t| t.kind == crate::daw::project::TrackKind::Audio).map(|t| (t.id, t.name.clone())).collect();
     let places = app.prefs.browser_places.clone();
@@ -402,10 +407,13 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             let sel = f.selected.as_ref() == Some(path);
             let video = crate::video::is_video(path);
             let picture = crate::video::is_image(path);
+            let font = crate::soundfont::is_soundfont(path);
             let col = if e.dir {
                 pal::folder()
             } else if is_project(path) {
                 pal::good()
+            } else if font {
+                pal::accent()
             } else if video || picture {
                 pal::target()
             } else {
@@ -442,7 +450,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     Act::Go(path.clone())
                 } else if is_project(path) {
                     Act::OpenProject(path.clone())
-                } else if picture {
+                } else if picture || font {
                     continue;
                 } else {
                     Act::Select(path.clone())
@@ -452,6 +460,8 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 "Click: open. Right-click: more."
             } else if is_project(path) {
                 "Click: open the project. Right-click: add its tracks to this one, and more."
+            } else if font {
+                "A SoundFont or SFZ instrument: drag it onto a track, or right-click"
             } else if picture {
                 "A picture: drag it onto an instrument track to show it for that track's notes. Right-click: more."
             } else {
@@ -478,6 +488,15 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     }
                     if path.extension().is_some_and(|x| x == "karvus") && ui.button("Add its tracks to this project").hint("Like a track template: its tracks are added at the end").clicked() {
                         chosen = Some(Act::AddTracks(path.clone()));
+                    }
+                } else if font {
+                    if ui.button("New track with it").clicked() {
+                        chosen = Some(Act::SoundFont(path.clone(), None));
+                    }
+                    if let Some((id, name)) = &inst {
+                        if ui.button(format!("Add to “{name}” (selected)")).hint("Into its rack, next to what is there").clicked() {
+                            chosen = Some(Act::SoundFont(path.clone(), Some(*id)));
+                        }
                     }
                 } else {
                     if !picture {
@@ -640,6 +659,7 @@ fn run(app: &mut App, ui: &mut Ui, a: Act) {
             Ok(w) => app.daw.status = Some(format!("Added the project's tracks: {}", w.join("; "))),
             Err(e) => app.daw.status = Some(format!("Couldn't add its tracks: {e:#}")),
         },
+        Act::SoundFont(p, t) => app.daw.add_soundfont(p, t),
         Act::ToTrack(p, t) => {
             let at = app.daw.position_beats();
             // Some(0): a new track (no track has id 0)

@@ -12,6 +12,7 @@ use egui::{vec2, Color32, RichText, Sense, Ui};
 /// Width of a device card: built-ins with card layouts are wider.
 fn card_width(slot: &crate::daw::project::PluginSlot) -> f32 {
     match &slot.builtin {
+        Some(sh) if sh.desc.id == crate::plugins::builtin::graph::ID => 1000.0,
         Some(sh) if super::devpanel::wants(sh.desc) => 620.0,
         Some(sh) if matches!(sh.desc.id, "karvus.eq" | "karvus.spectrum" | "karvus.compressor") => 520.0,
         Some(_) => 380.0,
@@ -47,6 +48,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 ui.close();
             }
         });
+        super::chains::button(ui, &mut app.daw, crate::daw::ChainAt::Track(track), RichText::new("Chains"), false);
     });
     ui.add_space(2.0);
     let h = ui.available_height().max(120.0);

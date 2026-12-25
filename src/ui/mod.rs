@@ -37,6 +37,8 @@ pub mod widgets;
 /// at once (the tooltip itself still waits).
 pub trait HintExt {
     fn hint(self, text: impl Into<egui::WidgetText>) -> Self;
+    /// A menu button's menu, open from the start when `KARVUS_MENU` names it (screenshots).
+    fn shown_open(self, name: &str) -> Self;
 }
 
 impl HintExt for egui::Response {
@@ -46,6 +48,25 @@ impl HintExt for egui::Response {
             set_hint(&self.ctx, t.text());
         }
         self.on_hover_text(t)
+    }
+    fn shown_open(self, name: &str) -> Self {
+        static WANTED: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| std::env::var("KARVUS_MENU").ok());
+        if WANTED.as_deref() == Some(name) {
+            let id = egui::Id::NULL.with(("shown_open", name));
+            // (once the window has settled)
+            let n = self.ctx.data_mut(|d| {
+                let n = d.get_temp_mut_or_default::<u32>(id);
+                *n += 1;
+                *n
+            });
+            if n < 30 {
+                self.ctx.request_repaint();
+            }
+            if n == 30 {
+                egui::Popup::open_id(&self.ctx, egui::Popup::default_response_id(&self));
+            }
+        }
+        self
     }
 }
 

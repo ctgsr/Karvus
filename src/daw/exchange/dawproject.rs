@@ -688,10 +688,11 @@ impl<'a> Reader<'_, '_, 'a> {
                 if !(0.0..=127.0).contains(&key) || len <= 0.0 {
                     continue;
                 }
-                if x.first_element_child().is_some() {
-                    self.b.lost("expression inside a note");
-                }
-                v.push(Note { start, len, key: key as u8, vel: (num(x, "vel").unwrap_or(0.787) * 127.0).round().clamp(1.0, 127.0) as u8, ..Default::default() });
+                let mut k = Note { start, len, key: key as u8, vel: (num(x, "vel").unwrap_or(0.787) * 127.0).round().clamp(1.0, 127.0) as u8, ..Default::default() };
+                let rel = (num(x, "rel").unwrap_or(0.0) * 127.0).round().clamp(0.0, 127.0) as u8;
+                k.rel = if rel == k.vel { 0 } else { rel };
+                self.note_curves(x, &mut k, c.frame.secs);
+                v.push(k);
             }
             v.sort_by(|a, b| a.start.total_cmp(&b.start));
             self.notes.insert(n.id(), (Arc::new(v), 0));
@@ -701,6 +702,48 @@ impl<'a> Reader<'_, '_, 'a> {
         if let Some(e) = self.notes.get_mut(&n.id()) {
             e.1 = pattern;
         }
+    }
+
+    /// What a note carries inside: its exact pitch and expression.
+    fn note_curves(&mut self, x: N<'a>, k: &mut Note, secs: bool) {
+        use crate::daw::bend::{Bend, Point, MAX_POINTS};
+        let mut b = Bend::default();
+        for p in x.descendants().filter(|p| p.has_tag_name("Points")).take(16) {
+            let what = child(p, "Target").and_then(|t| t.attribute("expression")).unwrap_or_default();
+            let unit = std::iter::successors(Some(p), |p| p.parent()).take(3).find_map(|p| p.attribute("timeUnit"));
+            if unit.map_or(secs, |u| u == "seconds") {
+                self.b.lost("note expression timed in seconds");
+                continue;
+            }
+            let mut out: Vec<Point> = Vec::new();
+            for q in kids(p).filter(|q| q.has_tag_name("RealPoint")).take(MAX_POINTS) {
+                let (Some(t), Some(v)) = (num(q, "time"), num(q, "value")) else { continue };
+                // (without another word a value holds until the next point)
+                if let Some(l) = out.last().copied().filter(|_| !matches!(q.prev_sibling_element().and_then(|q| q.attribute("interpolation")), Some("linear"))) {
+                    out.push(Point { t, ..l });
+                }
+                out.push(Point { t, semis: v as f32, curve: 0.0 });
+            }
+            match what {
+                "transpose" => b.points = out,
+                "pressure" => b.pressure = out,
+                "timbre" => b.slide = out,
+                "pan" => b.pan = out.into_iter().map(|p| Point { semis: p.semis * 2.0 - 1.0, ..p }).collect(),
+                _ => self.b.lost(format!("{} inside notes", if what.is_empty() { "automation" } else { what })),
+            }
+        }
+        // a pitch that stays the same is the note's own
+        if let Some(first) = b.points.first().copied() {
+            let near = first.semis - first.semis.round();
+            if b.points.iter().all(|p| p.semis == first.semis) {
+                k.set_pitch(k.key as f64 + first.semis as f64);
+                b.points.clear();
+            } else if near != 0.0 && first.semis.abs() <= 0.5 {
+                k.tune = first.semis * 100.0;
+                b.points.iter_mut().for_each(|p| p.semis -= first.semis);
+            }
+        }
+        k.bend = b.clean().map(Arc::new);
     }
 
     fn audio(&mut self, n: N<'a>, c: &Ctx) {

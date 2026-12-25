@@ -7,10 +7,12 @@
 //! Ctrl+C/X/V/D, Delete, Ctrl+A, Esc.
 
 use crate::ui::HintExt as _;
+use super::cclane::Lane;
 use super::{snap_beat, snap_combo, snap_floor, track_color};
 use crate::app::App;
 use crate::daw::notefn::NoteFn;
-use crate::daw::project::{ClipData, Note};
+use crate::daw::project::{ClipData, KeyScale, Note};
+use crate::daw::tuning::{degree_name, key_row, Fold, max_row, pitch_row, root_name, row_name, row_pitch, StepSet, EDOS, EDO_RANGE};
 use crate::daw::{DawState, NoteDrag, NoteDragKind};
 use crate::ui::theme::*;
 use egui::{pos2, vec2, Align2, Color32, Key, Modifiers, Rect, RichText, Sense, Stroke, Ui};
@@ -27,12 +29,12 @@ fn min_len(snap: f64) -> f64 {
     if snap > 0.0 { snap } else { 1.0 / 64.0 }
 }
 
-fn len_label(b: f64) -> String {
+pub(super) fn len_label(b: f64) -> String {
     let fr = [(4.0, "1 bar"), (2.0, "1/2"), (1.0, "1/4"), (0.5, "1/8"), (0.25, "1/16"), (0.125, "1/32"), (1.0 / 3.0, "1/8T"), (1.0 / 6.0, "1/16T")];
     fr.iter().find(|(v, _)| (v - b).abs() < 1e-6).map(|(_, l)| l.to_string()).unwrap_or_else(|| format!("{b:.3} beats"))
 }
 
-fn sort_notes(ns: &mut [Note]) {
+pub(super) fn sort_notes(ns: &mut [Note]) {
     ns.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal).then(a.key.cmp(&b.key)));
 }
 
@@ -40,7 +42,7 @@ const NOTES_TAG: &str = "karvus-notes:";
 
 /// Notes as clipboard text (JSON after a tag).
 fn notes_to_text(notes: &[Note]) -> String {
-    let plain: Vec<Note> = notes.iter().map(|n| Note { selected: false, ..*n }).collect();
+    let plain: Vec<Note> = notes.iter().map(|n| Note { selected: false, ..n.clone() }).collect();
     format!("{NOTES_TAG}{}", serde_json::to_string(&plain).unwrap_or_default())
 }
 
@@ -52,7 +54,7 @@ fn text_to_notes(t: &str) -> Option<Vec<Note>> {
 }
 
 /// Make the clip long enough for its notes (rounded up to a bar).
-fn grow_clip(d: &mut DawState, cid: u64) {
+pub(super) fn grow_clip(d: &mut DawState, cid: u64) {
     d.grow_clip(cid);
 }
 
@@ -63,10 +65,13 @@ fn fit_view(d: &mut DawState, cid: u64, width: f32, height: f32) {
     d.pr.px_per_beat = (width / len as f32).clamp(8.0, 800.0);
     d.pr.view_beat = 0.0;
     if let ClipData::Midi(ns) = &c.data {
-        if let (Some(lo), Some(hi)) = (ns.iter().map(|n| n.key).min(), ns.iter().map(|n| n.key).max()) {
-            let span = (hi - lo) as f32 + 5.0;
+        let ks = d.project.key_scale;
+        let fold = fold_of(&d.pr, &ks);
+        let rows = || ns.iter().map(|n| fold.line(ks.row_of(n)) as f32);
+        if let (Some(lo), Some(hi)) = (rows().reduce(f32::min), rows().reduce(f32::max)) {
+            let span = hi - lo + 5.0;
             d.pr.key_h = (height / span).clamp(6.0, 40.0);
-            d.pr.top_key = (hi as f32 + 3.0).min(128.0);
+            (d.pr.top_key, d.pr.edo) = ((hi.round() + 3.0).min(fold.line(max_row(ks.edo) as f64) as f32 + 1.0), ks.edo);
         }
     }
 }
@@ -74,7 +79,42 @@ fn fit_view(d: &mut DawState, cid: u64, width: f32, height: f32) {
 fn zoom_keys_at(d: &mut DawState, factor: f32, py_from_top: f32) {
     let k = d.pr.top_key - py_from_top / d.pr.key_h;
     d.pr.key_h = (d.pr.key_h * factor).clamp(6.0, 40.0);
-    d.pr.top_key = (k + py_from_top / d.pr.key_h).clamp(12.0, 128.0);
+    d.pr.top_key = in_view(d, k + py_from_top / d.pr.key_h);
+}
+
+/// A row for the top edge, kept so that there are keys to see.
+fn in_view(d: &DawState, top: f32) -> f32 {
+    let ks = d.project.key_scale;
+    let fold = fold_of(&d.pr, &ks);
+    top.clamp(fold.octave() as f32, fold.line(max_row(ks.edo) as f64) as f32 + 1.0)
+}
+
+/// Which rows show.
+fn fold_of(pr: &crate::daw::PianoRoll, ks: &KeyScale) -> Fold {
+    let steps = if pr.fold && ks.active() { ks.steps() } else { StepSet(0) };
+    Fold { steps, root: if steps.is_empty() { 0 } else { ks.root }, edo: ks.edo }
+}
+
+/// The rows moved by hand: every note by as many steps, so the intervals between them stay.
+fn move_rows(ks: &KeyScale, notes: &mut [Note], dir: i32, octave: bool) {
+    let by = |n: &Note| {
+        let at = ks.row_of(n).round() as i32;
+        if octave {
+            dir * ks.edo as i32
+        } else if ks.snap && ks.active() {
+            ks.step(at, dir) - at
+        } else {
+            dir
+        }
+    };
+    let moves: Vec<f64> = notes.iter().filter(|n| n.selected).map(|n| ks.row_of(n) + by(n) as f64).collect();
+    // at the edge of the keyboard all of them stay
+    if notes.iter().filter(|n| n.selected).any(|n| by(n) == 0) || moves.iter().any(|r| *r < 0.0 || *r > max_row(ks.edo) as f64) {
+        return;
+    }
+    for (n, r) in notes.iter_mut().filter(|n| n.selected).zip(moves) {
+        ks.set_row(n, r);
+    }
 }
 
 /// Note editing keys (called from the DAW shortcuts while the piano roll is open).
@@ -96,17 +136,20 @@ fn note_keys(d: &mut DawState, ui: &mut Ui) -> bool {
     let step = if d.pr.snap > 0.0 { d.pr.snap } else { 0.25 };
     use crate::ui::shortcuts::{on, Cmd};
     let mut consumed_d = false;
+    if on(ui, Cmd::RollPitch) {
+        d.pr.pitch = !d.pr.pitch;
+    }
 
     // copy / cut / paste / duplicate. Notes also go on the system clipboard as text, so they
     // paste into another project or another Karvus.
     if has_sel && on(ui, Cmd::Copy) {
-        d.pr.clipboard = d.selected_notes_mut().map(|n| n.iter().filter(|n| n.selected).copied().collect()).unwrap_or_default();
+        d.pr.clipboard = d.selected_notes_mut().map(|n| n.iter().filter(|n| n.selected).cloned().collect()).unwrap_or_default();
         d.pr.last_paste = None;
         ui.ctx().copy_text(notes_to_text(&d.pr.clipboard));
         d.status = Some(format!("Copied {} notes", d.pr.clipboard.len()));
     }
     if has_sel && on(ui, Cmd::Cut) {
-        d.pr.clipboard = d.selected_notes_mut().map(|n| n.iter().filter(|n| n.selected).copied().collect()).unwrap_or_default();
+        d.pr.clipboard = d.selected_notes_mut().map(|n| n.iter().filter(|n| n.selected).cloned().collect()).unwrap_or_default();
         d.pr.last_paste = None;
         ui.ctx().copy_text(notes_to_text(&d.pr.clipboard));
         d.push_undo();
@@ -163,7 +206,7 @@ fn note_keys(d: &mut DawState, ui: &mut Ui) -> bool {
         consumed_d = true;
         d.push_undo();
         if let Some(ns) = d.selected_notes_mut() {
-            let sel: Vec<Note> = ns.iter().filter(|n| n.selected).copied().collect();
+            let sel: Vec<Note> = ns.iter().filter(|n| n.selected).cloned().collect();
             let a = sel.iter().map(|n| n.start).fold(f64::MAX, f64::min);
             let b = sel.iter().map(|n| n.start + n.len).fold(0.0, f64::max);
             let span = ((b - a) / step).ceil().max(1.0) * step;
@@ -228,17 +271,16 @@ fn note_keys(d: &mut DawState, ui: &mut Ui) -> bool {
         let ks = d.project.key_scale;
         let mut audition = None;
         if let Some(ns) = d.selected_notes_mut() {
-            let dk: i32 = if up { if shift { 12 } else { 1 } } else if down { if shift { -12 } else { -1 } } else { 0 };
+            if up || down {
+                move_rows(&ks, ns, if up { 1 } else { -1 }, shift);
+                audition = ns.iter().filter(|n| n.selected && !n.slide).map(|n| n.pitch()).last();
+            }
             let min_start = ns.iter().filter(|n| n.selected).map(|n| n.start).fold(f64::MAX, f64::min);
             for n in ns.iter_mut().filter(|n| n.selected) {
-                if dk != 0 {
-                    n.key = if ks.snap && ks.active() && !shift { ks.step(n.key as i32, dk) } else { (n.key as i32 + dk).clamp(0, 127) } as u8;
-                    audition = Some(n.key);
-                }
                 if shift && (left || right) {
                     // length
                     let l = if right { n.len + step } else { n.len - step };
-                    n.len = l.max(min_len(step));
+                    n.stretch_to(l.max(min_len(step)));
                 } else if left {
                     n.start -= step.min(min_start);
                 } else if right {
@@ -247,12 +289,9 @@ fn note_keys(d: &mut DawState, ui: &mut Ui) -> bool {
             }
             sort_notes(ns);
         }
-        if let (Some(k), Some(tid)) = (audition, d.project.clip(cid).map(|(t, _)| t.id)) {
-            if let Some(old) = d.pr.sounding.take() {
-                d.live_note(tid, old, false);
-            }
-            d.live_note(tid, k, true);
-            d.pr.sounding = Some(k);
+        if let (Some(p), Some(tid)) = (audition, d.project.clip(cid).map(|(t, _)| t.id)) {
+            d.sound_note(None);
+            d.sound_note(Some((tid, p)));
             d.pr.key_release_at = Some(ui.input(|i| i.time) + 0.18);
         }
         grow_clip(d, cid);
@@ -284,9 +323,7 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
     // timed release of arrow-key auditions
     if let Some(t) = d.pr.key_release_at {
         if ui.input(|i| i.time) >= t && d.pr.drag.is_none() {
-            if let Some(k) = d.pr.sounding.take() {
-                d.live_note(track_id, k, false);
-            }
+            d.sound_note(None);
             d.pr.key_release_at = None;
         } else {
             ui.ctx().request_repaint();
@@ -296,26 +333,59 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
     if super::frozen_banner(d, ui, track_id) {
         ui.disable();
     }
-    toolbar(d, ui, cid, track_col, clip_len - offset);
+    if d.pr.show && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        d.pr.show = false;
+    }
+    let show = d.pr.show;
+    if !show {
+        toolbar(d, ui, cid, track_col, clip_len - offset);
+    }
+    if d.pr.pitch && !show {
+        super::pitchlines::toolbar(d, ui, cid);
+    }
+    if !show {
+        super::chordbar::bar(d, ui, cid);
+    }
     // the tool panels scroll in a short dock, leaving the roll its room
-    if d.pr.tool.is_some() || d.pr.notation.is_some() {
+    if !show && (d.pr.tool.is_some() || d.pr.notation.is_some() || d.pr.maker.is_some()) {
         let room = (ui.available_height() - 160.0).max(56.0);
         egui::ScrollArea::vertical().id_salt("pr_tool_panels").max_height(room).auto_shrink([false, true]).show(ui, |ui| {
             tool_panel(d, ui, cid);
             notation_panel(d, ui, cid);
+            super::maker::panel(d, ui, cid);
         });
     }
 
     let full = ui.available_rect_before_wrap();
     // never shorter than the ruler and the velocity lane (that would draw them over the panels)
-    let full = Rect::from_min_size(full.min, vec2(full.width(), full.height().max(RULER_H + VEL_H + 24.0)));
+    // (curves need more room than velocities, where there is some)
+    let vel_h = if d.pr.lane.is_curve() { (full.height() * 0.25).clamp(VEL_H, 110.0) } else { VEL_H };
+    let strip_h = if d.pr.chord_names { super::chordbar::STRIP_H } else { 0.0 };
+    let full = Rect::from_min_size(full.min, vec2(full.width(), full.height().max(RULER_H + strip_h + vel_h + 24.0)));
     let ruler = Rect::from_min_max(pos2(full.left() + KEYS_W, full.top()), pos2(full.right(), full.top() + RULER_H));
-    let keys = Rect::from_min_max(pos2(full.left(), full.top() + RULER_H), pos2(full.left() + KEYS_W, full.bottom() - VEL_H));
-    let grid = Rect::from_min_max(pos2(full.left() + KEYS_W, full.top() + RULER_H), pos2(full.right(), full.bottom() - VEL_H));
-    let vel = Rect::from_min_max(pos2(full.left() + KEYS_W, full.bottom() - VEL_H), full.max);
+    let keys = Rect::from_min_max(pos2(full.left(), full.top() + RULER_H + strip_h), pos2(full.left() + KEYS_W, full.bottom() - vel_h));
+    let grid = Rect::from_min_max(pos2(full.left() + KEYS_W, full.top() + RULER_H + strip_h), pos2(full.right(), full.bottom() - vel_h));
+    let vel = Rect::from_min_max(pos2(full.left() + KEYS_W, full.bottom() - vel_h), full.max);
     ui.allocate_rect(full, Sense::hover());
     #[cfg(test)]
-    ui.ctx().data_mut(|m| m.insert_temp(egui::Id::NULL.with("pr_test_grid_top"), grid.top()));
+    ui.ctx().data_mut(|m| {
+        m.insert_temp(egui::Id::NULL.with("pr_test_grid_top"), grid.top());
+        m.insert_temp(egui::Id::NULL.with("pr_test_lane_h"), vel_h);
+        m.insert_temp(egui::Id::NULL.with("pr_test_lane_gap"), 700.0 - vel.bottom());
+    });
+
+    // rows are steps of the song's tuning; when it changes (also by undo), the pitch in the middle stays there
+    let ks = d.project.key_scale;
+    let fold = fold_of(&d.pr, &ks);
+    let shown = Fold { edo: d.pr.edo, ..d.pr.shown_fold };
+    if shown != fold {
+        let half = grid.height() / d.pr.key_h * 0.5;
+        let middle = shown.row((d.pr.top_key - half) as f64) * ks.edo as f64 / d.pr.edo.max(1) as f64;
+        d.pr.top_key = in_view(d, fold.line(middle) as f32 + half);
+        d.pr.edo = ks.edo;
+        d.pr.shown_fold = fold;
+    }
+    let (edo, last_row) = (ks.edo as i32, max_row(ks.edo));
 
     // scroll / zoom: wheel = keys, Shift+wheel = time, Ctrl+wheel = time zoom, Alt+wheel = key zoom
     if ui.rect_contains_pointer(full) {
@@ -333,7 +403,7 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
             let dx = if shift { scroll.y + scroll.x } else { scroll.x };
             d.pr.view_beat = (d.pr.view_beat - (dx / d.pr.px_per_beat) as f64).max(0.0);
         } else if scroll.y != 0.0 {
-            d.pr.top_key = (d.pr.top_key + scroll.y / d.pr.key_h).clamp(12.0, 128.0);
+            d.pr.top_key = in_view(d, d.pr.top_key + scroll.y / d.pr.key_h);
         }
     }
     let ppb = d.pr.px_per_beat;
@@ -342,13 +412,18 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
     let vb = d.pr.view_beat;
     let x_of = move |b: f64| grid.left() + ((b - vb) as f32) * ppb;
     let beat_of = move |x: f32| vb + ((x - grid.left()) / ppb) as f64;
-    let y_of = move |k: i32| grid.top() + (top_key - k as f32 - 1.0) * kh;
-    let key_of = move |y: f32| (top_key - (y - grid.top()) / kh).floor() as i32;
+    let y_of = move |k: i32| grid.top() + (top_key - fold.line(k as f64) as f32 - 1.0) * kh;
+    let key_of = move |y: f32| fold.row((top_key - (y - grid.top()) / kh).floor() as f64).round() as i32;
     let (shift, ctrl, alt) = ui.input(|i| (i.modifiers.shift, i.modifiers.command, i.modifiers.alt));
     // Shift / Alt: no snapping (Shift+click still adds to the selection)
     let free = alt || shift;
     let snap = if free { 0.0 } else { d.pr.snap };
     let mlen = min_len(snap);
+
+    if d.pr.chord_names {
+        let notes = d.selected_notes_mut().map(|n| n.clone()).unwrap_or_default();
+        super::chordbar::strip(d, ui, Rect::from_min_max(pos2(grid.left(), grid.top() - strip_h), grid.right_top()), &notes, x_of, beat_of);
+    }
 
     // ---------------------------------------------------------------- background
     let painter = ui.painter_at(grid);
@@ -356,18 +431,19 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
     let veil = backdrop::draw(&painter, grid, backdrop::Place::PianoRoll);
     let theme = current();
     let kmin = key_of(grid.bottom()).max(0);
-    let kmax = key_of(grid.top()).min(127);
+    let kmax = key_of(grid.top()).min(last_row);
     let hover_key = ui.input(|i| i.pointer.hover_pos()).filter(|p| grid.contains(*p)).map(|p| key_of(p.y));
-    for k in kmin..=kmax {
+    let scale = ks.active().then(|| ks.steps());
+    for k in (kmin..=kmax).filter(|k| fold.shows(*k)) {
         let y = y_of(k);
         let r = Rect::from_min_size(pos2(grid.left(), y), vec2(grid.width(), kh));
-        let mut fill = if is_black(k) { pal::row_black() } else { pal::row_white() };
-        let ks = d.project.key_scale;
-        if ks.active() {
+        let mut fill = if is_black_row(k, ks.edo) { pal::row_black() } else { pal::row_white() };
+        if scale.is_some() {
             // scale rows lit, others dark, the root tinted
-            fill = if (k - ks.root as i32).rem_euclid(12) == 0 {
+            let step = (k - ks.root as i32).rem_euclid(edo);
+            fill = if step == 0 {
                 pal::row_root()
-            } else if ks.contains(k) {
+            } else if scale.is_some_and(|s| s.has(step)) {
                 pal::row_scale()
             } else {
                 pal::row_off()
@@ -377,10 +453,12 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
             fill = pal::row_hover();
         }
         painter.rect_filled(r, 0.0, fill.gamma_multiply(veil));
-        if k % 12 == 0 {
+        if k % edo == 0 {
             painter.line_segment([pos2(grid.left(), r.bottom()), pos2(grid.right(), r.bottom())], Stroke::new(lw(1.0), pal::octave_line()));
         }
     }
+    let axes = super::pitchlines::Axes { grid, view_beat: vb, ppb, top_key, key_h: kh, edo: ks.edo, fold };
+    super::behind::draw(d, &painter, &axes, clip_start);
     let bpb = d.project.tempo().bar_len(clip_start);
     let sub = if d.pr.snap > 0.0 && d.pr.snap as f32 * ppb > 6.0 { d.pr.snap } else if ppb > 12.0 { 1.0 } else { bpb };
     let mut b = snap_floor(vb, sub);
@@ -420,7 +498,7 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
     let sub_names: Vec<String> = d.project.track(track_id).and_then(|t| t.instruments.iter().find_map(|s| s.sampler())).map(|s| (1..=s.subs.len()).map(|i| s.unit_name(i)).collect()).unwrap_or_default();
     // the texts of the track's first sampler's syllables
     let syl_names: Vec<String> = d.project.track(track_id).and_then(|t| t.instruments.iter().find_map(|s| s.sampler())).map(|s| s.settings.syllables.iter().map(|y| y.text.clone()).collect()).unwrap_or_default();
-    let note_rect = |n: &Note| Rect::from_min_size(pos2(x_of(n.start), y_of(n.key as i32)), vec2(((n.len as f32) * ppb).max(4.0), kh));
+    let note_rect = |n: &Note| Rect::from_min_size(pos2(x_of(n.start), grid.top() + (top_key - fold.line(ks.row_of(n)) as f32 - 1.0) * kh), vec2(((n.len as f32) * ppb).max(4.0), kh));
     // 0 body, 1 left edge, 2 right edge
     let hit = |p: egui::Pos2| -> Option<(usize, u8)> {
         notes.iter().enumerate().rev().find(|(_, n)| note_rect(n).expand2(vec2(2.0, 0.0)).contains(p)).map(|(i, n)| {
@@ -432,9 +510,25 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
             (i, zone)
         })
     };
-    for n in &notes {
+    if let Some(line) = d.pr.traced.get(&cid).filter(|_| d.pr.show_traced) {
+        super::pitchlines::draw_traced(&painter, line, &axes);
+    }
+    if d.pr.ghosts {
+        ghosts(d, &painter, track_id, clip_start, &axes);
+    }
+    super::rollview::trigger_marks(d, &painter, cid, &axes);
+    let bass = if d.pr.colours == super::rollview::Colours::Interval { super::rollview::basses(&notes) } else { Vec::new() };
+    let arts: Vec<String> = d.project.track(track_id).map(|t| t.arts.iter().map(|a| a.name.clone()).collect()).unwrap_or_default();
+    for (i, n) in notes.iter().enumerate() {
         let r = note_rect(n);
         if !r.intersects(grid) {
+            continue;
+        }
+        let track_col = d.pr.colours.of(n, bass.get(i).copied(), &ks).unwrap_or(track_col);
+        if n.mute {
+            // (only its outline)
+            let c = if n.selected { pal::note_selected() } else { track_col.gamma_multiply(0.45) };
+            painter.rect_stroke(r.shrink2(vec2(0.0, 0.5)), theme.style.note_corner.min(kh * 0.5), Stroke::new(lw(1.0), c), egui::StrokeKind::Inside);
             continue;
         }
         let v = n.vel as f32 / 127.0;
@@ -456,6 +550,9 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
         if theme.style.note == NoteLook::Gloss {
             crate::ui::parts::gloss(&painter, rr, round);
         }
+        if let super::rollview::Colours::Expr(e) = d.pr.colours {
+            super::rollview::expression(&painter, n, rr.intersect(grid), &axes, e, d.pr.widths);
+        }
         // length handle strip
         if r.width() > 10.0 {
             painter.rect_filled(Rect::from_min_max(pos2(rr.right() - 3.0, rr.top() + 1.0), pos2(rr.right() - 1.0, rr.bottom() - 1.0)), cr(1.0), Color32::from_black_alpha(90));
@@ -476,6 +573,12 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
             painter.with_clip_rect(br).galley(br.left_center() + vec2(2.0, -g.size().y * 0.5), g, Color32::WHITE);
             name_w = br.width() + 2.0;
         }
+        if let Some(a) = (n.art as usize).checked_sub(1).and_then(|a| arts.get(a)).filter(|_| r.width() > 40.0 && kh >= 10.0) {
+            let g = painter.layout_no_wrap(a.clone(), fid((kh * 0.6).min(10.0)), pal::note_text());
+            if r.width() > g.size().x + name_w + 34.0 {
+                painter.galley(pos2(rr.right() - g.size().x - 6.0, rr.top() + 1.0), g, pal::note_text());
+            }
+        }
         if n.sub > 0 {
             // the sub-sampler: a strip in its colour along the bottom, and its name
             let sc = sub_color(n.sub);
@@ -488,9 +591,10 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
             }
         }
         if r.width() > 26.0 + name_w && kh >= 10.0 {
-            painter.text(r.left_center() + vec2(3.0 + name_w, 0.0), Align2::LEFT_CENTER, conv.midi_to_name(n.key as i32), fid((kh * 0.7).min(11.0)), if hollow { fill } else { pal::note_text() });
+            painter.text(r.left_center() + vec2(3.0 + name_w, 0.0), Align2::LEFT_CENTER, note_name(n, &ks, conv), fid((kh * 0.7).min(11.0)), if hollow { fill } else { pal::note_text() });
         }
     }
+    super::pitchlines::draw(&painter, &notes, &axes, clip_bps(d, cid), d.pr.pitch);
     let ph = d.position_beats() - clip_start;
     if ph >= 0.0 && ph <= clip_len {
         let x = x_of(ph);
@@ -506,8 +610,20 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
     });
     let press_here = origin.map(|o| grid.contains(o)).unwrap_or(false) && resp.contains_pointer() || resp.is_pointer_button_down_on();
 
+    // pitch lines take the pointer while Pitch is on (Ctrl+drag still selects)
+    let lines = d.pr.pitch;
+    let own_box = d.pr.lines.tool != super::linetools::Tool::Draw;
+    if lines && d.pr.drag.is_none() && d.pr.box_sel.is_none() {
+        let over = press_here || resp.hovered();
+        if own_box {
+            let playing = d.engine.shared.is_playing().then(|| d.position_beats() - clip_start);
+            super::linetools::interact(d, ui, &notes, &axes, over, playing, &painter);
+        } else if d.pr.line_drag.is_some() || !super::linetools::vibrato(d, ui, &notes, &axes, over, &painter) {
+            super::pitchlines::interact(d, ui, &notes, &axes, over, &painter);
+        }
+    }
     // hover: cursor + ghost note
-    if d.pr.drag.is_none() && d.pr.box_sel.is_none() {
+    if !lines && d.pr.drag.is_none() && d.pr.box_sel.is_none() {
         if let Some(p) = resp.hover_pos() {
             match hit(p) {
                 Some((_, 1 | 2)) => ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal),
@@ -515,10 +631,10 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
                 None if !ctrl => {
                     let k = key_of(p.y);
                     let s = snap_floor(beat_of(p.x), snap).max(0.0);
-                    if (0..128).contains(&k) && s < clip_len {
+                    if (0..=last_row).contains(&k) && s < clip_len {
                         let r = Rect::from_min_size(pos2(x_of(s), y_of(k)), vec2(((d.pr.last_len as f32) * ppb).max(4.0), kh));
                         painter.rect_stroke(r.shrink2(vec2(0.0, 0.5)), cr(2.0), Stroke::new(lw(1.0), track_col.gamma_multiply(0.7)), egui::StrokeKind::Inside);
-                        painter.text(r.left_center() + vec2(3.0, 0.0), Align2::LEFT_CENTER, conv.midi_to_name(k), fid((kh * 0.7).min(11.0)), track_col.gamma_multiply(0.8));
+                        painter.text(r.left_center() + vec2(3.0, 0.0), Align2::LEFT_CENTER, row_name(k, ks.edo, conv), fid((kh * 0.7).min(11.0)), track_col.gamma_multiply(0.8));
                     }
                 }
                 None => ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair),
@@ -527,11 +643,15 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
     }
 
     // press: decided at the exact press position (not after the drag threshold)
-    if pressed_l && press_here && d.pr.drag.is_none() {
+    if lines {
+        if pressed_l && press_here && ctrl && d.pr.line_drag.is_none() && !d.pr.lines.busy() {
+            d.pr.box_sel = origin.map(|p| (p, p));
+        }
+    } else if pressed_l && press_here && d.pr.drag.is_none() {
         if let Some(p) = origin {
             match hit(p) {
                 Some((i, zone)) => {
-                    let n0 = notes[i];
+                    let n0 = notes[i].clone();
                     let mut idx = i;
                     let mut dup_from = None;
                     if let Some(ns) = d.selected_notes_mut() {
@@ -547,7 +667,7 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
                         d.push_undo();
                         if let Some(ns) = d.selected_notes_mut() {
                             let before = ns.len();
-                            let sel: Vec<(usize, Note)> = ns.iter().copied().enumerate().filter(|(_, n)| n.selected).collect();
+                            let sel: Vec<(usize, Note)> = ns.iter().cloned().enumerate().filter(|(_, n)| n.selected).collect();
                             for n in ns.iter_mut() {
                                 n.selected = false;
                             }
@@ -555,14 +675,14 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
                                 if *j == i {
                                     idx = ns.len();
                                 }
-                                ns.push(*n);
+                                ns.push(n.clone());
                             }
                             dup_from = Some(before);
                         }
                     }
                     let ns = d.selected_notes_mut().map(|n| n.clone()).unwrap_or_default();
-                    let mut orig: Vec<(usize, Note)> = vec![(idx, ns[idx])];
-                    orig.extend(ns.iter().copied().enumerate().filter(|(j, n)| n.selected && *j != idx));
+                    let mut orig: Vec<(usize, Note)> = vec![(idx, ns[idx].clone())];
+                    orig.extend(ns.iter().cloned().enumerate().filter(|(j, n)| n.selected && *j != idx));
                     let kind = match zone {
                         1 => NoteDragKind::ResizeLeft,
                         2 => NoteDragKind::ResizeRight,
@@ -575,20 +695,38 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
                     if !n0.slide {
                         d.pr.syl = n0.syl;
                         d.pr.sub = n0.sub;
+                        d.pr.art = n0.art;
                     }
                     if zone == 0 && !n0.slide {
-                        d.live_note(track_id, n0.key, true);
-                        d.pr.sounding = Some(n0.key);
+                        d.sound_note(Some((track_id, n0.pitch())));
                     }
                 }
                 None if ctrl => d.pr.box_sel = Some((p, p)),
                 None => {
                     let k = key_of(p.y);
-                    let k = if (0..128).contains(&k) { d.project.key_scale.snap_key(k) } else { k };
+                    let k = if (0..=last_row).contains(&k) { ks.snap_key(k) } else { k };
                     let start = snap_floor(beat_of(p.x), snap).max(0.0);
-                    if (0..128).contains(&k) && start < clip_len {
+                    if d.pr.chords.on && !d.pr.slide && (0..=last_row).contains(&k) && start < clip_len {
+                        // a chord, which can be dragged on
+                        let like = Note { len: d.pr.last_len, vel: d.pr.last_vel, selected: true, art: d.pr.art, syl: d.pr.syl, sub: d.pr.sub, ..Default::default() };
+                        let new = d.pr.chords.stamp.notes(k, start, &like, &ks);
+                        if !new.is_empty() {
+                            d.push_undo();
+                            let mut from = 0;
+                            if let Some(ns) = d.selected_notes_mut() {
+                                ns.iter_mut().for_each(|n| n.selected = false);
+                                from = ns.len();
+                                ns.extend(new.iter().cloned());
+                            }
+                            d.snap_dirty = true;
+                            d.sound_note(Some((track_id, new[0].pitch())));
+                            let orig = new.into_iter().enumerate().map(|(i, n)| (from + i, n)).collect();
+                            d.pr.drag = Some(NoteDrag { kind: NoteDragKind::Move, start_beat: beat_of(p.x), start_key: k as f64, orig, moved: true, dup_from: None });
+                        }
+                    } else if (0..=last_row).contains(&k) && start < clip_len {
                         d.push_undo();
-                        let n = Note { start, len: d.pr.last_len, key: k as u8, vel: d.pr.last_vel, selected: true, slide: d.pr.slide, syl: if d.pr.slide { 0 } else { d.pr.syl }, sub: if d.pr.slide { 0 } else { d.pr.sub }, ..Default::default() };
+                        let mut n = Note { start, len: d.pr.last_len, vel: d.pr.last_vel, selected: true, slide: d.pr.slide, art: if d.pr.slide { 0 } else { d.pr.art }, syl: if d.pr.slide { 0 } else { d.pr.syl }, sub: if d.pr.slide { 0 } else { d.pr.sub }, ..Default::default() };
+                        n.set_pitch(row_pitch(k, ks.edo));
                         let mut idx = 0;
                         if let Some(ns) = d.selected_notes_mut() {
                             if !shift {
@@ -596,19 +734,18 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
                                     n.selected = false;
                                 }
                             }
-                            ns.push(n);
+                            ns.push(n.clone());
                             idx = ns.len() - 1;
                         }
                         d.snap_dirty = true;
-                        d.live_note(track_id, k as u8, true);
-                        d.pr.sounding = Some(k as u8);
+                        d.sound_note(Some((track_id, row_pitch(k, ks.edo))));
                         d.pr.drag = Some(NoteDrag { kind: NoteDragKind::Draw, start_beat: beat_of(p.x), start_key: k as f64, orig: vec![(idx, n)], moved: true, dup_from: None });
                     }
                 }
             }
         }
     }
-    if pressed_r && press_here && d.pr.drag.is_none() {
+    if !lines && pressed_r && press_here && d.pr.drag.is_none() {
         d.push_undo();
         d.pr.drag = Some(NoteDrag { kind: NoteDragKind::Erase, start_beat: 0.0, start_key: 0.0, orig: Vec::new(), moved: true, dup_from: None });
     }
@@ -625,7 +762,7 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
                 }
                 d.snap_dirty = true;
             }
-        } else if let Some(&(_, anchor)) = drag.orig.first() {
+        } else if let Some((_, anchor)) = drag.orig.first().cloned() {
             let db = beat_of(p.x) - drag.start_beat;
             let dk = key_of(p.y) as f64 - drag.start_key;
             let moving = db.abs() * ppb as f64 > 2.0 || dk != 0.0;
@@ -637,28 +774,30 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
                     }
                 }
                 let min_start = drag.orig.iter().map(|(_, o)| o.start).fold(f64::MAX, f64::min);
-                let mut new_key = None;
-                let ks = d.project.key_scale;
+                let mut new_pitch = None;
                 if let Some(ns) = d.selected_notes_mut() {
                     match drag.kind {
                         NoteDragKind::Move => {
                             let delta = (snap_beat(anchor.start + db, snap) - anchor.start).max(-min_start);
-                            let kmin = drag.orig.iter().map(|(_, o)| o.key as f64).fold(127.0, f64::min);
-                            let kmax = drag.orig.iter().map(|(_, o)| o.key as f64).fold(0.0, f64::max);
-                            let mut dk = dk.clamp(-kmin, 127.0 - kmax);
+                            // whole steps, so that notes between the rows stay as far off them
+                            let rows = || drag.orig.iter().map(|(_, o)| ks.row_of(o));
+                            let (lo, hi) = (rows().fold(f64::MAX, f64::min).floor(), rows().fold(0.0, f64::max).ceil());
+                            let limit = |dk: f64| dk.clamp(-lo, (last_row as f64 - hi).max(-lo));
+                            let mut dk = limit(dk);
+                            let at = ks.row_of(&anchor).round();
                             if !free {
-                                let target = ks.snap_key(anchor.key as i32 + dk as i32);
-                                dk = (target - anchor.key as i32) as f64;
-                                dk = dk.clamp(-kmin, 127.0 - kmax);
+                                dk = limit(ks.snap_key((at + dk) as i32) as f64 - at);
                             }
                             for (i, o) in &drag.orig {
                                 if let Some(n) = ns.get_mut(*i) {
                                     n.start = o.start + delta;
-                                    n.key = (o.key as f64 + dk) as u8;
+                                    ks.set_row(n, ks.row_of(o) + dk);
                                 }
                             }
-                            new_key = Some((anchor.key as f64 + dk) as u8);
-                            drag_label = Some(format!("{} · beat {:.2}", conv.midi_to_name(new_key.unwrap() as i32), anchor.start + delta + 1.0));
+                            let mut to = anchor.clone();
+                            ks.set_row(&mut to, ks.row_of(&anchor) + dk);
+                            new_pitch = Some(to.pitch());
+                            drag_label = Some(format!("{} · beat {:.2}", note_name(&to, &ks, conv), anchor.start + delta + 1.0));
                         }
                         NoteDragKind::ResizeRight | NoteDragKind::Draw => {
                             let end = anchor.start + anchor.len;
@@ -672,7 +811,9 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
                             };
                             for (i, o) in &drag.orig {
                                 if let Some(n) = ns.get_mut(*i) {
-                                    n.len = (o.len + delta).max(mlen);
+                                    n.len = o.len;
+                                    n.bend.clone_from(&o.bend);
+                                    n.stretch_to((o.len + delta).max(mlen));
                                 }
                             }
                             let l = (anchor.len + delta).max(mlen);
@@ -684,7 +825,10 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
                                 if let Some(n) = ns.get_mut(*i) {
                                     let end = o.start + o.len;
                                     n.start = (o.start + delta).min(end - mlen).max(0.0);
-                                    n.len = end - n.start;
+                                    let len = end - n.start;
+                                    n.len = o.len;
+                                    n.bend.clone_from(&o.bend);
+                                    n.stretch_to(len);
                                 }
                             }
                             let l = (anchor.len - delta).max(mlen);
@@ -693,14 +837,8 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
                         NoteDragKind::Erase => {}
                     }
                 }
-                if let Some(k) = new_key {
-                    if d.pr.sounding != Some(k) {
-                        if let Some(old) = d.pr.sounding.take() {
-                            d.live_note(track_id, old, false);
-                        }
-                        d.live_note(track_id, k, true);
-                        d.pr.sounding = Some(k);
-                    }
+                if new_pitch.is_some() {
+                    d.sound_note(new_pitch.map(|p| (track_id, p)));
                 }
                 d.snap_dirty = true;
             }
@@ -737,17 +875,15 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
     if !any_down && (d.pr.drag.is_some() || d.pr.box_sel.is_some()) {
         let drag = d.pr.drag.take();
         d.pr.box_sel = None;
-        if let Some(k) = d.pr.sounding.take() {
-            d.live_note(track_id, k, false);
-        }
+        d.sound_note(None);
         if let Some(dr) = &drag {
             if let (Some(before), Some(ns)) = (dr.dup_from, d.selected_notes_mut()) {
                 // Ctrl+click without moving: drop the copies again
-                let moved = dr.orig.iter().any(|(i, o)| ns.get(*i).map(|n| n.start != o.start || n.key != o.key).unwrap_or(false));
+                let moved = dr.orig.iter().any(|(i, o)| ns.get(*i).map(|n| n.start != o.start || n.pitch() != o.pitch()).unwrap_or(false));
                 if !moved {
                     ns.truncate(before);
                     for (_, o) in &dr.orig {
-                        if let Some(n) = ns.iter_mut().find(|n| n.start == o.start && n.key == o.key) {
+                        if let Some(n) = ns.iter_mut().find(|n| n.start == o.start && n.pitch() == o.pitch()) {
                             n.selected = true;
                         }
                     }
@@ -775,11 +911,11 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
             let dt = ui.input(|i| i.stable_dt).min(0.1);
             let mut moved = super::arrange::edge_scroll(&mut d.pr.view_beat, ppb, p.x, grid.left(), grid.right(), dt);
             let zone = 20.0;
-            if p.y < grid.top() + zone && d.pr.top_key < 128.0 {
-                d.pr.top_key = (d.pr.top_key + ((grid.top() + zone - p.y) * 0.4).min(60.0) * dt).min(128.0);
+            if p.y < grid.top() + zone && d.pr.top_key < in_view(d, f32::MAX) {
+                d.pr.top_key = (d.pr.top_key + ((grid.top() + zone - p.y) * 0.4).min(60.0) * dt).min(in_view(d, f32::MAX));
                 moved = true;
             } else if p.y > grid.bottom() - zone && d.pr.top_key - grid.height() / kh > 0.0 {
-                d.pr.top_key = (d.pr.top_key - ((p.y - (grid.bottom() - zone)) * 0.4).min(60.0) * dt).max(12.0);
+                d.pr.top_key = (d.pr.top_key - ((p.y - (grid.bottom() - zone)) * 0.4).min(60.0) * dt).max(in_view(d, 0.0));
                 moved = true;
             }
             if moved {
@@ -791,15 +927,67 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
     if d.follow && d.engine.shared.is_playing() && !any_down {
         let ph = d.position_beats() - clip_start;
         if ph >= 0.0 && ph <= clip_len {
-            let x = x_of(ph);
-            if x > grid.right() - 30.0 || x < grid.left() {
-                d.pr.view_beat = (ph - 0.5).max(0.0);
-            }
+            d.pr.camera.go(d, ui, &axes, &notes, ph);
+        }
+    }
+    if show {
+        lit(d, ui, &painter, &notes, &axes, clip_start, track_col);
+    } else if d.pr.shadows && super::pitchlines::bends_together(d, cid) {
+        let bps = d.project.tempo().bpm(clip_start) / 60.0;
+        for (_, line) in super::rollview::shadows(&notes, bps, axes.beat(grid.left()), axes.beat(grid.right())) {
+            let line: Vec<egui::Pos2> = line.into_iter().map(|q| axes.at(q.0, q.1)).collect();
+            painter.extend(egui::Shape::dashed_line(&line, Stroke::new(lw(1.5), pal::warn().gamma_multiply(0.7)), 5.0, 4.0));
         }
     }
 
     keys_ui(d, ui, keys, kmin, kmax, y_of, key_of, track_id, conv);
-    velocity_ui(d, ui, vel, full, &notes, x_of, track_col);
+    match d.pr.lane {
+        Lane::Expr(e) => super::exprlane::draw(d, ui, vel, &notes, cid, e, track_col),
+        Lane::Cc(c) => super::cclane::draw(d, ui, vel, cid, c, track_col),
+        l => velocity_ui(d, ui, vel, &notes, x_of, track_col, l == Lane::Release),
+    }
+    super::exprlane::menu(d, ui, Rect::from_min_max(pos2(full.left(), vel.top()), pos2(vel.left(), full.bottom())), cid);
+}
+
+fn lit(d: &DawState, ui: &Ui, p: &egui::Painter, notes: &[Note], ax: &super::pitchlines::Axes, clip_start: f64, col: Color32) {
+    if d.engine.shared.is_playing() {
+        super::rollview::lights(p, notes, ax, d.position_beats() - clip_start, d.project.tempo().bpm(clip_start) / 60.0, col);
+        ui.ctx().request_repaint();
+    }
+    p.text(ax.grid.right_top() + vec2(-8.0, 6.0), Align2::RIGHT_TOP, "Esc: back to editing", fid(10.0), pal::text_dim());
+}
+
+/// The other tracks' notes, faint, behind the ones being edited.
+fn ghosts(d: &DawState, p: &egui::Painter, own: u64, clip_start: f64, ax: &super::pitchlines::Axes) {
+    let (a, b) = (clip_start + ax.beat(ax.grid.left()), clip_start + ax.beat(ax.grid.right()));
+    for t in d.project.tracks.iter().filter(|t| t.id != own) {
+        let col = track_color(t.color).gamma_multiply(0.28);
+        for c in t.clips.iter().filter(|c| c.is_midi() && !c.muted && c.start < b && c.start + c.len > a) {
+            for n in c.played_notes().iter().filter(|n| !n.slide) {
+                let from = c.start + n.start;
+                let (l, r) = (ax.at(from - clip_start, n.pitch()), ax.at((from + n.len).min(c.start + c.len) - clip_start, n.pitch()));
+                let r = Rect::from_min_max(l - vec2(0.0, ax.key_h * 0.4), r + vec2(0.0, ax.key_h * 0.4));
+                if r.intersects(ax.grid) {
+                    p.rect_filled(r, cr(2.0), col);
+                }
+            }
+        }
+    }
+}
+
+/// Mutes the selected notes; with `solo` all the others, or none when some are muted already.
+pub fn mute_notes(d: &mut DawState, solo: bool) {
+    d.push_undo();
+    if let Some(ns) = d.selected_notes_mut() {
+        if solo {
+            let on = !ns.iter().any(|n| n.mute);
+            ns.iter_mut().for_each(|n| n.mute = on && !n.selected);
+        } else {
+            let on = ns.iter().any(|n| n.selected && !n.mute);
+            ns.iter_mut().filter(|n| n.selected).for_each(|n| n.mute = on);
+        }
+    }
+    d.snap_dirty = true;
 }
 
 /// Make the selected notes slide notes, or normal notes.
@@ -853,6 +1041,10 @@ fn sub_picker(d: &mut DawState, ui: &mut Ui, cid: u64) {
 }
 
 fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len: f64) {
+    let sel: Vec<Note> = match d.project.clip(cid).map(|(_, c)| &c.data) {
+        Some(ClipData::Midi(n)) => n.iter().filter(|n| n.selected).cloned().collect(),
+        _ => Vec::new(),
+    };
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(d.project.clip(cid).map(|(_, c)| c.name.clone()).unwrap_or_default()).strong().color(track_col));
         ui.separator();
@@ -865,45 +1057,66 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
         sub_picker(d, ui, cid);
         scale_controls(d, ui, cid);
         ui.toggle_value(&mut d.pr.slide, "Slide").hint("Draw slide notes: a slide note makes no sound, it glides the notes it overlaps to its key over its length");
-        ui.separator();
-        // selected notes: length & velocity
-        let sel: Vec<Note> = match d.project.clip(cid).map(|(_, c)| &c.data) {
-            Some(ClipData::Midi(n)) => n.iter().filter(|n| n.selected).copied().collect(),
-            _ => Vec::new(),
-        };
-        if let Some(first) = sel.first() {
-            ui.label(RichText::new(format!("{} selected", sel.len())).color(pal::accent()));
-            let mut len = first.len;
-            let lr = ui.add(egui::DragValue::new(&mut len).range(0.015625..=256.0).speed(0.02).custom_formatter(|v, _| len_label(v))).hint("Length of the selected notes");
-            let mut vel = first.vel as i32;
-            let vr = ui.add(egui::DragValue::new(&mut vel).range(1..=127).prefix("vel ")).hint("Velocity of the selected notes");
-            let mut slide = sel.iter().all(|n| n.slide);
-            if ui.checkbox(&mut slide, "slide").hint("Make the selected notes slide notes (they glide the notes they overlap)").changed() {
-                set_slide(d, slide);
-            }
-            if lr.drag_started() || vr.drag_started() || ((lr.changed() || vr.changed()) && !lr.dragged() && !vr.dragged()) {
-                d.push_undo();
-            }
-            if lr.changed() || vr.changed() {
-                let set_len = lr.changed();
-                if let Some(ns) = d.selected_notes_mut() {
-                    for n in ns.iter_mut().filter(|n| n.selected) {
-                        if set_len {
-                            n.len = len;
-                        } else {
-                            n.vel = vel as u8;
-                        }
-                    }
-                }
-                if set_len {
-                    d.pr.last_len = len;
-                }
-                d.snap_dirty = true;
-            }
-        } else {
-            ui.label(RichText::new("no selection").color(pal::text_dim()));
+        let key = crate::ui::shortcuts::with_key("Pitch lines: draw how each note's pitch moves", crate::ui::shortcuts::Cmd::RollPitch);
+        ui.toggle_value(&mut d.pr.pitch, "Pitch").hint(key);
+        super::rollview::menu(d, ui, cid);
+        super::rollview::articulations(d, ui, cid);
+        super::rollview::save_points(d, ui, cid);
+        super::rollview::triggers(d, ui, cid);
+        let muted = d.selected_notes_mut().map(|ns| (ns.iter().any(|n| n.mute), ns.iter().any(|n| n.selected))).unwrap_or_default();
+        if ui.add_enabled(muted.0 || muted.1, egui::Button::selectable(muted.0, "Solo")).hint("Hear only the selected notes; again: hear all").clicked() {
+            mute_notes(d, true);
         }
         ui.separator();
+        // selected notes: length & velocity
+        // (always there, so that the notes don't jump down when one is selected)
+        // (one piece: it goes to the next row as a whole)
+        ui.allocate_ui_with_layout(vec2(330.0, ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add_enabled_ui(!sel.is_empty(), |ui| {
+                let first = sel.first().cloned().unwrap_or_default();
+                let n = sel.len();
+                let what = if n == 0 { "the selected notes (none now)".to_string() } else { format!("the {n} selected notes") };
+                let mut len = if n == 0 { d.pr.last_len } else { first.len };
+                let lr = ui.add(egui::DragValue::new(&mut len).range(0.015625..=256.0).speed(0.02).custom_formatter(|v, _| len_label(v))).hint(format!("Length of {what}"));
+                let mut vel = if n == 0 { 100 } else { first.vel as i32 };
+                let vr = ui.add(egui::DragValue::new(&mut vel).range(1..=127).prefix("vel ")).hint(format!("Velocity of {what}"));
+                let mut slide = n > 0 && sel.iter().all(|n| n.slide);
+                if ui.checkbox(&mut slide, "slide").hint("Make the selected notes slide notes (they glide the notes they overlap)").changed() {
+                    set_slide(d, slide);
+                }
+                let mut mute = n > 0 && sel.iter().all(|n| n.mute);
+                if ui.checkbox(&mut mute, "mute").hint("The selected notes stay in the clip but make no sound").changed() {
+                    mute_notes(d, false);
+                }
+                if lr.drag_started() || vr.drag_started() || ((lr.changed() || vr.changed()) && !lr.dragged() && !vr.dragged()) {
+                    d.push_undo();
+                }
+                if lr.changed() || vr.changed() {
+                    let set_len = lr.changed();
+                    if let Some(ns) = d.selected_notes_mut() {
+                        for n in ns.iter_mut().filter(|n| n.selected) {
+                            if set_len {
+                                n.stretch_to(len);
+                            } else {
+                                n.vel = vel as u8;
+                            }
+                        }
+                    }
+                    if set_len {
+                        d.pr.last_len = len;
+                    }
+                    d.snap_dirty = true;
+                }
+            });
+            // (its room stays, so that nothing jumps while the song plays)
+            let p = d.project.clip(cid).map_or(Vec::new(), |(_, c)| if let ClipData::Midi(n) = &c.data { super::chordbar::sounding(d, n, c.start - c.offset) } else { Vec::new() });
+            let now = super::chordbar::readout(&p);
+            let about = super::chordbar::intervals(&p, d);
+            ui.add_sized(vec2(64.0, 18.0), egui::Label::new(RichText::new(now.unwrap_or_default()).strong().color(pal::accent())).truncate()).hint(about);
+        });
+    });
+    // what is done to the notes, in a row of its own
+    ui.horizontal_wrapped(|ui| {
         let mut op: Option<&str> = None;
         let target = if sel.is_empty() { "all" } else { "selected" };
         if ui.button("Quantize").hint(format!("Snap {target} note starts to the grid")).clicked() {
@@ -925,25 +1138,38 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
             op = Some("all");
         }
         ui.menu_button("Tools", |ui| {
-            for f in NoteFn::ALL {
-                if f == NoteFn::Meter {
-                    ui.separator();
-                    ui.label(RichText::new("Transform").small().color(pal::text_dim()));
+            // side by side: they fit a small window, and all are seen at once (each as wide as it
+            // needs: the last one isn't squeezed)
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            ui.horizontal_top(|ui| {
+                for g in NoteFn::GROUPS {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(g).small().color(pal::text_dim()));
+                        for f in NoteFn::ALL.into_iter().filter(|f| f.group() == g) {
+                            if ui.button(f.name()).hint(f.help()).clicked() {
+                                open_tool(d, cid, f);
+                                ui.close();
+                            }
+                        }
+                    });
                 }
-                if ui.button(f.name()).hint(f.help()).clicked() {
-                    open_tool(d, cid, f);
-                    ui.close();
-                }
-            }
+            });
         })
         .response
+        .shown_open("Tools")
         .hint(format!("Strum, flam, arpeggiate, chop, humanize, velocity ramps, time signature, swing, half time, scale changes… on {target} notes, previewed as you change them"));
+        ui.toggle_value(&mut d.voice.open, "Voice").hint("Play and record notes by singing");
+        ui.toggle_value(&mut d.pr.chords.on, "Chords").hint("Put chords with a click, build them on notes, and see what fits next");
         if ui.selectable_label(d.pr.notation.is_some(), "Type…").hint("Quick notation: type syllables (1 2* 3' _) or chords (C Am7 G/B) and place them").clicked() {
             if d.pr.notation.is_some() {
                 d.pr.notation = None;
             } else {
                 open_notation(d, cid);
             }
+        }
+        if ui.selectable_label(d.pr.maker.is_some(), "Formula").hint("Notes from a formula or a small script, shown as you type").clicked() {
+            close_tool(d, true);
+            super::maker::toggle(d, cid);
         }
         ui.separator();
         ui.label("Clip");
@@ -990,14 +1216,14 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
                 for n in notes.iter_mut().filter(|n| !any_sel || n.selected || op == "all") {
                     match op {
                         "q" => n.start = snap_beat(n.start, grid).max(0.0),
-                        "qe" => n.len = (snap_beat(n.start + n.len, grid) - n.start).max(grid),
+                        "qe" => n.stretch_to((snap_beat(n.start + n.len, grid) - n.start).max(grid)),
                         "legato" => {
                             if let Some(next) = starts.iter().copied().filter(|s| *s > n.start + 1e-9).fold(None, |a: Option<f64>, s| Some(a.map_or(s, |a| a.min(s)))) {
-                                n.len = next - n.start;
+                                n.stretch_to(next - n.start);
                             }
                         }
-                        "x2" => n.len *= 2.0,
-                        "d2" => n.len = (n.len / 2.0).max(1.0 / 64.0),
+                        "x2" => n.stretch_to(n.len * 2.0),
+                        "d2" => n.stretch_to((n.len / 2.0).max(1.0 / 64.0)),
                         "all" => n.selected = true,
                         _ => {}
                     }
@@ -1010,48 +1236,249 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
     });
 }
 
-/// Key / scale pickers, snap toggle, and "Fit to scale".
+/// The song's tuning, key and scale: pickers, snap toggle, "Fit to scale".
 fn scale_controls(d: &mut DawState, ui: &mut Ui, cid: u64) {
-    use crate::dsp::notes::{Scale, NOTE_NAMES};
-    let ks = &mut d.project.key_scale;
-    let mut changed = false;
+    let ks = d.project.key_scale;
+    // (menus stay open: a click in one may be the first of several)
+    let stay = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let name = if ks.edo == 12 { "Tuning".to_string() } else { format!("{} EDO", ks.edo) };
+    egui::containers::menu::MenuButton::new(name)
+        .config(stay.clone())
+        .ui(ui, |ui| tuning_menu(d, ui, cid))
+        .0
+        .shown_open("Tuning")
+        .hint("Tuning: how many equal steps an octave has (12 is the usual). Each row is a step");
+    let mut to = d.project.key_scale;
     egui::ComboBox::from_id_salt(ui.scope_id().with("pr_root"))
         .width(44.0)
-        .selected_text(NOTE_NAMES[ks.root as usize % 12])
+        .selected_text(root_name(to.root, to.edo))
         .show_ui(ui, |ui| {
-            for (i, n) in NOTE_NAMES.iter().enumerate() {
-                changed |= ui.selectable_value(&mut ks.root, i as u8, *n).changed();
+            for i in 0..to.edo {
+                ui.selectable_value(&mut to.root, i, root_name(i, to.edo));
             }
         })
         .response
         .hint("Key of the song");
-    egui::ComboBox::from_id_salt(ui.scope_id().with("pr_scale"))
-        .width(118.0)
-        .selected_text(if ks.active() { ks.scale.label() } else { "No scale" })
-        .show_ui(ui, |ui| {
-            for sc in Scale::ALL {
-                changed |= ui.selectable_value(&mut ks.scale, sc, if sc == Scale::Chromatic { "No scale" } else { sc.label() }).changed();
+    let name = if to.active() { to.label() } else { "No scale" };
+    egui::containers::menu::MenuButton::new(name)
+        .config(stay)
+        .ui(ui, |ui| {
+            if let Some(ClipData::Midi(n)) = d.project.clip(cid).map(|c| &c.1.data) {
+                super::chordbar::guesses(&mut to, n, ui);
             }
+            match super::scalepick::picker(ui, to.edo, Some((to.scale, to.own)), true) {
+                Some(super::scalepick::Pick::Usual(sc)) => (to.scale, to.own) = (sc, StepSet(0)),
+                Some(super::scalepick::Pick::Named(n)) => {
+                    if n.edo != 12 {
+                        to.set_edo(n.edo);
+                    }
+                    to.set_steps(n.set(to.edo));
+                }
+                None => {}
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| own_scale(&mut to, ui));
+                if to.active() {
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Mode").small().color(pal::text_dim()));
+                        ui.horizontal(|ui| {
+                            for (name, by, tip) in [("Previous", -1, "The scale's steps from its last note on"), ("Next", 1, "The scale's steps from its second note on: major gives Dorian, then Phrygian…")] {
+                                if ui.button(name).hint(tip).clicked() {
+                                    to.rotate(by);
+                                }
+                            }
+                        });
+                    });
+                }
+            });
         })
-        .response
+        .0
+        .shown_open("Scale")
         .hint("Scale: its rows are lit in the piano roll");
-    if ks.active() {
-        changed |= ui.toggle_value(&mut ks.snap, "On scale").hint("New and moved notes land on the scale; Up/Down step along it (Shift or Alt while dragging: free)").changed();
+    if to.active() {
+        ui.toggle_value(&mut to.snap, "On scale").hint("New and moved notes land on the scale; Up/Down step along it (Shift or Alt while dragging: free)");
         if ui.button("Fit to scale").hint("Move notes that are off the scale to the nearest scale note (the selected ones, or all)").clicked() {
             d.push_undo();
-            let ks = d.project.key_scale;
-            if let Some(clip) = d.project.clip_mut(cid) {
-                if let ClipData::Midi(ns) = &mut clip.data {
-                    let any = ns.iter().any(|n| n.selected);
-                    for n in ns.iter_mut().filter(|n| !any || n.selected) {
-                        n.key = ks.nearest(n.key as i32) as u8;
-                    }
+            if let Some(ClipData::Midi(ns)) = d.project.clip_mut(cid).map(|c| &mut c.data) {
+                let any = ns.iter().any(|n| n.selected);
+                for n in ns.iter_mut().filter(|n| !any || n.selected) {
+                    ks.set_row(n, ks.nearest(ks.row_of(n).round() as i32) as f64);
                 }
             }
             d.snap_dirty = true;
         }
     }
-    let _ = changed;
+    if to != d.project.key_scale {
+        d.push_undo();
+        d.project.key_scale = to;
+    }
+}
+
+/// A scale typed as the sizes of its steps.
+fn own_scale(ks: &mut KeyScale, ui: &mut Ui) {
+    let id = egui::Id::NULL.with(("pr_own_steps", ks.edo, ks.steps().0));
+    let shown = || ks.steps().steps(ks.edo).iter().map(|s| s.to_string()).collect::<Vec<_>>().join(" ");
+    let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(shown);
+    ui.label(RichText::new("Own scale: its steps").small().color(pal::text_dim()));
+    let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(170.0)).hint("The size of each step from the root, for example 2 2 1 2 2 2 1 for major in 12");
+    if r.changed() {
+        ui.data_mut(|d| d.insert_temp(id, text.clone()));
+    }
+    let steps: Vec<u8> = text.split([' ', ',']).filter(|s| !s.is_empty()).map(|s| s.parse().unwrap_or(0)).collect();
+    let sum: u32 = steps.iter().map(|s| *s as u32).sum();
+    let set = StepSet::from_steps(&steps, ks.edo);
+    ui.horizontal(|ui| {
+        if ui.add_enabled(set.is_some(), egui::Button::new("Use")).clicked() {
+            ks.set_steps(set.unwrap_or_default());
+            ui.data_mut(|d| d.remove::<String>(id));
+            ui.close();
+        }
+        if set.is_none() {
+            let wrong = if steps.contains(&0) { "whole numbers above 0".into() } else { format!("{sum} of {} steps", ks.edo) };
+            ui.label(RichText::new(wrong).small().color(pal::warn()));
+        }
+    });
+}
+
+fn tuning_menu(d: &mut DawState, ui: &mut Ui, cid: u64) {
+    let mut edo = d.project.key_scale.edo;
+    ui.horizontal_wrapped(|ui| {
+        ui.set_max_width(360.0);
+        for e in EDOS {
+            ui.selectable_value(&mut edo, e, if e == 12 { "12 EDO (usual)".to_string() } else { format!("{e} EDO") }).hint(crate::daw::scales::about(e));
+        }
+    });
+    ui.label(RichText::new("All (bright: with scales of their own)").small().color(pal::text_dim()));
+    egui::Grid::new("pr_all_edos").spacing(vec2(2.0, 2.0)).min_col_width(26.0).show(ui, |ui| {
+        for e in *EDO_RANGE.start()..=72 {
+            let known = crate::daw::scales::NAMED.iter().any(|n| n.edo == e);
+            let text = RichText::new(e.to_string()).color(if known { pal::text() } else { pal::text_dim() });
+            ui.selectable_value(&mut edo, e, text).hint(crate::daw::scales::about(e));
+            if (e - EDO_RANGE.start()) % 14 == 13 {
+                ui.end_row();
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Any");
+        let r = ui.add(egui::DragValue::new(&mut edo).range(EDO_RANGE).speed(0.1).suffix(" EDO")).hint("Any number of equal steps in an octave, from 5 to 96");
+        if r.dragged() {
+            // (one undo step for the whole drag, taken when it ends)
+            d.project.key_scale.set_edo(edo);
+        }
+    });
+    d.set_edo(edo);
+    ui.separator();
+    let mut each = d.project.key_scale.step_keys;
+    if ui.checkbox(&mut each, "Keyboard: one step per key").hint("A MIDI or computer keyboard plays one step for each key up from C5; off, the steps nearest to its keys").changed() {
+        d.push_undo();
+        d.project.key_scale.step_keys = each;
+    }
+    ui.separator();
+    let mut fit = None;
+    if ui.button("Fit notes to tuning").hint("Notes keep their pitch when the tuning changes; this moves the ones between the rows to the nearest row").clicked() {
+        fit = Some(vec![cid]);
+    }
+    if ui.button("Fit the whole song").hint("The same for every clip").clicked() {
+        fit = Some(d.project.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.id).chain(t.slots.iter().flatten().map(|s| s.clip.id))).collect());
+    }
+    if let Some(clips) = fit {
+        let n = d.fit_to_tuning(&clips);
+        d.status = Some(if n == 0 { "All notes are on the tuning's steps".into() } else { format!("Moved {n} notes to the tuning's steps") });
+        ui.close();
+    }
+    ui.separator();
+    retune_menu(d, ui);
+}
+
+/// What the rows sound at.
+fn retune_menu(d: &mut DawState, ui: &mut Ui) {
+    use crate::daw::retune::{write_scl, Just, A4_RANGE};
+    let id = ui.scope_id().with("pr_retune");
+    let mut r = d.project.retune.as_ref().clone();
+    ui.horizontal(|ui| {
+        ui.label("A4");
+        let mut a4 = ui.data(|m| m.get_temp::<f64>(id)).unwrap_or(r.a4);
+        let e = ui.add(egui::DragValue::new(&mut a4).range(A4_RANGE).speed(0.1).max_decimals(2).suffix(" Hz")).hint("The reference pitch of the song (440 as usual)");
+        // (the song is retuned when the drag ends)
+        if e.dragged() || e.has_focus() {
+            ui.data_mut(|m| m.insert_temp(id, a4));
+        } else {
+            r.a4 = a4;
+            ui.data_mut(|m| m.remove::<f64>(id));
+        }
+    });
+    let was = r.just;
+    let name = |j: Option<Just>| match j {
+        None => "Just intonation: off",
+        Some(j) => ["Just, up to 5 (sweet thirds)", "Just, up to 7 (barbershop)", "Just, up to 11"][j.limit.min(2) as usize],
+    };
+    egui::ComboBox::from_id_salt("pr_just").width(200.0).selected_text(name(r.just)).show_ui(ui, |ui| {
+        for l in [None, Some(0), Some(1), Some(2)] {
+            let j = l.map(|limit| Just { limit, key: was.is_some_and(|j| j.key) });
+            ui.selectable_value(&mut r.just, j, name(j));
+        }
+    });
+    if let Some(j) = &mut r.just {
+        ui.checkbox(&mut j.key, "Over the key").hint("Pure ratios over the song's key; off: over the lowest note that sounds");
+    }
+    if let Some(t) = r.table.clone() {
+        let rests = t.cents.len() != d.project.key_scale.edo as usize;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(if t.name.is_empty() { "Scale from a file" } else { &t.name }).small().color(pal::accent()));
+            if ui.small_button("×").hint("Back to equal steps").clicked() {
+                r.table = None;
+            }
+        });
+        if rests || r.just.is_some() {
+            let why = if rests { format!("It has {} notes, so it only sounds in {0} EDO", t.cents.len()) } else { "Just intonation takes its place".into() };
+            ui.label(RichText::new(why).small().color(pal::warn()));
+        }
+    }
+    if r != *d.project.retune {
+        d.set_retune(r);
+    }
+    let said = |d: &mut DawState, e: Result<String, String>| d.status = Some(e.unwrap_or_else(|e| format!("Scala file: {e}")));
+    ui.horizontal(|ui| {
+        if ui.button("Load scale…").hint("A Scala file (.scl), with a keyboard mapping (.kbm) if you pick both").clicked() {
+            if let Some(files) = rfd::FileDialog::new().add_filter("Scala scale", &["scl", "kbm"]).pick_files() {
+                let of = |e: &str| files.iter().find(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case(e)));
+                let e = match of("scl") {
+                    Some(s) => d.load_scala(s, of("kbm").map(|p| p.as_path())).map(|_| "Scale loaded".to_string()),
+                    None => Err("pick a .scl file (a .kbm goes with one)".into()),
+                };
+                said(d, e);
+            }
+            ui.close();
+        }
+        if ui.button("Save scale…").hint("The song's tuning as a Scala file").clicked() {
+            if let Some(f) = rfd::FileDialog::new().add_filter("Scala scale", &["scl"]).set_file_name("tuning.scl").save_file() {
+                let e = std::fs::write(&f, write_scl(&d.project.retune, &d.project.key_scale)).map(|_| "Scale saved".to_string()).map_err(|e| e.to_string());
+                said(d, e);
+            }
+            ui.close();
+        }
+    });
+    if ui.add_enabled(d.project.tuned().is_some(), egui::Button::new("Write into the notes")).hint("Moves all notes of the song to where they sound now, and turns the retuning off").clicked() {
+        let n = d.bake_retune();
+        d.status = Some(format!("Retuned {n} notes"));
+        ui.close();
+    }
+}
+
+/// The name of the row a note is on, with the cents it is off it.
+fn note_name(n: &Note, ks: &KeyScale, conv: crate::dsp::notes::OctaveConvention) -> String {
+    let r = ks.row_of(n);
+    let off = (r - r.round()) * 1200.0 / ks.edo as f64;
+    let name = row_name(r.round() as i32, ks.edo, conv);
+    if off.abs() < 0.5 { name } else { format!("{name} {off:+.0}c") }
+}
+
+/// Is the nearest of the twelve keys a black one?
+fn is_black_row(row: i32, edo: u8) -> bool {
+    is_black(row_pitch(row, edo).round() as i32)
 }
 
 /// Beats per second where the clip starts (for note tools set in ms).
@@ -1063,6 +1490,7 @@ fn clip_bps(d: &DawState, cid: u64) -> f64 {
 /// Open a note tool on the clip (closing one already open, keeping its result). The other
 /// selected MIDI clips can take the result too (Apply).
 pub fn open_tool(d: &mut DawState, cid: u64, f: NoteFn) {
+    super::maker::close(d, true);
     close_tool(d, true);
     let Some((_, c)) = d.project.clip(cid) else { return };
     let ClipData::Midi(notes) = &c.data else { return };
@@ -1080,6 +1508,9 @@ pub fn open_tool(d: &mut DawState, cid: u64, f: NoteFn) {
         }
         p
     });
+    // the LFO that is there, to go on with
+    let has = (f == NoteFn::Lfo).then(|| notes.iter().filter(|n| n.selected).chain(&notes).find_map(|n| crate::daw::notefn::lfos(n).pop())).flatten();
+    let params = has.map(|m| m.params).filter(|p| p.len() == params.len()).unwrap_or(params);
     let others: Vec<u64> = d.selected_clips().into_iter().filter(|&o| o != cid && d.project.clip(o).map(|(_, c)| c.is_midi()).unwrap_or(false)).collect();
     let also = !others.is_empty();
     d.pr.tool = Some(crate::daw::NoteTool { f, params, clip: cid, original: notes, preview: true, shown: None, len, others, also });
@@ -1100,7 +1531,7 @@ fn close_tool(d: &mut DawState, keep: bool) {
         return;
     }
     let all = !t.original.iter().any(|n| n.selected);
-    let notes = crate::daw::notefn::apply(t.f, &t.params, &t.original, grid, bps);
+    let notes = crate::daw::notefn::apply(t.f, &t.params, &t.original, grid, bps, &d.project.key_scale);
     if let Some(clip) = d.project.clip_mut(t.clip) {
         clip.data = ClipData::Midi(notes);
         clip.len = crate::daw::notefn::new_len(t.f, &t.params, t.len, all).unwrap_or(t.len);
@@ -1137,9 +1568,14 @@ pub fn place_notation(d: &mut DawState, cid: u64) -> Result<usize, String> {
     let Some(nt) = d.pr.notation.clone() else { return Ok(0) };
     let count = d.project.clip(cid).and_then(|(t, _)| t.instruments.iter().find_map(|s| s.sampler())).map(|s| s.settings.syllables.len()).unwrap_or(0);
     let vel = d.pr.last_vel;
+    let edo = d.project.key_scale.edo;
     let (notes, len): (Vec<Note>, f64) = if nt.chords {
         let (ch, len) = notation::parse_chords(&nt.text, 60 + 12 * nt.octave).map_err(|e| e.join("; "))?;
-        (ch.iter().flat_map(|(keys, s, l)| keys.iter().map(move |k| Note { start: nt.at + s, len: *l, key: *k as u8, vel, selected: true, ..Default::default() })).collect(), len)
+        (ch.iter().flat_map(|(keys, s, l)| keys.iter().map(move |k| {
+            let mut n = Note { start: nt.at + s, len: *l, vel, selected: true, ..Default::default() };
+            n.set_pitch(row_pitch(key_row(*k, edo), edo));
+            n
+        })).collect(), len)
     } else {
         let (st, len) = notation::parse_syllables(&nt.text, count, nt.off).map_err(|e| e.join("; "))?;
         (st.iter().map(|s| Note { start: nt.at + s.start, len: s.len, key: nt.key, vel, selected: true, syl: s.syl, syl_off: s.off, ..Default::default() }).collect(), len)
@@ -1222,6 +1658,7 @@ fn notation_panel(d: &mut DawState, ui: &mut Ui, cid: u64) {
 }
 
 fn tool_panel(d: &mut DawState, ui: &mut Ui, cid: u64) {
+    let edo = d.project.key_scale.edo;
     let Some(t) = &mut d.pr.tool else { return };
     if t.clip != cid {
         close_tool(d, false);
@@ -1233,12 +1670,20 @@ fn tool_panel(d: &mut DawState, ui: &mut Ui, cid: u64) {
             ui.label(RichText::new(t.f.name()).strong().color(pal::accent())).hint(t.f.help());
             let sel = t.original.iter().filter(|n| n.selected).count();
             ui.label(RichText::new(if sel > 0 { format!("{sel} selected notes") } else { "all notes".into() }).small().color(pal::text_dim()));
-            for (j, pd) in t.f.params().iter().enumerate() {
+            let drawn = crate::daw::notefn::LFO_DRAWN;
+            for (j, pd) in t.f.params().iter().enumerate().filter(|(j, _)| t.f != NoteFn::Lfo || *j < drawn) {
                 // one fixed cell per setting, so the row wraps between settings, never inside one
                 ui.allocate_ui_with_layout(vec2(330.0, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.set_min_width(330.0);
+                    if t.f == NoteFn::ChangeScale && j % 2 == 1 {
+                        super::scalepick::param(ui, pd.name, edo, &mut t.params[j]);
+                        return;
+                    }
                     crate::ui::widgets::param(ui, ("note_tool", t.f.name(), j), pd, &mut t.params[j]);
                 });
+            }
+            if t.f == NoteFn::Lfo && t.params.get(1) == Some(&7.0) {
+                wave_box(ui, &mut t.params[drawn..]);
             }
             ui.checkbox(&mut t.preview, "Preview").hint("Hear and see the result while you change the settings");
             if !t.others.is_empty() {
@@ -1260,9 +1705,10 @@ fn tool_panel(d: &mut DawState, ui: &mut Ui, cid: u64) {
     // live preview: recompute only when the settings change
     let state = (t.params.clone(), t.preview);
     let bps = clip_bps(d, cid);
+    let ks = d.project.key_scale;
     let Some(t) = &mut d.pr.tool else { return };
     if t.shown.as_ref() != Some(&state) {
-        let notes = if t.preview { crate::daw::notefn::apply(t.f, &t.params, &t.original, d.pr.snap, bps) } else { t.original.clone() };
+        let notes = if t.preview { crate::daw::notefn::apply(t.f, &t.params, &t.original, d.pr.snap, bps, &ks) } else { t.original.clone() };
         let all = !t.original.iter().any(|n| n.selected);
         let len = if t.preview { crate::daw::notefn::new_len(t.f, &t.params, t.len, all).unwrap_or(t.len) } else { t.len };
         t.shown = Some(state);
@@ -1273,6 +1719,26 @@ fn tool_panel(d: &mut DawState, ui: &mut Ui, cid: u64) {
         grow_clip(d, cid);
         d.snap_dirty = true;
     }
+}
+
+/// A box to draw one wave in, as points of -100 to 100.
+fn wave_box(ui: &mut Ui, v: &mut [f32]) {
+    let (r, resp) = ui.allocate_exact_size(vec2(180.0, 48.0), Sense::click_and_drag());
+    let step = r.width() / v.len() as f32;
+    if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.is_pointer_button_down_on()) {
+        // (every point the pointer passed since the last frame)
+        let q = p - ui.input(|i| i.pointer.delta());
+        let at = |x: f32| (((x - r.left()) / step).round().max(0.0) as usize) % v.len();
+        let (a, b) = (at(p.x.min(q.x).max(r.left())), at(p.x.max(q.x).min(r.right() - step)));
+        let y = ((r.center().y - p.y) / (r.height() * 0.5) * 100.0).clamp(-100.0, 100.0);
+        v[a.min(b)..=a.max(b)].fill(y);
+    }
+    let p = ui.painter_at(r);
+    p.rect_filled(r, cr(3.0), pal::bg_deep());
+    p.line_segment([r.left_center(), r.right_center()], Stroke::new(lw(1.0), pal::bar_line()));
+    let line = (0..=v.len()).map(|i| pos2(r.left() + step * i as f32, r.center().y - v[i % v.len()] / 100.0 * (r.height() * 0.5 - 2.0))).collect();
+    p.add(egui::Shape::line(line, Stroke::new(lw(1.5), pal::accent())));
+    resp.hint("Draw one wave");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1340,52 +1806,53 @@ fn keys_ui(d: &mut DawState, ui: &mut Ui, keys: Rect, kmin: i32, kmax: i32, y_of
     let kp = ui.painter_at(keys);
     kp.rect_filled(keys, 0.0, pal::bg());
     let kr = ui.interact(keys, ui.scope_id().with("pr_keys"), Sense::click_and_drag());
-    for k in kmin..=kmax {
+    let ks = d.project.key_scale;
+    let (edo, scale) = (ks.edo as i32, ks.active().then(|| ks.steps()));
+    let fold = fold_of(&d.pr, &ks);
+    for k in (kmin..=kmax).filter(|k| fold.shows(*k)) {
         let y = y_of(k);
         let r = Rect::from_min_size(pos2(keys.left(), y), vec2(KEYS_W - 2.0, kh));
-        let black = is_black(k);
-        let sounding = d.pr.sounding == Some(k as u8);
+        let black = is_black_row(k, ks.edo);
+        let sounding = d.pr.sounding.is_some_and(|s| pitch_row(s.1, ks.edo).round() as i32 == k);
         let fill = if sounding { pal::key_down() } else if black { pal::key_black() } else { pal::key_white() };
         let rr = if black { Rect::from_min_size(r.min, vec2(KEYS_W * 0.62, kh)) } else { r };
         kp.rect_filled(rr.shrink2(vec2(0.0, 0.5)), cr(1.0), fill);
-        let ks = d.project.key_scale;
-        if ks.active() && ks.contains(k) {
-            let col = if (k - ks.root as i32).rem_euclid(12) == 0 { pal::accent() } else { pal::accent().gamma_multiply(0.45) };
+        let step = (k - ks.root as i32).rem_euclid(edo);
+        if scale.is_some_and(|s| s.has(step)) {
+            let col = if step == 0 { pal::accent() } else { pal::accent().gamma_multiply(0.45) };
             kp.rect_filled(Rect::from_min_size(pos2(r.right() - 3.0, r.top() + 1.0), vec2(3.0, (kh - 2.0).max(1.0))), 0.0, col);
         }
-        if k % 12 == 0 || kh >= 13.0 && !black {
-            kp.text(pos2(r.right() - 3.0, r.center().y), Align2::RIGHT_CENTER, conv.midi_to_name(k), fid(9.0), if k % 12 == 0 { pal::key_text() } else { pal::key_text().gamma_multiply(0.7) });
+        // (in twelve the black keys need no names)
+        if k % edo == 0 || kh >= 13.0 && (!black || edo != 12) {
+            let col = if k % edo == 0 { pal::key_text() } else if black { pal::text_dim() } else { pal::key_text().gamma_multiply(0.7) };
+            kp.text(pos2(r.right() - 3.0, r.center().y), Align2::RIGHT_CENTER, if d.pr.degrees { degree_name(k, &ks) } else { row_name(k, ks.edo, conv) }, fid(9.0), col);
         }
     }
     if kr.is_pointer_button_down_on() {
         if let Some(p) = kr.interact_pointer_pos() {
             let k = key_of(p.y);
-            if (0..128).contains(&k) && d.pr.sounding != Some(k as u8) {
-                if let Some(old) = d.pr.sounding.take() {
-                    d.live_note(track_id, old, false);
-                }
-                d.live_note(track_id, k as u8, true);
-                d.pr.sounding = Some(k as u8);
+            if (0..=max_row(ks.edo)).contains(&k) {
+                d.sound_note(Some((track_id, row_pitch(k, ks.edo))));
             }
         }
     } else if (kr.drag_stopped() || kr.clicked()) && d.pr.drag.is_none() {
-        if let Some(old) = d.pr.sounding.take() {
-            d.live_note(track_id, old, false);
-        }
+        d.sound_note(None);
     }
 }
 
-fn velocity_ui(d: &mut DawState, ui: &mut Ui, vel: Rect, full: Rect, notes: &[Note], x_of: impl Fn(f64) -> f32, track_col: Color32) {
+fn velocity_ui(d: &mut DawState, ui: &mut Ui, vel: Rect, notes: &[Note], x_of: impl Fn(f64) -> f32, track_col: Color32, release: bool) {
+    // (64 is how keys are let go as usual)
+    let of = |n: &Note| if !release { n.vel } else if n.rel > 0 { n.rel } else { 64 };
+    let give = |n: &mut Note, v: u8| if release { n.rel = v } else { n.vel = v };
     let vp = ui.painter_at(vel);
     vp.rect_filled(vel, 0.0, pal::bg());
     vp.line_segment([vel.left_top(), vel.right_top()], Stroke::new(lw(1.0), pal::octave_line()));
-    ui.painter().text(pos2(full.left() + 4.0, vel.center().y), Align2::LEFT_CENTER, "VEL", fid(10.0), pal::text_dim());
     for n in notes {
         let x = x_of(n.start);
         if x < vel.left() || x > vel.right() {
             continue;
         }
-        let h = (n.vel as f32 / 127.0) * (vel.height() - 6.0);
+        let h = (of(n) as f32 / 127.0) * (vel.height() - 6.0);
         let col = if n.selected { pal::note_selected() } else { track_col };
         vp.line_segment([pos2(x + 1.0, vel.bottom()), pos2(x + 1.0, vel.bottom() - h)], Stroke::new(lw(3.0), col));
         vp.circle_filled(pos2(x + 1.0, vel.bottom() - h), 3.0, col);
@@ -1409,18 +1876,20 @@ fn velocity_ui(d: &mut DawState, ui: &mut Ui, vel: Rect, full: Rect, notes: &[No
                     if any_sel && ns[t].selected {
                         let x = ns[t].start;
                         for n in ns.iter_mut().filter(|n| n.selected && (n.start - x).abs() < 1e-9) {
-                            n.vel = v;
+                            give(n, v);
                         }
                     } else {
-                        ns[t].vel = v;
+                        give(&mut ns[t], v);
                     }
                 }
             }
-            d.pr.last_vel = v;
+            if !release {
+                d.pr.last_vel = v;
+            }
             d.snap_dirty = true;
         }
     }
-    vr.hint("Drag over the bars to set velocities");
+    vr.hint(if release { "Drag over the bars to set how fast keys are let go" } else { "Drag over the bars to set velocities" });
 }
 
 #[cfg(test)]
@@ -1435,6 +1904,9 @@ mod tests {
         t: f64,
         grid_px: (f32, f32),
         mods: egui::Modifiers,
+        size: egui::Vec2,
+        /// What the last frame wrote: text, place, lines.
+        texts: Vec<(String, Rect, usize)>,
     }
 
     impl Harness {
@@ -1449,7 +1921,7 @@ mod tests {
             d.pr.key_h = 14.0;
             d.pr.snap = 0.25;
             d.pr.last_len = 1.0;
-            let mut h = Harness { ctx: egui::Context::default(), d, t: 0.0, grid_px: (0.0, 0.0), mods: Default::default() };
+            let mut h = Harness { ctx: egui::Context::default(), d, t: 0.0, grid_px: (0.0, 0.0), mods: Default::default(), size: vec2(1400.0, 700.0), texts: vec![] };
             h.frame(vec![]);
             h.frame(vec![]);
             h
@@ -1457,14 +1929,14 @@ mod tests {
         fn frame(&mut self, events: Vec<Event>) {
             self.t += 1.0 / 60.0;
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1400.0, 700.0))),
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.size)),
                 time: Some(self.t),
                 events: [vec![Event::ModifiersChanged(self.mods)], events].concat(),
                 ..Default::default()
             };
             let d = &mut self.d;
             let mut origin = (0.0, 0.0);
-            let _ = self.ctx.run_ui(input, |ui| {
+            let out = self.ctx.run_ui(input, |ui| {
                 // the grid starts KEYS_W right of the panel and RULER_H + toolbar below its top
                 let top = ui.available_rect_before_wrap();
                 note_keys(d, ui);
@@ -1472,6 +1944,17 @@ mod tests {
                 origin = (top.left(), top.top());
             });
             self.grid_px = origin;
+            self.texts = out.shapes.iter().filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some((t.galley.text().to_string(), t.visual_bounding_rect(), t.galley.rows.len())) } else { None }).collect();
+        }
+        /// Click the last thing written with this text.
+        fn click(&mut self, text: &str) {
+            let p = self.texts.iter().rev().find(|t| t.0 == text).unwrap_or_else(|| panic!("no {text} in {:?}", self.texts.iter().map(|t| &t.0).collect::<Vec<_>>())).1.center();
+            self.frame(vec![Event::PointerMoved(p)]);
+            for pressed in [true, false] {
+                self.frame(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Default::default() }]);
+            }
+            self.frame(vec![]);
+            self.frame(vec![]);
         }
         /// Screen position of (beat, key) in the grid; toolbar height measured via the ruler.
         fn pos(&self, beat: f64, key: i32) -> egui::Pos2 {
@@ -1495,6 +1978,561 @@ mod tests {
         fn notes(&mut self) -> Vec<Note> {
             self.d.selected_notes_mut().unwrap().clone()
         }
+    }
+
+    /// One note, C5 from beat 1 to 5, with Pitch on. `at` gives the screen place of a pitch.
+    fn pitch_harness() -> (Harness, impl Fn(&Harness, f64, f64) -> egui::Pos2) {
+        let mut h = Harness::new();
+        h.d.selected_notes_mut().unwrap().push(Note { start: 1.0, len: 4.0, key: 60, vel: 100, selected: true, ..Default::default() });
+        h.d.pr.pitch = true;
+        // (the second toolbar row moves the grid)
+        h.frame(vec![]);
+        h.frame(vec![]);
+        (h, |h: &Harness, beat: f64, pitch: f64| h.pos(beat, 0) - vec2(0.0, pitch as f32 * h.d.pr.key_h))
+    }
+
+    /// With Perform on, a curve is recorded where the song is, not where the pointer is.
+    #[test]
+    fn perform_expression() {
+        use super::super::{exprlane::curves, linetools::Tool};
+        use crate::plugins::Expr;
+        let (mut h, _) = pitch_harness();
+        let cid = h.d.selected_clip.unwrap();
+        h.d.pr.lane = Lane::Expr(Expr::Pressure);
+        h.d.pr.lines.tool = Tool::Perform;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let lane = |h: &Harness, v: f32| {
+            let get = |k: &str| h.ctx.data(|m| m.get_temp::<f32>(egui::Id::NULL.with(k))).unwrap();
+            pos2(600.0, 700.0 - get("pr_test_lane_gap") - 4.0 - v * (get("pr_test_lane_h") - 8.0))
+        };
+        h.d.engine.shared.play();
+        h.d.seek_beat(2.0);
+        let a = lane(&h, 0.0);
+        h.frame(vec![Event::PointerMoved(a)]);
+        h.frame(vec![Event::PointerButton { pos: a, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        for i in 0..=10 {
+            h.d.seek_beat(2.0 + i as f64 * 0.2);
+            h.frame(vec![Event::PointerMoved(lane(&h, i as f32 / 10.0))]);
+        }
+        let b = lane(&h, 1.0);
+        h.d.engine.shared.stop();
+        h.frame(vec![Event::PointerButton { pos: b, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        let c = &curves(&h.d, cid, Expr::Pressure)[0];
+        // (the note starts at beat 1; the pointer stayed at one place across)
+        for (t, v) in [(1.0, 0.0), (2.0, 0.5), (3.0, 1.0)] {
+            let got = crate::daw::bend::value(c, t).unwrap();
+            assert!((got - v).abs() < 0.12, "at {t}: {got}, not {v}: {c:?}");
+        }
+    }
+
+    /// Every tool on one line and inside the window, also in a small one.
+    #[test]
+    fn tools_menu_is_not_squeezed() {
+        for size in [vec2(1400.0, 700.0), vec2(1000.0, 620.0)] {
+            let mut h = Harness::new();
+            h.size = size;
+            h.frame(vec![]);
+            h.click("Tools");
+            for f in NoteFn::ALL {
+                let t = h.texts.iter().rev().find(|t| t.0 == f.name()).unwrap_or_else(|| panic!("{} isn't there", f.name()));
+                assert_eq!(t.2, 1, "{} is on several lines", f.name());
+                assert!(Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(t.1), "{} is outside a window of {size:?}: {:?}", f.name(), t.1);
+            }
+        }
+    }
+
+    #[test]
+    fn scales_by_name() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        h.click("No scale");
+        h.click("Modes");
+        h.click("Phrygian dominant");
+        assert_eq!((h.d.project.key_scale.label(), h.d.project.key_scale.edo), ("Phrygian dominant", 12));
+        // the next mode of it
+        h.click("Next");
+        assert_eq!(h.d.project.key_scale.steps().steps(12), [3, 1, 2, 1, 2, 2, 1]);
+        // typed; one of another tuning brings that along
+        let at = h.texts.iter().rev().find(|t| t.0.starts_with("Search")).unwrap().1.center();
+        h.frame(vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            h.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+        h.frame(vec![Event::Text("maqam rast".into())]);
+        h.frame(vec![]);
+        h.click("Maqam Rast (24 EDO)");
+        let ks = h.d.project.key_scale;
+        assert_eq!((ks.label(), ks.edo, ks.steps().steps(24)), ("Maqam Rast", 24, vec![4, 3, 3, 4, 4, 3, 3]));
+    }
+
+    /// Curves are drawn in the lane under the notes, on the selected ones.
+    #[test]
+    fn draw_expression() {
+        use super::super::exprlane::curves;
+        use crate::daw::bend::value;
+        use crate::plugins::Expr;
+        let mut h = Harness::new();
+        for (start, key) in [(1.0, 60), (3.0, 64)] {
+            h.d.selected_notes_mut().unwrap().push(Note { start, len: 2.0, key, vel: 100, ..Default::default() });
+        }
+        let cid = h.d.selected_clip.unwrap();
+        h.d.pr.lane = Lane::Expr(Expr::Pressure);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        // the lane is the lowest part of the 700 px high view
+        let vel_h = h.ctx.data(|m| m.get_temp::<f32>(egui::Id::NULL.with("pr_test_lane_h"))).unwrap();
+        let at = |h: &Harness, beat: f64, v: f32| pos2(h.pos(beat, 0).x, 700.0 - h.ctx.data(|m| m.get_temp::<f32>(egui::Id::NULL.with("pr_test_lane_gap"))).unwrap() - 4.0 - v * (vel_h - 8.0));
+        h.d.checkpoint();
+        // across both notes
+        let (a, b) = (at(&h, 1.5, 0.0), at(&h, 4.5, 1.0));
+        h.drag(a, b, Default::default());
+        let c = curves(&h.d, cid, Expr::Pressure);
+        for (i, t, v) in [(0, 0.5, 0.0), (0, 2.0, 0.5), (1, 0.0, 0.5), (1, 1.5, 1.0), (1, 2.0, 1.0)] {
+            let got = value(&c[i], t).unwrap();
+            assert!((got - v).abs() < 0.04, "note {i} at {t}: {got}, not {v}: {c:?}");
+        }
+        assert!(c.iter().all(|c| c.len() <= 4), "simplified: {c:?}");
+        assert_eq!(h.notes().len(), 2);
+        // one undo step
+        h.d.checkpoint();
+        h.d.undo();
+        assert!(curves(&h.d, cid, Expr::Pressure).iter().all(|c| c.is_empty()));
+        h.d.redo();
+        // a point is dragged, and with a selection only that note is drawn on
+        let q = c[1].last().copied().unwrap();
+        let (a, b) = (at(&h, 3.0 + q.t, q.semis), at(&h, 3.0 + q.t, 0.25));
+        h.drag(a, b, Default::default());
+        let m = curves(&h.d, cid, Expr::Pressure);
+        assert!((m[1].last().unwrap().semis - 0.25).abs() < 0.04 && m[0] == c[0], "{m:?}");
+        h.d.selected_notes_mut().unwrap()[0].selected = true;
+        let (a, b) = (at(&h, 1.0, 0.8), at(&h, 4.9, 0.8));
+        h.drag(a, b, Default::default());
+        let s = curves(&h.d, cid, Expr::Pressure);
+        assert!(s[1] == m[1] && (value(&s[0], 1.0).unwrap() - 0.8).abs() < 0.04, "{s:?}");
+        // a right click takes a point away
+        let q = s[0][0];
+        let p = at(&h, 1.0 + q.t, q.semis);
+        h.frame(vec![Event::PointerMoved(p)]);
+        for pressed in [true, false] {
+            h.frame(vec![Event::PointerButton { pos: p, button: PointerButton::Secondary, pressed, modifiers: Default::default() }]);
+        }
+        assert_eq!(curves(&h.d, cid, Expr::Pressure)[0].len(), s[0].len() - 1);
+        assert_eq!(h.notes()[0].vel, 100, "velocities stay");
+    }
+
+    fn bend_at(h: &mut Harness, t: f64) -> f64 {
+        h.notes()[0].bend.as_ref().map_or(0.0, |b| b.at(t, 0.0))
+    }
+
+    #[test]
+    fn draw_a_curve() {
+        let (mut h, at) = pitch_harness();
+        h.d.checkpoint();
+        // from two semitones above the line up to five, over beats 2 to 4
+        let (a, b) = (at(&h, 2.0, 62.0), at(&h, 4.0, 65.0));
+        h.drag(a, b, Default::default());
+        assert_eq!(h.notes().len(), 1, "no note was added");
+        for (t, v) in [(0.5, 0.0), (1.05, 2.0), (2.0, 3.5), (2.95, 5.0), (3.5, 0.0)] {
+            let got = bend_at(&mut h, t);
+            assert!((got - v).abs() < 0.2, "at {t}: {got}, not {v}: {:?}", h.notes()[0].bend);
+        }
+        assert!(h.notes()[0].bend.as_ref().unwrap().points.len() <= 6, "simplified");
+        // back over part of it: only that part changes
+        let (a, b) = (at(&h, 3.0, 57.0), at(&h, 2.5, 57.0));
+        h.drag(a, b, Default::default());
+        assert!((bend_at(&mut h, 1.75) + 3.0).abs() < 0.2 && (bend_at(&mut h, 1.05) - 2.0).abs() < 0.2 && (bend_at(&mut h, 2.95) - 5.0).abs() < 0.2, "{:?}", h.notes()[0].bend);
+        // one undo step each
+        h.d.checkpoint();
+        h.d.undo();
+        assert!((bend_at(&mut h, 1.75) - 3.1).abs() < 0.3, "{}", bend_at(&mut h, 1.75));
+        h.d.undo();
+        assert!(h.notes()[0].bend.is_none());
+    }
+
+    /// A line drawn roughly over a sound behind the notes lands on what sounds.
+    #[test]
+    fn drawing_onto_the_sound() {
+        use crate::daw::behind::{Behind, SoundLayer};
+        let (mut h, at) = pitch_harness();
+        let sr = 48000u32;
+        let mut ph = 0.0f64;
+        // up a semitone a second
+        let spb = 60.0 / h.d.project.bpm;
+        let x: Vec<f32> = (0..sr * 2).map(|i| { ph += 440.0 * 2f64.powf((60.0 + i as f64 / sr as f64 - 69.0) / 12.0) / sr as f64; (ph * std::f64::consts::TAU).sin() as f32 }).collect();
+        let t = h.d.project.add_track(TrackKind::Audio, "Voice");
+        let start = h.d.selected_clip.and_then(|c| h.d.project.clip(c)).map(|c| c.1.start).unwrap();
+        let cid = h.d.selected_clip;
+        h.d.add_audio_clip(Some(t), start, std::sync::Arc::new(crate::audio::AudioBuf { channels: vec![x], sample_rate: sr }), "voice", None);
+        h.d.selected_clip = cid;
+        h.d.project.behind = Behind { layers: vec![SoundLayer { track: t, ..Default::default() }], picture: None };
+        for _ in 0..400 {
+            h.frame(vec![]);
+            if crate::ui::daw::behind::ridge(&h.d, start + 2.0, 61.0).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        h.d.pr.behind.follow = true;
+        let n = h.notes()[0].clone();
+        let (a, b) = (at(&h, 1.5, 61.4), at(&h, 3.0, 61.0));
+        h.drag(a, b, Default::default());
+        for beat in [1.7, 2.0, 2.8] {
+            let got = n.pitch() + bend_at(&mut h, beat - n.start) as f64;
+            assert!((got - 60.0 - beat * spb).abs() < 0.08, "at {beat}: {got}");
+        }
+    }
+
+    /// A formula shows its notes, takes only what was selected, and goes away again.
+    #[test]
+    fn formula_panel() {
+        let (mut h, _) = pitch_harness();
+        let cid = h.d.selected_clip.unwrap();
+        let before = h.notes();
+        h.d.checkpoint();
+        super::super::maker::toggle(&mut h.d, cid);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert!(h.notes().len() > 4 && h.notes() != before, "shown at once");
+        let m = h.d.pr.maker.as_mut().unwrap();
+        m.text = "[0, 2, 4][n".into();
+        let shown = h.notes();
+        h.frame(vec![]);
+        assert_eq!(h.notes(), shown, "a mistake changes nothing");
+        super::super::maker::close(&mut h.d, false);
+        assert_eq!(h.notes(), before);
+        super::super::maker::toggle(&mut h.d, cid);
+        let m = h.d.pr.maker.as_mut().unwrap();
+        (m.text, m.way) = ("note(0, 72, 1)".into(), None);
+        h.frame(vec![]);
+        super::super::maker::close(&mut h.d, true);
+        assert_eq!(h.notes().iter().map(|n| n.key).collect::<Vec<_>>(), [72]);
+        h.d.checkpoint();
+        h.d.undo();
+        assert_eq!(h.notes(), before, "one step back");
+    }
+
+    /// On one wheel, a held note is pulled along by a newer one's bend.
+    #[test]
+    fn bend_shadows() {
+        let held = Note { start: 0.0, len: 4.0, key: 60, vel: 100, ..Default::default() };
+        let mut slid = Note { start: 1.0, len: 2.0, key: 64, vel: 100, ..Default::default() };
+        slid.bend = crate::daw::bend::with_line(&slid, vec![crate::daw::bend::Point { t: 0.0, semis: 0.0, curve: 0.0 }, crate::daw::bend::Point { t: 2.0, semis: 2.0, curve: 0.0 }]);
+        let s = super::super::rollview::shadows(&[held.clone(), slid], 2.0, 0.0, 4.0);
+        assert!(s.len() == 1 && s[0].0 == 0, "only the held one");
+        let near = |t: f64| s[0].1.iter().min_by(|a, b| (a.0 - t).abs().total_cmp(&(b.0 - t).abs())).unwrap().1;
+        assert!((near(2.0) - 61.0).abs() < 0.05 && near(0.5) == 60.0 && near(3.5) == 60.0);
+        assert!(super::super::rollview::shadows(&[held.clone(), Note { key: 67, ..held }], 2.0, 0.0, 4.0).is_empty());
+    }
+
+    #[test]
+    fn points_add_move_remove() {
+        let (mut h, at) = pitch_harness();
+        // a click on the line: a point there
+        let p = at(&h, 3.0, 60.0);
+        h.drag(p, p, Default::default());
+        assert_eq!(h.notes()[0].bend.as_ref().unwrap().points.len(), 3);
+        // up three and a bit: lands on a key; with Shift it stays between them
+        let q = at(&h, 3.0, 63.3);
+        h.drag(p, q, Default::default());
+        assert_eq!(bend_at(&mut h, 2.0), 3.0);
+        assert_eq!(bend_at(&mut h, 1.0), 1.5);
+        let r = at(&h, 3.0, 64.4);
+        h.drag(at(&h, 3.0, 63.0), r, Modifiers::SHIFT);
+        assert!((bend_at(&mut h, 2.0) - 4.4).abs() < 0.05, "{}", bend_at(&mut h, 2.0));
+        // on the scale
+        h.d.project.key_scale = crate::daw::project::KeyScale { scale: crate::dsp::notes::Scale::Major, root: 0, snap: true, ..Default::default() };
+        // (the buttons of a scale can move the grid)
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h.drag(at(&h, 3.0, 64.4), at(&h, 3.0, 66.0), Default::default());
+        assert_eq!(bend_at(&mut h, 2.0), 5.0, "F# is off C major");
+        // a right-click removes it, and the note stays
+        let c = at(&h, 3.0, 65.0);
+        for pressed in [true, false] {
+            h.frame(vec![Event::PointerMoved(c), Event::PointerButton { pos: c, button: PointerButton::Secondary, pressed, modifiers: Default::default() }]);
+        }
+        assert_eq!(h.notes().len(), 1);
+        assert_eq!(bend_at(&mut h, 2.0), 0.0);
+    }
+
+    /// Many points at once, the brush, the knife, and vibrato pulled up by its handle.
+    #[test]
+    fn line_tools() {
+        use super::super::linetools::{delete_points, Keep, Tool};
+        let (mut h, at) = pitch_harness();
+        let pt = |t: f64, semis: f32| crate::daw::bend::Point { t, semis, curve: 0.0 };
+        let line = vec![pt(0.0, 0.0), pt(1.0, 2.0), pt(2.0, 2.0), pt(4.0, 0.0)];
+        h.d.selected_notes_mut().unwrap()[0].bend = crate::daw::bend::with_line(&Note { len: 4.0, ..Default::default() }, line);
+        h.d.pr.lines.tool = Tool::Points;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        // a box around the two in the middle, then up two and later by half a beat
+        let (a, b) = (at(&h, 1.7, 63.4), at(&h, 3.3, 60.9));
+        h.drag(a, b, Default::default());
+        assert_eq!(h.d.pr.lines.sel, [(0, 1), (0, 2)]);
+        let (a, b) = (at(&h, 2.0, 62.0), at(&h, 2.5, 64.0));
+        h.drag(a, b, Default::default());
+        let p = |h: &mut Harness| h.notes()[0].bend.as_ref().unwrap().points.iter().map(|p| (p.t, p.semis)).collect::<Vec<_>>();
+        assert_eq!(p(&mut h), [(0.0, 0.0), (1.5, 4.0), (2.5, 4.0), (4.0, 0.0)]);
+        // the right side of their box: twice as far apart, past the last point and only to the end
+        let r = at(&h, 3.5, 64.0) + vec2(9.0, 0.0);
+        h.drag(r, at(&h, 4.5, 64.0), Default::default());
+        assert_eq!(p(&mut h), [(0.0, 0.0), (1.5, 4.0), (3.5, 4.0), (4.0, 0.0)]);
+        assert!(delete_points(&mut h.d) && !delete_points(&mut h.d));
+        assert_eq!(p(&mut h), [(0.0, 0.0), (4.0, 0.0)]);
+        // the brush pushes what is under it, and nothing beside it
+        h.d.pr.lines.tool = Tool::Brush;
+        h.d.pr.lines.brush = 80.0;
+        h.frame(vec![]);
+        let (a, b) = (at(&h, 3.0, 60.0), at(&h, 3.0, 63.0));
+        h.drag(a, b, Default::default());
+        assert!((bend_at(&mut h, 2.0) - 3.0).abs() < 0.1 && bend_at(&mut h, 1.4).abs() < 0.05 && bend_at(&mut h, 1.75) > 0.5, "{:?}", p(&mut h));
+        // the knife, straight down on beat 3
+        h.d.pr.lines.tool = Tool::Cut;
+        h.frame(vec![]);
+        h.d.checkpoint();
+        let (a, b) = (at(&h, 3.0, 66.0), at(&h, 3.0, 59.0));
+        h.drag(a, b, Default::default());
+        assert_eq!(h.notes().iter().map(|n| (n.start, n.len)).collect::<Vec<_>>(), [(1.0, 2.0), (3.0, 2.0)]);
+        h.d.checkpoint();
+        h.d.undo();
+        h.d.pr.lines.keep = Keep::Right;
+        h.frame(vec![]);
+        h.drag(a, b, Default::default());
+        assert_eq!(h.notes().iter().map(|n| (n.start, n.len)).collect::<Vec<_>>(), [(3.0, 2.0)]);
+        // vibrato: the handle is over the note's middle
+        h.d.pr.lines.tool = Tool::Draw;
+        h.d.selected_notes_mut().unwrap()[0].bend = None;
+        h.d.selected_notes_mut().unwrap()[0].selected = true;
+        h.frame(vec![]);
+        let a = at(&h, 4.0, 60.0) - vec2(0.0, 16.0);
+        h.drag(a, a - vec2(0.0, 14.0), Default::default());
+        let v = h.notes()[0].bend.as_ref().and_then(|b| b.vibrato).expect("vibrato");
+        assert!((v.depth - 100.0).abs() < 1.0, "a row is a semitone: {}", v.depth);
+        assert!(h.notes()[0].bend.as_ref().unwrap().points.is_empty(), "nothing drawn");
+    }
+
+    #[test]
+    fn muted_and_solo_notes() {
+        let mut h = Harness::new();
+        for key in [60, 64] {
+            h.d.selected_notes_mut().unwrap().push(Note { start: 1.0, len: 2.0, key, vel: 100, selected: key == 60, ..Default::default() });
+        }
+        let cid = h.d.selected_clip.unwrap();
+        let heard = |h: &Harness| h.d.project.clip(cid).unwrap().1.played_notes().iter().map(|n| n.key).collect::<Vec<_>>();
+        mute_notes(&mut h.d, true);
+        h.d.pr.ghosts = true;
+        h.frame(vec![]);
+        assert_eq!(heard(&h), [60]);
+        mute_notes(&mut h.d, true);
+        assert_eq!(heard(&h), [60, 64]);
+        mute_notes(&mut h.d, false);
+        assert_eq!(heard(&h), [64]);
+        let j = serde_json::to_string(&h.notes()[0]).unwrap();
+        assert!(serde_json::from_str::<Note>(&j).unwrap().mute && !serde_json::to_string(&h.notes()[1]).unwrap().contains("mute"));
+    }
+
+    /// A click puts a chord, which can be dragged on; the strip names and selects it.
+    #[test]
+    fn chords_by_click() {
+        let mut h = Harness::new();
+        h.d.project.key_scale.scale = crate::dsp::notes::Scale::Major;
+        (h.d.pr.chords.on, h.d.pr.chord_names) = (true, true);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let keys = |h: &mut Harness| h.notes().iter().map(|n| (n.start, n.key)).collect::<Vec<_>>();
+        let a = h.pos(1.1, 62);
+        h.drag(a, a, Default::default());
+        assert_eq!(keys(&mut h), [(1.0, 62), (1.0, 65), (1.0, 69)]);
+        let (a, b) = (h.pos(3.1, 60), h.pos(4.1, 60));
+        h.drag(a, b, Default::default());
+        assert_eq!(&keys(&mut h)[3..], [(4.0, 60), (4.0, 64), (4.0, 67)]);
+        // the strip lies right over the grid
+        h.d.pr.chords.on = false;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let p = pos2(h.pos(1.5, 60).x, h.ctx.data(|m| m.get_temp::<f32>(egui::Id::NULL.with("pr_test_grid_top"))).unwrap() - 8.0);
+        h.drag(p, p, Default::default());
+        assert_eq!(h.notes().iter().map(|n| n.selected).collect::<Vec<_>>(), [true, true, true, false, false, false]);
+        let ns = h.notes();
+        assert_eq!(super::super::chordbar::readout(&super::super::chordbar::sounding(&h.d, &ns, 0.0)).as_deref(), Some("Dm"));
+        // on notes that are there, and after the last
+        h.d.pr.chords.stamp.pick = crate::daw::chords::Pick::Kind(6);
+        super::super::chordbar::build_on_notes(&mut h.d);
+        assert_eq!(h.notes().len(), 9);
+        let cid = h.d.selected_clip.unwrap();
+        assert_eq!(super::super::chordbar::append(&mut h.d, cid, 7, 0), Some(5.0));
+        assert_eq!(h.notes().iter().filter(|n| n.selected).map(|n| n.key % 12).collect::<Vec<_>>(), [7, 11, 2]);
+    }
+
+    /// With only the scale's rows shown, notes go where the pointer is.
+    #[test]
+    fn folded_to_the_scale() {
+        let mut h = Harness::new();
+        h.d.project.key_scale.scale = crate::dsp::notes::Scale::Major;
+        h.d.selected_notes_mut().unwrap().push(Note { start: 6.0, len: 1.0, key: 61, vel: 100, ..Default::default() });
+        h.d.pr.fold = true;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let tb = h.ctx.data(|m| m.get_temp::<f32>(egui::Id::NULL.with("pr_test_grid_top"))).unwrap();
+        let f = h.d.pr.shown_fold;
+        let y = |h: &Harness, key: f64| tb + (h.d.pr.top_key - f.line(key) as f32 - 0.5) * h.d.pr.key_h;
+        for (i, k) in [60u8, 62, 64, 65, 67].into_iter().enumerate() {
+            let p = pos2(h.pos(i as f64 + 0.1, 60).x, y(&h, k as f64));
+            h.drag(p, p, Default::default());
+            assert_eq!(h.notes().iter().find(|n| n.start == i as f64).map(|n| n.key), Some(k));
+        }
+        assert!((y(&h, 62.0) - y(&h, 60.0) + h.d.pr.key_h).abs() < 0.01, "one line apart");
+        // a note between the rows can still be taken
+        let p = pos2(h.pos(6.5, 60).x, y(&h, 61.0));
+        h.drag(p, p + vec2(0.0, -h.d.pr.key_h), Default::default());
+        let k = h.notes().iter().find(|n| n.start == 6.0).unwrap().pitch();
+        assert!(k > 61.0, "{k}");
+    }
+
+    #[test]
+    fn bend_a_segment() {
+        let (mut h, at) = pitch_harness();
+        let line = vec![crate::daw::bend::Point::default(), crate::daw::bend::Point { t: 4.0, semis: 4.0, curve: 0.0 }];
+        h.d.selected_notes_mut().unwrap()[0].bend = crate::daw::bend::with_line(&Note { len: 4.0, ..Default::default() }, line);
+        h.frame(vec![]);
+        let a = at(&h, 3.0, 62.0);
+        h.drag(a, a + vec2(0.0, 40.0), Default::default());
+        let v = bend_at(&mut h, 2.0);
+        assert!(v < 1.5, "pulled down: {v}");
+        assert_eq!((bend_at(&mut h, 0.0), bend_at(&mut h, 4.0)), (0.0, 4.0), "its ends stay");
+    }
+
+    /// With Pitch off notes are edited as ever, and take their curves along.
+    #[test]
+    fn curves_follow_the_note() {
+        let (mut h, at) = pitch_harness();
+        h.d.selected_notes_mut().unwrap()[0].bend = crate::daw::bend::with_line(&Note { len: 4.0, ..Default::default() }, vec![crate::daw::bend::Point::default(), crate::daw::bend::Point { t: 4.0, semis: 4.0, curve: 0.0 }]);
+        h.d.pr.pitch = false;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let (a, b) = (at(&h, 4.97, 60.0), at(&h, 6.97, 60.0));
+        h.drag(a, b, Default::default());
+        assert_eq!(h.notes()[0].len, 6.0);
+        assert_eq!(bend_at(&mut h, 3.0), 2.0, "stretched with it");
+        let (a, b) = (at(&h, 3.0, 60.0), at(&h, 3.0, 62.0));
+        h.drag(a, b, Default::default());
+        assert_eq!((h.notes()[0].key, bend_at(&mut h, 3.0)), (62, 2.0));
+    }
+
+    /// The Pitch row's moves and vibrato work on the selection.
+    #[test]
+    fn shapes_and_vibrato() {
+        let (mut h, _) = pitch_harness();
+        h.d.selected_notes_mut().unwrap().push(Note { start: 5.0, len: 1.0, key: 67, vel: 100, ..Default::default() });
+        super::super::pitchlines::change(&mut h.d, |n, next| crate::daw::bend::shape(crate::daw::bend::Shape::GlideToNext, n, next));
+        assert_eq!(bend_at(&mut h, 4.0), 7.0);
+        assert!(h.notes()[1].bend.is_none(), "not selected");
+    }
+
+    fn key(k: Key, m: Modifiers) -> Vec<Event> {
+        vec![Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: m }]
+    }
+
+    /// A roll in 31 EDO, with rows 145 to 185 or so in view (`pos` takes rows).
+    fn harness_31() -> Harness {
+        let mut h = Harness::new();
+        h.d.set_edo(31);
+        h.frame(vec![]);
+        h.d.pr.top_key = 180.0;
+        h.frame(vec![]);
+        h
+    }
+
+    #[test]
+    fn rows_are_steps() {
+        let mut h = harness_31();
+        for (i, row) in [155, 156, 165, 173].into_iter().enumerate() {
+            let p = h.pos(i as f64 + 0.1, row);
+            h.drag(p, p, Default::default());
+        }
+        let n = h.notes();
+        assert_eq!(n.iter().map(|n| pitch_row(n.pitch(), 31)).collect::<Vec<_>>(), [155.0, 156.0, 165.0, 173.0]);
+        assert_eq!((n[0].key, n[0].tune), (60, 0.0));
+        assert!((n[1].pitch() - 60.0 - 12.0 / 31.0).abs() < 1e-6);
+        assert_eq!(note_name(&n[1], &h.d.project.key_scale, crate::dsp::notes::OctaveConvention::FlStudio), "C+5");
+    }
+
+    #[test]
+    fn moving_by_steps() {
+        let mut h = harness_31();
+        let rows = |h: &mut Harness| h.notes().iter().map(|n| pitch_row(n.pitch(), 31)).collect::<Vec<_>>();
+        let p = h.pos(1.1, 155);
+        h.drag(p, p, Default::default());
+        // dragged up four steps, then by the keys
+        let (a, b) = (h.pos(1.5, 155), h.pos(1.5, 159));
+        h.drag(a, b, Default::default());
+        assert_eq!(rows(&mut h), [159.0]);
+        h.frame(key(Key::ArrowDown, Modifiers::NONE));
+        assert_eq!(rows(&mut h), [158.0]);
+        h.mods = Modifiers::SHIFT;
+        h.frame(key(Key::ArrowUp, Modifiers::SHIFT));
+        assert_eq!(rows(&mut h), [189.0]);
+        h.frame(key(Key::ArrowDown, Modifiers::SHIFT));
+        h.mods = Modifiers::NONE;
+        // on the scale: from E- (off C major) down to D and up to E
+        h.d.project.key_scale.scale = crate::dsp::notes::Scale::Major;
+        h.d.project.key_scale.snap = true;
+        h.frame(key(Key::ArrowDown, Modifiers::NONE));
+        let low = rows(&mut h);
+        h.frame(key(Key::ArrowUp, Modifiers::NONE));
+        assert_eq!((low, rows(&mut h)), (vec![155.0], vec![160.0]));
+        // a tenth of a semitone off its row: it stays as far off
+        h.d.project.key_scale.snap = false;
+        h.d.selected_notes_mut().unwrap()[0].set_pitch(row_pitch(160, 31) + 0.1);
+        h.frame(key(Key::ArrowUp, Modifiers::NONE));
+        assert!((h.notes()[0].pitch() - row_pitch(161, 31) - 0.1).abs() < 1e-5);
+        let (a, b) = (h.pos(1.5, 161), h.pos(1.5, 165));
+        h.drag(a, b, Default::default());
+        assert!((h.notes()[0].pitch() - row_pitch(165, 31) - 0.1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn edges_keep_intervals() {
+        let mut h = Harness::new();
+        for k in [124u8, 127] {
+            h.d.selected_notes_mut().unwrap().push(Note { start: 1.0, len: 1.0, key: k, vel: 100, selected: true, ..Default::default() });
+        }
+        h.frame(key(Key::ArrowUp, Modifiers::NONE));
+        assert_eq!(h.notes().iter().map(|n| n.key).collect::<Vec<_>>(), [124, 127]);
+        h.frame(key(Key::ArrowDown, Modifiers::NONE));
+        assert_eq!(h.notes().iter().map(|n| n.key).collect::<Vec<_>>(), [123, 126]);
+    }
+
+    /// Another tuning leaves the notes and the view at their pitch; fitting moves them.
+    #[test]
+    fn new_tuning_moves_nothing() {
+        let mut h = Harness::new();
+        for k in [60u8, 64, 67] {
+            h.d.selected_notes_mut().unwrap().push(Note { start: 1.0, len: 1.0, key: k, vel: 100, ..Default::default() });
+        }
+        h.d.checkpoint();
+        let before = h.notes();
+        let cid = h.d.selected_clip.unwrap();
+        h.d.set_edo(31);
+        h.frame(vec![]);
+        assert_eq!(h.notes(), before);
+        let middle = |h: &Harness| {
+            let y = |r: i32| h.pos(0.0, r).y;
+            (y(0) - 350.0) / (y(0) - y(1)) * 12.0 / h.d.project.key_scale.edo as f32
+        };
+        let shown = middle(&h);
+        assert_eq!(h.d.fit_to_tuning(&[cid]), 2);
+        assert_eq!(h.notes().iter().map(|n| pitch_row(n.pitch(), 31)).collect::<Vec<_>>(), [155.0, 165.0, 173.0]);
+        assert_eq!(h.d.fit_to_tuning(&[cid]), 0);
+        // undo takes the tuning back, and the view with it
+        h.d.undo();
+        h.d.undo();
+        h.frame(vec![]);
+        assert_eq!((h.d.project.key_scale.edo, h.notes()), (12, before));
+        assert!((h.d.pr.top_key - 72.0).abs() < 0.01);
+        assert!((middle(&h) - shown).abs() < 1.0, "the same pitches in view: {} {shown}", middle(&h));
     }
 
     #[test]
@@ -1628,7 +2666,7 @@ mod tests {
     fn scale_snap() {
         use crate::dsp::notes::Scale;
         let mut h = Harness::new();
-        h.d.project.key_scale = crate::daw::project::KeyScale { scale: Scale::Major, root: 0, snap: true };
+        h.d.project.key_scale = crate::daw::project::KeyScale { scale: Scale::Major, root: 0, snap: true, ..Default::default() };
         h.frame(vec![]);
         // a click on C# lands on C (C major, the lower one on a tie)
         let p = h.pos(0.1, 61);

@@ -210,7 +210,15 @@ impl Automation {
     pub fn curve(&self, l: &Lane) -> Curve {
         let mut clips: Vec<CurveClip> = l.clips.iter().filter(|c| !c.muted).filter_map(|c| Some(CurveClip::new(c, self.pattern(c.pattern)?))).collect();
         clips.sort_by(|a, b| a.start.total_cmp(&b.start));
-        Curve { points: l.points.clone(), clips }
+        let mut points = l.points.clone();
+        if let super::automation::Target::Version(_) = l.target {
+            // (versions change at once: there is nothing between two)
+            points.iter_mut().for_each(|p| p.ease = Ease::Hold);
+            for c in &mut clips {
+                c.points = c.points.iter().map(|p| Point { ease: Ease::Hold, ..*p }).collect();
+            }
+        }
+        Curve { points, clips }
     }
     /// The clip with this id, and its lane's id.
     pub fn clip(&self, id: u64) -> Option<(u64, &AutoClip)> {

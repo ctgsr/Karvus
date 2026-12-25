@@ -148,10 +148,26 @@ pub fn load_file(path: &Path) -> Result<(AudioBuf, SampleMeta)> {
 }
 
 /// `load_file`, stopping when `budget` is used up.
-pub fn load_file_within(path: &Path, mut budget: Option<&mut Budget>) -> Result<(AudioBuf, SampleMeta)> {
+pub fn load_file_within(path: &Path, budget: Option<&mut Budget>) -> Result<(AudioBuf, SampleMeta)> {
     if crate::video::is_video(path) {
         return Ok((crate::video::media::extract_audio(path, budget)?, SampleMeta::default()));
     }
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let buf = decode(Box::new(file), path.extension().and_then(|e| e.to_str()), budget)?;
+    let meta = if path.extension().map(|e| e.eq_ignore_ascii_case("wav")).unwrap_or(false) {
+        read_wav_smpl(path).unwrap_or_default()
+    } else {
+        SampleMeta::default()
+    };
+    Ok((buf, meta))
+}
+
+/// A sound file in memory; `ext` is the ending such files have.
+pub fn decode_bytes(b: Vec<u8>, ext: &str, budget: Option<&mut Budget>) -> Result<AudioBuf> {
+    decode(Box::new(std::io::Cursor::new(b)), Some(ext), budget)
+}
+
+fn decode(file: Box<dyn symphonia::core::io::MediaSource>, ext: Option<&str>, mut budget: Option<&mut Budget>) -> Result<AudioBuf> {
     use symphonia::core::codecs::audio::AudioDecoderOptions;
     use symphonia::core::codecs::CodecParameters;
     use symphonia::core::formats::probe::Hint;
@@ -159,10 +175,9 @@ pub fn load_file_within(path: &Path, mut budget: Option<&mut Budget>) -> Result<
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::MetadataOptions;
 
-    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mss = MediaSourceStream::new(file, Default::default());
     let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+    if let Some(ext) = ext {
         hint.with_extension(ext);
     }
     let mut format = symphonia::default::get_probe()
@@ -221,12 +236,7 @@ pub fn load_file_within(path: &Path, mut budget: Option<&mut Budget>) -> Result<
     if channels.is_empty() {
         return Err(anyhow!("file contains no audio"));
     }
-    let meta = if path.extension().map(|e| e.eq_ignore_ascii_case("wav")).unwrap_or(false) {
-        read_wav_smpl(path).unwrap_or_default()
-    } else {
-        SampleMeta::default()
-    };
-    Ok((AudioBuf { channels, sample_rate }, meta))
+    Ok(AudioBuf { channels, sample_rate })
 }
 
 fn read_wav_smpl(path: &Path) -> Option<SampleMeta> {

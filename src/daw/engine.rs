@@ -2,10 +2,11 @@
 //! instruments (sampler or plugin) with MIDI, runs FX plugin chains, mixes to master.
 
 use super::automation::{note_event, notes_off, norm_to_pan, norm_to_vol, AutoSnap, NoteState, Target, MOD_OUT};
-use super::project::{slide_bend, ClipSnapData, InstSnap, Note, Snap};
+use super::project::{note_bend, ClipSnapData, InstSnap, Note, Snap, TrackSnap};
 use super::sampler::SamplerVoices;
 use crate::audio::AudioBuf;
-use crate::plugins::{MidiEvent, BLOCK};
+use crate::plugins::rawmidi::RawMidi;
+use crate::plugins::{Expr, MidiEvent, BLOCK};
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -80,11 +81,16 @@ pub struct Shared {
     pub midi_targets: Mutex<Vec<u64>>,
     /// The sub-sampler MIDI input notes play (the piano roll's choice; 0 = the main one).
     pub midi_sub: std::sync::atomic::AtomicU8,
+    /// How MIDI inputs play the song's tuning, and the key ranges of what they play.
+    pub midi_tuning: Mutex<(super::tuning::LiveTuning, Vec<(u8, u8)>)>,
     rt: Mutex<Rt>,
     /// Peaks since the UI last read them: (track id, peak) and the master's. The audio
     /// thread hands them over after each block (with `try_lock`, keeping them in `Rt` when
     /// the UI holds this), so reading meters never waits for a block to finish.
     meters: Mutex<(Vec<(u64, [f32; 2])>, [f32; 2])>,
+    /// While a recording listens: the notes that plugins made (track, song beat, event).
+    pub made: Mutex<Vec<(u64, f64, MidiEvent)>>,
+    pub made_on: AtomicBool,
     pub suspended: AtomicBool,
     preview: Mutex<Option<Preview>>,
     pub sample_rate: u32,
@@ -132,12 +138,20 @@ struct TrackRt {
     ev2: Vec<MidiEvent>,
     il: Vec<f32>,
     ir: Vec<f32>,
-    /// Notes started by the arrangement and not yet released: (key, song sample of its note-off).
-    held: Vec<(u8, u64)>,
+    /// Notes started by the arrangement and not yet released: (key, song sample of its note-off, how fast).
+    held: Vec<(u8, u64, u8)>,
+    /// What the lanes of its clips said last, and the articulation chosen last.
+    told: super::pattern::Told,
+    art: u8,
     /// VST2 slots: the pitch bend last sent (-1..1).
-    bend_sent: HashMap<u64, f64>,
+    raw: HashMap<u64, RawMidi>,
     flush: bool,
     all_off: bool,
+    /// What a note-making plugin of the rack played this block, and which one (0: none).
+    fed: Vec<MidiEvent>,
+    fed_by: u64,
+    /// Stretches of patterns that keys started.
+    runs: super::trigger::Runs,
     events: Vec<MidiEvent>,
     l: Vec<f32>,
     r: Vec<f32>,
@@ -158,6 +172,8 @@ struct TrackRt {
     /// Delay compensation of the track's output, and of each rack slot.
     delay: Delay,
     slot_delay: HashMap<u64, Delay>,
+    /// Plugin parameters last set by automation: (plugin slot id, index, value).
+    sent: Vec<(u64, u32, f32)>,
 }
 
 /// A stereo delay line for plugin delay compensation (`MAX_PDC` long, allocated the first
@@ -212,7 +228,12 @@ struct Rt {
     free_secs: f64,
     /// Automation values at the start and end of the current block, per `AutoSnap` target.
     auto_vals: Vec<[f32; 2]>,
-    /// Plugin parameters last set by automation: (plugin slot id, index, value).
+    /// Samples since the start (far from 0, so what began a while ago has a place).
+    ran: u64,
+    /// Notes that plugins made, for a recording.
+    taken: Vec<(u64, f64, MidiEvent)>,
+    taking: bool,
+    /// `TrackRt::sent`, for the master's plugins.
     sent: Vec<(u64, u32, f32)>,
     /// Seconds since the engine started (never wraps or stops): note-triggered modulators.
     clock: f64,
@@ -221,6 +242,411 @@ struct Rt {
     /// Modulator outputs at the block's start and end.
     mod_v: [Vec<f32>; 2],
 }
+
+/// What every track shares in a block.
+struct Now<'a> {
+    snap: &'a Snap,
+    /// Automation values at the block's start and end, per target.
+    av: &'a [[f32; 2]],
+    zeros: &'a [f32],
+    tp: crate::plugins::Transport,
+    offline: bool,
+    sr: f64,
+    n: usize,
+    /// The block's place in the song: samples, and beats.
+    p: u64,
+    b: [f64; 2],
+}
+
+/// One track's block, from its notes (`TrackRt::events`) and what came into it (`gl` / `gr`) to
+/// its output (`ol` / `or`). It touches nothing of the other tracks.
+fn track_block(t: &TrackSnap, trt: &mut TrackRt, keys: &[[Vec<f32>; 2]], now: &Now) {
+    let &Now { snap, av, zeros, ref tp, offline, sr, n, p, b: [b0, b1] } = now;
+    let (auto, tm, playing, bpm, p_end) = (&snap.auto, &*snap.tempo, tp.playing, tp.bpm, p + n as u64);
+    let smp = |b: f64| tm.secs(b) * sr;
+    let ramp = |i: usize, g: [[f32; 2]; 2], k: usize| g[0][k] + (g[1][k] - g[0][k]) * (i as f32 / n as f32);
+    // video only: no sound at all
+    if t.silent {
+        for b in [&mut trt.l, &mut trt.r, &mut trt.ol, &mut trt.or] {
+            b[..n].fill(0.0);
+        }
+        return;
+    }
+    // a group starts from the tracks inside it (they ran first)
+    trt.l[..n].copy_from_slice(&trt.gl[..n]);
+    trt.r[..n].copy_from_slice(&trt.gr[..n]);
+    // frozen: its audio from the song start in place of instruments, clips and inserts
+    if let Some(buf) = &t.frozen {
+        if playing && !buf.is_empty() {
+            let ratio = buf.sample_rate as f64 / sr;
+            let ch0 = &buf.channels[0];
+            let ch1 = &buf.channels[(buf.num_channels() - 1).min(1)];
+            for i in 0..n {
+                let src = (p + i as u64) as f64 * ratio;
+                let k = src as usize;
+                if k + 1 >= ch0.len() {
+                    break;
+                }
+                let f = (src - k as f64) as f32;
+                trt.l[i] += ch0[k] + (ch0[k + 1] - ch0[k]) * f;
+                trt.r[i] += ch1[k] + (ch1[k + 1] - ch1[k]) * f;
+            }
+        }
+    }
+    // instrument rack: every slot gets the notes in its key range (transposed)
+    if t.frozen.is_none() {
+        let TrackRt { voices, events, ev2, il, ir, l, r, raw, slot_delay, sent, fed, fed_by, .. } = &mut *trt;
+        // the last note maker says who the notes after it come from
+        let feeder = t.insts.iter().rev().find(|s| s.feeds).map_or(0, |s| s.id);
+        if feeder != *fed_by {
+            *fed_by = feeder;
+            events.insert(0, MidiEvent::all_notes_off(0));
+        }
+        fed.clear();
+        let mut from_fed = false;
+        for slot in &t.insts {
+            ev2.clear();
+            for e in if from_fed { fed.iter() } else { events.iter() } {
+                if e.is_note_on() || e.is_note_off() || e.is_tuning() || e.is_expr() || e.is_sampler_only() {
+                    if e.d1 < slot.key_lo || e.d1 > slot.key_hi {
+                        continue;
+                    }
+                    let k = (e.d1 as i32 + slot.transpose).clamp(0, 127) as u8;
+                    ev2.push(MidiEvent { d1: k, ..*e });
+                } else {
+                    ev2.push(*e);
+                }
+            }
+            if let Some(keys) = snap.mts.as_ref().filter(|_| slot.mts) {
+                bend_from(ev2, keys);
+            }
+            if slot.bend_range == 0 && !slot.mpe {
+                // (it has notes with a pitch of their own; back from MPE it is told once)
+                if let Some(mut m) = raw.remove(&slot.id) {
+                    m.leave(ev2);
+                }
+            } else {
+                raw.entry(slot.id).or_default().convert(ev2, slot.bend_range as f64, slot.mpe);
+            }
+            il[..n].fill(0.0);
+            ir[..n].fill(0.0);
+            match &slot.inst {
+                InstSnap::Sampler(s) => {
+                    let v = voices.entry(slot.id).or_default();
+                    // the sampler's automated / modulated parameters (block-end values; the
+                    // sampler smooths them)
+                    let sampled = auto.targets.iter().any(|x| matches!(x.target, Target::Sampler { slot: sl, .. } if sl == slot.id));
+                    for (i, m) in v.mods.iter_mut().enumerate() {
+                        *m = if sampled { auto_val(auto, av, Target::Sampler { track: t.id, slot: slot.id, param: i as u8 }).map(|x| x[1]) } else { None };
+                    }
+                    v.offline = offline;
+                    v.spb = 60.0 / bpm.max(1.0);
+                    v.render_with(&|i| s.get(i as usize).and_then(|x| x.as_deref()), ev2, [&mut il[..n], &mut ir[..n]], sr)
+                }
+                InstSnap::Plugin(pl) => {
+                    // syllable choices are for samplers only
+                    ev2.retain(|e| !e.is_sampler_only());
+                    let mut g = pl.lock();
+                    apply_params(auto, av, sent, slot.id, &mut **g);
+                    g.set_transport(tp);
+                    g.process_block([&zeros[..n], &zeros[..n]], [&mut il[..n], &mut ir[..n]], ev2);
+                    if slot.feeds {
+                        // (what ends all notes reaches those after it too)
+                        ev2.clear();
+                        ev2.extend(if from_fed { fed.iter() } else { events.iter() }.filter(|e| e.status & 0xF0 == 0xB0 && e.d1 == 123));
+                        g.made_notes(ev2);
+                        ev2.iter_mut().for_each(|e| e.offset = e.offset.min(n as u32 - 1));
+                        ev2.sort_by_key(|e| (e.offset, if e.is_tuning() { 2u8 } else { e.is_note_on() as u8 }));
+                        std::mem::swap(ev2, fed);
+                        from_fed = true;
+                    }
+                }
+            }
+            if slot.delay > 0 {
+                slot_delay.entry(slot.id).or_default().run(&mut il[..n], &mut ir[..n], slot.delay);
+            }
+            let g = ramp_gains(slot.volume, slot.pan, auto_val(auto, av, Target::SlotVolume(t.id, slot.id)), auto_val(auto, av, Target::SlotPan(t.id, slot.id)));
+            for i in 0..n {
+                l[i] += il[i] * ramp(i, g, 0);
+                r[i] += ir[i] * ramp(i, g, 1);
+            }
+        }
+    }
+    // audio clips (or the launched session clips)
+    if playing && t.frozen.is_none() {
+        let session = snap.session_only || t.launch.iter().any(|l| l.live(b0, b1));
+        let tail_b = super::project::CLIP_FX_TAIL_SECS * bpm / 60.0;
+        let mut lp = [(0usize, 0.0f64, 0.0f64, 0.0f64); 8];
+        let nl = launch_passes(&t.launch, b0, b1, tail_b, &mut lp);
+        let arr = t.clips.iter().filter(|_| !session).map(|c| (c, c.start, c.len, c.start));
+        let ses = lp[..nl].iter().map(|&(li, s, l, f)| (&t.launch[li].clip, s, l, f));
+        for (c, c_start, c_len, from) in arr.chain(ses) {
+            let ClipSnapData::Audio { buf, offset, gain, fade_in, fade_out, way } = &c.data else { continue };
+            let cs = smp(c_start) as i64;
+            let ce = smp(c_start + c_len) as i64;
+            let has_fx = c.fx.iter().any(|f| f.enabled);
+            // a clip's effects run on past its end for their tails
+            let tail_end = if has_fx { ce + (super::project::CLIP_FX_TAIL_SECS * sr) as i64 } else { ce };
+            if (p as i64) >= tail_end || (p_end as i64) <= cs || buf.is_empty() {
+                continue;
+            }
+            let a = (p as i64).max(cs).max(smp(from) as i64);
+            let b = (p_end as i64).min(ce);
+            let TrackRt { events, l: tl_, r: tr_, cl, cr, ctl, ctr, sent, .. } = &mut *trt;
+            if has_fx {
+                cl[..n].fill(0.0);
+                cr[..n].fill(0.0);
+            }
+            let (dl, dr): (&mut [f32], &mut [f32]) = if has_fx { (&mut cl[..], &mut cr[..]) } else { (&mut tl_[..], &mut tr_[..]) };
+            let ratio = buf.sample_rate as f64 / sr;
+            let ch0 = &buf.channels[0];
+            let ch1 = &buf.channels[(buf.num_channels() - 1).min(1)];
+            // fades (in output samples) and a short anti-click where the clip cuts into the audio
+            let clip_n = (ce - cs) as f64;
+            let audio_end = cs as f64 + (ch0.len() as f64 - *offset as f64) / ratio;
+            let (fi, fo) = (smp(c_start + fade_in.len.min(c_len)) - cs as f64, ce as f64 - smp(c_start + c_len - fade_out.len.min(c_len)));
+            let declick = super::project::DECLICK_SECS * sr;
+            let (cut_in, cut_out) = (*offset > 0 || way.is_some(), audio_end > ce as f64 + 1.0 || way.is_some());
+            let fading = fi > 0.0 || fo > 0.0 || cut_in || cut_out;
+            for i in a..b {
+                let src = match way {
+                    // its vibrato and scratch say where it is
+                    Some(w) => match w.at((i - cs) as f64 / sr) {
+                        Some(s) => s * buf.sample_rate as f64,
+                        None => continue,
+                    },
+                    None => *offset as f64 + (i - cs) as f64 * ratio,
+                };
+                let k = src as usize;
+                if k + 1 >= ch0.len() {
+                    if way.is_some() {
+                        continue;
+                    }
+                    break;
+                }
+                let f = (src - k as f64) as f32;
+                let o = (i - p as i64) as usize;
+                let g = if fading { gain * super::project::clip_fade_gain((i - cs) as f64, clip_n, (fi, *fade_in), (fo, *fade_out), declick, cut_in, cut_out) } else { *gain };
+                if way.is_some() {
+                    // (at changing speeds, a better reading than straight lines)
+                    let cubic = crate::dsp::resample::Interp::Cubic;
+                    dl[o] += crate::dsp::resample::read(ch0, src, cubic, 1.0) * g;
+                    dr[o] += crate::dsp::resample::read(ch1, src, cubic, 1.0) * g;
+                    continue;
+                }
+                dl[o] += (ch0[k] + (ch0[k + 1] - ch0[k]) * f) * g;
+                dr[o] += (ch1[k] + (ch1[k + 1] - ch1[k]) * f) * g;
+            }
+            if has_fx {
+                for fx in c.fx.iter().filter(|f| f.enabled) {
+                    {
+                        let mut g = fx.plugin.lock();
+                        apply_params(auto, av, sent, fx.id, &mut **g);
+                        g.set_transport(tp);
+                        g.set_sidechain(None);
+                        g.process_block([&cl[..n], &cr[..n]], [&mut ctl[..n], &mut ctr[..n]], if fx.notes { events } else { &[] });
+                    }
+                    let m = fx.mix;
+                    for i in 0..n {
+                        cl[i] = cl[i] * (1.0 - m) + ctl[i] * m;
+                        cr[i] = cr[i] * (1.0 - m) + ctr[i] * m;
+                    }
+                }
+                for i in 0..n {
+                    tl_[i] += cl[i];
+                    tr_[i] += cr[i];
+                }
+            }
+        }
+    }
+    // fx
+    let mut k = 0;
+    for fx in &t.fx {
+        if !fx.enabled || t.frozen.is_some() {
+            continue;
+        }
+        {
+            let mut g = fx.plugin.lock();
+            apply_params(auto, av, &mut trt.sent, fx.id, &mut **g);
+            g.set_transport(tp);
+            if fx.sidechain.is_some() {
+                match keys.get(k) {
+                    Some([kl, kr]) => g.set_sidechain(Some([&kl[..n], &kr[..n]])),
+                    None => g.set_sidechain(None),
+                }
+                k += 1;
+            } else {
+                g.set_sidechain(None);
+            }
+            g.process_block([&trt.l[..n], &trt.r[..n]], [&mut trt.tl[..n], &mut trt.tr[..n]], if fx.notes { &trt.events } else { &[] });
+        }
+        let m = fx.mix;
+        for i in 0..n {
+            trt.l[i] = trt.l[i] * (1.0 - m) + trt.tl[i] * m;
+            trt.r[i] = trt.r[i] * (1.0 - m) + trt.tr[i] * m;
+        }
+    }
+    let g = ramp_gains(t.volume, t.pan, auto_val(auto, av, Target::TrackVolume(t.id)), auto_val(auto, av, Target::TrackPan(t.id)));
+    let sign = if t.invert { -1.0 } else { 1.0 };
+    let mut pk = [0.0f32; 2];
+    for i in 0..n {
+        trt.ol[i] = trt.l[i] * ramp(i, g, 0) * sign;
+        trt.or[i] = trt.r[i] * ramp(i, g, 1) * sign;
+    }
+    if t.delay > 0 {
+        let TrackRt { ol, or, delay, .. } = &mut *trt;
+        delay.run(&mut ol[..n], &mut or[..n], t.delay);
+    }
+    if t.audible {
+        for i in 0..n {
+            pk[0] = pk[0].max(trt.ol[i].abs());
+            pk[1] = pk[1].max(trt.or[i].abs());
+        }
+    }
+    trt.peak = [trt.peak[0].max(pk[0]), trt.peak[1].max(pk[1])];
+}
+
+/// The outputs `t`'s sidechains listen to, as the tracks they come from last left them.
+fn fill_keys(t: &TrackSnap, tracks: &HashMap<u64, TrackRt>, keys: &mut [[Vec<f32>; 2]], n: usize) {
+    for (src, [kl, kr]) in t.fx.iter().filter(|f| f.enabled).filter_map(|f| f.sidechain).zip(keys) {
+        match tracks.get(&src) {
+            Some(s) if s.ol.len() >= n => {
+                kl[..n].copy_from_slice(&s.ol[..n]);
+                kr[..n].copy_from_slice(&s.or[..n]);
+            }
+            _ => {
+                kl[..n].fill(0.0);
+                kr[..n].fill(0.0);
+            }
+        }
+    }
+}
+
+/// Whether a plugin, or one inside it, isn't Karvus's own. Those are only ever run by one thread
+/// at a time (VST2 plugins, for one, all read the same clock).
+fn foreign(p: &crate::plugins::SharedPlugin) -> bool {
+    let inner = {
+        let g = p.lock();
+        if g.format() != crate::plugins::Format::Builtin {
+            return true;
+        }
+        g.builtin_shared().map(|s| s.inner()).unwrap_or_default()
+    };
+    inner.iter().any(foreign)
+}
+
+/// Runs the tracks of an offline render on all cores, the ones that wait for others after them.
+/// What comes out is, to the bit, what they give one after another: everything is summed in the
+/// tracks' order.
+struct SideBySide {
+    /// Tracks (indices into `Snap::tracks`) that can run at the same time.
+    steps: Vec<Vec<Lane>>,
+    /// Tracks that go straight to the master.
+    master: Vec<usize>,
+}
+
+struct Lane {
+    track: usize,
+    /// Tracks that play into this one, in order.
+    from: Vec<usize>,
+    keys: Vec<[Vec<f32>; 2]>,
+    /// Stays on the calling thread.
+    here: bool,
+    /// Its state, while it runs.
+    rt: TrackRt,
+}
+
+impl SideBySide {
+    /// None: nothing in `snap` can run at the same time.
+    fn new(snap: &Snap) -> Option<Self> {
+        let ts = &snap.tracks;
+        let idx = |id: u64| ts.iter().position(|t| t.id == id);
+        let mut place = vec![usize::MAX; ts.len()];
+        for (at, &i) in snap.order.iter().enumerate() {
+            *place.get_mut(i)? = at;
+        }
+        let feeds = |s: usize, to: usize| s != to && ts[s].audible && !ts[s].silent && (ts[s].parent == Some(ts[to].id) || ts[s].sends.iter().any(|x| x.0 == ts[to].id));
+        let mut step = vec![0usize; ts.len()];
+        let mut steps: Vec<Vec<Lane>> = Vec::new();
+        for (at, &i) in snap.order.iter().enumerate() {
+            let t = &ts[i];
+            let keyed: Vec<usize> = t.fx.iter().filter(|f| f.enabled).filter_map(|f| f.sidechain).collect::<Vec<_>>().into_iter().filter_map(idx).collect();
+            let from: Vec<usize> = snap.order[..at].iter().copied().filter(|&s| feeds(s, i)).collect();
+            // after those it hears; in a loop, not before one that hears its last block
+            let after = from.iter().chain(keyed.iter().filter(|&&s| place[s] < at)).map(|&s| step[s] + 1);
+            let heard = snap.order[..at].iter().filter(|&&r| ts[r].fx.iter().any(|f| f.enabled && f.sidechain == Some(t.id))).map(|&r| step[r]);
+            step[i] = after.chain(heard).max().unwrap_or(0);
+            let clip_fx = t.clips.iter().chain(t.launch.iter().map(|l| &l.clip)).flat_map(|c| &c.fx);
+            let here = t.insts.iter().any(|s| matches!(&s.inst, InstSnap::Plugin(p) if foreign(p))) || t.fx.iter().chain(clip_fx).any(|f| foreign(&f.plugin));
+            let keys = t.fx.iter().filter(|f| f.enabled && f.sidechain.is_some()).take(MAX_KEYS).map(|_| [vec![0.0; BLOCK], vec![0.0; BLOCK]]).collect();
+            if steps.len() <= step[i] {
+                steps.resize_with(step[i] + 1, Vec::new);
+            }
+            steps[step[i]].push(Lane { track: i, from, keys, here, rt: TrackRt::default() });
+        }
+        if steps.iter().all(|s| s.len() < 2 || s.iter().filter(|l| !l.here).count() == 0) {
+            return None;
+        }
+        // into a group that isn't there: the master
+        let master = snap.order.iter().copied().filter(|&i| ts[i].audible && !ts[i].silent && ts[i].parent.and_then(idx).is_none()).collect();
+        Some(Self { steps, master })
+    }
+
+    /// Threads of their own: a sampler may wait for a key that rayon's others are rendering.
+    fn pool() -> Option<&'static rayon::ThreadPool> {
+        static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().thread_name(|i| format!("mixdown-{i}")).build().ok()).as_ref()
+    }
+
+    fn run(&mut self, tracks: &mut HashMap<u64, TrackRt>, now: &Now, master: [&mut Vec<f32>; 2]) {
+        let (ts, n) = (&now.snap.tracks, now.n);
+        for step in &mut self.steps {
+            for l in step.iter_mut() {
+                let t = &ts[l.track];
+                fill_keys(t, tracks, &mut l.keys, n);
+                l.rt = std::mem::take(tracks.get_mut(&t.id).expect("added above"));
+                for s in l.from.iter().map(|&s| &ts[s]) {
+                    let from = &tracks[&s.id];
+                    let mut add = |[a, b]: [&[f32]; 2], amount: f32| {
+                        for i in 0..n {
+                            l.rt.gl[i] += a[i] * amount;
+                            l.rt.gr[i] += b[i] * amount;
+                        }
+                    };
+                    for &(_, amount, pre) in s.sends.iter().filter(|x| x.0 == t.id) {
+                        add(if pre { [&from.l, &from.r] } else { [&from.ol, &from.or] }, amount);
+                    }
+                    if s.parent == Some(t.id) {
+                        add([&from.ol, &from.or], 1.0);
+                    }
+                }
+            }
+            match Self::pool().filter(|_| step.len() > 1) {
+                Some(pool) => pool.in_place_scope(|s| {
+                    let (here, there): (Vec<_>, Vec<_>) = step.iter_mut().partition(|l| l.here);
+                    for l in there {
+                        s.spawn(|_| track_block(&ts[l.track], &mut l.rt, &l.keys, now));
+                    }
+                    here.into_iter().for_each(|l| track_block(&ts[l.track], &mut l.rt, &l.keys, now));
+                }),
+                None => step.iter_mut().for_each(|l| track_block(&ts[l.track], &mut l.rt, &l.keys, now)),
+            }
+            for l in step.iter_mut() {
+                *tracks.get_mut(&ts[l.track].id).expect("added above") = std::mem::take(&mut l.rt);
+            }
+        }
+        let [ml, mr] = master;
+        for from in self.master.iter().map(|&i| &tracks[&ts[i].id]) {
+            for i in 0..n {
+                ml[i] += from.ol[i];
+                mr[i] += from.or[i];
+            }
+        }
+    }
+}
+
+/// Notes of plugins that wait for the recording to take them.
+const MAX_TAKEN: usize = 4096;
 
 /// Value of an automation target in this block, if it is automated or modulated.
 fn auto_val(a: &AutoSnap, vals: &[[f32; 2]], t: Target) -> Option<[f32; 2]> {
@@ -277,6 +703,9 @@ impl Rt {
             click_hz: 1000.0,
             click_phase: 0.0,
             free_secs: 0.0,
+            ran: 1 << 40,
+            taken: Vec::with_capacity(MAX_TAKEN),
+            taking: false,
             auto_vals: Vec::with_capacity(1024),
             sent: Vec::with_capacity(1024),
             clock: 0.0,
@@ -293,7 +722,13 @@ impl Rt {
     }
 
     /// Render `out_l.len()` frames starting at song position `pos`. Returns the new position.
-    fn process(&mut self, snap: &Snap, playing: bool, mut pos: u64, live: &[(u64, MidiEvent)], out_l: &mut [f32], out_r: &mut [f32], use_loop: bool) -> u64 {
+    fn process(&mut self, snap: &Snap, playing: bool, pos: u64, live: &[(u64, MidiEvent)], out_l: &mut [f32], out_r: &mut [f32], use_loop: bool) -> u64 {
+        self.process_with(snap, playing, pos, live, out_l, out_r, use_loop, None)
+    }
+
+    /// `process`, with the tracks `side` by side.
+    #[allow(clippy::too_many_arguments)]
+    fn process_with(&mut self, snap: &Snap, playing: bool, mut pos: u64, live: &[(u64, MidiEvent)], out_l: &mut [f32], out_r: &mut [f32], use_loop: bool, mut side: Option<&mut SideBySide>) -> u64 {
         if self.was_playing && !playing {
             self.release_all(true);
         }
@@ -316,7 +751,18 @@ impl Rt {
                 }
             }
             let n = n.max(1).min(total - done);
-            self.block(snap, playing, pos, if first { live } else { &[] }, &mut out_l[done..done + n], &mut out_r[done..done + n]);
+            let at = pos;
+            self.block(snap, playing, pos, if first { live } else { &[] }, &mut out_l[done..done + n], &mut out_r[done..done + n], side.as_deref_mut());
+            if playing && self.taking {
+                for t in snap.tracks.iter().filter(|t| t.insts.iter().any(|s| s.feeds)) {
+                    let Some(trt) = self.tracks.get(&t.id) else { continue };
+                    for e in trt.fed.iter().filter(|e| e.is_note_on() || e.is_note_off() || e.is_tuning()) {
+                        if self.taken.len() < MAX_TAKEN {
+                            self.taken.push((t.id, tm.beat((at + e.offset as u64) as f64 / self.sr), *e));
+                        }
+                    }
+                }
+            }
             first = false;
             done += n;
             if playing {
@@ -332,7 +778,7 @@ impl Rt {
         pos
     }
 
-    fn block(&mut self, snap: &Snap, playing: bool, p: u64, live: &[(u64, MidiEvent)], out_l: &mut [f32], out_r: &mut [f32]) {
+    fn block(&mut self, snap: &Snap, playing: bool, p: u64, live: &[(u64, MidiEvent)], out_l: &mut [f32], out_r: &mut [f32], side: Option<&mut SideBySide>) {
         let n = out_l.len();
         let sr = self.sr;
         let tm = &*snap.tempo;
@@ -347,10 +793,13 @@ impl Rt {
         av.clear();
         let (b0, b1) = (beat_of(p as f64), beat_of(p_end as f64));
         let bpm = tm.bpm(b0);
-        let tp = crate::plugins::Transport { bpm, beat: b0, playing, beats_per_bar: snap.beats_per_bar, sample_pos: p };
+        let tp = crate::plugins::Transport { bpm, beat: b0, playing, beats_per_bar: snap.beats_per_bar, sample_pos: p, offline: self.offline };
         let (s0, s1) = (self.free_secs, self.free_secs + n as f64 / sr);
         self.free_secs = s1 % 1.0e6;
-        let ramp = |i: usize, g: [[f32; 2]; 2], k: usize| g[0][k] + (g[1][k] - g[0][k]) * (i as f32 / n as f32);
+        // a little more than the block, in beats
+        let near = (beat_of(p as f64 - 4.0), beat_of(p_end as f64 + 4.0));
+        let ran = self.ran;
+        self.ran += n as u64;
         // every track's notes for this block first: note-triggered modulators need them
         for t in snap.tracks.iter() {
             let trt = self.tracks.entry(t.id).or_default();
@@ -369,33 +818,44 @@ impl Rt {
                 trt.cr = vec![0.0; BLOCK];
                 trt.ctl = vec![0.0; BLOCK];
                 trt.ctr = vec![0.0; BLOCK];
+                trt.sent = Vec::with_capacity(256);
+                trt.runs.list.reserve(super::trigger::VOICES);
+                trt.runs.held.reserve(256);
             }
             trt.gl[..n].fill(0.0);
             trt.gr[..n].fill(0.0);
             trt.events.clear();
             if trt.flush {
-                for (k, _) in trt.held.drain(..) {
+                for (k, ..) in trt.held.drain(..) {
                     trt.events.push(MidiEvent::note_off(0, k));
                 }
                 trt.flush = false;
+            }
+            if trt.all_off || t.trig.is_none() {
+                trt.runs.clear(&mut trt.events);
             }
             if trt.all_off {
                 trt.events.push(MidiEvent::all_notes_off(0));
                 trt.all_off = false;
             }
             for (id, e) in live {
-                if *id == t.id {
+                if *id == t.id && !t.trig.as_ref().is_some_and(|s| trt.runs.press(s, e, playing.then_some(b0), &mut trt.events)) {
                     trt.events.push(MidiEvent { offset: 0, ..*e });
                 }
             }
+            if let Some(s) = t.trig.as_ref().filter(|_| !trt.runs.list.is_empty()) {
+                run_events(s, t, trt, ran, n, sr, bpm / 60.0);
+            }
+            if !playing || trt.all_off {
+                trt.told.rest(&mut trt.events);
+            }
             // arrangement notes, or the launched session clips' (a track plays one or the other)
             if playing {
-                // a sampler that fits its sample to the notes needs their lengths
-                let fits = t.insts.iter().any(|s| matches!(&s.inst, InstSnap::Sampler(u) if u.iter().flatten().any(|rt| rt.settings().stretch.per_note())));
+                let fits = fits_notes(t);
                 let session = snap.session_only || t.launch.iter().any(|l| l.live(b0, b1));
                 if session != trt.session {
                     trt.session = session;
-                    for (k, _) in trt.held.drain(..) {
+                    for (k, ..) in trt.held.drain(..) {
                         trt.events.push(MidiEvent::note_off(0, k));
                     }
                 }
@@ -403,53 +863,85 @@ impl Rt {
                 let nl = launch_passes(&t.launch, b0, b1, 0.0, &mut lp);
                 let arr = t.clips.iter().filter(|_| !session).map(|c| (c, c.start, c.len, c.start));
                 let ses = lp[..nl].iter().map(|&(li, s, l, f)| (&t.launch[li].clip, s, l, f));
+                let mut covered = false;
                 for (c, c_start, c_len, from) in arr.chain(ses) {
-                    let ClipSnapData::Midi(notes) = &c.data else { continue };
+                    let ClipSnapData::Midi(notes, keys) = &c.data else { continue };
                     let cs = smp(c_start);
                     let ce = smp(c_start + c_len);
                     if ce <= p as f64 || cs >= p_end as f64 {
                         continue;
                     }
+                    covered = true;
+                    if !c.cc.is_empty() {
+                        let (a, b) = ((cs - p as f64).max(0.0).ceil() as usize, ((ce - p as f64).ceil().max(0.0) as usize).min(n));
+                        trt.told.play(&mut trt.events, &c.cc, |i| beat_of((p + i as u64) as f64) - c_start + c.offset, a, b);
+                    }
                     let has_slides = notes.iter().any(|n| n.slide);
-                    for note in notes.iter() {
+                    // once one note is bent, all say their tuning: a key may have kept the last one's
+                    let tuned = notes.iter().any(|n| n.is_bent());
+                    for (note, &key) in notes.iter().zip(keys.iter()) {
+                        // (most notes are nowhere near)
+                        if !has_slides && note.bend.is_none() && !(near.0..=near.1).contains(&(c_start + note.start)) {
+                            continue;
+                        }
                         if note.start >= c_len || note.start < 0.0 || note.slide {
                             continue;
                         }
                         let on = smp(c_start + note.start).round() as u64;
                         let off = smp(c_start + (note.start + note.len).min(c_len)).round() as u64;
-                        if has_slides && on < p_end && off > p {
-                            slide_events(&mut trt.events, notes, note, c_start, &smp, &beat_of, p, n, on, off, c_len);
+                        if (has_slides || tuned) && on < p_end && off > p {
+                            tuning_events(&mut trt.events, notes, note, key, tuned, c_start, &smp, &beat_of, sr, p, n, on, off, c_len);
+                        }
+                        if on < p_end && off > p {
+                            expr_events(&mut trt.events, note, key, c_start, &beat_of, p, n, on, off);
                         }
                         if on >= p && on < p_end && off > on && c_start + note.start >= from - 1e-9 {
                             // the note-off is due at `off`, whatever happens to the clip meanwhile
-                            trt.held.push((note.key, off));
+                            trt.held.push((key, off, note.rel));
+                            if note.art > 0 && note.art != trt.art {
+                                if let Some(a) = t.arts.get(note.art as usize - 1) {
+                                    trt.art = note.art;
+                                    let at = (on - p) as u32;
+                                    match a.cc {
+                                        Some((c, v)) => trt.events.push(MidiEvent { offset: at, status: 0xB0, d1: c & 127, d2: v & 127, tuning: 0 }),
+                                        None => {
+                                            trt.events.push(MidiEvent::note_on(at, a.key, 100));
+                                            trt.held.push((a.key & 127, on + (sr * 0.03) as u64, 0));
+                                        }
+                                    }
+                                }
+                            }
                             if note.sub > 0 {
-                                trt.events.push(MidiEvent::sub((on - p) as u32, note.key, note.sub));
+                                trt.events.push(MidiEvent::sub((on - p) as u32, key, note.sub));
                             }
                             if note.syl > 0 || note.syl_off > 0.0 || fits {
                                 let len = tm.secs(c_start + (note.start + note.len).min(c_len)) - tm.secs(c_start + note.start);
-                                trt.events.push(MidiEvent::slice((on - p) as u32, note.key, note.syl, note.syl_off, len));
+                                trt.events.push(MidiEvent::slice((on - p) as u32, key, note.syl, note.syl_off, len));
                             }
-                            trt.events.push(MidiEvent::note_on((on - p) as u32, note.key, note.vel));
+                            trt.events.push(MidiEvent::note_on((on - p) as u32, key, note.vel));
                         }
                     }
+                }
+                if !covered {
+                    trt.told.rest(&mut trt.events);
                 }
                 // the note-offs due in this block, kept from their note-ons: they never depend
                 // on finding the clip again (it may have ended on this block's first sample, been
                 // moved, muted, shortened or deleted since)
                 let mut i = 0;
                 while i < trt.held.len() {
-                    let (k, off) = trt.held[i];
+                    let (k, off, rel) = trt.held[i];
                     if off < p_end {
                         trt.held.remove(i);
-                        trt.events.push(MidiEvent::note_off(off.saturating_sub(p) as u32, k));
+                        let e = MidiEvent::note_off(off.saturating_sub(p) as u32, k);
+                        trt.events.push(MidiEvent { d2: if rel > 0 { rel & 127 } else { e.d2 }, ..e });
                     } else {
                         i += 1;
                     }
                 }
             }
             // at one offset: note offs, then note ons, then the tunings of the new notes
-            trt.events.sort_by_key(|e| (e.offset, if e.is_tuning() { 2u8 } else { e.is_note_on() as u8 }));
+            trt.events.sort_by_key(|e| (e.offset, if e.is_tuning() || e.is_expr() { 2u8 } else { e.is_note_on() as u8 }));
         }
         // modulators: outputs at the block's start, the notes, then outputs at its end
         let (c0, c1) = (self.clock, self.clock + n as f64 / sr);
@@ -491,226 +983,21 @@ impl Rt {
             av.push([snap.auto.value_with(i, b0, &m0), snap.auto.value_with(i, b1, &m1)]);
         }
         self.mod_v = [m0, m1];
-        for &ti in snap.order.iter() {
+        let now = Now { snap, av: &av, zeros: &self.zeros, tp, offline: self.offline, sr, n, p, b: [b0, b1] };
+        let one_by_one = side.is_none();
+        if let Some(side) = side {
+            side.run(&mut self.tracks, &now, [&mut self.ml, &mut self.mr]);
+        }
+        for &ti in snap.order.iter().filter(|_| one_by_one) {
             let Some(t) = snap.tracks.get(ti) else { continue };
             // sidechain keys: the source tracks' outputs (this block's, as sources run
             // first; the previous block's in a loop)
-            let mut k = 0;
-            for fx in t.fx.iter().filter(|f| f.enabled) {
-                if let Some(src) = fx.sidechain {
-                    if k < MAX_KEYS {
-                        let [kl, kr] = &mut self.keys[k];
-                        match self.tracks.get(&src) {
-                            Some(s) if s.ol.len() >= n => {
-                                kl[..n].copy_from_slice(&s.ol[..n]);
-                                kr[..n].copy_from_slice(&s.or[..n]);
-                            }
-                            _ => {
-                                kl[..n].fill(0.0);
-                                kr[..n].fill(0.0);
-                            }
-                        }
-                    }
-                    k += 1;
-                }
-            }
+            fill_keys(t, &self.tracks, &mut self.keys, n);
             let trt = self.tracks.get_mut(&t.id).expect("added above");
-            // video only: no sound at all
+            track_block(t, trt, &self.keys, &now);
             if t.silent {
-                for b in [&mut trt.l, &mut trt.r, &mut trt.ol, &mut trt.or] {
-                    b[..n].fill(0.0);
-                }
                 continue;
             }
-            // a group starts from the tracks inside it (they ran first)
-            trt.l[..n].copy_from_slice(&trt.gl[..n]);
-            trt.r[..n].copy_from_slice(&trt.gr[..n]);
-            // frozen: its audio from the song start in place of instruments, clips and inserts
-            if let Some(buf) = &t.frozen {
-                if playing && !buf.is_empty() {
-                    let ratio = buf.sample_rate as f64 / sr;
-                    let ch0 = &buf.channels[0];
-                    let ch1 = &buf.channels[(buf.num_channels() - 1).min(1)];
-                    for i in 0..n {
-                        let src = (p + i as u64) as f64 * ratio;
-                        let k = src as usize;
-                        if k + 1 >= ch0.len() {
-                            break;
-                        }
-                        let f = (src - k as f64) as f32;
-                        trt.l[i] += ch0[k] + (ch0[k + 1] - ch0[k]) * f;
-                        trt.r[i] += ch1[k] + (ch1[k + 1] - ch1[k]) * f;
-                    }
-                }
-            }
-            // instrument rack: every slot gets the notes in its key range (transposed)
-            if t.frozen.is_none() {
-                let TrackRt { voices, events, ev2, il, ir, l, r, bend_sent, slot_delay, .. } = &mut *trt;
-                for slot in &t.insts {
-                    ev2.clear();
-                    for e in events.iter() {
-                        if e.is_note_on() || e.is_note_off() || e.is_tuning() || e.is_sampler_only() {
-                            if e.d1 < slot.key_lo || e.d1 > slot.key_hi {
-                                continue;
-                            }
-                            let k = (e.d1 as i32 + slot.transpose).clamp(0, 127) as u8;
-                            ev2.push(MidiEvent { d1: k, ..*e });
-                        } else {
-                            ev2.push(*e);
-                        }
-                    }
-                    if slot.bend_range > 0 {
-                        tunings_to_pitch_bend(ev2, bend_sent.entry(slot.id).or_insert(0.0), slot.bend_range as f64);
-                    }
-                    il[..n].fill(0.0);
-                    ir[..n].fill(0.0);
-                    match &slot.inst {
-                        InstSnap::Sampler(s) => {
-                            let v = voices.entry(slot.id).or_default();
-                            // the sampler's automated / modulated parameters (block-end values; the
-                            // sampler smooths them)
-                            let sampled = snap.auto.targets.iter().any(|x| matches!(x.target, Target::Sampler { slot: sl, .. } if sl == slot.id));
-                            for (i, m) in v.mods.iter_mut().enumerate() {
-                                *m = if sampled { auto_val(&snap.auto, &av, Target::Sampler { track: t.id, slot: slot.id, param: i as u8 }).map(|x| x[1]) } else { None };
-                            }
-                            v.offline = self.offline;
-                            v.spb = 60.0 / bpm.max(1.0);
-                            v.render_with(&|i| s.get(i as usize).and_then(|x| x.as_deref()), ev2, [&mut il[..n], &mut ir[..n]], sr)
-                        }
-                        InstSnap::Plugin(pl) => {
-                            // syllable choices are for samplers only
-                            ev2.retain(|e| !e.is_sampler_only());
-                            let mut g = pl.lock();
-                            apply_params(&snap.auto, &av, &mut self.sent, slot.id, &mut **g);
-                            g.set_transport(&tp);
-                            g.process_block([&self.zeros[..n], &self.zeros[..n]], [&mut il[..n], &mut ir[..n]], ev2);
-                        }
-                    }
-                    if slot.delay > 0 {
-                        slot_delay.entry(slot.id).or_default().run(&mut il[..n], &mut ir[..n], slot.delay);
-                    }
-                    let g = ramp_gains(slot.volume, slot.pan, auto_val(&snap.auto, &av, Target::SlotVolume(t.id, slot.id)), auto_val(&snap.auto, &av, Target::SlotPan(t.id, slot.id)));
-                    for i in 0..n {
-                        l[i] += il[i] * ramp(i, g, 0);
-                        r[i] += ir[i] * ramp(i, g, 1);
-                    }
-                }
-            }
-            // audio clips (or the launched session clips)
-            if playing && t.frozen.is_none() {
-                let session = snap.session_only || t.launch.iter().any(|l| l.live(b0, b1));
-                let tail_b = super::project::CLIP_FX_TAIL_SECS * bpm / 60.0;
-                let mut lp = [(0usize, 0.0f64, 0.0f64, 0.0f64); 8];
-                let nl = launch_passes(&t.launch, b0, b1, tail_b, &mut lp);
-                let arr = t.clips.iter().filter(|_| !session).map(|c| (c, c.start, c.len, c.start));
-                let ses = lp[..nl].iter().map(|&(li, s, l, f)| (&t.launch[li].clip, s, l, f));
-                for (c, c_start, c_len, from) in arr.chain(ses) {
-                    let ClipSnapData::Audio { buf, offset, gain, fade_in, fade_out } = &c.data else { continue };
-                    let cs = smp(c_start) as i64;
-                    let ce = smp(c_start + c_len) as i64;
-                    let has_fx = c.fx.iter().any(|f| f.enabled);
-                    // a clip's effects run on past its end for their tails
-                    let tail_end = if has_fx { ce + (super::project::CLIP_FX_TAIL_SECS * sr) as i64 } else { ce };
-                    if (p as i64) >= tail_end || (p_end as i64) <= cs || buf.is_empty() {
-                        continue;
-                    }
-                    let a = (p as i64).max(cs).max(smp(from) as i64);
-                    let b = (p_end as i64).min(ce);
-                    let TrackRt { l: tl_, r: tr_, cl, cr, ctl, ctr, .. } = &mut *trt;
-                    if has_fx {
-                        cl[..n].fill(0.0);
-                        cr[..n].fill(0.0);
-                    }
-                    let (dl, dr): (&mut [f32], &mut [f32]) = if has_fx { (&mut cl[..], &mut cr[..]) } else { (&mut tl_[..], &mut tr_[..]) };
-                    let ratio = buf.sample_rate as f64 / sr;
-                    let ch0 = &buf.channels[0];
-                    let ch1 = &buf.channels[(buf.num_channels() - 1).min(1)];
-                    // fades (in output samples) and a short anti-click where the clip cuts into the audio
-                    let clip_n = (ce - cs) as f64;
-                    let audio_end = cs as f64 + (ch0.len() as f64 - *offset as f64) / ratio;
-                    let (fi, fo) = (smp(c_start + fade_in.len.min(c_len)) - cs as f64, ce as f64 - smp(c_start + c_len - fade_out.len.min(c_len)));
-                    let declick = super::project::DECLICK_SECS * sr;
-                    let (cut_in, cut_out) = (*offset > 0, audio_end > ce as f64 + 1.0);
-                    let fading = fi > 0.0 || fo > 0.0 || cut_in || cut_out;
-                    for i in a..b {
-                        let src = *offset as f64 + (i - cs) as f64 * ratio;
-                        let k = src as usize;
-                        if k + 1 >= ch0.len() {
-                            break;
-                        }
-                        let f = (src - k as f64) as f32;
-                        let o = (i - p as i64) as usize;
-                        let g = if fading { gain * super::project::clip_fade_gain((i - cs) as f64, clip_n, (fi, *fade_in), (fo, *fade_out), declick, cut_in, cut_out) } else { *gain };
-                        dl[o] += (ch0[k] + (ch0[k + 1] - ch0[k]) * f) * g;
-                        dr[o] += (ch1[k] + (ch1[k + 1] - ch1[k]) * f) * g;
-                    }
-                    if has_fx {
-                        for fx in c.fx.iter().filter(|f| f.enabled) {
-                            {
-                                let mut g = fx.plugin.lock();
-                                apply_params(&snap.auto, &av, &mut self.sent, fx.id, &mut **g);
-                                g.set_transport(&tp);
-                                g.set_sidechain(None);
-                                g.process_block([&cl[..n], &cr[..n]], [&mut ctl[..n], &mut ctr[..n]], &[]);
-                            }
-                            let m = fx.mix;
-                            for i in 0..n {
-                                cl[i] = cl[i] * (1.0 - m) + ctl[i] * m;
-                                cr[i] = cr[i] * (1.0 - m) + ctr[i] * m;
-                            }
-                        }
-                        for i in 0..n {
-                            tl_[i] += cl[i];
-                            tr_[i] += cr[i];
-                        }
-                    }
-                }
-            }
-            // fx
-            let mut k = 0;
-            for fx in &t.fx {
-                if !fx.enabled || t.frozen.is_some() {
-                    continue;
-                }
-                {
-                    let mut g = fx.plugin.lock();
-                    apply_params(&snap.auto, &av, &mut self.sent, fx.id, &mut **g);
-                    g.set_transport(&tp);
-                    if fx.sidechain.is_some() {
-                        match self.keys.get(k) {
-                            Some([kl, kr]) => g.set_sidechain(Some([&kl[..n], &kr[..n]])),
-                            None => g.set_sidechain(None),
-                        }
-                        k += 1;
-                    } else {
-                        g.set_sidechain(None);
-                    }
-                    g.process_block([&trt.l[..n], &trt.r[..n]], [&mut trt.tl[..n], &mut trt.tr[..n]], &[]);
-                }
-                let m = fx.mix;
-                for i in 0..n {
-                    trt.l[i] = trt.l[i] * (1.0 - m) + trt.tl[i] * m;
-                    trt.r[i] = trt.r[i] * (1.0 - m) + trt.tr[i] * m;
-                }
-            }
-            let g = ramp_gains(t.volume, t.pan, auto_val(&snap.auto, &av, Target::TrackVolume(t.id)), auto_val(&snap.auto, &av, Target::TrackPan(t.id)));
-            let sign = if t.invert { -1.0 } else { 1.0 };
-            let mut pk = [0.0f32; 2];
-            for i in 0..n {
-                trt.ol[i] = trt.l[i] * ramp(i, g, 0) * sign;
-                trt.or[i] = trt.r[i] * ramp(i, g, 1) * sign;
-            }
-            if t.delay > 0 {
-                let TrackRt { ol, or, delay, .. } = &mut *trt;
-                delay.run(&mut ol[..n], &mut or[..n], t.delay);
-            }
-            if t.audible {
-                for i in 0..n {
-                    pk[0] = pk[0].max(trt.ol[i].abs());
-                    pk[1] = pk[1].max(trt.or[i].abs());
-                }
-            }
-            trt.peak = [trt.peak[0].max(pk[0]), trt.peak[1].max(pk[1])];
             if t.audible {
                 // sends into groups (before the fader: after the effects)
                 let (ol, or) = (std::mem::take(&mut trt.ol), std::mem::take(&mut trt.or));
@@ -911,8 +1198,11 @@ impl Shared {
             live: Mutex::new(Vec::new()),
             midi_targets: Mutex::new(Vec::new()),
             midi_sub: std::sync::atomic::AtomicU8::new(0),
+            midi_tuning: Mutex::new(Default::default()),
             rt: Mutex::new(Rt::new(sr as f64)),
             meters: Mutex::new((Vec::with_capacity(64), [0.0; 2])),
+            made: Mutex::new(Vec::with_capacity(MAX_TAKEN)),
+            made_on: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
             monitor: AtomicU32::new(0),
             preview: Mutex::new(None),
@@ -1040,6 +1330,11 @@ impl Shared {
 
     /// Offline render of `len` samples starting `start` samples into the song.
     pub fn render_offline_from(&self, snap: &Snap, start: u64, len: u64, progress: &dyn Fn(f32)) -> AudioBuf {
+        self.render_offline_as(snap, start, len, progress, true)
+    }
+
+    /// `render_offline_from` with the tracks side by side, or one after another.
+    fn render_offline_as(&self, snap: &Snap, start: u64, len: u64, progress: &dyn Fn(f32), side_by_side: bool) -> AudioBuf {
         self.suspended.store(true, Ordering::SeqCst);
         let mut guard = self.rt.lock();
         guard.release_all(true);
@@ -1055,7 +1350,9 @@ impl Shared {
         while pos < len {
             let n = chunk.min((len - pos) as usize);
             let (l, r) = out.channels.split_at_mut(1);
-            rt.process(snap, true, start + pos, &[], &mut l[0][pos as usize..pos as usize + n], &mut r[0][pos as usize..pos as usize + n], false);
+            // (made again now and then: a device can get a plugin inside it meanwhile)
+            let mut side = side_by_side.then(|| SideBySide::new(snap)).flatten();
+            rt.process_with(snap, true, start + pos, &[], &mut l[0][pos as usize..pos as usize + n], &mut r[0][pos as usize..pos as usize + n], false, side.as_mut());
             pos += n as u64;
             progress(pos as f32 / len as f32);
         }
@@ -1103,8 +1400,16 @@ fn callback(shared: Arc<Shared>) -> impl FnMut(&mut [f32], usize) + Send + 'stat
             if jumped {
                 rt.release_all(false);
             }
+            rt.taking = shared.made_on.load(Ordering::Relaxed);
             let p = rt.process(&snap, playing, pos, &live, &mut l[..frames], &mut r[..frames], true);
             shared.publish_meters(&mut rt);
+            if !rt.taken.is_empty() {
+                if let Some(mut m) = shared.made.try_lock() {
+                    let room = MAX_TAKEN * 8 - m.len().min(MAX_TAKEN * 8);
+                    let k = rt.taken.len().min(room);
+                    m.extend(rt.taken.drain(..).take(k));
+                }
+            }
             p
         };
         if playing {
@@ -1132,9 +1437,6 @@ fn callback(shared: Arc<Shared>) -> impl FnMut(&mut [f32], usize) + Send + 'stat
     }
 }
 
-/// Tuning events for one sounding note bent by slide notes, every few samples while a
-/// slide moves it and at the end of each slide. `on` / `off`: the note's sample range.
-#[allow(clippy::too_many_arguments)]
 /// The passes of each launched clip that touch `b0 - back .. b1`: (launch index, start,
 /// length, play from). No allocation (audio thread).
 fn launch_passes(launch: &[super::session::LaunchSnap], b0: f64, b1: f64, back: f64, out: &mut [(usize, f64, f64, f64); 8]) -> usize {
@@ -1152,16 +1454,109 @@ fn launch_passes(launch: &[super::session::LaunchSnap], b0: f64, b1: f64, back: 
     n
 }
 
-fn slide_events(out: &mut Vec<MidiEvent>, notes: &[Note], note: &Note, clip_start: f64, smp: &dyn Fn(f64) -> f64, beat_of: &dyn Fn(f64) -> f64, p: u64, n: usize, on: u64, off: u64, clip_len: f64) {
+/// For a synth that has a tuning of its own: `keys` says how far each key sounds from its place
+/// in it, and notes are bent by what is left.
+fn bend_from(ev: &mut Vec<MidiEvent>, keys: &[f64; 128]) {
+    let count = ev.len();
+    for i in 0..count {
+        let e = ev[i];
+        let by = keys[e.d1 as usize & 127];
+        if e.is_tuning() {
+            ev[i] = MidiEvent::tuning(e.offset, e.d1, e.semitones() - by);
+        } else if e.is_note_on() && by.abs() > 1e-5 && !ev[i + 1..count].iter().take_while(|x| x.offset == e.offset).any(|x| x.is_tuning() && x.d1 == e.d1) {
+            ev.push(MidiEvent::tuning(e.offset, e.d1, -by));
+        }
+    }
+    if ev.len() > count {
+        ev.sort_by_key(|e| (e.offset, if e.is_tuning() || e.is_expr() { 2u8 } else { e.is_note_on() as u8 }));
+    }
+}
+
+/// A sampler that fits its sample to the notes needs their lengths.
+fn fits_notes(t: &TrackSnap) -> bool {
+    t.insts.iter().any(|s| matches!(&s.inst, InstSnap::Sampler(u) if u.iter().flatten().any(|rt| rt.settings().stretch.per_note())))
+}
+
+/// The notes of the stretches that keys started, for `n` samples from `p` on the engine's own
+/// clock (they play while the song stands still, too).
+fn run_events(s: &super::trigger::TrigSnap, t: &TrackSnap, trt: &mut TrackRt, p: u64, n: usize, sr: f64, bps: f64) {
+    let p_end = p + n as u64;
+    let fits = fits_notes(t);
+    let per = sr / bps.max(1e-3);
+    let runs = &mut trt.runs;
+    for r in runs.list.iter_mut() {
+        let Some(st) = s.list.get(r.i) else {
+            r.over = true;
+            continue;
+        };
+        let tuned = st.notes.iter().any(|n| n.is_bent());
+        let has_slides = st.notes.iter().any(|n| n.slide);
+        let len = st.t.len.max(1.0 / 64.0);
+        let end = r.pos + n as f64 / per;
+        // each time round that this block sees
+        let (first, last) = ((r.pos.max(0.0) / len).floor(), (end.max(0.0) / len).floor());
+        let mut k = first;
+        while k <= last && (st.t.looped || k < 1.0) {
+            let zero = p as f64 + (k * len - r.pos) * per;
+            let smp = |b: f64| zero + b * per;
+            let beat_of = |x: f64| (x - zero) / per;
+            for (note, &key) in st.notes.iter().zip(&st.keys).filter(|(m, _)| !m.slide && m.start < len) {
+                let on = smp(note.start).round() as u64;
+                let off = smp((note.start + note.len).min(len)).round() as u64;
+                if on >= p_end || off <= p {
+                    continue;
+                }
+                if has_slides || tuned {
+                    tuning_events(&mut trt.events, &st.notes, note, key, tuned, 0.0, &smp, &beat_of, sr, p, n, on, off, len);
+                }
+                expr_events(&mut trt.events, note, key, 0.0, &beat_of, p, n, on, off);
+                if on >= p && off > on {
+                    let at = (on - p) as u32;
+                    runs.held.push((key, off, note.rel, r.id));
+                    if note.sub > 0 {
+                        trt.events.push(MidiEvent::sub(at, key, note.sub));
+                    }
+                    if note.syl > 0 || note.syl_off > 0.0 || fits {
+                        trt.events.push(MidiEvent::slice(at, key, note.syl, note.syl_off, (off - on) as f64 / sr));
+                    }
+                    trt.events.push(MidiEvent::note_on(at, key, super::trigger::loud(note.vel, r.vel)));
+                }
+            }
+            k += 1.0;
+        }
+        r.pos = end;
+        r.over = !st.t.looped && end >= len;
+    }
+    runs.held.retain(|&(k, off, rel, _)| {
+        if off < p_end {
+            let e = MidiEvent::note_off(off.saturating_sub(p) as u32, k);
+            trt.events.push(MidiEvent { d2: if rel > 0 { rel & 127 } else { e.d2 }, ..e });
+        }
+        off >= p_end
+    });
+    // (a note that ends right where the block does is still held: its run goes with it)
+    runs.list.retain(|r| !r.over || runs.held.iter().any(|h| h.3 == r.id));
+}
+
+/// Tuning events for one sounding note: where it starts (in clips with bent notes), every
+/// few samples while a slide, curve or vibrato moves it, and at the end of each slide.
+/// `key`: the key it plays on; `on` / `off`: the note's sample range.
+#[allow(clippy::too_many_arguments)]
+fn tuning_events(out: &mut Vec<MidiEvent>, notes: &[Note], note: &Note, key: u8, tuned: bool, clip_start: f64, smp: &dyn Fn(f64) -> f64, beat_of: &dyn Fn(f64) -> f64, sr: f64, p: u64, n: usize, on: u64, off: u64, clip_len: f64) {
     const STEP: usize = 32;
     let p_end = p + n as u64;
     let ramps = || {
         notes.iter().filter(|s| s.slide && s.start >= note.start && s.start < (note.start + note.len).min(clip_len)).map(|s| (smp(clip_start + s.start).round() as u64, smp(clip_start + s.start + s.len).round() as u64))
     };
-    if !ramps().any(|(a, b)| a < p_end && b >= p) {
+    let shift = note.key as f64 - key as f64;
+    let at = |x: u64| MidiEvent::tuning((x - p) as u32, key, shift + note_bend(notes, note, beat_of(x as f64) - clip_start, x.saturating_sub(on) as f64 / sr));
+    if tuned && on >= p && on < p_end {
+        out.push(at(on));
+    }
+    let moves = note.bend.as_ref().is_some_and(|b| !b.points.is_empty() || b.vibrato.is_some());
+    if !moves && !ramps().any(|(a, b)| a < p_end && b >= p) {
         return;
     }
-    let at = |x: u64| MidiEvent::tuning((x - p) as u32, note.key, slide_bend(notes, note, beat_of(x as f64) - clip_start));
     for o in (0..n).step_by(STEP) {
         let x = p + o as u64;
         if x >= on && x < off {
@@ -1176,44 +1571,148 @@ fn slide_events(out: &mut Vec<MidiEvent>, notes: &[Note], note: &Note, clip_star
     }
 }
 
-/// VST2 has no per-note tuning: send the newest tuning as channel pitch bend, and centre
-/// the bend again before a note starts unbent.
-fn tunings_to_pitch_bend(ev: &mut Vec<MidiEvent>, sent: &mut f64, range: f64) {
-    if !ev.iter().any(|e| e.is_tuning() || (e.is_note_on() && *sent != 0.0)) {
-        return;
-    }
-    let mut out = Vec::with_capacity(ev.len());
-    for e in ev.iter() {
-        if e.is_tuning() {
-            let v = (e.semitones() / range).clamp(-1.0, 1.0);
-            if (v - *sent).abs() > 1e-5 {
-                *sent = v;
-                out.push(MidiEvent::pitch_bend(e.offset, v));
-            }
-        } else {
-            if e.is_note_on() && *sent != 0.0 {
-                *sent = 0.0;
-                out.push(MidiEvent::pitch_bend(e.offset, 0.0));
-            }
-            out.push(*e);
+/// The expression of one sounding note: where it starts, then every few samples while a curve
+/// moves. A note without curves sends nothing.
+#[allow(clippy::too_many_arguments)]
+fn expr_events(out: &mut Vec<MidiEvent>, note: &Note, key: u8, clip_start: f64, beat_of: &dyn Fn(f64) -> f64, p: u64, n: usize, on: u64, off: u64) {
+    const STEP: usize = 32;
+    let Some(b) = &note.bend else { return };
+    for x in Expr::ALL {
+        let c = b.curve(x);
+        let (Some(first), Some(last)) = (c.first(), c.last()) else { continue };
+        let at = |s: u64| beat_of(s as f64) - clip_start - note.start;
+        let mut put = |s: u64| out.push(MidiEvent::expr((s - p) as u32, key, x, super::bend::value(c, at(s)).unwrap_or(0.0) as f64));
+        if on >= p && on < p + n as u64 {
+            put(on);
+        }
+        // (one step more than the curve, for its end)
+        let room = at(p + STEP as u64) - at(p);
+        if c.len() < 2 || at(p + n as u64) < first.t || at(p) > last.t + room {
+            continue;
+        }
+        for s in (0..n).step_by(STEP).map(|o| p + o as u64).filter(|s| *s > on && *s < off) {
+            put(s);
         }
     }
-    *ev = out;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Notes without curves or tuning get the events they always had: none, but every 32
+    /// samples of a slide, and one on its target.
+    #[test]
+    fn plain_songs_are_unchanged() {
+        let n = |start: f64, len: f64, key: u8, slide: bool| Note { start, len, key, vel: 100, slide, ..Default::default() };
+        let notes = [n(0.0, 4.0, 60, false), n(2.0, 1.0, 64, true)];
+        // a beat is 480 samples
+        let block = |p: u64| {
+            let mut out = Vec::new();
+            tuning_events(&mut out, &notes, &notes[0], 60, false, 0.0, &|b| b * 480.0, &|x| x / 480.0, 48_000.0, p, 512, 0, 1920, 4.0);
+            out.iter().map(|e| (e.offset, e.d1, (e.semitones() * 1000.0).round() as i32)).collect::<Vec<_>>()
+        };
+        assert!(block(0).is_empty() && block(1472).is_empty());
+        let mut old: Vec<(u32, u8, i32)> = (0..16).map(|i| (i * 32, 60, (4000.0 * (i * 32) as f64 / 480.0).min(4000.0).round() as i32)).collect();
+        old.push((480, 60, 4000));
+        assert_eq!(block(960), old);
+    }
+
+    /// A trigger key starts its stretch (never itself), song or no song, and its notes end.
+    #[test]
+    fn keys_play_stretches() {
+        use super::super::trigger::{Trigger, TriggerMode};
+        let mut d = crate::daw::DawState::new();
+        let t = d.project.tracks.iter().find(|t| t.kind == super::super::project::TrackKind::Instrument).unwrap().id;
+        let c = d.add_midi_clip(t, 0.0, 4.0).unwrap();
+        d.project.bpm = 120.0;
+        let clip = d.project.clip_mut(c).unwrap();
+        clip.muted = true;
+        clip.data = super::super::project::ClipData::Midi((0..4).map(|i| Note { start: i as f64 * 0.5, len: 0.5, key: 60 + i, vel: 100, ..Default::default() }).collect());
+        super::super::pattern::edit(clip, |x| x.triggers = vec![Trigger { key: 36, from: 0.5, len: 1.0, hold: true, looped: true }, Trigger { key: 37, from: 0.0, len: 1.0, hold: false, looped: false }]);
+        d.project.track_mut(t).unwrap().trigger = TriggerMode { on: true, ..Default::default() };
+        let snap = d.project.snapshot();
+        // (block, key, on) for a second at 48 kHz: a beat is 24000 samples
+        let go = |playing: bool, live: &[(usize, MidiEvent)]| {
+            let mut rt = Rt::new(48_000.0);
+            let (mut l, mut r) = (vec![0.0; 480], vec![0.0; 480]);
+            let mut out = Vec::new();
+            for b in 0..150usize {
+                let ev: Vec<(u64, MidiEvent)> = live.iter().filter(|e| e.0 == b).map(|e| (t, e.1)).collect();
+                rt.block(&snap, playing, b as u64 * 480, &ev, &mut l, &mut r, None);
+                out.extend(rt.tracks[&t].events.iter().filter(|e| e.is_note_on() || e.is_note_off()).map(|e| (b, e.d1, e.is_note_on())));
+            }
+            assert!(rt.tracks[&t].runs.held.is_empty(), "nothing hangs");
+            out
+        };
+        for playing in [false, true] {
+            // held over one and a half times round
+            let ev = go(playing, &[(0, MidiEvent::note_on(0, 36, 100)), (70, MidiEvent::note_off(0, 36)), (10, MidiEvent::note_on(0, 90, 100)), (11, MidiEvent::note_off(0, 90))]);
+            let ons: Vec<_> = ev.iter().filter(|e| e.2).map(|e| (e.0, e.1)).collect();
+            assert_eq!(ons, [(0, 61), (10, 90), (25, 62), (50, 61)], "{ev:?}");
+            assert_eq!(ev.last(), Some(&(70, 61, false)));
+            // once through
+            let ev = go(playing, &[(0, MidiEvent::note_on(0, 37, 100)), (1, MidiEvent::note_off(0, 37))]);
+            assert_eq!(ev.iter().filter(|e| e.2).map(|e| (e.0, e.1)).collect::<Vec<_>>(), [(0, 60), (25, 61)]);
+        }
+    }
+
+    /// A plugin that makes notes plays the ones below it, in place of the track's notes, and a
+    /// recording gets what it played.
+    #[test]
+    fn note_makers_feed_the_rack() {
+        use crate::plugins::{Format, PluginRef};
+        let dir = std::env::temp_dir().join(format!("karvus-maker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // up an octave, 100 samples late; and a tone as loud as its key is high
+        let up = "desc:Up\nin_pin:none\nout_pin:none\n@block\nwhile(midirecv(o,m,n,v)) ( (m&$xF0)==$x90 || (m&$xF0)==$x80 ? midisend(o+100,m,n+12,v) : midisend(o,m,n,v); );\n";
+        let tone = "desc:Tone\nin_pin:none\nout_pin:L\nout_pin:R\n@init\nv=0;\n@block\nwhile(midirecv(o,m,n,w)) ( (m&$xF0)==$x90 ? v=n/127 : (m&$xF0)==$x80 ? v=0; );\n@sample\nspl0=spl1=v;\n";
+        let mut d = crate::daw::DawState::new();
+        let t = d.project.tracks.iter().find(|t| t.kind == super::super::project::TrackKind::Instrument).unwrap().id;
+        d.project.track_mut(t).unwrap().instruments.clear();
+        d.project.bpm = 120.0;
+        for (name, src) in [("up.jsfx", up), ("tone.jsfx", tone)] {
+            std::fs::write(dir.join(name), src).unwrap();
+            let r = PluginRef { format: Format::Jsfx, path: dir.join(name), sub_id: None, name: name.into() };
+            assert!(d.add_instrument_plugin(t, &r).is_some(), "{:?}", d.status);
+        }
+        let c = d.add_midi_clip(t, 0.0, 4.0).unwrap();
+        d.project.clip_mut(c).unwrap().data = super::super::project::ClipData::Midi(vec![Note { start: 0.01, len: 0.02, key: 60, vel: 100, ..Default::default() }]);
+        let go = |d: &crate::daw::DawState| {
+            let snap = d.project.snapshot();
+            let mut rt = Rt::new(d.engine.sample_rate() as f64);
+            rt.taking = true;
+            let (mut l, mut r) = (vec![0.0; 4096], vec![0.0; 4096]);
+            rt.process(&snap, true, 0, &[], &mut l, &mut r, false);
+            (l.iter().fold(0.0f32, |a, b| a.max(b.abs())), rt.taken)
+        };
+        let (plain, none) = go(&d);
+        assert!(none.is_empty() && plain > 0.0);
+        d.project.track_mut(t).unwrap().instruments[0].feeds = true;
+        let (loud, got) = go(&d);
+        assert!((loud / plain - 72.0 / 60.0).abs() < 0.01, "{loud} {plain}");
+        assert_eq!(got.iter().map(|g| (g.0, g.2.d1, g.2.is_note_on())).collect::<Vec<_>>(), [(t, 72, true), (t, 72, false)]);
+        let late = 100.0 / d.engine.sample_rate() as f64 * 2.0;
+        assert!((got[0].1 - 0.01 - late).abs() < 1e-3);
+        // recorded as made; its maker rests then
+        d.project.track_mut(t).unwrap().armed = true;
+        assert!(d.start_midi_take(0.0));
+        *d.engine.shared.made.lock() = got;
+        d.finish_midi_take(1.0);
+        let t = d.project.track(t).unwrap();
+        assert!(!t.instruments[0].enabled && t.instruments[1].enabled);
+        let n = t.clips.last().unwrap().played_notes();
+        assert!(n.len() == 1 && n[0].key == 72 && (n[0].len - 0.02).abs() < 1e-3, "{n:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn vst2_slides_become_pitch_bend() {
         let mut ev = vec![MidiEvent::note_on(0, 60, 100), MidiEvent::tuning(10, 60, 1.0), MidiEvent::tuning(20, 60, 1.0), MidiEvent::note_on(30, 64, 100)];
-        let mut sent = 0.0;
-        tunings_to_pitch_bend(&mut ev, &mut sent, 2.0);
+        RawMidi::default().convert(&mut ev, 2.0, false);
         let bends: Vec<(u32, u16)> = ev.iter().filter(|e| e.status == 0xE0).map(|e| (e.offset, e.d1 as u16 | (e.d2 as u16) << 7)).collect();
         // half the range up once (repeats dropped), then centred before the next note
         assert_eq!(bends, vec![(10, 8192 + 4096), (30, 8192)]);
-        assert_eq!(sent, 0.0);
         assert!(ev.iter().all(|e| !e.is_tuning()));
     }
 }
@@ -1261,6 +1760,152 @@ mod held_note_tests {
             pos = rt.process(&empty, true, pos, &[], &mut l, &mut r, false);
         }
         assert!(rt.tracks[&tid].held.is_empty(), "still held after its clip was deleted");
+    }
+
+    /// A synth with a tuning of its own is only bent by the rest.
+    #[test]
+    fn bends_from_a_tuning() {
+        let mut keys = [0.0; 128];
+        keys[64] = -0.1369;
+        let mut ev = vec![MidiEvent::note_on(0, 60, 100), MidiEvent::note_on(0, 64, 100), MidiEvent::tuning(0, 60, 0.5), MidiEvent::note_on(9, 64, 100), MidiEvent::tuning(9, 64, -0.1369)];
+        bend_from(&mut ev, &keys);
+        let t: Vec<(u32, u8, i32)> = ev.iter().filter(|e| e.is_tuning()).map(|e| (e.offset, e.d1, (e.semitones() * 1e4).round() as i32)).collect();
+        assert_eq!(t, [(0, 60, 5000), (0, 64, 1369), (9, 64, 0)]);
+        assert!(ev.windows(2).all(|w| w[0].offset <= w[1].offset));
+    }
+
+    /// Controller lanes, key switches, release speeds and save points as MIDI.
+    #[test]
+    fn lanes_and_key_switches_are_sent() {
+        use crate::daw::pattern::{edit, set_lane, Articulation, WHEEL};
+        let mut d = crate::daw::DawState::new();
+        d.project.bpm = 120.0;
+        let tid = d.project.tracks.iter().find(|t| t.kind == TrackKind::Instrument).unwrap().id;
+        let cid = d.add_midi_clip(tid, 0.0, 1.0).unwrap();
+        let n = |start: f64, key: u8, art: u8, rel: u8| Note { start, len: 0.2, key, vel: 100, art, rel, ..Default::default() };
+        let c = d.project.clip_mut(cid).unwrap();
+        c.data = ClipData::Midi(vec![n(0.0, 60, 0, 0), n(0.25, 62, 2, 9), n(0.5, 64, 2, 0), n(0.75, 65, 1, 0)]);
+        let p = |t: f64, v: f32| crate::daw::bend::Point { t, semis: v, curve: 0.0 };
+        set_lane(c, 1, vec![p(0.0, 0.0), p(1.0, 1.0)]);
+        set_lane(c, WHEEL, vec![p(0.0, 1.0)]);
+        d.project.track_mut(tid).unwrap().arts = vec![Articulation { name: "Slow".into(), key: 24, cc: Some((32, 5)) }, Articulation { name: "Short".into(), key: 25, cc: None }];
+        let run = |d: &crate::daw::DawState| {
+            let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+            let (mut rt, mut pos, mut out) = (Rt::new(48_000.0), 0, Vec::new());
+            let snap = d.project.snapshot();
+            for _ in 0..60 {
+                let from = pos;
+                pos = rt.process(&snap, true, pos, &[], &mut l, &mut r, false);
+                out.extend(rt.tracks[&tid].events.iter().map(|e| (from + e.offset as u64, e.status, e.d1, e.d2)));
+            }
+            out
+        };
+        let ev = run(&d);
+        let ons: Vec<(u64, u8)> = ev.iter().filter(|e| e.1 == 0x90).map(|e| (e.0, e.2)).collect();
+        assert_eq!(ons, [(0, 60), (6000, 25), (6000, 62), (12000, 64), (18000, 65)], "a switch only when it changes");
+        assert!(ev.contains(&(18000, 0xB0, 32, 5)) && ev.iter().any(|e| (e.1, e.2) == (0x80, 25)));
+        assert_eq!(ev.iter().filter(|e| e.1 == 0x80 && e.2 != 25).map(|e| e.3).collect::<Vec<_>>(), [64, 9, 64, 64]);
+        let wheel: Vec<_> = ev.iter().filter(|e| e.1 & 0xF0 == 0xB0 && e.2 == 1).map(|e| e.3).collect();
+        assert!(wheel.len() == 128 && wheel.windows(2).all(|w| w[1] > w[0]), "{}", wheel.len());
+        let bends: Vec<_> = ev.iter().filter(|e| e.1 == 0xE0).map(|e| (e.0 >= 24_000, e.3)).collect();
+        assert_eq!(bends, [(false, 127), (true, 64)], "up, and back when the clip is over");
+        // another version, which this copy plays
+        assert!(d.save_point(cid, 1));
+        let c = d.project.clip_mut(cid).unwrap();
+        c.data = ClipData::Midi(vec![n(0.0, 72, 0, 0)]);
+        edit(c, |x| x.cc.clear());
+        assert_eq!(run(&d).len(), 2);
+        d.project.clip_mut(cid).unwrap().plays = 2;
+        assert_eq!(run(&d).iter().filter(|e| e.1 == 0x90).count(), 5);
+        assert!(d.load_point(cid, 1) && !d.load_point(cid, 3));
+        assert_eq!(d.project.clip(cid).unwrap().1.extra.as_ref().unwrap().cc.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod side_by_side_tests {
+    use super::*;
+    use crate::daw::project::{ClipData, Note, TrackKind, TrackSend};
+    use crate::daw::DawState;
+    use crate::plugins::builtin;
+
+    /// Samplers and sounds through effects, groups in groups, sends and sidechains (two of them
+    /// in a circle). Effects go on from what they played last, so every render gets its own.
+    fn song() -> DawState {
+        let sr = 48_000u32;
+        let mut d = DawState::new();
+        d.project.bpm = 140.0;
+        let noise = |n: usize, seed: u32| {
+            let mut s = seed;
+            let v: Vec<f32> = (0..n)
+                .map(|i| {
+                    s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                    ((s >> 8) as f32 / (1 << 23) as f32 - 1.0) * 0.2 + 0.3 * (i as f32 * 0.02 * seed as f32).sin()
+                })
+                .collect();
+            Arc::new(AudioBuf::from_channels(vec![v.clone(), v.iter().rev().copied().collect()], sr))
+        };
+        let mut ids = Vec::new();
+        for i in 0..4u32 {
+            let t = d.project.add_track(TrackKind::Instrument, &format!("I{i}"));
+            d.load_sample_into(t, None, noise(20_000, i + 1), "s", None, Some((60, 0.0)));
+            let c = d.add_midi_clip(t, 0.0, 8.0).unwrap();
+            d.project.clip_mut(c).unwrap().data = ClipData::Midi((0..16).map(|n| Note { start: n as f64 * 0.37, len: 0.5, key: 52 + ((n * 5 + i) % 24) as u8, vel: 90, ..Default::default() }).collect());
+            ids.push(t);
+        }
+        for i in 0..3u32 {
+            let t = d.project.add_track(TrackKind::Audio, &format!("A{i}"));
+            d.add_audio_clip(Some(t), i as f64 * 0.5, noise(60_000, i + 9), "a", None);
+            ids.push(t);
+        }
+        let inner = d.group_tracks(&[ids[0], ids[4]]).unwrap();
+        let outer = d.group_tracks(&[inner, ids[1]]).unwrap();
+        let bus = d.group_tracks(&[ids[5]]).unwrap();
+        let (comp, verb, delay) = (builtin::plugin_ref(&&builtin::comp::DESC), builtin::plugin_ref(&&builtin::reverb::DESC), builtin::plugin_ref(&&builtin::delay::DESC));
+        for (t, r) in [(ids[0], &delay), (ids[2], &comp), (ids[3], &comp), (ids[6], &comp), (inner, &verb), (outer, &comp), (bus, &verb)] {
+            d.add_fx(Some(t), r);
+        }
+        for (t, key) in [(ids[2], ids[3]), (ids[3], ids[2]), (ids[6], bus), (outer, ids[5])] {
+            d.project.track_mut(t).unwrap().fx[0].sidechain = Some(key);
+        }
+        for (n, (t, to, pre)) in [(ids[2], bus, true), (ids[4], bus, false), (ids[1], bus, false)].into_iter().enumerate() {
+            d.project.track_mut(t).unwrap().sends.push(TrackSend { id: 90_000 + n as u64, to, amount: 0.4, pre, enabled: true });
+        }
+        d.project.track_mut(ids[1]).unwrap().volume = 0.6;
+        d.project.track_mut(ids[4]).unwrap().pan = -0.4;
+        d
+    }
+
+    /// An offline render with its tracks side by side is the one with them in turn, to the bit.
+    #[test]
+    fn same_sound_as_in_turn() {
+        let len = 48_000 * 3;
+        let render = |side: bool| Shared::offline(48_000).render_offline_as(&song().project.snapshot(), 700, len, &|_| {}, side);
+        let turn = render(false);
+        assert!(turn.channels.iter().all(|c| c.iter().any(|x| x.abs() > 0.05)), "there is something to hear");
+        for _ in 0..2 {
+            assert!(render(true).channels == turn.channels);
+        }
+        // some tracks kept on this thread, as those with others' plugins are
+        let (d, mut rt) = (song(), Rt::new(48_000.0));
+        let snap = d.project.snapshot();
+        let mut side = SideBySide::new(&snap).expect("there are tracks that run at once");
+        assert!(side.steps.len() > 2 && side.steps.iter().flatten().count() == snap.tracks.len());
+        side.steps.iter_mut().flatten().step_by(2).for_each(|l| l.here = true);
+        rt.offline = true;
+        let (mut l, mut r) = (vec![0.0; len as usize], vec![0.0; len as usize]);
+        // (a render lets the effects run for a block first)
+        Rt::new(48_000.0).process(&snap, false, 0, &[], &mut l[..BLOCK], &mut r[..BLOCK], false);
+        rt.process_with(&snap, true, 700, &[], &mut l, &mut r, false, Some(&mut side));
+        assert!([l, r].iter().zip(&turn.channels).all(|(a, b)| a == b));
+    }
+
+    /// One track after another is all there is: no threads for that.
+    #[test]
+    fn nothing_to_share_out() {
+        let mut d = DawState::new();
+        d.project.tracks.truncate(1);
+        assert!(SideBySide::new(&d.project.snapshot()).is_none());
     }
 }
 

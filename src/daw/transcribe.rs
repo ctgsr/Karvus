@@ -5,7 +5,8 @@
 //! - **MuScriptor** (many instruments and drums), run by the `karvus-muscriptor` helper
 //!   in its own process (a crash or a GPU failure can't take Karvus down) with a model
 //!   downloaded by `crate::models`.
-//! Both run on a background thread; the result is notes in seconds from the source start.
+//! - **Pitch line** (`daw::trace`): one voice again, as notes that carry its pitch curves.
+//! They run on a background thread; the result is notes in seconds from the source start.
 
 use crate::audio::AudioBuf;
 use crate::models::ModelSize;
@@ -15,9 +16,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Engine {
     Melody,
+    Trace(super::trace::TraceOptions),
     MuScriptor(ModelSize),
 }
 
@@ -61,6 +63,8 @@ pub struct Transcript {
     pub notes: Vec<TNote>,
     /// Where MuScriptor ran ("CPU", a GPU's name).
     pub device: String,
+    /// What the pitch line engine found (it leaves `notes` empty).
+    pub trace: Option<super::trace::Trace>,
 }
 
 /// A transcription running in the background.
@@ -102,7 +106,11 @@ pub fn start(buf: Arc<AudioBuf>, start: usize, end: usize, opts: Options) -> Job
         let r = match opts.engine {
             Engine::Melody => {
                 *phase.lock().unwrap() = "Tracking pitch".into();
-                Ok(Transcript { notes: melody(&x, sr, &opts), device: "built in".into() })
+                Ok(Transcript { notes: melody(&x, sr, &opts), device: "built in".into(), trace: None })
+            }
+            Engine::Trace(o) => {
+                *phase.lock().unwrap() = "Tracing the pitch".into();
+                super::trace::trace(&x, sr, &o, &progress, &cancel).map(|t| Transcript { notes: Vec::new(), device: "built in".into(), trace: Some(t) }).ok_or_else(|| anyhow!("cancelled"))
             }
             Engine::MuScriptor(size) => muscriptor(&x, sr, size, &opts, &progress, &phase, &cancel),
         };
@@ -114,6 +122,34 @@ pub fn start(buf: Arc<AudioBuf>, start: usize, end: usize, opts: Options) -> Job
         let _ = tx.send(if cancel.load(Ordering::Relaxed) { Err(anyhow!("cancelled")) } else { r });
     });
     job
+}
+
+/// Where a sound is hit again: its level every `hop` samples (the pitch frames are too long
+/// to see a quick re-attack).
+pub(super) struct Onsets {
+    env: Vec<f32>,
+    gate: f32,
+}
+
+impl Onsets {
+    pub fn new(x: &[f32], hop: usize, frames: usize, gate_db: f32) -> Self {
+        let env = (0..frames)
+            .map(|i| {
+                let a = (i * hop).saturating_sub(hop / 2).min(x.len());
+                let b = (i * hop + hop / 2).min(x.len());
+                if b > a { (x[a..b].iter().map(|s| s * s).sum::<f32>() / (b - a) as f32).sqrt() } else { 0.0 }
+            })
+            .collect();
+        Self { env, gate: 10f32.powf(gate_db / 20.0) }
+    }
+    /// The level jumps from a recent low.
+    fn jump(&self, j: usize) -> bool {
+        let low = self.env[j.saturating_sub(4)..j].iter().copied().fold(f32::MAX, f32::min);
+        self.env[j] > self.gate && self.env[j] > 2.0 * low.max(1e-6)
+    }
+    pub fn hit(&self, j: usize) -> bool {
+        j > 0 && self.jump(j) && !self.jump(j - 1)
+    }
 }
 
 /// The melody engine.
@@ -135,21 +171,7 @@ pub fn melody(x: &[f32], sr: u32, o: &Options) -> Vec<TNote> {
         key[i] = Some(w[w.len() / 2].round() as i32);
     }
     let secs = |i: usize| fr[i].pos as f64 / sr as f64;
-    // a 10 ms level envelope (the pitch frames are too long to see a quick re-attack)
-    let env: Vec<f32> = fr
-        .iter()
-        .map(|f| {
-            let a = f.pos.saturating_sub(hop / 2).min(x.len());
-            let b = (f.pos + hop / 2).min(x.len());
-            if b > a { (x[a..b].iter().map(|s| s * s).sum::<f32>() / (b - a) as f32).sqrt() } else { 0.0 }
-        })
-        .collect();
-    let gate = 10f32.powf(o.gate_db / 20.0);
-    // a new hit: the level jumps from a recent low
-    let onset = |j: usize| {
-        let low = env[j.saturating_sub(4)..j].iter().copied().fold(f32::MAX, f32::min);
-        env[j] > gate && env[j] > 2.0 * low.max(1e-6)
-    };
+    let onsets = Onsets::new(x, hop, fr.len(), o.gate_db);
     let min_frames = ((o.min_ms / 1000.0) * sr as f64 / hop as f64).ceil().max(1.0) as usize;
     let mut out = Vec::new();
     let mut i = 0;
@@ -162,7 +184,7 @@ pub fn melody(x: &[f32], sr: u32, o: &Options) -> Vec<TNote> {
         let mut j = i + 1;
         while j < key.len() && key[j] == Some(k) {
             // (an onset right after the note began is the same attack)
-            if j - i >= min_frames && onset(j) && !onset(j - 1) {
+            if j - i >= min_frames && onsets.hit(j) {
                 break;
             }
             j += 1;
@@ -178,7 +200,7 @@ pub fn melody(x: &[f32], sr: u32, o: &Options) -> Vec<TNote> {
 
 /// Velocities from the source's loudness at each note's start (MuScriptor has none, the
 /// melody engine's are a guess): the loudest note gets 127.
-fn velocities(notes: &mut [TNote], x: &[f32], sr: u32) {
+pub(super) fn velocities(notes: &mut [TNote], x: &[f32], sr: u32) {
     let w = (sr as f64 * 0.03) as usize;
     let level = |t: f64| {
         let a = ((t * sr as f64) as usize).min(x.len());
@@ -273,7 +295,7 @@ pub fn parse_helper_output(s: &str) -> Result<Transcript> {
         .filter(|n| (0..128).contains(&n.2))
         .map(|(a, b, k, p, d)| TNote { start: a, end: b.max(a + 0.01), key: k as u8, vel: 100, program: p, drum: d })
         .collect();
-    Ok(Transcript { notes, device: o.device })
+    Ok(Transcript { notes, device: o.device, trace: None })
 }
 
 /// General MIDI families, for naming the tracks of a transcription.

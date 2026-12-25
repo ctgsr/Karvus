@@ -6,6 +6,7 @@
 //! in a lock-free `Shared` (atomics), so the UI reads and writes them without taking the
 //! plugin's mutex, which the audio thread holds while processing.
 
+pub mod amp;
 pub mod analysis;
 pub mod character;
 pub mod comp;
@@ -15,12 +16,16 @@ pub mod filter;
 pub mod fl;
 pub mod gate;
 pub mod glitch;
+pub mod graph;
 pub mod limiter;
 pub mod meters;
 pub mod mixtools;
+pub mod midiout;
+pub mod sfplayer;
 pub mod modal;
 pub mod modfx;
 pub mod pcm;
+pub mod ott;
 pub mod repeat;
 pub mod reverb;
 pub mod synth;
@@ -31,6 +36,7 @@ pub mod waverom;
 use super::{Format, MidiEvent, ParamInfo, Plugin, PluginRef, Transport};
 use crate::dsp::effects::{ParamDesc, PK};
 use anyhow::{anyhow, Result};
+use std::any::Any;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -54,13 +60,13 @@ pub struct Desc {
 
 /// Every built-in device, in picker order.
 pub static ALL: &[&Desc] = &[
-    &eq::DESC, &comp::DESC, &character::GLUE, &character::OPTO, &character::FET, &character::VARIMU, &limiter::DESC, &gate::DESC, &filter::DESC, &utility::DESC, &mixtools::BALANCER, &mixtools::WIDENER,
+    &eq::DESC, &comp::DESC, &character::GLUE, &character::OPTO, &character::FET, &character::VARIMU, &limiter::DESC, &gate::DESC, &filter::DESC, &utility::DESC, &graph::DESC, &ott::DESC, &mixtools::BALANCER, &mixtools::WIDENER,
     &reverb::DESC, &delay::DESC, &mixtools::REVERSE,
     &modfx::CHORUS, &modfx::FLANGER, &modfx::PHASER, &modfx::TREMOLO, &modfx::AUTOPAN,
-    &repeat::REPEAT, &repeat::TAPESTOP, &glitch::CRUSH, &pcm::DESC, &glitch::DISTORTION, &glitch::RINGMOD, &glitch::FREQSHIFT,
+    &repeat::REPEAT, &repeat::TAPESTOP, &glitch::CRUSH, &pcm::DESC, &glitch::DISTORTION, &amp::DESC, &glitch::RINGMOD, &glitch::FREQSHIFT,
     &voice::PITCH, &voice::ROBOT, &voice::VOCODER,
     &analysis::SPECTRUM, &analysis::OSCILLOSCOPE, &analysis::TUNER, &meters::LOUDNESS, &meters::CORRELATION,
-    &waverom::DESC, &modal::DESC,
+    &waverom::DESC, &modal::DESC, &sfplayer::DESC, &midiout::DESC,
 ];
 
 /// Every device: Karvus's own, then the FL Studio-compatible engines.
@@ -91,10 +97,31 @@ pub trait Dsp: Send {
     /// Data beyond the parameters (a drawn curve, envelopes, an impulse), from a saved state or
     /// an import. Called on the UI thread with the plugin locked, so it may allocate.
     fn load_data(&mut self, _data: &[u8]) {}
+    /// Something prepared from the device's data for this sample rate (see `prepare`) has
+    /// arrived. Audio thread: swap, don't drop.
+    fn take(&mut self, _mail: &mut Option<Box<dyn Any + Send>>) {}
     /// The delay the device adds, for these parameter values (UI thread).
     fn latency(&self, _p: &[f32]) -> usize {
         0
     }
+}
+
+/// Devices whose data can be changed while they play (through `Shared::set_data`): what their
+/// `Dsp` needs, worked out from the data.
+fn prepare(id: &str, data: &[u8], sr: f32) -> Option<Box<dyn Any + Send>> {
+    match id {
+        "karvus.amp" => amp::prepare(data, sr),
+        midiout::ID => midiout::prepare(data),
+        sfplayer::ID => sfplayer::prepare(data),
+        _ => None,
+    }
+}
+
+/// Something on its way to the audio thread (`new`), or what it gave back in exchange.
+#[derive(Default)]
+struct Mail {
+    new: bool,
+    thing: Option<Box<dyn Any + Send>>,
 }
 
 /// What a `Dsp` gets each block besides audio.
@@ -119,10 +146,18 @@ fn store_f32(a: &AtomicU32, v: f32) {
 pub struct Shared {
     pub desc: &'static Desc,
     vals: Vec<AtomicU32>,
+    /// How far something moves each parameter away from its value (0..1 of its range).
+    offsets: Vec<AtomicU32>,
     meters: Vec<AtomicU32>,
     /// Recent output samples (mono), for spectrum / scope displays.
     pub scope: Option<crate::dsp::rt::Scope>,
     sr: AtomicU32,
+    /// The device's data block (see `Dsp::load_data`), saved with its state.
+    data: parking_lot::Mutex<Arc<Vec<u8>>>,
+    mail: parking_lot::Mutex<Mail>,
+    /// The Effect Graph's nodes and wires. Never locked by the audio thread.
+    graph: Option<parking_lot::Mutex<graph::Graph>>,
+    changed: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -130,9 +165,87 @@ impl Shared {
         Self {
             desc,
             vals: desc.params.iter().map(|p| AtomicU32::new(p.default.to_bits())).collect(),
+            offsets: desc.params.iter().map(|_| AtomicU32::new(0)).collect(),
             meters: (0..desc.meters).map(|_| AtomicU32::new(0)).collect(),
             scope: (desc.scope > 0).then(|| crate::dsp::rt::Scope::new(desc.scope)),
             sr: AtomicU32::new(48000.0f32.to_bits()),
+            data: Default::default(),
+            mail: Default::default(),
+            graph: (desc.id == graph::ID).then(Default::default),
+            changed: Default::default(),
+        }
+    }
+    /// Move parameter `i` by `by` of its range without changing its value (audio thread).
+    pub fn set_offset(&self, i: usize, by: f32) {
+        if let Some(a) = self.offsets.get(i) {
+            store_f32(a, by);
+        }
+    }
+    /// What the device plays with: the value, moved by its offset.
+    fn moved(&self, i: usize) -> f32 {
+        match load_f32(&self.offsets[i]) {
+            0.0 => self.get(i),
+            by => from_norm(&self.desc.params[i], self.norm(i) + by as f64),
+        }
+    }
+    /// A copy of the Effect Graph's graph, to look at or change and give back.
+    pub fn graph(&self) -> Option<graph::Graph> {
+        self.graph.as_ref().map(|g| g.lock().clone())
+    }
+    /// Play this graph from now on. The effects that went away close their windows.
+    pub fn set_graph(&self, g: graph::Graph) -> Result<()> {
+        let m = self.graph.as_ref().ok_or_else(|| anyhow!("not an effect graph"))?;
+        let old = std::mem::replace(&mut *m.lock(), g.clone());
+        for f in old.effects().filter(|f| !g.effects().any(|x| Arc::ptr_eq(&x.plugin, &f.plugin))) {
+            f.plugin.lock().close_editor();
+        }
+        // outside plugins go back to where they rested when nothing moves them any more
+        for l in old.links.iter().filter(|l| g.base(l.node, l.param).is_none()) {
+            if let Some(graph::Kind::Fx(f)) = g.node(l.node).map(|n| &n.kind).filter(|k| matches!(k, graph::Kind::Fx(f) if f.builtin.is_none())) {
+                f.plugin.lock().set_param(l.param as usize, l.base as f64);
+            }
+        }
+        self.changed.store(true, Ordering::Relaxed);
+        self.send();
+        Ok(())
+    }
+    /// Only where nodes sit or what macros are called changed.
+    pub fn place_graph(&self, g: graph::Graph) {
+        if let Some(m) = &self.graph {
+            *m.lock() = g;
+        }
+    }
+    /// Whether the graph changed since the last call (its latency may have).
+    pub fn take_changed(&self) -> bool {
+        self.changed.swap(false, Ordering::Relaxed)
+    }
+    /// The effects inside an Effect Graph.
+    pub fn inner(&self) -> Vec<super::SharedPlugin> {
+        self.graph.as_ref().map(|g| g.lock().effects().map(|f| f.plugin.clone()).collect()).unwrap_or_default()
+    }
+    /// Drop what the audio thread gave back (UI thread, now and then).
+    pub fn collect(&self) {
+        let old = self.mail.try_lock().filter(|m| !m.new).and_then(|mut m| m.thing.take());
+        drop(old);
+    }
+    /// The device's data block (UI thread, like `set_data`).
+    pub fn data(&self) -> Arc<Vec<u8>> {
+        self.data.lock().clone()
+    }
+    /// Give the device other data; what it needs from it is worked out here and handed over.
+    pub fn set_data(&self, d: impl Into<Arc<Vec<u8>>>) {
+        *self.data.lock() = d.into();
+        self.send();
+    }
+    fn send(&self) {
+        let thing = match self.graph() {
+            Some(g) => Some(graph::mail(&g, self.sample_rate())),
+            None => prepare(self.desc.id, &self.data(), self.sample_rate()),
+        };
+        if thing.is_some() {
+            // (a thing that never arrived, or came back, is dropped here)
+            let old = std::mem::replace(&mut *self.mail.lock(), Mail { new: true, thing });
+            drop(old);
         }
     }
     /// The sample rate the device runs at.
@@ -272,8 +385,8 @@ pub struct BuiltinPlugin {
     transport: Transport,
     key: [Vec<f32>; 2],
     has_key: bool,
-    /// The device's data block (see `Dsp::load_data`), saved with its state.
-    data: Vec<u8>,
+    /// The latency last told.
+    late: usize,
 }
 
 /// Devices with a sidechain input: the key drives their detector (Compressor, Gate) or
@@ -288,7 +401,7 @@ impl BuiltinPlugin {
         dsp.reset(sample_rate as f32);
         let shared = Arc::new(Shared::new(desc));
         store_f32(&shared.sr, sample_rate as f32);
-        Self { desc, shared, dsp, sr: sample_rate, active: false, params: vec![0.0; desc.params.len()], transport: Transport::default(), key: [vec![0.0; super::BLOCK], vec![0.0; super::BLOCK]], has_key: false, data: Vec::new() }
+        Self { desc, shared, dsp, sr: sample_rate, active: false, params: vec![0.0; desc.params.len()], transport: Transport::default(), key: [vec![0.0; super::BLOCK], vec![0.0; super::BLOCK]], has_key: false, late: 0 }
     }
 }
 
@@ -300,6 +413,9 @@ struct State {
     /// The data block, as hex.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     data: String,
+    /// The Effect Graph's nodes and wires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    graph: Option<graph::GraphFile>,
 }
 
 fn to_hex(d: &[u8]) -> String {
@@ -311,6 +427,12 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
         return None;
     }
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// The state of device `id` with these parameters (by name) and the rest at their defaults.
+pub fn state_of(id: &str, params: &[(&str, f32)]) -> Vec<u8> {
+    let st = State { id: id.into(), version: 1, params: params.iter().map(|(n, v)| (n.to_string(), *v)).collect(), data: String::new(), graph: None };
+    serde_json::to_vec(&st).unwrap_or_default()
 }
 
 /// A built-in device's saved state with its data block replaced (an import's raw data).
@@ -351,16 +473,23 @@ impl Plugin for BuiltinPlugin {
     fn is_instrument(&mut self) -> bool {
         self.desc.instrument
     }
-    fn activate(&mut self, sample_rate: f64, _max_block: usize) -> Result<()> {
+    fn activate(&mut self, sample_rate: f64, max_block: usize) -> Result<()> {
         if !self.active || sample_rate != self.sr {
             self.sr = sample_rate;
             store_f32(&self.shared.sr, sample_rate as f32);
             self.dsp.reset(sample_rate as f32);
+            for p in self.shared.inner() {
+                p.lock().activate(sample_rate, max_block)?;
+            }
+            self.shared.send();
         }
         self.active = true;
         Ok(())
     }
     fn deactivate(&mut self) {
+        for p in self.shared.inner() {
+            p.lock().deactivate();
+        }
         self.active = false;
     }
     fn is_active(&self) -> bool {
@@ -382,7 +511,7 @@ impl Plugin for BuiltinPlugin {
     fn process_block(&mut self, input: [&[f32]; 2], output: [&mut [f32]; 2], events: &[MidiEvent]) {
         let n = output[0].len();
         for (i, v) in self.params.iter_mut().enumerate() {
-            *v = self.shared.get(i);
+            *v = self.shared.moved(i);
         }
         // inputs may be shorter than the block (offline render tails): pad with silence
         let mut pad = [[0.0f32; super::BLOCK]; 2];
@@ -396,10 +525,23 @@ impl Plugin for BuiltinPlugin {
             [&pad[0][..n.min(super::BLOCK)], &pad[1][..n.min(super::BLOCK)]]
         };
         let key = self.has_key.then(|| [&self.key[0][..n.min(super::BLOCK)], &self.key[1][..n.min(super::BLOCK)]]);
+        if let Some(mut m) = self.shared.mail.try_lock().filter(|m| m.new) {
+            m.new = false;
+            self.dsp.take(&mut m.thing);
+        }
         let cx = Cx { sr: self.sr as f32, p: &self.params, key, transport: &self.transport, shared: &self.shared };
         self.dsp.process(&cx, inp, output, events);
     }
     fn latency(&mut self) -> usize {
+        if let Some(g) = self.shared.graph() {
+            // (its effects may have changed theirs since the last plan)
+            let late = g.latency();
+            if self.late != late {
+                self.late = late;
+                self.shared.send();
+            }
+            return late;
+        }
         let p: Vec<f32> = (0..self.desc.params.len()).map(|i| self.shared.get(i)).collect();
         self.dsp.latency(&p)
     }
@@ -415,7 +557,7 @@ impl Plugin for BuiltinPlugin {
     }
     fn idle(&mut self) {}
     fn save_state(&mut self) -> Option<Vec<u8>> {
-        let st = State { id: self.desc.id.to_string(), version: 1, params: self.desc.params.iter().enumerate().map(|(i, d)| (d.name.to_string(), self.shared.get(i))).collect(), data: to_hex(&self.data) };
+        let st = State { id: self.desc.id.to_string(), version: 1, params: self.desc.params.iter().enumerate().map(|(i, d)| (d.name.to_string(), self.shared.get(i))).collect(), data: to_hex(&self.shared.data()), graph: self.shared.graph().map(|g| g.save()) };
         serde_json::to_vec(&st).ok()
     }
     fn load_state(&mut self, data: &[u8]) -> bool {
@@ -429,10 +571,13 @@ impl Plugin for BuiltinPlugin {
                 self.shared.set(i, v);
             }
         }
+        if let (Some(f), Some(_)) = (st.graph, &self.shared.graph) {
+            let _ = self.shared.set_graph(graph::Graph::load(f, self.sr));
+        }
         let data = from_hex(&st.data).unwrap_or_default();
-        if data != self.data {
+        if data != *self.shared.data() {
             self.dsp.load_data(&data);
-            self.data = data;
+            self.shared.set_data(data);
         }
         true
     }
@@ -476,7 +621,7 @@ pub(crate) mod tests {
         let mut pos = 0;
         while pos < st.len() {
             let n = crate::plugins::BLOCK.min(st.len() - pos);
-            p.set_transport(&Transport { bpm, beat: pos as f64 / spb, playing: true, beats_per_bar: 4, sample_pos: pos as u64 });
+            p.set_transport(&Transport { bpm, beat: pos as f64 / spb, playing: true, beats_per_bar: 4, sample_pos: pos as u64, offline: true });
             let (ol, or) = out.channels.split_at_mut(1);
             p.process_block([&st.channels[0][pos..pos + n], &st.channels[1][pos..pos + n]], [&mut ol[0][pos..pos + n], &mut or[0][pos..pos + n]], &[]);
             pos += n;

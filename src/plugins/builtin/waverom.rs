@@ -7,7 +7,7 @@ use super::synth::{self, Adsr, Ev, Voiced};
 use super::{Cx, Desc, Dsp};
 use crate::dsp::effects::{choice, int, lin, log, ParamDesc};
 use crate::dsp::rt::{db_to_gain, Noise, Svf};
-use crate::plugins::MidiEvent;
+use crate::plugins::{MidiEvent, Touch};
 use std::f32::consts::{PI, TAU};
 use std::sync::OnceLock;
 
@@ -202,6 +202,7 @@ struct Voice {
     amp: Adsr,
     env2: Adsr,
     f: [Svf; 2],
+    touch: Touch,
 }
 
 #[derive(Default)]
@@ -248,12 +249,13 @@ impl Voiced for WaveRom {
     fn event(&mut self, e: &MidiEvent) {
         match synth::parse(e) {
             Ev::On(k, v) => {
+                self.tune[k as usize] = 0.0;
                 let vs = &self.voices;
                 let i = synth::pick_voice(VOICES, |i| (vs[i].amp.active(), !vs[i].held, vs[i].amp.level, vs[i].age));
                 self.age += 1;
                 let v0 = &mut self.voices[i];
                 let restart = !v0.amp.active();
-                *v0 = Voice { key: k, vel: v, age: self.age, held: true, ph: if restart { [0.0, 0.25] } else { v0.ph }, amp: v0.amp, env2: Adsr::default(), f: if restart { Default::default() } else { v0.f } };
+                *v0 = Voice { key: k, vel: v, age: self.age, held: true, ph: if restart { [0.0, 0.25] } else { v0.ph }, amp: v0.amp, env2: Adsr::default(), f: if restart { Default::default() } else { v0.f }, touch: Touch::default() };
                 v0.amp.gate();
                 v0.env2.gate();
             }
@@ -266,6 +268,7 @@ impl Voiced for WaveRom {
             }
             Ev::Bend(b) => self.bend = b,
             Ev::Tune(k, c) => self.tune[k as usize] = c,
+            Ev::Touch(k, x, v) => self.voices.iter_mut().filter(|o| o.held && o.key == k).for_each(|o| o.touch.set(x, v)),
             Ev::Panic => {
                 for v in self.voices.iter_mut() {
                     v.held = false;
@@ -280,6 +283,7 @@ impl Voiced for WaveRom {
     fn render(&mut self, l: &mut [f32], r: &mut [f32]) {
         let p = &self.p;
         let sr = self.sr;
+        let touch = Touch::speed(sr as f64);
         let w = waves();
         let n = l.len();
         let (w1, w2) = (p[0], p[1]);
@@ -301,7 +305,7 @@ impl Voiced for WaveRom {
             let hz = synth::key_hz(key);
             let inc = [hz / sr, hz * osc2 / sr];
             let e2 = v.env2.level;
-            let fc = cut * 2f32.powf((e2 * fenv * 60.0 + (v.key as f32 - 60.0) * kt) / 12.0);
+            let fc = cut * 2f32.powf((e2 * fenv * 60.0 + (v.key as f32 - 60.0) * kt) / 12.0 + v.touch.octaves());
             for f in v.f.iter_mut() {
                 f.set(fc.clamp(20.0, sr * 0.45), res * 0.97, sr);
             }
@@ -319,8 +323,9 @@ impl Voiced for WaveRom {
                 let g = env * vel * 0.45;
                 let xl = (x1 * sl + x2 * (1.0 - sl)) * 2.0;
                 let xr = (x2 * sl + x1 * (1.0 - sl)) * 2.0;
-                l[i] += v.f[0].next(xl).lp * g;
-                r[i] += v.f[1].next(xr).lp * g;
+                let t = v.touch.next(touch);
+                l[i] += v.f[0].next(xl).lp * g * t[0];
+                r[i] += v.f[1].next(xr).lp * g * t[1];
             }
         }
         // DAC rate: hold each output sample
@@ -367,6 +372,37 @@ mod tests {
             let peak = t.iter().fold(0f32, |m, x| m.max(x.abs()));
             assert!(peak > 0.9 && peak <= 1.0 + 1e-6, "{}: peak {peak}", WAVE_NAMES[i]);
             assert!(t.iter().all(|x| ((x * 127.0).round() - x * 127.0).abs() < 1e-3), "{} is not 8-bit", WAVE_NAMES[i]);
+        }
+    }
+
+    /// Pressure, slide and pan reach one voice and leave the others alone.
+    #[test]
+    fn synths_follow_expression() {
+        use crate::plugins::{Expr, MidiEvent};
+        for id in ["karvus.waverom", "karvus.modal"] {
+            let run = |ev: &[MidiEvent]| {
+                let mut p = crate::plugins::builtin::create(id, 48000.0).unwrap();
+                p.activate(48000.0, 512).unwrap();
+                let mut out = [vec![0f32; 0], vec![0f32; 0]];
+                for b in 0..20 {
+                    let (mut l, mut r) = ([0f32; 512], [0f32; 512]);
+                    p.process_block([&[0.0; 512], &[0.0; 512]], [&mut l, &mut r], if b == 0 { ev } else { &[] });
+                    out[0].extend(l);
+                    out[1].extend(r);
+                }
+                out.map(|c| (c.iter().map(|x| (x * x) as f64).sum::<f64>() / c.len() as f64).sqrt())
+            };
+            let on = MidiEvent::note_on(0, 60, 100);
+            let plain = run(&[on]);
+            assert!(plain[0] > 1e-3, "{id}");
+            let half = run(&[on, MidiEvent::expr(0, 60, Expr::Pressure, 0.5)]);
+            assert!((half[0] / plain[0] - 0.5).abs() < 0.01, "{id}: {half:?} {plain:?}");
+            let left = run(&[on, MidiEvent::expr(0, 60, Expr::Pan, -1.0)]);
+            assert!(left[1] < 1e-6 && (left[0] / plain[0] - 1.0).abs() < 0.01, "{id}: {left:?}");
+            // another key's, or one after the key was let go, changes nothing
+            assert_eq!(run(&[on, MidiEvent::expr(0, 61, Expr::Pressure, 0.0)]), plain, "{id}");
+            let dark = run(&[on, MidiEvent::expr(0, 60, Expr::Slide, 0.0)]);
+            assert_eq!(dark[0] < 0.95 * plain[0], id == "karvus.waverom", "{id}: {dark:?}");
         }
     }
 

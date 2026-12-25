@@ -176,6 +176,7 @@ fn track(app: &mut App, ui: &mut Ui, tid: u64) {
                 ui.close();
             }
         });
+        super::chains::button(ui, &mut app.daw, crate::daw::ChainAt::Track(Some(tid)), RichText::new("Saved chains"), false);
     });
     let d = &mut app.daw;
 
@@ -297,6 +298,22 @@ fn clip(app: &mut App, ui: &mut Ui, cid: u64) {
         d.set_clip_key(cid, k);
     }
 
+    // vibrato and scratch, as in the sampler
+    if is_audio {
+        let on = matches!(d.project.clip(cid), Some((_, c)) if matches!(&c.data, ClipData::Audio(a) if a.moves.active()));
+        CollapsingHeader::new(RichText::new(if on { "VIBRATO AND SCRATCH (ON)" } else { "VIBRATO AND SCRATCH" }).small().strong().color(if on { pal::accent() } else { pal::text_dim() })).id_salt("clip_moves").default_open(false).show(ui, |ui| {
+            let Some((t, i)) = d.project.find_clip_mut(cid) else { return };
+            let ClipData::Audio(a) = &mut t.clips[i].data else { return };
+            let before = a.moves.clone();
+            super::sampler::vibrato_module(ui, &mut a.moves.vibrato, cid, false);
+            super::sampler::scratch_module(ui, &mut a.moves.scratch, cid, "clip");
+            if a.moves.whole > 0.0 && ui.button("Start over in this clip").hint("This clip is part of a split one and goes on with its movement. This makes it begin at the clip's own start.").clicked() {
+                (a.moves.from, a.moves.whole) = (0.0, 0.0);
+            }
+            dirty |= a.moves != before;
+        });
+    }
+
     // the clip's own audio effects
     let mut remove = None;
     let mut sel: Option<u64> = ui.data(|x| x.get_temp(egui::Id::NULL.with(("clip_fx_sel", cid))));
@@ -326,6 +343,7 @@ fn clip(app: &mut App, ui: &mut Ui, cid: u64) {
                     ui.close();
                 }
             });
+            super::chains::button(ui, &mut app.daw, crate::daw::ChainAt::Clip(cid), RichText::new("Saved chains"), false);
             let d = &mut app.daw;
             // the selected effect's controls
             let found = sel.and_then(|s| d.clip_fx_mut(cid).and_then(|l| l.iter_mut().find(|x| x.id == s)));

@@ -110,6 +110,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         lane_painter.rect_filled(*r, 0.0, fill.gamma_multiply(veil));
     }
     let (first, last) = (view_beat, beat_of(full.right()));
+    let versions = d.project.versions();
     // bar lines (every 4th when zoomed far out), beats between them when there's room
     let bars: Vec<(i64, f64)> = tempo.bar_lines(first, last).collect();
     let bar_every = every(ppb * bpb as f32, 8.0);
@@ -215,7 +216,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             let inner = Rect::from_min_max(pos2(r.left(), r.top() + 15.0), pos2(r.right(), r.bottom() - 2.0));
             match &c.data {
                 ClipData::Midi(_) => {
-                    let notes = c.played_notes();
+                    let notes = crate::daw::trigger::versioned(c, versions.get(&t.id)).played_notes();
                     if !notes.is_empty() && inner.height() > 4.0 {
                         let lo = notes.iter().map(|n| n.key).min().unwrap_or(60) as f32;
                         let hi = notes.iter().map(|n| n.key).max().unwrap_or(60) as f32;
@@ -611,6 +612,18 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                         }
                     }
                 });
+                if ui.button("Export as MPE MIDI file…").hint("With the exact pitch, curves and expression of each note, for programs and synths that know MPE").clicked() {
+                    ui.close();
+                    if let Some((bytes, shared, name)) = d.mpe_file(cid) {
+                        if let Some(f) = rfd::FileDialog::new().add_filter("MIDI file", &["mid"]).set_file_name(format!("{name}.mid")).save_file() {
+                            d.status = Some(match std::fs::write(&f, bytes) {
+                                Ok(()) if shared > 0 => format!("Wrote {} ({shared} notes share a channel: MPE has 15)", f.display()),
+                                Ok(()) => format!("Wrote {}", f.display()),
+                                Err(e) => format!("Can't write {}: {e}", f.display()),
+                            });
+                        }
+                    }
+                }
                 if ui.button("Export as MIDI file…").clicked() {
                     ui.close();
                     if let Some((_, c)) = d.project.clip(cid) {
@@ -619,7 +632,10 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                             let bytes = crate::daw::midi_import::write(&notes, d.project.bpm, 480);
                             if let Some(f) = rfd::FileDialog::new().add_filter("MIDI file", &["mid"]).set_file_name(format!("{}.mid", c.name)).save_file() {
                                 d.status = Some(match std::fs::write(&f, bytes) {
-                                    Ok(()) => format!("Wrote {}", f.display()),
+                                    Ok(()) => match crate::daw::midi_import::lost(&notes) {
+                                        Some(l) => format!("Wrote {} ({l})", f.display()),
+                                        None => format!("Wrote {}", f.display()),
+                                    },
                                     Err(e) => format!("Couldn't write {}: {e}", f.display()),
                                 });
                             }
@@ -752,6 +768,12 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     super::transcribe::open_clip(app, cid);
                     return;
                 }
+                if ui.button("Trace pitch…").hint("Write a voice as notes that follow its pitch: slides, vibrato and all").clicked() {
+                    ui.close();
+                    super::transcribe::open_clip(app, cid);
+                    app.daw.transcribe.pick = super::transcribe::Pick::Trace;
+                    return;
+                }
                 if ui.button("Separate stems…").hint("Split the clip into vocals, instrumental, drums, bass… on new tracks").clicked() {
                     ui.close();
                     super::stems::open_clip(app, cid);
@@ -869,6 +891,10 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 }
                 None => app.daw.status = Some("Drop a picture on an instrument track (with an instrument) to show it for its notes".into()),
             }
+            continue;
+        }
+        if crate::soundfont::is_soundfont(&path) {
+            app.daw.add_soundfont(path, row_at(p.y));
             continue;
         }
         if !super::is_audio(&path) {
@@ -1073,9 +1099,22 @@ fn waveform(p: &egui::Painter, inner: Rect, view: Rect, c: &crate::daw::project:
     let x_end = inner.right().min(view.right());
     let mut x = inner.left().max(view.left());
     let cs = tempo.secs(c.start);
+    let way = a.way(c.start, c.end(), tempo);
     while x < x_end {
         let s0 = a.offset as f64 + (tempo.secs(beat_of(x)) - cs) * buf.sample_rate as f64;
         let s1 = a.offset as f64 + (tempo.secs(beat_of(x + 1.0)) - cs) * buf.sample_rate as f64;
+        let (s0, s1) = match &way {
+            // vibrato and scratch: what sounds there
+            Some(w) => {
+                let at = |x: f32| w.at(tempo.secs(beat_of(x)) - cs).map(|s| s * buf.sample_rate as f64);
+                let Some((a, b)) = at(x).and_then(|a| Some((a, at(x + 1.0)?))) else {
+                    x += 1.0;
+                    continue;
+                };
+                (a.min(b), a.max(b))
+            }
+            None => (s0, s1),
+        };
         let (i0, i1) = (s0.max(0.0) as usize, (s1.max(0.0) as usize).min(ch.len()));
         if i0 >= ch.len() {
             break;
@@ -1866,7 +1905,7 @@ pub fn focus_piano_roll(d: &mut crate::daw::DawState, cid: u64) {
         d.pr.view_beat = 0.0;
         if let ClipData::Midi(n) = &c.data {
             if let (Some(lo), Some(hi)) = (n.iter().map(|n| n.key).min(), n.iter().map(|n| n.key).max()) {
-                d.pr.top_key = ((lo as f32 + hi as f32) / 2.0 + 12.0).min(127.0);
+                (d.pr.top_key, d.pr.edo) = (((lo as f32 + hi as f32) / 2.0 + 12.0).min(127.0), 12);
             }
         }
     }
@@ -1974,7 +2013,7 @@ mod tests {
     /// drawing it must not panic (it used to clamp with min > max).
     #[test]
     fn narrow_audio_clip_fades_draw() {
-        let a = crate::daw::project::AudioClip { buf: Default::default(), offset: 0, gain: 1.0, path: None, video: None, video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() };
+        let a = crate::daw::project::AudioClip { buf: Default::default(), offset: 0, gain: 1.0, path: None, video: None, moves: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() };
         let ctx = egui::Context::default();
         let _ = ctx.run_ui(RawInput::default(), |ui| {
             let p = ui.painter().clone();

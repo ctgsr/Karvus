@@ -3157,7 +3157,7 @@ mod tests {
         e.src_lo = 0.0;
         e.src_hi = 10.0;
         let scratch = Scratch { on: true, time: TimeMode::Seconds, points: vec![(0.0, 1.0), (1.0, -1.0), (2.0, 1.0)], edge: Edge::Silence };
-        e.mods = Some(Arc::new(VoiceMods { vibrato: Vibrato::default(), scratch, spb: 0.5, unit: 1.0 }));
+        e.mods = Some(Arc::new(VoiceMods { vibrato: Vibrato::default(), scratch, spb: 0.5, unit: 1.0, way: None, from: 0.0 }));
         // forward while slowing, back to the start at the end of the backward stroke
         assert!((e.src_time(1.5) - 2.25).abs() < 1e-9, "{}", e.src_time(1.5));
         assert!((e.src_time(2.0) - 2.0).abs() < 1e-9);

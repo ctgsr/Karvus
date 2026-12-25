@@ -380,6 +380,7 @@ tokens! {
         RollOutside roll_outside, "Outside the clip", "Shade before and after the clip", |r| Color32::from_black_alpha(if r.light { 40 } else { 110 });
         NoteEdge note_edge, "Note outline", "Around notes", |r| r.dk(10, 10, 14);
         NoteSelected note_selected, "Selected note outline", "Around selected notes and their velocity", |r| r.get(Tok::Text);
+        PitchLine pitch_line, "Pitch lines", "The pitch drawn on notes in the piano roll", |r| rgb(r.p.warn);
         NoteText note_text, "Note names", "Text on notes", |_| Color32::BLACK;
         KeyWhite key_white, "White keys", "White piano keys", |_| Color32::from_rgb(214, 216, 226);
         KeyBlack key_black, "Black keys", "Black piano keys", |_| Color32::from_rgb(30, 30, 38);

@@ -296,7 +296,60 @@ impl IEventListTrait for EventList {
             _ => kResultFalse,
         }
     }
-    unsafe fn addEvent(&self, _e: *mut Event) -> tresult { kResultOk }
+    unsafe fn addEvent(&self, e: *mut Event) -> tresult {
+        let (Some(e), mut v) = (unsafe { e.as_ref() }, self.events.borrow_mut()) else { return kInvalidArgument };
+        if v.len() < super::MAX_MADE {
+            v.push(*e);
+        }
+        kResultOk
+    }
+}
+
+/// The controller of a MIDI message and its value 0..1, as an index into `midi_map`.
+fn control_of(e: &MidiEvent) -> Option<(usize, f64)> {
+    let ch = (e.status & 0x0F) as usize * CONTROLS;
+    match e.status & 0xF0 {
+        0xB0 => Some((ch + e.d1.min(127) as usize, e.d2 as f64 / 127.0)),
+        0xD0 => Some((ch + 128, e.d1 as f64 / 127.0)),
+        0xE0 => Some((ch + 129, (((e.d2 as u16) << 7) | e.d1 as u16) as f64 / 16383.0)),
+        _ => None,
+    }
+}
+
+/// The notes a plugin sent. A note is named by its id later on; `ids` remembers their keys.
+fn made_events(list: &[Event], ids: &mut Vec<(i32, u8)>, out: &mut Vec<MidiEvent>) {
+    use Event_::EventTypes_::*;
+    for e in list {
+        let at = e.sampleOffset.max(0) as u32;
+        let key = |p: i16| (0..128).contains(&p).then_some(p as u8);
+        let kind = e.r#type as u32;
+        unsafe {
+            if kind == kNoteOnEvent as u32 {
+                let n = e.__field0.noteOn;
+                let Some(k) = key(n.pitch) else { continue };
+                if n.noteId >= 0 {
+                    ids.retain(|i| i.0 != n.noteId && i.1 != k);
+                    if ids.len() < 256 {
+                        ids.push((n.noteId, k));
+                    }
+                }
+                let vel = (n.velocity.clamp(0.0, 1.0) * 127.0).round() as u8;
+                out.push(if vel > 0 { MidiEvent::note_on(at, k, vel) } else { MidiEvent::note_off(at, k) });
+                if n.tuning != 0.0 && n.tuning.is_finite() {
+                    out.push(MidiEvent::tuning(at, k, (n.tuning as f64 / 100.0).clamp(-120.0, 120.0)));
+                }
+            } else if kind == kNoteOffEvent as u32 {
+                if let Some(k) = key(e.__field0.noteOff.pitch) {
+                    out.push(MidiEvent::note_off(at, k));
+                }
+            } else if kind == kNoteExpressionValueEvent as u32 {
+                let x = e.__field0.noteExpressionValue;
+                if let Some(i) = ids.iter().find(|i| i.0 == x.noteId).filter(|_| x.typeId == NoteExpressionTypeIDs_::kTuningTypeID && x.value.is_finite()) {
+                    out.push(MidiEvent::tuning(at, i.1, x.value.clamp(0.0, 1.0) * 240.0 - 120.0));
+                }
+            }
+        }
+    }
 }
 
 fn midi_to_event(e: &MidiEvent) -> Option<Event> {
@@ -317,6 +370,26 @@ fn midi_to_event(e: &MidiEvent) -> Option<Event> {
             // tuning: -120..120 semitones as 0..1
             ev.r#type = Event_::EventTypes_::kNoteExpressionValueEvent as u16;
             ev.__field0.noteExpressionValue = NoteExpressionValueEvent { typeId: NoteExpressionTypeIDs_::kTuningTypeID, noteId: e.d1 as i32, value: ((e.semitones() + 120.0) / 240.0).clamp(0.0, 1.0) };
+        } else if e.status & 0xF0 == 0xA0 {
+            ev.r#type = Event_::EventTypes_::kPolyPressureEvent as u16;
+            ev.__field0.polyPressure = PolyPressureEvent { channel: ch, pitch: e.d1 as i16, pressure: e.d2 as f32 / 127.0, noteId: e.d1 as i32 };
+        } else if let Some((x, v)) = e.expr_info() {
+            use super::Expr;
+            let set = |id, value| NoteExpressionValueEvent { typeId: id, noteId: e.d1 as i32, value };
+            match x {
+                Expr::Pressure => {
+                    ev.r#type = Event_::EventTypes_::kPolyPressureEvent as u16;
+                    ev.__field0.polyPressure = PolyPressureEvent { channel: 0, pitch: e.d1 as i16, pressure: v as f32, noteId: e.d1 as i32 };
+                }
+                Expr::Slide => {
+                    ev.r#type = Event_::EventTypes_::kNoteExpressionValueEvent as u16;
+                    ev.__field0.noteExpressionValue = set(NoteExpressionTypeIDs_::kBrightnessTypeID, v);
+                }
+                Expr::Pan => {
+                    ev.r#type = Event_::EventTypes_::kNoteExpressionValueEvent as u16;
+                    ev.__field0.noteExpressionValue = set(NoteExpressionTypeIDs_::kPanTypeID, v * 0.5 + 0.5);
+                }
+            }
         } else {
             return None;
         }
@@ -552,7 +625,14 @@ pub struct Vst3Plugin {
     editor: Option<EditorWindow>,
     edits: std::sync::Arc<std::sync::Mutex<Vec<(ParamID, f64)>>>,
     rt: Option<Box<Rt>>,
+    /// The parameter behind each MIDI controller: `CONTROLS` for each of the 16 channels.
+    midi_map: Vec<Option<ParamID>>,
+    /// It has a pitch for single notes (a tuning note expression).
+    note_pitch: bool,
 }
+
+/// Controllers 0-127, then pressure and pitch bend.
+const CONTROLS: usize = 130;
 
 /// Processing state while active.
 struct Rt {
@@ -567,6 +647,8 @@ struct Rt {
     changes_out: ComWrapper<ParamChanges>,
     events_in: ComWrapper<EventList>,
     events_out: ComWrapper<EventList>,
+    /// Notes it sent, by their ids: (id, key).
+    made_ids: Vec<(i32, u8)>,
     ctx: ProcessContext,
     pos: i64,
     first: bool,
@@ -645,9 +727,34 @@ impl Vst3Plugin {
                 editor: None,
                 edits,
                 rt: None,
+                midi_map: Vec::new(),
+                note_pitch: false,
             };
             p.scan_params();
+            p.scan_midi();
             Ok(p)
+        }
+    }
+
+    /// What the plugin does with MIDI controllers and with the pitch of single notes. VST3 has
+    /// no MIDI: controllers are parameters that the plugin names.
+    fn scan_midi(&mut self) {
+        let Some(c) = &self.controller else { return };
+        unsafe {
+            if let Some(m) = c.cast::<IMidiMapping>() {
+                self.midi_map = (0..16 * CONTROLS)
+                    .map(|i| {
+                        let mut id: ParamID = 0;
+                        (m.getMidiControllerAssignment(0, (i / CONTROLS) as i16, (i % CONTROLS) as CtrlNumber, &mut id) == kResultTrue).then_some(id)
+                    })
+                    .collect();
+            }
+            if let Some(x) = c.cast::<INoteExpressionController>() {
+                self.note_pitch = (0..x.getNoteExpressionCount(0, 0).clamp(0, 256)).any(|i| {
+                    let mut info: NoteExpressionTypeInfo = std::mem::zeroed();
+                    x.getNoteExpressionInfo(0, 0, i, &mut info) == kResultOk && info.typeId == NoteExpressionTypeIDs_::kTuningTypeID
+                });
+            }
         }
     }
 
@@ -819,6 +926,9 @@ impl Plugin for Vst3Plugin {
             if comp.getBusCount(kEvent as i32, kInput as i32) > 0 {
                 comp.activateBus(kEvent as i32, kInput as i32, 0, 1);
             }
+            if comp.getBusCount(kEvent as i32, kOutput as i32) > 0 {
+                comp.activateBus(kEvent as i32, kOutput as i32, 0, 1);
+            }
             let mut setup = ProcessSetup {
                 processMode: ProcessModes_::kRealtime as i32,
                 symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
@@ -852,6 +962,7 @@ impl Plugin for Vst3Plugin {
                 changes_out: ComWrapper::new(ParamChanges::default()),
                 events_in: ComWrapper::new(EventList::default()),
                 events_out: ComWrapper::new(EventList::default()),
+                made_ids: Vec::new(),
                 ctx,
                 pos: 0,
                 first: true,
@@ -888,6 +999,10 @@ impl Plugin for Vst3Plugin {
         self.rt.as_ref().map(|r| r.latency).unwrap_or(0)
     }
 
+    fn note_pitch(&mut self) -> bool {
+        self.note_pitch
+    }
+
     fn process_block(&mut self, input: [&[f32]; 2], output: [&mut [f32]; 2], events: &[MidiEvent]) {
         let frames = output[0].len();
         let (Some(rt), Some(proc_)) = (self.rt.as_deref_mut(), self.processor.as_ref()) else {
@@ -901,16 +1016,19 @@ impl Plugin for Vst3Plugin {
         }
         unsafe {
             // parameters: everything on the first block, then UI/editor edits
-            let add = |id: ParamID, v: f64| {
+            let add_at = |id: ParamID, v: f64, at: u32| {
                 let mut idx = 0;
                 let q = rt.changes_in.addParameterData(&id, &mut idx);
                 if let Some(q) = ComRef::from_raw(q) {
-                    q.addPoint(0, v, &mut idx);
+                    q.addPoint(at as i32, v, &mut idx);
                 }
             };
+            let add = |id, v| add_at(id, v, 0);
             if rt.first {
                 if let Some(c) = &self.controller {
-                    for p in &self.params {
+                    // (not the pitch bends: their parameters may say 0, which is all the way down)
+                    let bend = |id: ParamID| self.midi_map.iter().skip(CONTROLS - 1).step_by(CONTROLS).any(|m| *m == Some(id));
+                    for p in self.params.iter().filter(|p| !bend(p.id)) {
                         add(p.id, c.getParamNormalized(p.id));
                     }
                 }
@@ -919,6 +1037,13 @@ impl Plugin for Vst3Plugin {
             if let Ok(mut e) = self.edits.try_lock() {
                 for (id, v) in e.drain(..) {
                     add(id, v);
+                }
+            }
+            for e in events {
+                if let Some((i, v)) = control_of(e) {
+                    if let Some(Some(id)) = self.midi_map.get(i) {
+                        add_at(*id, v, e.offset);
+                    }
                 }
             }
             {
@@ -958,11 +1083,20 @@ impl Plugin for Vst3Plugin {
                 outputEvents: rt.events_out.as_com_ref::<IEventList>().unwrap().as_ptr(),
                 processContext: &mut rt.ctx,
             };
+            rt.events_out.events.borrow_mut().clear();
             proc_.process(&mut data);
             rt.changes_in.queues.borrow_mut().clear();
             rt.changes_out.queues.borrow_mut().clear();
             rt.pos += frames as i64;
             super::copy_outputs(&rt.out_bufs[0], output, frames);
+        }
+    }
+
+    fn made_notes(&mut self, out: &mut Vec<MidiEvent>) {
+        if let Some(rt) = &mut self.rt {
+            let mut v = rt.events_out.events.borrow_mut();
+            made_events(&v, &mut rt.made_ids, out);
+            v.clear();
         }
     }
 

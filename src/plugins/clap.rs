@@ -1,6 +1,7 @@
 //! CLAP host.
 
 use super::editor::EditorWindow;
+use clap_sys::ext::note_ports::*;
 use clap_sys::ext::state::{clap_plugin_state, CLAP_EXT_STATE};
 use clap_sys::stream::{clap_istream, clap_ostream};
 use super::{poll_fds, Format, MidiEvent, ParamInfo, Plugin, PluginRef, Transport};
@@ -220,6 +221,35 @@ unsafe extern "C" fn ist_read(s: *const clap_istream, buf: *mut c_void, size: u6
     }
 }
 
+/// Takes the notes a plugin sends (`ctx`: a `Vec<MidiEvent>`).
+unsafe extern "C" fn out_notes(l: *const clap_output_events, e: *const clap_event_header) -> bool {
+    unsafe {
+        let (Some(out), Some(h)) = (((*l).ctx as *mut Vec<MidiEvent>).as_mut(), e.as_ref()) else { return false };
+        if h.space_id != CLAP_CORE_EVENT_SPACE_ID || out.len() + 1 >= super::MAX_MADE {
+            return true;
+        }
+        let big = |n: usize| h.size as usize >= n;
+        match h.type_ {
+            CLAP_EVENT_NOTE_ON | CLAP_EVENT_NOTE_OFF if big(std::mem::size_of::<clap_event_note>()) => {
+                let n = &*(e as *const clap_event_note);
+                if (0..128).contains(&n.key) {
+                    let vel = (n.velocity.clamp(0.0, 1.0) * 127.0).round() as u8;
+                    out.push(if h.type_ == CLAP_EVENT_NOTE_ON { MidiEvent::note_on(h.time, n.key as u8, vel.max(1)) } else { MidiEvent::note_off(h.time, n.key as u8) });
+                }
+            }
+            CLAP_EVENT_NOTE_EXPRESSION if big(std::mem::size_of::<clap_event_note_expression>()) => {
+                let x = &*(e as *const clap_event_note_expression);
+                if x.expression_id == CLAP_NOTE_EXPRESSION_TUNING && (0..128).contains(&x.key) && x.value.is_finite() {
+                    out.push(MidiEvent::tuning(h.time, x.key as u8, x.value.clamp(-120.0, 120.0)));
+                }
+            }
+            CLAP_EVENT_MIDI if big(std::mem::size_of::<clap_event_midi>()) => out.extend(super::made_event(h.time, (*(e as *const clap_event_midi)).data)),
+            _ => {}
+        }
+    }
+    true
+}
+
 fn note_event(e: &MidiEvent) -> Option<clap_event_note> {
     let ty = if e.is_note_on() { CLAP_EVENT_NOTE_ON } else if e.is_note_off() { CLAP_EVENT_NOTE_OFF } else if e.status & 0xF0 == 0xB0 && e.d1 == 123 { CLAP_EVENT_NOTE_CHOKE } else { return None };
     Some(clap_event_note {
@@ -238,8 +268,15 @@ fn note_event(e: &MidiEvent) -> Option<clap_event_note> {
     })
 }
 
-/// A slide: the key's tuning in semitones.
-fn tuning_event(e: &MidiEvent) -> clap_event_note_expression {
+/// A key's tuning in semitones, or its expression.
+fn expression_event(e: &MidiEvent) -> clap_event_note_expression {
+    use super::Expr;
+    let (expression_id, value) = match e.expr_info() {
+        Some((Expr::Pressure, v)) => (CLAP_NOTE_EXPRESSION_PRESSURE, v),
+        Some((Expr::Slide, v)) => (CLAP_NOTE_EXPRESSION_BRIGHTNESS, v),
+        Some((Expr::Pan, v)) => (CLAP_NOTE_EXPRESSION_PAN, v * 0.5 + 0.5),
+        None => (CLAP_NOTE_EXPRESSION_TUNING, e.semitones()),
+    };
     clap_event_note_expression {
         header: clap_event_header {
             size: std::mem::size_of::<clap_event_note_expression>() as u32,
@@ -248,12 +285,12 @@ fn tuning_event(e: &MidiEvent) -> clap_event_note_expression {
             type_: CLAP_EVENT_NOTE_EXPRESSION,
             flags: 0,
         },
-        expression_id: CLAP_NOTE_EXPRESSION_TUNING,
+        expression_id,
         note_id: -1,
         port_index: 0,
         channel: 0,
         key: e.d1 as i16,
-        value: e.semitones(),
+        value,
     }
 }
 
@@ -389,11 +426,16 @@ pub struct ClapPlugin {
     in_bufs: Vec<Vec<f32>>,
     out_bufs: Vec<Vec<f32>>,
     note_store: Vec<clap_event_note>,
+    midi_store: Vec<clap_event_midi>,
+    /// Its note input takes plain MIDI too.
+    hears_midi: bool,
     /// Tuning note expressions (slide notes).
     expr_store: Vec<clap_event_note_expression>,
     /// Tempo and song position, set before each block once the engine provides it.
     transport: clap_event_transport,
     has_transport: bool,
+    /// Notes it sent in the last block.
+    made: Vec<MidiEvent>,
 }
 
 // Only used while holding the plugin's mutex.
@@ -462,9 +504,12 @@ impl ClapPlugin {
                 in_bufs: Vec::new(),
                 out_bufs: Vec::new(),
                 note_store: Vec::with_capacity(512),
+                midi_store: Vec::with_capacity(512),
+                hears_midi: false,
                 expr_store: Vec::with_capacity(512),
                 transport: std::mem::zeroed(),
                 has_transport: false,
+                made: Vec::with_capacity(super::MAX_MADE),
             };
             // features list: "instrument"
             let mut fp = (*(*plugin).desc).features;
@@ -492,6 +537,18 @@ impl ClapPlugin {
                     }
                 }
             }
+        }
+    }
+
+    /// The kinds of note events the first note input takes.
+    fn note_dialects(&self) -> clap_note_dialect {
+        unsafe {
+            let p = (*self.plugin).get_extension.map(|g| g(self.plugin, CLAP_EXT_NOTE_PORTS.as_ptr())).unwrap_or(std::ptr::null()) as *const clap_plugin_note_ports;
+            if p.is_null() || (*p).count.is_none_or(|c| c(self.plugin, true) == 0) {
+                return 0;
+            }
+            let mut info: clap_note_port_info = std::mem::zeroed();
+            if (*p).get.is_some_and(|g| g(self.plugin, 0, true, &mut info)) { info.supported_dialects } else { 0 }
         }
     }
 
@@ -630,6 +687,7 @@ impl Plugin for ClapPlugin {
         self.deactivate();
         let nin = self.audio_port_channels(true);
         let nout = self.audio_port_channels(false);
+        self.hears_midi = self.note_dialects() & (CLAP_NOTE_DIALECT_MIDI | CLAP_NOTE_DIALECT_MIDI_MPE) != 0;
         unsafe {
             let p = self.plugin;
             if !(*p).activate.map(|a| a(p, sample_rate, 1, max_block as u32)).unwrap_or(false) {
@@ -708,15 +766,24 @@ impl Plugin for ClapPlugin {
         }
         self.note_store.clear();
         self.expr_store.clear();
+        self.midi_store.clear();
         for e in events {
             if let Some(n) = note_event(e) {
                 self.note_store.push(n);
-            } else if e.is_tuning() {
-                self.expr_store.push(tuning_event(e));
+            } else if e.is_tuning() || e.is_expr() {
+                self.expr_store.push(expression_event(e));
+            } else if self.hears_midi && (0xA0..0xF0).contains(&e.status) {
+                self.midi_store.push(clap_event_midi {
+                    header: clap_event_header { size: std::mem::size_of::<clap_event_midi>() as u32, time: e.offset, space_id: CLAP_CORE_EVENT_SPACE_ID, type_: CLAP_EVENT_MIDI, flags: 0 },
+                    port_index: 0,
+                    data: [e.status, e.d1, e.d2],
+                });
             }
         }
-        let mut headers: Vec<*const clap_event_header> = Vec::with_capacity(self.pending.len() + self.note_store.len() + self.expr_store.len());
+        let mut headers: Vec<*const clap_event_header> = Vec::with_capacity(self.pending.len() + self.midi_store.len() + self.note_store.len() + self.expr_store.len());
         headers.extend(self.pending.iter().map(|e| &e.header as *const _));
+        // (before the notes: how a channel is bent when its note starts)
+        headers.extend(self.midi_store.iter().map(|e| &e.header as *const _));
         headers.extend(self.note_store.iter().map(|e| &e.header as *const _));
         // after the notes: a stable sort keeps a note on before its tuning at the same time
         headers.extend(self.expr_store.iter().map(|e| &e.header as *const _));
@@ -735,7 +802,8 @@ impl Plugin for ClapPlugin {
         let inbuf = clap_audio_buffer { data32: ip.as_mut_ptr(), data64: std::ptr::null_mut(), channel_count: nin as u32, latency: 0, constant_mask: 0 };
         let mut outbuf = clap_audio_buffer { data32: op.as_mut_ptr(), data64: std::ptr::null_mut(), channel_count: nout as u32, latency: 0, constant_mask: 0 };
         let inl = clap_input_events { ctx: &ev as *const _ as *mut c_void, size: Some(in_size), get: Some(in_get) };
-        let outl = clap_output_events { ctx: std::ptr::null_mut(), try_push: Some(out_push) };
+        self.made.clear();
+        let outl = clap_output_events { ctx: &mut self.made as *mut Vec<MidiEvent> as *mut c_void, try_push: Some(out_notes) };
         let proc = clap_process {
             steady_time: -1,
             frames_count: frames as u32,
@@ -751,6 +819,10 @@ impl Plugin for ClapPlugin {
         self.pending.clear();
         self.host.state.borrow_mut().in_process = false;
         super::copy_outputs(&self.out_bufs, output, frames);
+    }
+
+    fn made_notes(&mut self, out: &mut Vec<MidiEvent>) {
+        out.append(&mut self.made);
     }
 
     fn main_channels(&mut self) -> (usize, usize) {

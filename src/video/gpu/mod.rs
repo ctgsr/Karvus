@@ -200,15 +200,39 @@ fn cell_u(p: &Prepared, out_h: f32, blend: BlendMode) -> CellU {
 
 /// Something uploaded to the GPU, kept while it is in use.
 struct Uploaded<T> {
-    _of: Arc<T>,
+    /// (its address stays its own as long as this is here)
+    of: std::sync::Weak<T>,
     view: wgpu::TextureView,
     used: u64,
+    bytes: u64,
+}
+
+/// Drops what wasn't drawn since `keep`, but for as much as fits in `room` of what may come again:
+/// the last drawn of it.
+fn forget<T>(kept: &Kept<T>, keep: u64, room: u64) {
+    let mut kept = kept.lock();
+    kept.retain(|_, u| u.used >= keep || (room > 0 && u.of.strong_count() > 0));
+    let mut over = kept.values().map(|u| u.bytes).sum::<u64>().saturating_sub(room);
+    if room == 0 || over == 0 {
+        return;
+    }
+    let mut old: Vec<(u64, usize, u64)> = kept.iter().filter(|(_, u)| u.used < keep).map(|(k, u)| (u.used, *k, u.bytes)).collect();
+    old.sort_unstable();
+    for (_, k, bytes) in old {
+        if over == 0 {
+            break;
+        }
+        kept.remove(&k);
+        over = over.saturating_sub(bytes);
+    }
 }
 
 type Kept<T> = Mutex<HashMap<usize, Uploaded<T>>>;
 
 /// Frames an uploaded picture stays after it was last drawn.
 const KEEP: u64 = 6;
+/// Bytes of buffers kept for uploads.
+const MOST_READY: u64 = 128 << 20;
 
 pub struct Gpu {
     pub(super) device: wgpu::Device,
@@ -233,8 +257,14 @@ pub struct Gpu {
     luts: Mutex<HashMap<usize, (Arc<crate::video::lut::Lut>, wgpu::TextureView)>>,
     textures: Kept<Image>,
     covers: Kept<crate::video::mask::Cover>,
+    /// Bytes of uploaded pictures to keep for when they come again (`set_room`).
+    room: AtomicU64,
+    /// Whether the card has memory of its own.
+    own_memory: bool,
     /// Buffers frames are read back through.
     spare: Mutex<Vec<wgpu::Buffer>>,
+    /// Buffers pictures go to the card through, open for writing.
+    ready: Arc<Mutex<Vec<wgpu::Buffer>>>,
     /// Render calls so far (texture cache ageing).
     frame: AtomicU64,
     align: u64,
@@ -252,6 +282,7 @@ struct Tools {
     /// Adds a part (the blend constant) of a picture to another.
     sum: wgpu::RenderPipeline,
     copy: wgpu::RenderPipeline,
+    yuv: wgpu::RenderPipeline,
 }
 
 static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
@@ -486,6 +517,7 @@ impl Gpu {
             merge: tool("merge", FINE, None),
             sum: tool("copy", FINE, Some(wgpu::BlendState { color: part, alpha: part })),
             copy: tool("copy", TARGET, None),
+            yuv: tool("yuv", wgpu::TextureFormat::R8Unorm, None),
         };
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("picture"),
@@ -525,7 +557,10 @@ impl Gpu {
             sampler,
             textures: Default::default(),
             covers: Default::default(),
+            room: AtomicU64::new(0),
+            own_memory: info.device_type == wgpu::DeviceType::DiscreteGpu,
             spare: Default::default(),
+            ready: Default::default(),
             frame: AtomicU64::new(0),
             align,
             name,
@@ -561,15 +596,45 @@ impl Gpu {
         let _p = crate::prof::scope("video: upload");
         let (w, h) = (w.max(1), h.max(1));
         let t = self.texture(format, w, h, wgpu::TextureUsages::COPY_DST);
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &t, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            bytes,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * format.block_copy_size(None).unwrap_or(4)), rows_per_image: Some(h) },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        );
+        self.fill(&t, bytes);
         let view = t.create_view(&Default::default());
-        kept.lock().insert(key, Uploaded { _of: of.clone(), view: view.clone(), used: now });
+        kept.lock().insert(key, Uploaded { of: Arc::downgrade(of), view: view.clone(), used: now, bytes: read_size(&t) });
         view
+    }
+
+    /// Rows of pixels into a texture made for them. (`Queue::write_texture` copies them while it holds
+    /// the queue, so frames drawn side by side would wait for each other's.)
+    fn fill(&self, t: &wgpu::Texture, bytes: &[u8]) {
+        let ((rw, row), need) = (row_bytes(t), read_size(t));
+        let ready = {
+            let mut ready = self.ready.lock();
+            ready.iter().position(|b| (need..=need * 4).contains(&b.size())).map(|i| ready.swap_remove(i))
+        };
+        let new = || self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("upload"), size: need.next_power_of_two(), usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::MAP_WRITE, mapped_at_creation: true });
+        let buf = ready.unwrap_or_else(new);
+        if let Ok(mut to) = buf.slice(..).get_mapped_range_mut() {
+            for (y, from) in bytes.chunks_exact(rw as usize).take(t.height() as usize).enumerate() {
+                let at = y * row as usize;
+                to.slice(at..at + from.len()).copy_from_slice(from);
+            }
+        }
+        buf.unmap();
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(t.height()) } },
+            wgpu::TexelCopyTextureInfo { texture: t, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            t.size(),
+        );
+        // (at once: another frame may find the texture and draw with it before this one is done)
+        self.queue.submit([enc.finish()]);
+        // ready again when the card has read it (new ones cost more than what is put in them)
+        let (again, ready) = (buf.clone(), self.ready.clone());
+        buf.map_async(wgpu::MapMode::Write, .., move |r| {
+            let mut ready = ready.lock();
+            if r.is_ok() && ready.iter().map(|b| b.size()).sum::<u64>() + again.size() <= MOST_READY {
+                ready.push(again);
+            }
+        });
     }
 
     fn uniform(&self, bytes: &[u8]) -> wgpu::Buffer {
@@ -613,23 +678,53 @@ impl Gpu {
 
     /// `compose::render` on the GPU: the frame at song time `t` into `out` (its size).
     pub fn render<'a>(&self, snap: &VideoSnap, t: f64, out: &mut Image, frames: impl Into<Frames<'a>>) -> Result<()> {
-        let frames = frames.into().on_card();
+        let (w, h) = (out.w.max(1), out.h.max(1));
+        if out.px.len() != (w * h * 4) as usize {
+            *out = Image::new(w, h);
+        }
+        self.render_as(snap, t, (w, h), &mut out.px, false, frames.into())
+    }
+
+    /// Keep up to `bytes` of uploaded pictures (less on a card that shares the computer's memory);
+    /// 0: only the ones being drawn.
+    pub fn set_room(&self, bytes: u64) {
+        self.room.store(if self.own_memory { bytes } else { bytes.min(256 << 20) }, Ordering::Relaxed);
+        if bytes == 0 {
+            forget(&self.textures, self.frame.load(Ordering::Relaxed).saturating_sub(KEEP), 0);
+            self.ready.lock().clear();
+        }
+    }
+
+    /// Whether `render_yuv` can make frames of this size.
+    pub fn takes_yuv(&self, (w, h): (u32, u32)) -> bool {
+        w % 2 == 0 && h % 2 == 0 && w > 0 && h > 0 && h / 2 * 3 <= self.device.limits().max_texture_dimension_2d
+    }
+
+    /// `render` for a video file: `yuv::from_rgba` of the frame, made on the card.
+    pub fn render_yuv<'a>(&self, snap: &VideoSnap, t: f64, size: (u32, u32), out: &mut Vec<u8>, frames: impl Into<Frames<'a>>) -> Result<()> {
+        out.resize(crate::video::yuv::size(size.0, size.1), 0);
+        self.render_as(snap, t, size, out, true, frames.into())
+    }
+
+    fn render_as(&self, snap: &VideoSnap, t: f64, size: (u32, u32), out: &mut [u8], yuv: bool, frames: Frames) -> Result<()> {
+        let frames = frames.on_card();
         let now = self.frame.fetch_add(1, Ordering::Relaxed) + 1;
-        let r = self.checked(|| self.render_inner(snap, t, out, frames));
+        let mut r = self.checked(|| self.render_inner(snap, t, size, out, yuv, frames));
+        if r.is_err() && self.room.swap(0, Ordering::Relaxed) > 0 {
+            // (it may have been too much for the card)
+            forget(&self.textures, u64::MAX, 0);
+            r = self.checked(|| self.render_inner(snap, t, size, out, yuv, frames));
+        }
         // pictures not drawn for a while are dropped
         let keep = now.saturating_sub(KEEP);
-        self.textures.lock().retain(|_, u| u.used >= keep);
-        self.covers.lock().retain(|_, u| u.used >= keep);
+        forget(&self.textures, keep, self.room.load(Ordering::Relaxed));
+        forget(&self.covers, keep, 0);
         // tables the loader dropped (their file changed)
         self.luts.lock().retain(|_, (l, _)| Arc::strong_count(l) > 1);
         r
     }
 
-    fn render_inner(&self, snap: &VideoSnap, t: f64, out: &mut Image, frames: Frames) -> Result<()> {
-        let (w, h) = (out.w.max(1), out.h.max(1));
-        if out.px.len() != (w * h * 4) as usize {
-            *out = Image::new(w, h);
-        }
+    fn render_inner(&self, snap: &VideoSnap, t: f64, (w, h): (u32, u32), out: &mut [u8], yuv: bool, frames: Frames) -> Result<()> {
         let mut enc = self.device.create_command_encoder(&Default::default());
         let one = |t: f64, enc: &mut wgpu::CommandEncoder| {
             let p = crate::prof::scope("video: all pictures and cells");
@@ -657,9 +752,9 @@ impl Gpu {
             }
             self.recorder(&mut enc).tool(&self.tools.copy, TARGET, (w, h), [0.0; 4], &sum, None)
         };
+        let tex = if yuv { self.recorder(&mut enc).tool(&self.tools.yuv, wgpu::TextureFormat::R8Unorm, (w, h / 2 * 3), [0.0; 4], &tex, None) } else { tex };
         let _p = crate::prof::scope("video: card and readback");
-        let rw = (w * 4) as usize;
-        self.read(enc, &tex, |y, row| out.px[y * rw..(y + 1) * rw].copy_from_slice(row))
+        self.read(enc, &tex, |y, row| out[y * row.len()..][..row.len()].copy_from_slice(row))
     }
 }
 
@@ -1327,6 +1422,58 @@ mod tests {
         let (cpu, gpu) = both(&s, 1.69).unwrap();
         let (mean, far) = diff(&cpu, &gpu);
         assert!(mean < 1.5 && far < 0.01, "blur: mean {mean:.3}, far {:.2}%", far * 100.0);
+    }
+
+    /// Uploaded pictures stay while there is room and somebody has them, the last drawn first.
+    #[test]
+    fn uploads_stay_in_their_room() {
+        let Some(g) = get() else { return };
+        let of: Vec<Arc<u8>> = (0..10).map(Arc::new).collect();
+        let fill = || {
+            let view = g.dummy_mask.clone();
+            Mutex::new(of.iter().enumerate().map(|(i, a)| (i, Uploaded { of: Arc::downgrade(a), view: view.clone(), used: i as u64, bytes: 100 })).collect::<HashMap<_, _>>())
+        };
+        let left = |k: &Kept<u8>| {
+            let mut v: Vec<usize> = k.lock().keys().copied().collect();
+            v.sort_unstable();
+            v
+        };
+        let k = fill();
+        forget(&k, 8, 0);
+        assert_eq!(left(&k), [8, 9]);
+        let k = fill();
+        forget(&k, 8, 450);
+        assert_eq!(left(&k), [6, 7, 8, 9]);
+        forget(&k, 8, 100);
+        assert_eq!(left(&k), [8, 9], "what is being drawn stays anyway");
+        let k = fill();
+        drop(of);
+        forget(&k, 8, 5000);
+        assert_eq!(left(&k), [8, 9], "nobody has the others");
+    }
+
+    /// Frames for a video file: the card's are the processor's, also where a colour plane ends in
+    /// the middle of a row.
+    #[test]
+    fn yuv_matches_cpu() {
+        let Some(g) = get() else { return };
+        let (scenes, layers) = busy();
+        let mut s = snap(scenes, layers, vec![]);
+        let src = picture();
+        let frames = move |_: &Path| Some(src.clone());
+        for size in [(320, 180), (322, 182), (64, 2)] {
+            (s.width, s.height) = size;
+            assert!(g.takes_yuv(size));
+            let mut img = Image::new(size.0, size.1);
+            g.render(&s, 1.0, &mut img, &frames).unwrap();
+            let (mut want, mut got) = (Vec::new(), Vec::new());
+            crate::video::yuv::from_rgba(&img, &mut want);
+            g.render_yuv(&s, 1.0, size, &mut got, &frames).unwrap();
+            assert_eq!(want.len(), got.len());
+            let worst = want.iter().zip(&got).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(worst <= 1, "{size:?}: {worst} levels apart");
+        }
+        assert!(!g.takes_yuv((321, 180)));
     }
 
     /// Frame times at 1080p, CPU against GPU (`cargo test --release gpu_speed -- --ignored --nocapture`).

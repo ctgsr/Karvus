@@ -1,9 +1,10 @@
-//! Presets: settings of a built-in device, and chains of video effects. Factory presets
+//! Presets: settings of a built-in device, chains of audio effects and of video effects. Factory presets
 //! are built in; the user's own are JSON files in `~/.local/share/karvus/presets/`
-//! (`<device id>/<name>.json` and `video/<name>.json`). Device presets store parameters
+//! (`<device id>/<name>.json`, `audio/<name>.json` and `video/<name>.json`). Device presets store parameters
 //! by name, like project files, so they survive new parameters.
 
 use crate::daw::sampler::SamplerSettings;
+use crate::daw::FxCopy;
 use crate::plugins::builtin::Shared;
 use crate::video::fx::{VideoFx, VideoFxType};
 use anyhow::{anyhow, Result};
@@ -43,6 +44,22 @@ fn fp(device: &str, name: &str, params: &[(&str, f32)]) -> DevicePreset {
 /// The built-in presets of a device.
 pub fn factory_devices(device: &str) -> Vec<DevicePreset> {
     match device {
+        "karvus.ott" => vec![
+            fp(device, "Half", &[("Depth", 50.0)]),
+            fp(device, "Gentle glue", &[("Depth", 25.0), ("Time", 200.0)]),
+            fp(device, "Bright lead", &[("Depth", 70.0), ("High gain", 3.0), ("Low gain", -3.0)]),
+            fp(device, "Only up", &[("Downward", 0.0), ("Depth", 60.0)]),
+            fp(device, "Fast and nasty", &[("Time", 20.0)]),
+        ],
+        "karvus.amp" => vec![
+            fp(device, "Clean sparkle", &[("Amp", 0.0), ("Gain", 4.0), ("Treble", 6.5), ("Cabinet", 2.0), ("Off centre", 15.0)]),
+            fp(device, "Warm breakup", &[("Amp", 1.0), ("Gain", 6.0), ("Cabinet", 1.0), ("Sag", 60.0)]),
+            fp(device, "Classic rock", &[("Amp", 2.0), ("Gain", 6.0), ("Middle", 7.0), ("Presence", 6.0), ("Cabinet", 3.0)]),
+            fp(device, "Singing lead", &[("Amp", 3.0), ("Gain", 7.0), ("Middle", 7.5), ("Sag", 50.0), ("Cabinet", 3.0), ("Distance", 30.0)]),
+            fp(device, "Modern metal", &[("Amp", 4.0), ("Gain", 6.5), ("Bass", 6.0), ("Middle", 3.5), ("Treble", 6.0), ("Sag", 10.0), ("Gate", -50.0), ("Cabinet", 4.0)]),
+            fp(device, "Bass grit", &[("Amp", 5.0), ("Gain", 6.5), ("Cabinet", 6.0)]),
+            fp(device, "Small radio", &[("Amp", 2.0), ("Gain", 5.0), ("Cabinet", 7.0)]),
+        ],
         "karvus.compressor" => vec![
             fp(device, "Gentle glue", &[("Threshold", -14.0), ("Ratio", 2.0), ("Knee", 8.0), ("Attack", 30.0), ("Release", 200.0), ("Auto makeup", 1.0), ("Detector", 1.0)]),
             fp(device, "Vocal", &[("Threshold", -22.0), ("Ratio", 4.0), ("Knee", 6.0), ("Attack", 5.0), ("Release", 80.0), ("Auto makeup", 1.0)]),
@@ -188,6 +205,10 @@ pub fn factory_samplers() -> Vec<SamplerPreset> {
         p("YTPMV lead (flat, legato glide)", json!({ "pitch": rb, "flatten": true, "mono": true, "legato": true, "glide_mode": "Overlap", "glide_shape": "EvenTime", "glide_ms": 70.0 })),
         p("Voice: clear words", json!({ "pitch": { "algo": "VoiceClear" }, "stretch": { "mode": "Note", "engine": { "algo": "VoiceSpeech" } } })),
         p("Voice: smooth singer", json!({ "pitch": { "algo": "VoiceWorld" }, "stretch": { "mode": "Note", "engine": { "algo": "VoiceWorld" } }, "vibrato": { "on": true, "depth_cents": 25.0, "rate_hz": 5.5, "delay_ms": 350.0 } })),
+        p("Live voice: slides", json!({ "pitch": { "algo": "LiveGrains" }, "glide_mode": "Overlap", "glide_shape": "EvenTime", "glide_ms": 90.0 })),
+        p("Live voice: robot choir", json!({ "pitch": { "algo": "LiveFilter" }, "unison": { "voices": 4, "detune_cents": 18.0, "width": 0.9 }, "warp": { "ring": 0.25, "ring_ratio": 2.0 } })),
+        p("Bell (note FM)", json!({ "warp": { "fm": 3.0, "fm_ratio": 3.5, "fm_decay_ms": 700.0 }, "release_ms": 400.0 })),
+        p("Power chords (note distortion)", json!({ "warp": { "drive": 0.65, "shape": "Clip" } })),
         p("Voice: whisper", json!({ "pitch": { "algo": "VoiceWorld", "breath": 3.0 } })),
         p("Voice: giant", json!({ "pitch": { "algo": "VoiceFilter", "formant_shift": -5.0 } })),
         p("Voice: tiny", json!({ "pitch": { "algo": "VoiceWorld", "formant_shift": 5.0 } })),
@@ -252,6 +273,118 @@ pub fn save_sampler(name: &str, s: &SamplerSettings) -> Result<()> {
 
 pub fn delete_sampler(name: &str) -> Result<()> {
     std::fs::remove_file(sampler_dir().join(file_name(name)?))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------- audio effect chains
+
+/// A chain of audio effects: Karvus's own devices and plugins alike, with their settings.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FxChain {
+    pub name: String,
+    pub fx: Vec<ChainFx>,
+    #[serde(skip)]
+    pub user: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChainFx {
+    pub plugin: crate::plugins::PluginRef,
+    pub enabled: bool,
+    pub mix: f32,
+    /// The plugin's whole state, as base64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// For plugins without a state: every parameter, 0..1.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<f64>,
+}
+
+impl From<&FxCopy> for ChainFx {
+    fn from(c: &FxCopy) -> Self {
+        use base64::Engine as _;
+        let state = c.state.as_ref().map(|s| base64::engine::general_purpose::STANDARD.encode(s));
+        Self { plugin: c.r.clone(), enabled: c.enabled, mix: c.mix, params: if state.is_some() { Vec::new() } else { c.params.clone() }, state }
+    }
+}
+
+impl ChainFx {
+    pub fn copy(&self) -> FxCopy {
+        use base64::Engine as _;
+        let state = self.state.as_ref().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok());
+        let mix = if self.mix.is_finite() { self.mix.clamp(0.0, 1.0) } else { 1.0 };
+        FxCopy { r: self.plugin.clone(), enabled: self.enabled, mix, state, params: self.params.clone() }
+    }
+}
+
+/// The built-in chains, by device id and the parameters that aren't at their defaults.
+const FACTORY_FX: &[(&str, &[(&str, &[(&str, f32)])])] = &[
+    ("Voice: clean and loud", &[("karvus.compressor", &[("Threshold", -24.0), ("Ratio", 4.0), ("Attack", 4.0), ("Release", 90.0), ("Auto makeup", 1.0)]), ("karvus.limiter", &[])]),
+    ("Loud and bright", &[("karvus.ott", &[("Depth", 40.0)]), ("karvus.limiter", &[])]),
+    ("Lead guitar", &[("karvus.amp", &[("Amp", 3.0), ("Gain", 7.0), ("Middle", 7.0)]), ("karvus.delay", &[("Mix", 20.0)]), ("karvus.reverb", &[("Mix", 15.0)])]),
+    ("Lo-fi phone", &[("karvus.filter", &[("Type", 2.0), ("Cutoff", 1400.0), ("Resonance", 0.2)]), ("karvus.crush", &[("Bits", 8.0), ("Rate", 8000.0)])]),
+    ("Big room", &[("karvus.delay", &[("Mode", 1.0), ("Feedback", 35.0), ("Mix", 20.0)]), ("karvus.reverb", &[("Decay", 3.5), ("Size", 1.6), ("Mix", 30.0)])]),
+];
+
+pub fn factory_fx_chains() -> Vec<FxChain> {
+    FACTORY_FX
+        .iter()
+        .map(|(name, fx)| FxChain {
+            name: name.to_string(),
+            fx: fx
+                .iter()
+                .filter_map(|(id, params)| {
+                    let d = crate::plugins::builtin::find(id)?;
+                    let c = FxCopy { r: crate::plugins::builtin::plugin_ref(&d), enabled: true, mix: 1.0, state: Some(crate::plugins::builtin::state_of(id, params)), params: Vec::new() };
+                    Some(ChainFx::from(&c))
+                })
+                .collect(),
+            user: false,
+        })
+        .collect()
+}
+
+fn fx_chain_dir() -> PathBuf {
+    dir().join("audio")
+}
+
+/// The built-in chains, then the user's (by name). Files read before are kept until they change:
+/// plugin states can be large, and the menu asks every frame.
+pub fn fx_chains() -> Vec<FxChain> {
+    type Seen = Vec<(PathBuf, Option<std::time::SystemTime>, u64)>;
+    static KEPT: parking_lot::Mutex<Option<(Seen, Vec<FxChain>)>> = parking_lot::Mutex::new(None);
+    let mut files: Seen = std::fs::read_dir(fx_chain_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.metadata().ok().filter(|m| m.is_file()).map(|m| (e.path(), m.modified().ok(), m.len())))
+        .collect();
+    files.sort();
+    let mut k = KEPT.lock();
+    if let Some((_, v)) = k.as_ref().filter(|(f, _)| *f == files) {
+        return v.clone();
+    }
+    let mut user: Vec<FxChain> = files.iter().filter_map(|f| std::fs::read_to_string(&f.0).ok()).filter_map(|t| serde_json::from_str::<FxChain>(&t).ok()).map(|c| FxChain { user: true, ..c }).collect();
+    user.sort_by_key(|c| c.name.to_lowercase());
+    let mut v = factory_fx_chains();
+    v.extend(user);
+    *k = Some((files, v.clone()));
+    v
+}
+
+pub fn save_fx_chain(name: &str, fx: &[FxCopy]) -> Result<()> {
+    if fx.is_empty() {
+        return Err(anyhow!("there are no effects to save"));
+    }
+    let file = fx_chain_dir().join(file_name(name)?);
+    std::fs::create_dir_all(fx_chain_dir())?;
+    let c = FxChain { name: name.trim().into(), fx: fx.iter().map(ChainFx::from).collect(), user: true };
+    std::fs::write(file, serde_json::to_string(&c)?)?;
+    Ok(())
+}
+
+pub fn delete_fx_chain(name: &str) -> Result<()> {
+    std::fs::remove_file(fx_chain_dir().join(file_name(name)?))?;
     Ok(())
 }
 
@@ -365,6 +498,15 @@ mod tests {
             for p in factory_devices(d.id) {
                 for (n, _) in &p.params {
                     assert!(d.params.iter().any(|x| x.name == n), "{} / {}: no parameter {n}", d.id, p.name);
+                }
+            }
+        }
+        for (name, fx) in FACTORY_FX {
+            for (id, params) in *fx {
+                let d = crate::plugins::builtin::find(id).unwrap_or_else(|| panic!("{name}: no device {id}"));
+                for (n, v) in *params {
+                    let p = d.params.iter().find(|x| x.name == *n).unwrap_or_else(|| panic!("{name}: {id} has no parameter {n}"));
+                    assert!((p.min..=p.max).contains(v), "{name}: {n} = {v}");
                 }
             }
         }

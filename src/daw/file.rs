@@ -65,8 +65,23 @@ struct SlotFile {
     key_hi: u8,
     #[serde(default = "default_bend_range")]
     bend_range: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mpe: bool,
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    copies: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mts: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    feeds: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     video: Option<PathBuf>,
+}
+
+fn one() -> u8 {
+    1
+}
+fn is_one(n: &u8) -> bool {
+    *n == 1
 }
 
 fn default_bend_range() -> u8 {
@@ -87,12 +102,18 @@ enum ClipKind {
         fade_in: super::project::Fade,
         #[serde(default, skip_serializing_if = "is_no_fade")]
         fade_out: super::project::Fade,
+        #[serde(default, skip_serializing_if = "is_still")]
+        moves: super::clipmove::ClipMoves,
     },
     Midi { notes: Vec<Note> },
 }
 
 fn is_video_start(v: &super::project::VideoAt) -> bool {
     *v == Default::default()
+}
+
+fn is_still(m: &super::clipmove::ClipMoves) -> bool {
+    *m == Default::default()
 }
 
 fn is_no_fade(f: &super::project::Fade) -> bool {
@@ -120,6 +141,10 @@ struct ClipFile {
     /// MIDI clips: the pattern beat the clip starts at (left-trimmed).
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     offset: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extra: Option<super::pattern::Extras>,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    plays: u8,
 }
 
 fn is_zero_f64(x: &f64) -> bool {
@@ -165,6 +190,10 @@ struct TrackFile {
     sends: Vec<SendFile>,
     #[serde(default, skip_serializing_if = "is_false")]
     invert: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    arts: Vec<super::pattern::Articulation>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    trigger: super::trigger::TriggerMode,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     comment: String,
     /// Frozen audio (a WAV in the files folder); `stale` if it was out of date when saved.
@@ -188,11 +217,11 @@ struct SlotClipFile {
 
 fn clip_file(w: &mut Writer, c: &Clip) -> Result<ClipFile> {
     let kind = match &c.data {
-        ClipData::Audio(a) => ClipKind::Audio { file: w.audio(&a.buf, &c.name)?, offset: a.offset, gain: a.gain, video: a.video.clone(), video_at: a.video_at, fade_in: a.fade_in, fade_out: a.fade_out },
+        ClipData::Audio(a) => ClipKind::Audio { file: w.audio(&a.buf, &c.name)?, offset: a.offset, gain: a.gain, video: a.video.clone(), video_at: a.video_at, fade_in: a.fade_in, fade_out: a.fade_out, moves: a.moves.clone() },
         ClipData::Midi(n) => ClipKind::Midi { notes: n.clone() },
     };
     let fx = c.fx.iter().map(|s| w.plugin(s)).collect::<Result<Vec<_>>>()?;
-    Ok(ClipFile { pattern: c.pattern, name: c.name.clone(), start: c.start, len: c.len, muted: c.muted, kind, key: c.key, fx, video_fx: c.video_fx.clone(), offset: c.offset })
+    Ok(ClipFile { pattern: c.pattern, name: c.name.clone(), start: c.start, len: c.len, muted: c.muted, kind, key: c.key, fx, video_fx: c.video_fx.clone(), offset: c.offset, extra: c.extra.as_deref().cloned(), plays: c.plays })
 }
 
 /// Everything loading a clip needs besides the clip.
@@ -212,7 +241,7 @@ fn load_clip(d: &mut DawState, cf: &ClipFile, l: &mut ClipLoad) -> (Option<Clip>
     let cfx: Vec<PluginSlot> = cfx.into_iter().flatten().collect();
     let data = match &cf.kind {
         ClipKind::Midi { notes } => ClipData::Midi(notes.clone()),
-        ClipKind::Audio { file, offset, gain, video, video_at, fade_in, fade_out } => {
+        ClipKind::Audio { file, offset, gain, video, video_at, fade_in, fade_out, moves } => {
             let buf = match l.audio.get(file) {
                 Some(b) => b.clone(),
                 None => match project_file(l.dir, file).and_then(|f| DawState::load_audio(&f, l.sr).map_err(|e| anyhow!("{e}"))) {
@@ -226,7 +255,7 @@ fn load_clip(d: &mut DawState, cf: &ClipFile, l: &mut ClipLoad) -> (Option<Clip>
                     }
                 },
             };
-            ClipData::Audio(AudioClip { buf, offset: *offset, gain: *gain, path: None, video: video.clone(), video_at: if video_at.secs.is_finite() { *video_at } else { Default::default() }, fade_in: *fade_in, fade_out: *fade_out })
+            ClipData::Audio(AudioClip { buf, offset: *offset, gain: *gain, path: None, video: video.clone(), video_at: if video_at.secs.is_finite() { *video_at } else { Default::default() }, moves: moves.clone(), fade_in: *fade_in, fade_out: *fade_out })
         }
     };
     let cid = d.project.new_id();
@@ -236,7 +265,7 @@ fn load_clip(d: &mut DawState, cf: &ClipFile, l: &mut ClipLoad) -> (Option<Clip>
         (_, 0) => d.project.new_id(),
         (_, p) => *l.patterns.entry(p).or_insert_with(|| d.project.new_id()),
     };
-    (Some(Clip { id: cid, name: cf.name.clone(), start: cf.start, len: cf.len, data, muted: cf.muted, pattern, key: cf.key.min(9), fx: cfx, video_fx: cf.video_fx.clone(), offset: if cf.offset.is_finite() { cf.offset } else { 0.0 } }), ids)
+    (Some(Clip { id: cid, name: cf.name.clone(), start: cf.start, len: cf.len, data, muted: cf.muted, pattern, key: cf.key.min(9), fx: cfx, video_fx: cf.video_fx.clone(), offset: if cf.offset.is_finite() { cf.offset } else { 0.0 }, extra: cf.extra.clone().and_then(super::pattern::Extras::clean), plays: cf.plays.min(super::pattern::SAVES as u8) }), ids)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -282,6 +311,10 @@ struct ProjectFile {
     render: super::render::RenderSettings,
     #[serde(default)]
     key_scale: super::project::KeyScale,
+    #[serde(default, skip_serializing_if = "super::retune::Retune::is_plain")]
+    retune: super::retune::Retune,
+    #[serde(default, skip_serializing_if = "super::behind::Behind::is_empty")]
+    behind: super::behind::Behind,
     #[serde(default, skip_serializing_if = "super::tempo::TempoMap::is_empty")]
     tempo_map: super::tempo::TempoMap,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -294,6 +327,10 @@ struct ProjectFile {
     /// The Session page's scenes and settings.
     #[serde(default, skip_serializing_if = "is_default_session")]
     session: super::session::Session,
+}
+
+fn is_default<T: Default + PartialEq>(t: &T) -> bool {
+    *t == T::default()
 }
 
 fn is_default_session(s: &super::session::Session) -> bool {
@@ -492,7 +529,7 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
                 },
                 InstKind::Plugin(s) => InstrumentFile::Plugin(w.plugin(s)?),
             };
-            instruments.push(SlotFile { inst, enabled: sl.enabled, volume: sl.volume, pan: sl.pan, transpose: sl.transpose, key_lo: sl.key_lo, key_hi: sl.key_hi, bend_range: sl.bend_range, video: sl.video.clone() });
+            instruments.push(SlotFile { inst, enabled: sl.enabled, volume: sl.volume, pan: sl.pan, transpose: sl.transpose, key_lo: sl.key_lo, key_hi: sl.key_hi, bend_range: sl.bend_range, mpe: sl.mpe, copies: sl.copies, mts: sl.mts, feeds: sl.feeds, video: sl.video.clone() });
         }
         let fx = t.fx.iter().map(|s| w.plugin(s)).collect::<Result<Vec<_>>>()?;
         let clips = t.clips.iter().map(|c| clip_file(w, c)).collect::<Result<Vec<_>>>()?;
@@ -509,6 +546,8 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
         tracks.push(TrackFile { name: t.name.clone(), kind: t.kind, volume: t.volume, pan: t.pan, mute: t.mute, solo: t.solo, color: t.color, instrument: None, instruments, fx, clips, video: t.video.clone(), parent: p.parent_of(t.id).and_then(|g| w.tracks.get(&g).copied()), folded: t.folded, show_auto: t.show_auto,
             sends: t.sends.iter().filter_map(|s| Some(SendFile { to: *w.tracks.get(&s.to)?, amount: s.amount, pre: s.pre, enabled: s.enabled })).collect(),
             invert: t.invert,
+            arts: t.arts.clone(),
+            trigger: t.trigger,
             comment: t.comment.clone(),
             frozen: match &t.frozen {
                 Some(fr) => Some(FrozenFile { file: w.audio(&fr.audio, &format!("frozen_{}", t.name))?, stale: t.freeze_stale(p, d.engine.sample_rate()) }),
@@ -544,6 +583,8 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
         }
     }
     let midi_map = p.midi_map.iter().filter_map(|m| Some(MidiMapFile { ch: m.ch, cc: m.cc, target: m.target.map(&track_index, &plugin_index)? })).collect();
+    let mut behind = p.behind.clone();
+    behind.map_tracks(track_index);
     let f = ProjectFile {
         karvus_project: 1,
         bpm: p.bpm,
@@ -559,6 +600,8 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
         automation,
         render: p.render.clone(),
         key_scale: p.key_scale,
+        retune: p.retune.as_ref().clone(),
+        behind,
         tempo_map: p.tempo_map.clone(),
         bin: p.bin.clone(),
         markers: p.markers.clone(),
@@ -654,7 +697,7 @@ fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
         let mut inst_ids = Vec::new();
         let legacy;
         let list: Vec<&SlotFile> = if let Some(old) = &tf.instrument {
-            legacy = SlotFile { inst: clone_inst(old), enabled: true, volume: 1.0, pan: 0.0, transpose: 0, key_lo: 0, key_hi: 127, bend_range: 2, video: None };
+            legacy = SlotFile { inst: clone_inst(old), enabled: true, volume: 1.0, pan: 0.0, transpose: 0, key_lo: 0, key_hi: 127, bend_range: 2, mpe: false, copies: 1, mts: false, feeds: false, video: None };
             vec![&legacy]
         } else {
             tf.instruments.iter().collect()
@@ -714,6 +757,10 @@ fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
             sl.key_lo = sf.key_lo;
             sl.key_hi = sf.key_hi;
             sl.bend_range = sf.bend_range.clamp(1, 48);
+            sl.mpe = sf.mpe;
+            sl.copies = sf.copies.clamp(1, crate::plugins::copies::MOST);
+            sl.mts = sf.mts;
+            sl.feeds = sf.feeds;
             instruments.push(sl);
         }
         let fx: Vec<Option<PluginSlot>> = tf.fx.iter().map(|pf| load_plugin(d, pf, &mut warnings)).collect();
@@ -787,6 +834,8 @@ fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
             t.show_auto = tf.show_auto;
             t.sends = sends;
             t.invert = tf.invert;
+            t.arts = tf.arts.iter().take(super::pattern::MAX_ARTS).cloned().collect();
+            t.trigger = tf.trigger.clean();
             t.comment = tf.comment.clone();
             t.video_only = tf.video_only;
         }
@@ -844,7 +893,10 @@ fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
     d.project.midi_map = f.midi_map.iter().filter_map(|m| Some(super::project::MidiMap { ch: m.ch & 0x0F, cc: m.cc, target: m.target.map(&track_id, &plugin_id)?, picked: false, last: None, prev_in: None })).collect();
     d.project.automation = automation;
     d.project.render = f.render.clone();
-    d.project.key_scale = f.key_scale;
+    d.project.key_scale = f.key_scale.clean();
+    d.project.retune = Arc::new(f.retune.clone().clean());
+    d.project.behind = f.behind.clone().clean();
+    d.project.behind.map_tracks(|i| ids.get(i as usize).copied());
     d.project.tempo_map = f.tempo_map.clone();
     d.project.tempo_map.normalise();
     d.project.bin = f.bin.clone();
@@ -865,6 +917,7 @@ fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
     d.selected_clip = None;
     d.snap_dirty = true;
     d.mark_saved();
+    d.sync_copies();
     Ok(warnings)
 }
 

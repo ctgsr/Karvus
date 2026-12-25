@@ -8,14 +8,15 @@
 
 use super::automation::SParam;
 use super::voicemod::{self, Edge, Scratch, Syllable, Vibrato};
-use super::voicing::{stretch_step, Chance, Channels, GlideMode, GlideShape, ModEnv, SampleStretch, StretchMode, Unison, MAX_UNISON};
+use super::voicing::{stretch_step, Chance, Channels, GlideMode, GlideShape, ModEnv, NoteWarp, SampleStretch, StretchMode, Unison, MAX_UNISON, MOST_FM};
 use crate::audio::AudioBuf;
+use crate::dsp::live;
 use crate::dsp::notes::midi_to_hz;
 use crate::dsp::pitch::{rb_opts, shift_constant, PitchAlgo, PitchParams};
-use crate::dsp::resample::{read, resample_speed, Interp};
+use crate::dsp::resample::{read, read2, resample_speed, Interp};
 use crate::dsp::stretch::{stretch, StretchAlgo};
 use crate::dsp::tune::{Correction, OctaveMode, Target, TuneSettings};
-use crate::plugins::MidiEvent;
+use crate::plugins::{MidiEvent, Touch};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use super::renderpool::{Pool, Rank, Work};
@@ -183,6 +184,9 @@ pub struct SamplerSettings {
     pub fade_out: f64,
     #[serde(default)]
     pub channels: Channels,
+    /// FM, ring modulation and distortion on each note.
+    #[serde(default)]
+    pub warp: NoteWarp,
 }
 
 /// Preparation of the sample before it is mapped to keys (with `flatten`): which engine
@@ -259,6 +263,7 @@ impl Default for SamplerSettings {
             fade_in: 0.0,
             fade_out: 0.0,
             channels: Channels::Stereo,
+            warp: NoteWarp::default(),
         }
     }
 }
@@ -275,7 +280,7 @@ impl SamplerSettings {
 
     /// Preparing the source takes a while (flatten / clean-up): it's done in the background.
     pub fn slow_prep(&self) -> bool {
-        self.flatten || self.prep.cleanup.active() || self.stretch.fixed().is_some()
+        self.flatten || self.prep.cleanup.active() || self.stretch.fixed().is_some() || self.live().is_some()
     }
 
     /// Fields that follow others: in Resample mode, live playback uses the interpolation picked
@@ -292,6 +297,12 @@ impl SamplerSettings {
 
     /// Settings that change the prepared source (trim/reverse/flatten) or per-key renders.
     pub fn render_key(&self) -> String {
+        if self.live().is_some() && (self.pitch.formant_shift != 0.0 || self.stretch.mode != StretchMode::Off) {
+            // (both change while it plays)
+            let mut s = self.clone();
+            (s.pitch.formant_shift, s.stretch) = (0.0, SampleStretch::default());
+            return s.render_key();
+        }
         format!(
             "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.pitch, self.root, self.transpose, self.fine_cents, self.keytrack, self.flatten, self.flatten_strength,
@@ -325,12 +336,24 @@ impl SamplerSettings {
 
     /// Does this algorithm need offline per-key rendering?
     pub fn needs_render(&self) -> bool {
-        self.pitch.algo != PitchAlgo::Resample || self.stretch.per_note()
+        self.live().is_none() && (self.pitch.algo != PitchAlgo::Resample || self.stretch.per_note())
+    }
+
+    /// The engine that pitches and stretches while the notes play.
+    pub fn live(&self) -> Option<live::Engine> {
+        self.pitch.algo.live()
     }
 }
 
 /// Prepare the sample: trim, reverse, optionally flatten onto the root pitch, stretch, fade.
 pub fn prepare_source(sample: &AudioBuf, s: &SamplerSettings) -> AudioBuf {
+    if s.live().is_some() {
+        // the engine stretches and shapes the throat itself; only flattening needs another
+        let mut s = s.clone();
+        s.pitch = PitchParams { algo: PitchAlgo::RubberBand, preserve_formants: true, detect: s.pitch.detect.clone(), ..Default::default() };
+        s.stretch = SampleStretch::default();
+        return prepare_source(sample, &s);
+    }
     // (kept, so going back to a setting, or changing what comes after, doesn't start over)
     static TUNED: Memo<AudioBuf> = Memo::new(64 << 20);
     let mut buf = if s.flatten || s.prep.cleanup.active() {
@@ -431,6 +454,8 @@ enum Asked {
 struct Inner {
     settings: SamplerSettings,
     source: Arc<AudioBuf>,
+    /// The source taken apart, for the engines that pitch while they play.
+    parts: Option<Arc<live::Parts>>,
     /// The source and the settings all keys share, for `RENDERS`.
     id: OnceLock<Key>,
     cache: Mutex<HashMap<RenderKey, Kept>>,
@@ -587,11 +612,25 @@ pub struct SamplerRt {
     pub key: String,
 }
 
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // (a voice may still play from them: freed by whoever lets go of the next sampler)
+        static OLD: Mutex<Vec<(Arc<AudioBuf>, Arc<live::Parts>)>> = Mutex::new(Vec::new());
+        if let Some(p) = self.parts.take() {
+            let mut old = OLD.lock();
+            old.push((self.source.clone(), p));
+            old.retain(|(b, p)| Arc::strong_count(b) > 1 || Arc::strong_count(p) > 1);
+        }
+    }
+}
+
 impl SamplerRt {
     pub fn new(settings: SamplerSettings, source: AudioBuf) -> Arc<Self> {
         let key = settings.render_key();
+        let parts = settings.live().map(|e| live::parts(&source, e));
         let inner = Arc::new(Inner {
             settings,
+            parts,
             source: Arc::new(source),
             cache: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
@@ -625,7 +664,8 @@ impl SamplerRt {
     /// `with_play_settings` would play (compare it with `settings()` before building one).
     pub fn merged(&self, mut play: SamplerSettings) -> SamplerSettings {
         let r = &self.inner.settings;
-        play.pitch = r.pitch.clone();
+        let live = r.live().is_some();
+        play.pitch = PitchParams { formant_shift: if live { play.pitch.formant_shift } else { r.pitch.formant_shift }, ..r.pitch.clone() };
         play.root = r.root;
         play.transpose = r.transpose;
         play.fine_cents = r.fine_cents;
@@ -638,7 +678,9 @@ impl SamplerRt {
         play.start = r.start;
         play.end = r.end;
         play.reverse = r.reverse;
-        play.stretch = SampleStretch { beats: play.stretch.beats, ..r.stretch.clone() };
+        if !live {
+            play.stretch = SampleStretch { beats: play.stretch.beats, ..r.stretch.clone() };
+        }
         play.fade_in = r.fade_in;
         play.fade_out = r.fade_out;
         play.channels = r.channels;
@@ -663,6 +705,9 @@ impl SamplerRt {
     /// The render a key at a factor needs. None: it plays straight from the source.
     fn render_key_of(&self, key: u8, factor: Option<f64>) -> Option<RenderKey> {
         let s = &self.inner.settings;
+        if s.live().is_some() {
+            return None;
+        }
         let k = if s.keytrack { key } else { 60 };
         let resample = s.pitch.algo == PitchAlgo::Resample;
         match factor.map(stretch_step) {
@@ -822,6 +867,7 @@ struct Voice {
     held: f64,
     /// Pitch bend from slide notes, as a speed factor.
     bend: f64,
+    touch: Touch,
     dir: f64,
     /// A ping-pong loop has turned at its end.
     turned: bool,
@@ -841,6 +887,13 @@ struct Voice {
     t: f64,
     /// Seconds per scratch-curve unit.
     unit: f64,
+    /// The engine that pitches while it plays, with `ratio` times the sample's pitch.
+    live: Option<(Arc<live::Parts>, live::Live)>,
+    ratio: f64,
+    /// Its pitch without glide and the like (Hz), and the modulators' phases (in waves).
+    hz: f64,
+    fm: f64,
+    ring: f64,
     /// Filter state per channel (two integrators of the state-variable filter).
     filt: [[f32; 2]; 4],
     /// The sub-sampler it plays (0: the main sample).
@@ -854,6 +907,11 @@ pub const MAX_SUBS: usize = 15;
 #[derive(Default)]
 pub struct SamplerVoices {
     voices: Vec<Voice>,
+    /// The pitch wheel in semitones, and what controllers do to all voices (volume, pan).
+    wheel: f64,
+    all: crate::plugins::Touch,
+    /// How much of the sound volume and expression take away.
+    off: [f32; 2],
     /// Offline render (export): wait for unrendered keys instead of skipping them.
     pub offline: bool,
     /// Seconds per beat now (tempo-synced vibrato, scratch curves in beats).
@@ -867,7 +925,7 @@ pub struct SamplerVoices {
     subs: Vec<(u8, u8)>,
     /// Smoothed (gain factor, pan, pitch factor, cutoff Hz) per sub-sampler, so modulation
     /// never clicks.
-    smooth: [Option<[f64; 5]>; MAX_SUBS + 1],
+    smooth: [Option<[f64; 9]>; MAX_SUBS + 1],
     /// Per-sample values of one span.
     span: Vec<Span>,
     /// Notes started so far (what `Chance` rolls for, and voices' `note`).
@@ -889,6 +947,11 @@ struct Span {
     /// Drive into the curve, and the level after it (0: no drive).
     drive: f32,
     after: f32,
+    /// Per-note modulation, and the throat's size.
+    fm: f32,
+    ring: f32,
+    warp: f32,
+    formant: f32,
 }
 
 impl Voice {
@@ -958,7 +1021,15 @@ impl SamplerVoices {
                 }
             }
         }
+        // (live engines: how fast it moves through the sample has nothing to do with its pitch)
+        let playing = rt.inner.parts.as_ref();
         let (buf, step) = match rendered {
+            None if playing.is_some() => {
+                let src = rt.source().clone();
+                let f = s.stretch.fixed().or_else(|| rt.factor(note_len, spb, syl, off)).unwrap_or(1.0);
+                let st = src.sample_rate as f64 / out_sr / f;
+                (src, st)
+            }
             Some(b) => {
                 let st = b.sample_rate as f64 / out_sr;
                 (b, st)
@@ -1045,6 +1116,7 @@ impl SamplerVoices {
         let vel_oct = if s.filter.vel_oct.is_finite() { s.filter.vel_oct.clamp(0.0, 10.0) * (vel as f64 / 127.0 - 1.0) } else { 0.0 };
         let track = if s.filter.keytrack.is_finite() { s.filter.keytrack.clamp(-2.0, 2.0) * (key as f64 - 60.0) / 12.0 } else { 0.0 };
         let hold = s.hold_ms > 0.0;
+        let root_hz = midi_to_hz(s.root, 440.0);
         for i in 0..copies {
             let (cents, side) = s.unison.copy(i, detune);
             let p = (side + roll.pan).clamp(-1.0, 1.0) as f32;
@@ -1052,7 +1124,12 @@ impl SamplerVoices {
                 key,
                 buf: buf.clone(),
                 pos,
-                step: step * 2f64.powf((cents + roll.cents) / 1200.0),
+                step: if playing.is_some() { step } else { step * 2f64.powf((cents + roll.cents) / 1200.0) },
+                live: playing.map(|p| (p.clone(), live::Live::new((n as u32).wrapping_mul(31).wrapping_add(i as u32 + 1)))),
+                ratio: ratio * 2f64.powf((cents + roll.cents) / 1200.0),
+                hz: root_hz * ratio * 2f64.powf((cents + roll.cents) / 1200.0),
+                fm: 0.0,
+                ring: 0.0,
                 glide,
                 glide_semis,
                 glide_rate,
@@ -1066,6 +1143,7 @@ impl SamplerVoices {
                 cut_mul: 2f64.powf(vel_oct + track),
                 held: 0.0,
                 bend: 1.0,
+                touch: Touch::default(),
                 dir: 1.0,
                 turned: false,
                 gain: gain as f32,
@@ -1085,6 +1163,10 @@ impl SamplerVoices {
             };
             if let Some(o) = carry.and_then(|c| self.voices.iter().find(|o| o.note == c && o.copy == v.copy)) {
                 v.pos = (o.pos / (o.buf.len() as f64).max(1.0) * len).clamp(lo, hi - 1.0);
+                if let (Some(v), Some(o)) = (&mut v.live, &o.live) {
+                    v.1 = o.1.clone();
+                }
+                (v.fm, v.ring) = (o.fm, o.ring);
                 (v.dir, v.turned, v.stage, v.env, v.t, v.held, v.filt) = (o.dir, o.turned, o.stage, o.env, o.t, o.held, o.filt);
                 // the old voice fades out as this one fades in (the two add up to one)
                 v.fade_in = 1.0 / (s.declick_ms.max(0.5) * 0.001 * out_sr).max(1.0);
@@ -1126,6 +1208,24 @@ impl SamplerVoices {
         self.render_with(&|i| if i == 0 { Some(rt) } else { None }, events, out, out_sr)
     }
 
+    /// The wheel (two semitones each way), volume, expression and pan.
+    fn control(&mut self, e: MidiEvent) {
+        use crate::plugins::Expr;
+        let v = e.d2 as f32 / 127.0;
+        let level = match (e.status & 0xF0, e.d1) {
+            (0xE0, _) => {
+                self.wheel = ((((e.d2 as i32) << 7) | e.d1 as i32) - 8192) as f64 / 8192.0 * 2.0;
+                return;
+            }
+            (0xB0, 10) => return self.all.set(Expr::Pan, (v * 2.0 - 1.0) as f64),
+            (0xB0, 7) => 0,
+            (0xB0, 11) => 1,
+            _ => return,
+        };
+        self.off[level] = 1.0 - v * v;
+        self.all.set(Expr::Pressure, ((1.0 - self.off[0]) * (1.0 - self.off[1])) as f64);
+    }
+
     /// Like `render`, for a sampler with sub-samplers: `rt_of(i)` is sub-sampler `i`'s
     /// state (0: the main sample).
     pub fn render_with<'a>(&mut self, rt_of: &dyn Fn(u8) -> Option<&'a SamplerRt>, events: &[MidiEvent], out: [&mut [f32]; 2], out_sr: f64) {
@@ -1153,11 +1253,17 @@ impl SamplerVoices {
                     }
                 } else if e.is_tuning() {
                     let b = 2f64.powf(e.semitones() / 12.0);
-                    for v in self.voices.iter_mut().filter(|v| v.key == e.d1 && v.cut.is_none()) {
+                    for v in self.voices.iter_mut().filter(|v| v.key == e.d1 && v.cut.is_none() && !v.released_by_noteoff) {
                         v.bend = b;
+                    }
+                } else if let Some((x, to)) = e.expr_info() {
+                    for v in self.voices.iter_mut().filter(|v| v.key == e.d1 && v.cut.is_none() && !v.released_by_noteoff) {
+                        v.touch.set(x, to);
                     }
                 } else if e.status & 0xF0 == 0xB0 && (e.d1 == 123 || e.d1 == 120) {
                     self.all_off();
+                } else {
+                    self.control(e);
                 }
                 idx += 1;
             }
@@ -1170,6 +1276,13 @@ impl SamplerVoices {
                     Some(rt) => self.render_span(rt, sub, &mut l[t..next], &mut r[t..next], out_sr),
                     // its sample went away
                     None => self.voices.iter_mut().filter(|v| v.sub == sub).for_each(|v| v.stage = Stage::Done),
+                }
+            }
+            if self.all.any {
+                let k = crate::plugins::Touch::speed(out_sr);
+                for (l, r) in l[t..next].iter_mut().zip(r[t..next].iter_mut()) {
+                    let g = self.all.next(k);
+                    (*l, *r) = (*l * g[0], *r * g[1]);
                 }
             }
             t = next;
@@ -1222,7 +1335,14 @@ impl SamplerVoices {
             2f64.powf(self.param(s, SParam::Pitch) / 12.0),
             self.param(s, SParam::Cutoff).clamp(20.0, out_sr * 0.49),
             sane01(self.param(s, SParam::Drive)),
+            sane01(self.param(s, SParam::FmAmount) / MOST_FM) * MOST_FM,
+            sane01(self.param(s, SParam::RingAmount)),
+            sane01(self.param(s, SParam::WarpDrive)),
+            sane01(self.param(s, SParam::Formant) / 48.0 + 0.5) * 48.0 - 24.0,
         ];
+        let modulated = |p: SParam| self.mods[p as usize].is_some();
+        let warped = (target[5] > 0.0 || modulated(SParam::FmAmount), target[6] > 0.0 || modulated(SParam::RingAmount), target[7] > 0.0 || modulated(SParam::WarpDrive));
+        let (fm_ratio, ring_ratio) = s.warp.ratios();
         let driven = target[4] > 0.0 || self.mods[SParam::Drive as usize].is_some();
         let filter_on = s.filter.on || self.mods[SParam::Cutoff as usize].is_some();
         let k = (2.0 - 2.0 * s.filter.reso.clamp(0.0, 1.0) * 0.98) as f32;
@@ -1240,10 +1360,15 @@ impl SamplerVoices {
             for j in 0..3 {
                 cur[j] += (target[j] - cur[j]) * a;
             }
-            cur[4] += (target[4] - cur[4]) * a;
+            for j in 4..9 {
+                cur[j] += (target[j] - cur[j]) * a;
+            }
             // the cutoff glides in octaves
-            cur[3] *= (target[3] / cur[3].max(1.0)).powf(a);
+            if cur[3] != target[3] {
+                cur[3] *= (target[3] / cur[3].max(1.0)).powf(a);
+            }
             let pan = cur[1] as f32;
+            let formant = if cur[8].abs() > 1e-4 { 2f64.powf(cur[8] / 12.0) as f32 } else { 1.0 };
             let g = if filter_on { (std::f64::consts::PI * cur[3] / out_sr).tan() as f32 } else { 0.0 };
             let (drive, after) = if driven {
                 let d = 1.0 + 30.0 * (cur[4] * cur[4]) as f32;
@@ -1252,12 +1377,12 @@ impl SamplerVoices {
             } else {
                 (0.0, 0.0)
             };
-            self.span[i] = Span { gain: cur[0] as f32, pan: [(1.0 - pan).min(1.0), (1.0 + pan).min(1.0)], pitch: cur[2] as f32, g, cutoff: cur[3] as f32, drive, after };
+            self.span[i] = Span { gain: cur[0] as f32, pan: [(1.0 - pan).min(1.0), (1.0 + pan).min(1.0)], pitch: cur[2] as f32, g, cutoff: cur[3] as f32, drive, after, fm: cur[5] as f32, ring: cur[6] as f32, warp: cur[7] as f32, formant };
         }
         self.smooth[sub as usize] = Some(cur);
         let mode = s.filter.mode;
         // one state-variable filter step (per channel)
-        let svf = |st: &mut [f32; 2], x: f32, g: f32, k: f32| -> f32 {
+        let svf = |st: &mut [f32; 2], mode: FilterMode, x: f32, g: f32, k: f32| -> f32 {
             let a1 = 1.0 / (1.0 + g * (g + k));
             let a2 = g * a1;
             let a3 = g * a2;
@@ -1274,6 +1399,8 @@ impl SamplerVoices {
             }
         };
         let steep = s.filter.steep;
+        let touch = Touch::speed(out_sr);
+        let wheel = 2f64.powf(self.wheel / 12.0);
         let (penv, fenv) = (&s.pitch_env, &s.filter_env);
         let (pamt, famt) = (self.param(s, SParam::PitchEnv), self.param(s, SParam::FilterEnv));
         let bends = (penv.on || self.mods[SParam::PitchEnv as usize].is_some()) && pamt.is_finite();
@@ -1284,7 +1411,20 @@ impl SamplerVoices {
         let span = &self.span;
         for v in self.voices.iter_mut().filter(|v| v.sub == sub) {
             let nch = v.buf.num_channels().max(1);
-            let own_g = sweeps || (filter_on && (v.cut_mul - 1.0).abs() > 1e-9);
+            // (left and right are read at one place)
+            let both = |buf: &AudioBuf, p: f64, step: f64| -> (f32, f32) {
+                if nch > 1 {
+                    let [a, b] = read2([&buf.channels[0], &buf.channels[1]], p, s.interp, step);
+                    (a, b)
+                } else {
+                    let a = read(&buf.channels[0], p, s.interp, step);
+                    (a, a)
+                }
+            };
+            // a slide has a filter to move, also when the sampler's is off: a plain, open one
+            let (own_filter, mode, k, steep, cut_mul) = if filter_on { (false, mode, k, steep, v.cut_mul) } else { (v.touch.slid, FilterMode::LowPass, std::f32::consts::SQRT_2, false, 1.0) };
+            let filter_on = filter_on || own_filter;
+            let own_g = sweeps || v.touch.slid || (filter_on && (v.cut_mul - 1.0).abs() > 1e-9);
             for i in 0..n {
                 if v.stage == Stage::Done {
                     break;
@@ -1297,7 +1437,8 @@ impl SamplerVoices {
                     }
                     if own_g {
                         let oct = if sweeps { famt * fenv.at(v.t, v.off) } else { 0.0 };
-                        let hz = (sp.cutoff as f64 * v.cut_mul * 2f64.powf(oct)).clamp(20.0, out_sr * 0.45);
+                        let oct = oct + if v.touch.slid { v.touch.octaves() as f64 } else { 0.0 };
+                        let hz = (if own_filter { 20_000.0 } else { sp.cutoff as f64 } * cut_mul * 2f64.powf(oct)).clamp(20.0, out_sr * 0.45);
                         v.env_g = (std::f64::consts::PI * hz / out_sr).tan() as f32;
                     }
                 }
@@ -1346,26 +1487,48 @@ impl SamplerVoices {
                     g *= *c;
                 }
                 let g = g as f32 * v.gain * sp.gain;
-                let mut step = v.step * v.glide * v.bend * sp.pitch as f64;
+                let tg = v.touch.next(touch);
+                let mut pitch = v.glide * v.bend * wheel * sp.pitch as f64;
                 if v.glide_semis != 0.0 {
-                    step *= 2f64.powf(v.glide_semis / 12.0);
+                    pitch *= 2f64.powf(v.glide_semis / 12.0);
                 }
                 if bends {
-                    step *= v.env_pitch;
+                    pitch *= v.env_pitch;
                 }
                 if vib {
-                    step *= vibrato.ratio(v.t, spb);
+                    pitch *= vibrato.ratio(v.t, spb);
                 }
-                let mut out = |v: &mut Voice, a: f32, b: f32| {
-                    let (mut a, mut b) = if filter_on { (svf(&mut v.filt[0], a, fg, k), svf(&mut v.filt[1], b, fg, k)) } else { (a, b) };
+                let step = if v.live.is_some() { v.step } else { v.step * pitch };
+                // the modulators run at the note's own pitch, however it bends
+                let hz = (v.hz * pitch).clamp(1.0, out_sr * 0.5);
+                let (mut bend, mut ring) = (0.0, 0.0);
+                if warped.0 {
+                    bend = (std::f64::consts::TAU * v.fm).sin() * sp.fm as f64 * s.warp.fall(v.t) / std::f64::consts::TAU;
+                    v.fm = (v.fm + (hz * fm_ratio / out_sr).min(0.5)).fract();
+                }
+                if warped.1 {
+                    ring = (std::f64::consts::TAU * v.ring).sin() as f32 as f64;
+                    v.ring = (v.ring + (hz * ring_ratio / out_sr).min(0.5)).fract();
+                }
+                // (in samples of the sound it reads)
+                let shift = bend * out_sr / hz * step;
+                let mut out = |v: &mut Voice, mut a: f32, mut b: f32| {
+                    if warped.1 {
+                        let by = 1.0 + sp.ring * (std::f32::consts::SQRT_2 * ring as f32 - 1.0);
+                        (a, b) = (a * by, b * by);
+                    }
+                    if warped.2 {
+                        (a, b) = (s.warp.distort(a, sp.warp), s.warp.distort(b, sp.warp));
+                    }
+                    let (mut a, mut b) = if filter_on { (svf(&mut v.filt[0], mode, a, fg, k), svf(&mut v.filt[1], mode, b, fg, k)) } else { (a, b) };
                     if filter_on && steep {
-                        (a, b) = (svf(&mut v.filt[2], a, fg, 1.414), svf(&mut v.filt[3], b, fg, 1.414));
+                        (a, b) = (svf(&mut v.filt[2], mode, a, fg, 1.414), svf(&mut v.filt[3], mode, b, fg, 1.414));
                     }
                     if driven {
                         (a, b) = ((a * sp.drive).tanh() * sp.after, (b * sp.drive).tanh() * sp.after);
                     }
-                    l[i] += a * g * sp.pan[0] * v.pan[0];
-                    r[i] += b * g * sp.pan[1] * v.pan[1];
+                    l[i] += a * g * sp.pan[0] * v.pan[0] * tg[0];
+                    r[i] += b * g * sp.pan[1] * v.pan[1] * tg[1];
                 };
                 // the glide moves on
                 let slide = |v: &mut Voice| {
@@ -1379,8 +1542,16 @@ impl SamplerVoices {
                     let rate = s.scratch.rate(v.t, v.unit);
                     if let Some(p) = voicemod::fold(v.pos, v.lo, v.hi - 1.0, s.scratch.edge) {
                         let st = step * rate.abs().max(0.05);
-                        let a = read(&v.buf.channels[0], p, s.interp, st);
-                        let b = if nch > 1 { read(&v.buf.channels[1], p, s.interp, st) } else { a };
+                        let (a, b) = if let Some((parts, l)) = &mut v.live {
+                            // a hand on the record: the pitch goes with it, and stops with it
+                            let m = live::Move { at: p, speed: step * rate, ratio: v.ratio * pitch * rate.abs(), formant: sp.formant as f64, bend, step: v.buf.sample_rate as f64 / out_sr };
+                            let still = (rate.abs() * 8.0).min(1.0) as f32;
+                            let [a, b] = l.next(parts, &v.buf, m);
+                            (a * still, b * still)
+                        } else {
+                            let p = p + shift;
+                            both(&v.buf, p, st)
+                        };
                         out(v, a, b);
                     }
                     slide(v);
@@ -1392,9 +1563,21 @@ impl SamplerVoices {
                     }
                     continue;
                 }
-                let mut a = read(&v.buf.channels[0], v.pos, s.interp, step);
-                let mut b = if nch > 1 { read(&v.buf.channels[1], v.pos, s.interp, step) } else { a };
                 let looping = s.loop_mode != LoopMode::Off && !(s.loop_exit && v.off.is_some());
+                let (mut a, mut b);
+                if let Some((parts, l)) = &mut v.live {
+                    let m = live::Move { at: v.pos, speed: step * v.dir, ratio: v.ratio * pitch, formant: sp.formant as f64, bend, step: v.buf.sample_rate as f64 / out_sr };
+                    [a, b] = l.next(parts, &v.buf, m);
+                    if !looping {
+                        // what the engine still rings with ends with the sample
+                        let left = ((v.hi - v.pos) / step / (0.002 * out_sr)).clamp(0.0, 1.0) as f32;
+                        (a, b) = (a * left, b * left);
+                    }
+                } else {
+                    (a, b) = both(&v.buf, v.pos + shift, step);
+                }
+                // (a live engine crosses a loop's ends by itself)
+                let xfade = if v.live.is_some() { 0.0 } else { xfade };
                 if xfade > 0.0 && s.loop_mode == LoopMode::PingPong {
                     // at a turn, what lies beyond it (mirrored) comes in up to half: the wave
                     // rounds the corner. Counted on both sides of a turn, so leaving the loop is
@@ -1405,9 +1588,8 @@ impl SamplerVoices {
                     if let Some((at, d)) = turn {
                         let u = 1.0 - d / x;
                         let w = (0.5 * u * u * (3.0 - 2.0 * u)) as f32;
-                        let p = 2.0 * at - v.pos;
-                        let a2 = read(&v.buf.channels[0], p, s.interp, step);
-                        let b2 = if nch > 1 { read(&v.buf.channels[1], p, s.interp, step) } else { a2 };
+                        let p = 2.0 * at - v.pos + shift;
+                        let (a2, b2) = both(&v.buf, p, step);
                         a += (a2 - a) * w;
                         b += (b2 - b) * w;
                     }
@@ -1415,9 +1597,8 @@ impl SamplerVoices {
                     let len = v.loop_b - v.loop_a;
                     let x = (v.pos - (v.loop_b - xfade * len)) / (xfade * len);
                     if x > 0.0 && x < 1.0 {
-                        let (p, w) = (v.pos - len, x as f32);
-                        let a2 = read(&v.buf.channels[0], p, s.interp, step);
-                        let b2 = if nch > 1 { read(&v.buf.channels[1], p, s.interp, step) } else { a2 };
+                        let (p, w) = (v.pos - len + shift, x as f32);
+                        let (a2, b2) = both(&v.buf, p, step);
                         a += (a2 - a) * w;
                         b += (b2 - b) * w;
                     }
@@ -1462,6 +1643,147 @@ mod tests {
         let n = (sr as f64 * secs) as usize;
         let ch: Vec<f32> = (0..n).map(|i| (i as f64 * 2.0 * std::f64::consts::PI * 261.63 / sr as f64).sin() as f32 * 0.5).collect();
         AudioBuf { channels: vec![ch], sample_rate: sr }
+    }
+
+    /// A buzz at `hz` that gets steadily louder: where in it a voice is can be heard.
+    fn swelling(sr: u32, secs: f64, hz: f64) -> AudioBuf {
+        let n = (sr as f64 * secs) as usize;
+        let ch = (0..n)
+            .map(|i| {
+                let t = i as f64 * hz / sr as f64 * std::f64::consts::TAU;
+                ((1..9).map(|k| (t * k as f64).sin() / k as f64).sum::<f64>() * 0.3 * (0.1 + 0.9 * i as f64 / n as f64)) as f32
+            })
+            .collect();
+        AudioBuf { channels: vec![ch], sample_rate: sr }
+    }
+    fn play_events(rt: &SamplerRt, events: &[MidiEvent], n: usize) -> Vec<f32> {
+        let mut v = SamplerVoices { spb: 0.5, ..Default::default() };
+        let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
+        for (i, (l, r)) in l.chunks_mut(512).zip(r.chunks_mut(512)).enumerate() {
+            let from = i * 512;
+            let ev: Vec<MidiEvent> = events.iter().filter(|e| (from..from + l.len()).contains(&(e.offset as usize))).map(|e| MidiEvent { offset: e.offset - from as u32, ..*e }).collect();
+            v.render(rt, &ev, [l, r], 44100.0);
+        }
+        l
+    }
+    fn hz_of(x: &[f32]) -> f64 {
+        crate::dsp::pitch_detect::detect_hz(x, 44100, &Default::default(), crate::dsp::pitch_detect::Summary::Median).unwrap_or(0.0) as f64
+    }
+    fn level(x: &[f32]) -> f64 {
+        (x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / x.len() as f64).sqrt()
+    }
+
+    #[test]
+    fn live_voices_play_every_key_at_once() {
+        let root = 52.0;
+        let src = swelling(44100, 1.5, midi_to_hz(root, 440.0));
+        for algo in [PitchAlgo::LiveGrains, PitchAlgo::LiveFilter] {
+            let mut s = SamplerSettings { root, vel_sens: 0.0, ..Default::default() };
+            s.pitch.algo = algo;
+            let make = |s: &SamplerSettings| SamplerRt::new(s.clone(), prepare_source(&src, s));
+            let rt = make(&s);
+            assert!(!s.needs_render() && rt.cached() == 0);
+            let at_half = |x: &[f32]| level(&x[32000..36000]);
+            let same = play_events(&rt, &[MidiEvent::note_on(0, 52, 100)], 66150);
+            for key in [45u8, 59, 64] {
+                let y = play_events(&rt, &[MidiEvent::note_on(0, key, 100)], 66150);
+                let cents = 1200.0 * (hz_of(&y[4000..60000]) / midi_to_hz(key as f64, 440.0)).log2();
+                assert!(cents.abs() < 8.0, "{algo:?} key {key}: {cents}");
+                // as long as the sample, whatever the key; and louder and louder with it
+                assert!(level(&y[60000..64000]) > 0.02, "{algo:?} {key} ends too soon");
+                let g = (level(&y[56000..60000]) / level(&y[12000..16000])) / (level(&same[56000..60000]) / level(&same[12000..16000]));
+                assert!((0.75..1.33).contains(&g), "{algo:?} {key}: at another place in the sample ({g})");
+            }
+            // a slide up an octave: the pitch moves, the place in the sample doesn't
+            let slide = play_events(&rt, &[MidiEvent::note_on(0, 52, 100), MidiEvent::tuning(6000, 52, 12.0)], 66150);
+            let cents = 1200.0 * (hz_of(&slide[9000..60000]) / midi_to_hz(64.0, 440.0)).log2();
+            assert!(cents.abs() < 8.0, "{algo:?} slide: {cents}");
+            let high = play_events(&rt, &[MidiEvent::note_on(0, 64, 100)], 66150);
+            let g = at_half(&slide) / at_half(&high);
+            assert!((0.85..1.18).contains(&g), "{algo:?}: the slide changed the speed ({g})");
+            // stretched while it plays, at the same pitch
+            s.stretch = SampleStretch { mode: StretchMode::Amount, amount: 2.0, ..Default::default() };
+            let long = play_events(&make(&s), &[MidiEvent::note_on(0, 57, 100)], 140000);
+            assert!(level(&long[120000..128000]) > 0.05 && level(&long[135000..]) < 1e-4, "{algo:?}: twice as long");
+            let cents = 1200.0 * (hz_of(&long[4000..120000]) / midi_to_hz(57.0, 440.0)).log2();
+            assert!(cents.abs() < 8.0, "{algo:?} stretched: {cents}");
+            // the throat and the stretch change at once, without a new sampler
+            let mut t = s.clone();
+            t.pitch.formant_shift = 5.0;
+            assert_eq!(t.render_key(), s.render_key());
+            assert_eq!(rt.with_play_settings(t.clone()).settings().pitch.formant_shift, 5.0);
+        }
+    }
+
+    /// How much of one core eight stereo voices take. `--ignored --nocapture live_speed`
+    #[test]
+    #[ignore]
+    fn live_speed() {
+        let mut src = swelling(48000, 4.0, 180.0);
+        src.channels.push(src.channels[0].iter().map(|v| v * 0.8).collect());
+        for algo in [PitchAlgo::Resample, PitchAlgo::LiveGrains, PitchAlgo::LiveFilter] {
+            let mut s = SamplerSettings { root: 54.0, loop_mode: LoopMode::Forward, loop_start: 0.3, ..Default::default() };
+            s.pitch.algo = algo;
+            let rt = SamplerRt::new(s.clone(), prepare_source(&src, &s));
+            for up in [0u8, 12] {
+                let ev: Vec<MidiEvent> = (0..8).map(|k| MidiEvent::note_on(0, 48 + up + k, 100)).collect();
+                let t = std::time::Instant::now();
+                play_events(&rt, &ev, 44100 * 4);
+                println!("{algo:?} +{up}: {:.1}% of a core", t.elapsed().as_secs_f64() * 25.0);
+            }
+        }
+    }
+
+    #[test]
+    fn notes_are_warped_one_by_one() {
+        let src = tone(44100, 1.0);
+        let base = SamplerSettings { vel_sens: 0.0, ..Default::default() };
+        // (a sine's throat is all resonance and lets nothing else through: that engine gets a buzz)
+        let buzz = swelling(44100, 1.0, midi_to_hz(60.0, 440.0));
+        let run = |w: NoteWarp, algo: PitchAlgo, keys: &[u8]| {
+            let mut s = SamplerSettings { warp: w, ..base.clone() };
+            s.pitch.algo = algo;
+            let ev: Vec<MidiEvent> = keys.iter().map(|k| MidiEvent::note_on(0, *k, 100)).collect();
+            let src = if algo == PitchAlgo::LiveFilter { &buzz } else { &src };
+            play_events(&SamplerRt::new(s.clone(), prepare_source(src, &s)), &ev, 30000)
+        };
+        // the strength of one frequency
+        let at = |x: &[f32], hz: f64| {
+            let x = &x[4000..20000];
+            let (mut a, mut b) = (0.0, 0.0);
+            for (i, v) in x.iter().enumerate() {
+                let p = i as f64 * hz / 44100.0 * std::f64::consts::TAU;
+                let w = 0.5 - 0.5 * (i as f64 / x.len() as f64 * std::f64::consts::TAU).cos();
+                (a, b) = (a + *v as f64 * p.cos() * w, b + *v as f64 * p.sin() * w);
+            }
+            (a * a + b * b).sqrt() * 4.0 / x.len() as f64
+        };
+        let hz = |k: f64| midi_to_hz(k, 440.0);
+        for algo in [PitchAlgo::Resample, PitchAlgo::LiveGrains, PitchAlgo::LiveFilter] {
+            let plain = run(NoteWarp::default(), algo, &[60]);
+            assert!(algo == PitchAlgo::LiveFilter || at(&plain, 2.0 * hz(60.0)) < 0.02, "{algo:?}");
+            for key in [55u8, 60, 67] {
+                let f = hz(key as f64);
+                // FM and ring modulation at 1.5 times the note: sound at the sums and differences
+                let y = run(NoteWarp { fm: 1.5, fm_ratio: 1.5, ..Default::default() }, algo, &[key]);
+                assert!(at(&y, 2.5 * f).max(at(&y, 0.5 * f)) > 0.04, "{algo:?} FM key {key}: {} {}", at(&y, 2.5 * f), at(&y, 0.5 * f));
+                let y = run(NoteWarp { ring: 1.0, ..Default::default() }, algo, &[key]);
+                assert!(at(&y, 2.5 * f) > 0.04 && at(&y, 0.5 * f) > 0.04 && at(&y, f) < 0.03, "{algo:?} ring key {key}: {} {} {}", at(&y, 2.5 * f), at(&y, 0.5 * f), at(&y, f));
+            }
+        }
+        // a distorted chord is the sum of distorted notes: nothing between them
+        for shape in super::super::voicing::WarpShape::ALL {
+            let w = NoteWarp { drive: 0.7, shape, ..Default::default() };
+            let (a, b, ab) = (run(w.clone(), PitchAlgo::Resample, &[60]), run(w.clone(), PitchAlgo::Resample, &[67]), run(w, PitchAlgo::Resample, &[60, 67]));
+            assert!((0..ab.len()).all(|i| (a[i] + b[i] - ab[i]).abs() < 1e-5), "{shape:?}");
+            assert!(ab.iter().all(|v| v.abs() < 3.0));
+        }
+        // FM that falls away
+        let y = run(NoteWarp { fm: 3.0, fm_decay_ms: 60.0, ..Default::default() }, PitchAlgo::Resample, &[60]);
+        assert!(at(&y, 2.0 * hz(60.0)) < 0.05);
+        // wild files
+        let y = run(NoteWarp { fm: f64::NAN, fm_ratio: f64::INFINITY, ring: 9.0, ring_ratio: -3.0, drive: 1e9, fm_decay_ms: f64::NAN, shape: Default::default() }, PitchAlgo::LiveFilter, &[60]);
+        assert!(y.iter().all(|v| v.is_finite()));
     }
 
     /// Peak in [a, b) ms of the output.
@@ -1692,7 +2014,7 @@ mod tests {
         let mut rng = crate::dsp::stretch::Rng(77);
         src.channels[0].iter_mut().for_each(|v| *v += rng.bi() * 0.02);
         src.channels.push(src.channels[0].iter().map(|v| v * 0.7).collect());
-        for algo in PitchAlgo::ALL.into_iter().filter(|a| *a != PitchAlgo::Resample) {
+        for algo in PitchAlgo::ALL.into_iter().filter(|a| *a != PitchAlgo::Resample && a.live().is_none()) {
             let mut s = clean();
             s.pitch.algo = algo;
             let rt = SamplerRt::new(s.clone(), prepare_source(&src, &s));

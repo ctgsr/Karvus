@@ -20,6 +20,18 @@ pub struct Entry {
     pub instrument: Option<bool>,
 }
 
+/// What the last scan found, for lists that have no database at hand.
+static KNOWN: std::sync::LazyLock<parking_lot::Mutex<std::sync::Arc<Vec<Entry>>>> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::sync::Arc::new(own())));
+
+fn own() -> Vec<Entry> {
+    super::builtin::all().map(|d| Entry { r: super::builtin::plugin_ref(&d), vendor: "Karvus".into(), category: format!("built-in {}", d.category), instrument: Some(d.instrument) }).collect()
+}
+
+/// Every plugin found, Karvus's own first (only those before the first scan).
+pub fn known() -> std::sync::Arc<Vec<Entry>> {
+    KNOWN.lock().clone()
+}
+
 pub fn key_of(r: &PluginRef) -> String {
     format!("{}|{}|{}", r.format.label(), r.path.display(), r.sub_id.as_deref().unwrap_or(""))
 }
@@ -206,10 +218,9 @@ impl PluginDb {
             }
             v.sort_by(|a, b| a.r.name.to_lowercase().cmp(&b.r.name.to_lowercase()));
             // Karvus's own devices: always there, never scanned
-            let mut all: Vec<Entry> = super::builtin::all()
-                .map(|d| Entry { r: super::builtin::plugin_ref(&d), vendor: "Karvus".into(), category: format!("built-in {}", d.category), instrument: Some(d.instrument) })
-                .collect();
+            let mut all = own();
             all.extend(v);
+            *KNOWN.lock() = std::sync::Arc::new(all.clone());
             self.entries = all;
         }
         &self.entries

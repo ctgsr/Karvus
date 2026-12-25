@@ -52,6 +52,43 @@ fn audio(c: &Clip) -> &AudioClip {
 }
 
 /// Everything the format holds comes back the same, and sounds the same.
+/// What the format has no place for is said.
+#[test]
+fn tuned_notes_are_written() {
+    let mut d = DawState::new();
+    let t = d.project.tracks.iter().find(|t| t.kind == TrackKind::Instrument).unwrap().id;
+    let c = d.add_midi_clip(t, 0.0, 4.0).unwrap();
+    let plain = Note { len: 1.0, key: 60, vel: 100, ..Default::default() };
+    let bent = Note { tune: 20.0, bend: super::super::bend::shape(super::super::bend::Shape::Fall, &plain, None), ..plain };
+    d.project.clip_mut(c).unwrap().data = ClipData::Midi(vec![bent]);
+    let ClipData::Midi(ns) = &mut d.project.clip_mut(c).unwrap().data else { panic!() };
+    let line = vec![crate::daw::bend::Point { t: 0.0, semis: -2.0, curve: 0.5 }, crate::daw::bend::Point { t: 1.0, semis: 1.0, curve: 0.0 }];
+    let mut n = Note { start: 2.0, rel: 20, bend: crate::daw::bend::with_line(&ns[0], line), ..ns[0].clone() };
+    n.bend = crate::daw::bend::with_curve(&n, crate::plugins::Expr::Pan, vec![crate::daw::bend::Point { t: 0.5, semis: -1.0, curve: 0.0 }]);
+    ns.push(n);
+    let was = ns.clone();
+    let tmp = dir("tuned");
+    let file = tmp.join("tuned.dawproject");
+    super::write::write(super::write::package(&d), &file, &|_| {}).unwrap();
+    let mut e = DawState::new();
+    let w = open(&mut e, &file, None).unwrap();
+    assert!(!w.iter().any(|w| w.contains("note")), "{w:?}");
+    let back = e.project.tracks.iter().flat_map(|t| &t.clips).find_map(|c| if let ClipData::Midi(n) = &c.data { Some(n.clone()) } else { None }).unwrap();
+    assert_eq!((back.len(), back[1].rel), (2, 20));
+    for (a, b) in was.iter().zip(&back) {
+        for i in 0..=20 {
+            let t = i as f64 / 20.0;
+            let p = |n: &Note| n.pitch() + n.bend.as_ref().map_or(0.0, |b| b.at(t, 0.0));
+            assert!((p(a) - p(b)).abs() < 0.03, "{t}: {} {}", p(a), p(b));
+        }
+    }
+    assert_eq!(back[1].bend.as_ref().unwrap().pan[0].semis, -1.0);
+    let _ = std::fs::remove_dir_all(&tmp);
+    // (DAWproject keeps them, MIDI files say what they lose)
+    let w = super::write::package(&d).warnings.join("; ");
+    assert!(!w.contains("tuning") && !w.contains("curves"), "{w}");
+}
+
 #[test]
 fn dawproject_round_trip() {
     let tmp = dir("round_trip");
@@ -78,7 +115,7 @@ fn dawproject_round_trip() {
         name: "clip".into(),
         start,
         len: 2.0,
-        data: ClipData::Audio(AudioClip { buf: buf.clone(), offset, gain: 0.5, path: None, video: None, video_at: Default::default(), fade_in: Fade { len: 0.5, curve: 0.0 }, fade_out: Default::default() }),
+        data: ClipData::Audio(AudioClip { buf: buf.clone(), offset, gain: 0.5, path: None, video: None, moves: Default::default(), video_at: Default::default(), fade_in: Fade { len: 0.5, curve: 0.0 }, fade_out: Default::default() }),
         ..Default::default()
     };
     let t = p.track_mut(a).unwrap();

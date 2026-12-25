@@ -265,9 +265,13 @@ static void D4CLoveTrain(const double *x, int fs, int x_length,
   InitializeForwardRealFFT(fft_size, &forward_real_fft);
 
   // Cumulative powers at 100, 4000, 7900 Hz are used for VUV identification.
-  int boundary0 = static_cast<int>(ceil(100.0 * fft_size / fs));
-  int boundary1 = static_cast<int>(ceil(4000.0 * fft_size / fs));
-  int boundary2 = static_cast<int>(ceil(7900.0 * fft_size / fs));
+  // (KARVUS: kept inside the half spectrum, which ends below 7900 Hz at low rates)
+  int boundary0 = MyMinInt(fft_size / 2,
+    static_cast<int>(ceil(100.0 * fft_size / fs)));
+  int boundary1 = MyMinInt(fft_size / 2,
+    static_cast<int>(ceil(4000.0 * fft_size / fs)));
+  int boundary2 = MyMinInt(fft_size / 2,
+    static_cast<int>(ceil(7900.0 * fft_size / fs)));
   for (int i = 0; i < f0_length; ++i) {
     if (f0[i] == 0.0) {
       aperiodicity0[i] = 0.0;

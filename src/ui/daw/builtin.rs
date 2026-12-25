@@ -65,6 +65,163 @@ pub fn preset_bar(ui: &mut Ui, sh: &Shared, id: &str) {
     ui.data_mut(|d| d.insert_temp(key, name));
 }
 
+/// Which file the SoundFont player plays, and which of its instruments.
+fn soundfont_row(ui: &mut Ui, sh: &Shared) {
+    use crate::plugins::builtin::sfplayer::Choice;
+    use crate::soundfont::{self, Reading};
+    #[derive(Default)]
+    struct Open {
+        dialog: Option<crate::ui::dialog::Pending<Option<Vec<std::path::PathBuf>>>>,
+        reading: Option<Reading>,
+        error: Option<String>,
+    }
+    thread_local! {
+        static OPEN: std::cell::RefCell<std::collections::HashMap<usize, Open>> = std::cell::RefCell::new(Default::default());
+    }
+    let me = sh as *const Shared as usize;
+    let mut o = OPEN.with(|o| o.borrow_mut().remove(&me)).unwrap_or_default();
+    let now = Choice::of(&sh.data());
+    let mut file = None;
+    if let Some(v) = o.dialog.as_mut().and_then(|d| d.poll(ui.ctx())) {
+        o.dialog = None;
+        file = v.and_then(|v| v.into_iter().next());
+    }
+    let r = ui.horizontal(|ui| {
+        let name = now.as_ref().and_then(|c| c.path.file_name()).map_or("Open a SoundFont…".into(), |n| n.to_string_lossy().into_owned());
+        let tip = now.as_ref().map_or("A .sf2, .sf3 or .sfz file; one can also be dropped here".into(), |c| format!("{}\nClick to choose another (or drop one here)", c.path.display()));
+        if ui.add_enabled(o.dialog.is_none(), egui::Button::new(name)).hint(tip).clicked() {
+            let mut d = crate::ui::dialog::new().add_filter("SoundFont or SFZ", &soundfont::EXT);
+            if let Some(dir) = now.as_ref().and_then(|c| c.path.parent()) {
+                d = d.set_directory(dir);
+            }
+            o.dialog = Some(crate::ui::dialog::pick_files(d));
+        }
+        match now.as_ref().and_then(|c| soundfont::known(&c.path).map(|b| (c, b))) {
+            Some((c, Ok(b))) => {
+                let at = b.programs.iter().position(|p| (p.bank, p.number) == (c.bank, c.number)).unwrap_or(0);
+                let mut to = at;
+                if b.programs.len() > 1 {
+                    let words = ui.scope_id().with("sf_words");
+                    let stay = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                    egui::containers::menu::MenuButton::new(b.programs[at].name.as_str()).config(stay).ui(ui, |ui| {
+                        let mut w: String = ui.data(|d| d.get_temp(words)).unwrap_or_default();
+                        ui.add(egui::TextEdit::singleline(&mut w).hint_text("Search").desired_width(240.0));
+                        let find = w.trim().to_lowercase();
+                        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                            for (i, p) in b.programs.iter().enumerate().filter(|p| p.1.name.to_lowercase().contains(&find)) {
+                                let r = ui.selectable_label(i == at, format!("{:03}:{:03}  {}", p.bank, p.number, p.name));
+                                if r.clicked() {
+                                    to = i;
+                                    ui.close();
+                                }
+                            }
+                        });
+                        ui.data_mut(|d| d.insert_temp(words, w));
+                    });
+                    let n = b.programs.len();
+                    if ui.add_enabled(at > 0, egui::Button::new("<").small()).hint("The instrument before").clicked() {
+                        to = at - 1;
+                    }
+                    if ui.add_enabled(at + 1 < n, egui::Button::new(">").small()).hint("The next instrument").clicked() {
+                        to = at + 1;
+                    }
+                } else {
+                    ui.label(b.programs[at].name.as_str());
+                }
+                if to != at {
+                    let p = &b.programs[to];
+                    sh.set_data(Choice { path: c.path.clone(), bank: p.bank, number: p.number }.data());
+                }
+                if !b.missing.is_empty() {
+                    let some: Vec<&str> = b.missing.iter().take(12).map(|s| s.as_str()).collect();
+                    ui.label(RichText::new(format!("{} samples missing", b.missing.len())).color(pal::warn())).hint(some.join("\n"));
+                }
+            }
+            Some((_, Err(e))) => {
+                ui.label(RichText::new(e).color(pal::warn()));
+            }
+            None => {}
+        }
+        if o.reading.is_some() {
+            ui.spinner();
+            ui.label("Reading…");
+        }
+        if let Some(e) = &o.error {
+            ui.label(RichText::new(e).color(pal::warn()));
+        }
+    });
+    // (a file from the browser or the desktop)
+    let area = r.response.rect.expand(6.0);
+    let over = |ui: &Ui| ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| area.contains(p));
+    if over(ui) {
+        let drag = egui::DragAndDrop::payload::<std::path::PathBuf>(ui.ctx()).filter(|p| soundfont::is_soundfont(p));
+        if drag.is_some() {
+            ui.painter().rect_stroke(area, cr(4.0), egui::Stroke::new(lw(1.5), pal::accent()), egui::StrokeKind::Inside);
+            if ui.input(|i| i.pointer.any_released()) {
+                file = egui::DragAndDrop::take_payload::<std::path::PathBuf>(ui.ctx()).map(|p| (*p).clone());
+            }
+        }
+        let os = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
+        file = os.filter(|p| soundfont::is_soundfont(p)).or(file);
+    }
+    if let Some(f) = file {
+        (o.reading, o.error) = (Some(Reading::new(f)), None);
+    }
+    if let Some(done) = o.reading.as_ref().and_then(|r| r.poll()) {
+        let path = o.reading.take().map(|r| r.path).unwrap_or_default();
+        match done {
+            Ok(b) => {
+                let p = &b.programs[0];
+                sh.set_data(Choice { path, bank: p.bank, number: p.number }.data());
+            }
+            Err(e) => o.error = Some(e),
+        }
+    }
+    if o.reading.is_some() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    if o.dialog.is_some() || o.reading.is_some() || o.error.is_some() {
+        OPEN.with(|x| x.borrow_mut().insert(me, o));
+    }
+}
+
+/// Which port MIDI out plays.
+fn midi_port(ui: &mut Ui, sh: &Shared) {
+    use crate::plugins::builtin::midiout;
+    let now = String::from_utf8_lossy(&sh.data()).into_owned();
+    ui.horizontal(|ui| {
+        ui.menu_button(if now.is_empty() { "Choose a port" } else { &now }, |ui| {
+            // (looked up when the menu opens)
+            let id = egui::Id::NULL.with("midi_out_ports");
+            let t = ui.input(|i| i.time);
+            let ports: Vec<String> = match ui.data(|d| d.get_temp::<(f64, Vec<String>)>(id)).filter(|p| t - p.0 < 2.0) {
+                Some(p) => p.1,
+                None => {
+                    let p = midiout::ports();
+                    ui.data_mut(|d| d.insert_temp(id, (t, p.clone())));
+                    p
+                }
+            };
+            if ports.is_empty() {
+                ui.label("No MIDI outputs found");
+            }
+            for p in ports {
+                if ui.selectable_label(p == now, &p).clicked() {
+                    sh.set_data(p.into_bytes());
+                    ui.close();
+                }
+            }
+            if !now.is_empty() && ui.button("None").clicked() {
+                sh.set_data(Vec::new());
+                ui.close();
+            }
+        });
+        if !now.is_empty() && sh.meter(midiout::METER_OPEN) < 0.5 {
+            ui.label(RichText::new("not open").color(pal::text_dim())).hint("The port isn't there, or another program has it. Choose it again once it is");
+        }
+    });
+}
+
 /// The whole panel of one device instance. `id` must be unique per instance.
 pub fn panel(ui: &mut Ui, sh: &Shared, id: &str) {
     let d = sh.desc;
@@ -122,6 +279,23 @@ pub fn panel(ui: &mut Ui, sh: &Shared, id: &str) {
                     lfo_dot(ui, sh);
                     ui.vertical(|ui| params(ui, sh));
                 });
+            }
+            "karvus.graph" => super::graph::panel(ui, sh),
+            "karvus.ott" => {
+                ott_graph(ui, sh);
+                super::devpanel::panel(ui, sh);
+            }
+            "karvus.amp" => {
+                cabinet_row(ui, sh);
+                super::devpanel::panel(ui, sh);
+            }
+            crate::plugins::builtin::sfplayer::ID => {
+                soundfont_row(ui, sh);
+                params(ui, sh);
+            }
+            crate::plugins::builtin::midiout::ID => {
+                midi_port(ui, sh);
+                params(ui, sh);
             }
             "karvus.loudness" => super::devpanel::loudness_panel(ui, sh),
             "karvus.correlation" => super::devpanel::correlation_panel(ui, sh),
@@ -499,6 +673,87 @@ fn comp_graph(ui: &mut Ui, sh: &Shared) {
     if lvl > -59.0 {
         p.circle_filled(at(lvl, lvl + comp::curve_db(lvl, thr, ratio, knee)), 4.0, pal::handle());
     }
+}
+
+/// The three bands of the OTT: how loud each is, where it is held, and how far it is moved.
+fn ott_graph(ui: &mut Ui, sh: &Shared) {
+    use crate::plugins::builtin::ott;
+    let w = ui.available_width().clamp(260.0, 620.0);
+    let (r, _) = ui.allocate_exact_size(vec2(w, 84.0), Sense::hover());
+    let p = ui.painter_at(r);
+    p.rect_filled(r, cr(4.0), pal::graph());
+    let x_of = |db: f32| r.left() + 44.0 + (r.width() - 100.0) * ((db + 80.0) / 80.0).clamp(0.0, 1.0);
+    let (up, down) = (sh.get(ott::UP) / 100.0, sh.get(ott::DOWN) / 100.0);
+    for (b, name) in ["High", "Mid", "Low"].into_iter().enumerate() {
+        let b = 2 - b;
+        let y = r.top() + 6.0 + (2 - b) as f32 * 26.0;
+        p.text(pos2(r.left() + 6.0, y + 9.0), egui::Align2::LEFT_CENTER, name, fid(10.0), pal::text_dim());
+        let bar = Rect::from_min_max(pos2(x_of(-80.0), y), pos2(x_of(0.0), y + 18.0));
+        p.rect_filled(bar, cr(2.0), pal::meter_back());
+        // turned up below the first line, down above the second
+        let lines = &ott::BANDS[b];
+        for (db, on) in [(lines.up, up > 0.0), (lines.down, down > 0.0)] {
+            p.line_segment([pos2(x_of(db), bar.top()), pos2(x_of(db), bar.bottom())], Stroke::new(lw(1.0), if on { pal::graph_strong() } else { pal::graph_grid() }));
+        }
+        let (lvl, gain) = (sh.meter(ott::M_LEVEL + b), sh.meter(ott::M_GAIN + b));
+        if lvl > -80.0 && lvl != 0.0 {
+            let (a, z) = (x_of(lvl), x_of(lvl + gain));
+            p.rect_filled(Rect::from_min_max(pos2(bar.left(), y + 5.0), pos2(a, y + 13.0)), cr(1.0), pal::meter_low());
+            p.rect_filled(Rect::from_x_y_ranges(a.min(z)..=a.max(z), (y + 7.0)..=(y + 11.0)), cr(1.0), pal::target());
+            p.circle_filled(pos2(z, y + 9.0), 4.0, pal::handle());
+            p.text(pos2(r.right() - 6.0, y + 9.0), egui::Align2::RIGHT_CENTER, format!("{gain:+.1} dB"), fmono(9.0), pal::text());
+        }
+    }
+}
+
+/// The amp's own cabinet impulse: its name and the button that loads one.
+fn cabinet_row(ui: &mut Ui, sh: &Shared) {
+    use crate::plugins::builtin::amp;
+    type Open = (usize, crate::ui::dialog::Pending<Option<Vec<std::path::PathBuf>>>);
+    thread_local! {
+        static OPEN: std::cell::RefCell<Option<Open>> = const { std::cell::RefCell::new(None) };
+    }
+    let me = sh as *const Shared as usize;
+    let err = ui.scope_id().with("cab_err");
+    let picked = OPEN.with(|o| {
+        let mut o = o.borrow_mut();
+        let v = o.as_mut().filter(|o| o.0 == me)?.1.poll(ui.ctx())?;
+        *o = None;
+        v
+    });
+    if let Some(f) = picked.and_then(|v| v.into_iter().next()) {
+        match amp::cabinet_file(&f) {
+            Ok(d) => {
+                sh.set_data(d);
+                sh.set(amp::CABINET, amp::OWN as f32);
+                ui.data_mut(|d| d.remove::<String>(err));
+            }
+            Err(e) => ui.data_mut(|d| {
+                d.insert_temp(err, format!("Could not load it: {e:#}"));
+            }),
+        }
+    }
+    ui.horizontal(|ui| {
+        level_meters(ui, sh, &[(0, "In"), (1, "Out")]);
+        ui.vertical(|ui| {
+            if ui.button("Load a cabinet…").hint("A speaker cabinet impulse response (WAV or another sound file, up to 0.3 s of it). It is saved inside the project.").clicked() {
+                let d = crate::ui::dialog::new().add_filter("Sound", &["wav", "flac", "aif", "aiff", "ogg", "mp3"]);
+                OPEN.with(|o| *o.borrow_mut() = Some((me, crate::ui::dialog::pick_files(d))));
+            }
+            // (the name is worked out again only when the data changes)
+            let data = sh.data();
+            let key = ui.scope_id().with(("cab_name", std::sync::Arc::as_ptr(&data) as usize));
+            let name: Option<String> = ui.data(|d| d.get_temp(key)).unwrap_or_else(|| {
+                let n = amp::cabinet_name(&data);
+                ui.data_mut(|d| d.insert_temp(key, n.clone()));
+                n
+            });
+            ui.label(RichText::new(name.unwrap_or_else(|| "no file loaded".into())).small().color(pal::text_dim()));
+            if let Some(e) = ui.data(|d| d.get_temp::<String>(err)) {
+                ui.label(RichText::new(e).small().color(pal::warn()));
+            }
+        });
+    });
 }
 
 /// Gain reduction meter: an orange bar growing down from the top, `range` dB full scale.

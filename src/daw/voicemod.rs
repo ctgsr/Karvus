@@ -279,7 +279,7 @@ pub fn rate_at(p: &[(f64, f64)], t: f64) -> f64 {
     } else if t >= l.0 {
         l.1
     } else {
-        let i = p.partition_point(|q| q.0 <= t);
+        let i = p.partition_point(|q| q.0 <= t).max(1);
         let (a, b) = (p[i - 1], p[i]);
         if b.0 - a.0 <= 0.0 { a.1 } else { a.1 + (b.1 - a.1) * (t - a.0) / (b.0 - a.0) }
     };

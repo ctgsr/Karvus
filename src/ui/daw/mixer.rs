@@ -219,7 +219,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
 fn section(ui: &mut Ui, title: &str, count: usize, open: &mut bool, extra: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
         ui.set_height(16.0);
-        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width() - 34.0, 16.0), egui::Sense::click());
+        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width() - 50.0, 16.0), egui::Sense::click());
         let c = if r.hovered() { pal::text() } else { pal::text_dim() };
         let p = ui.painter();
         let x = rect.left() + 5.0;
@@ -347,6 +347,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                     *action = Some(Action::Copy(track, None));
                 }
                 copy.context_menu(|ui| copy_to_menu(ui, &dests, track, None, action));
+                super::chains::button(ui, d, crate::daw::ChainAt::Track(track), RichText::new("S").size(ts(9.0)), true);
             });
             let fx_sel = d.fx_sel;
             let mut dirty = false;

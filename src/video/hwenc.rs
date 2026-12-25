@@ -52,7 +52,7 @@ fn video_args(hw: Hw, hevc: bool, q: Quality) -> Vec<String> {
     let cq = if hevc { ["20", "24", "28", "32"][qi] } else { ["17", "21", "25", "30"][qi] };
     let enc = hw.encoder(hevc);
     let v: Vec<&str> = match hw {
-        Hw::Nvenc => vec!["-c:v", enc, "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", cq, "-b:v", "0", "-pix_fmt", "yuv420p"],
+        Hw::Nvenc => vec!["-c:v", enc, "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", cq, "-b:v", "0", "-pix_fmt", "yuv420p"],
         Hw::Qsv => vec!["-c:v", enc, "-preset", "medium", "-global_quality", cq, "-pix_fmt", "nv12"],
         Hw::Amf => vec!["-c:v", enc, "-quality", "quality", "-rc", "cqp", "-qp_i", cq, "-qp_p", cq, "-pix_fmt", "yuv420p"],
         Hw::Vaapi => vec!["-vaapi_device", VAAPI_DEVICE, "-vf", "format=nv12,hwupload", "-c:v", enc, "-qp", cq],

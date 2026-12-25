@@ -74,14 +74,14 @@ fn voice(buf: &AudioBuf, s: Shape) -> std::sync::Arc<Option<Voice>> {
 /// when there is no voice to work on (too short, or nothing pitched).
 pub fn world(buf: &AudioBuf, factor: f64, ratio_at: &(dyn Fn(usize) -> f64 + Sync), s: Shape) -> Option<AudioBuf> {
     let (n, fs) = (buf.len(), buf.sample_rate);
-    if (n as f64) < 0.05 * fs as f64 || fs < 8000 {
+    if (n as f64) < 0.05 * fs as f64 || fs < w::MIN_RATE {
         return None;
     }
     let voice = voice(buf, s);
     let Voice { f0, parts } = voice.as_ref().as_ref()?;
     let out_len = (n as f64 * factor).round().max(1.0) as usize;
     let hop = fs as f64 * w::FRAME_MS / 1000.0;
-    let frames = (out_len as f64 / hop) as usize + 1;
+    let frames = ((out_len as f64 / hop) as usize + 1).max(2);
     let at: Vec<f64> = (0..frames).map(|i| (i as f64 / factor).min((f0.len() - 1) as f64)).collect();
     let near: Vec<usize> = at.iter().map(|a| a.round() as usize).collect();
     let fft = w::fft_size(fs);
@@ -416,6 +416,19 @@ mod tests {
     }
 
     /// Twice as long: the vowels take it, the "s" stays short.
+    /// A stretch down to less than one frame.
+    #[test]
+    fn a_tiny_stretch_is_safe() {
+        let buf = AudioBuf::from_channels(vec![speech(44100)], 44100);
+        for factor in [0.00001, 0.001, 0.004, 0.006] {
+            for harmonics in [false, true] {
+                let o = world(&buf, factor, &|_| 1.0, Shape { formant: 0.0, breath: 1.0, harmonics }).unwrap();
+                assert_eq!(o.len(), (44100.0 * factor).round().max(1.0) as usize);
+                assert!(o.channels[0].iter().all(|v| v.is_finite()));
+            }
+        }
+    }
+
     #[test]
     fn consonants_keep_their_length() {
         let sr = 44100;

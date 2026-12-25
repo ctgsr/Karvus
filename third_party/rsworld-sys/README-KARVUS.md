@@ -10,3 +10,5 @@ Changes, marked `KARVUS`:
   at the same time changed each other's breath noise;
 - built with `-O2` instead of `-O1`;
 - `extern "C"` spelled out and options zeroed before WORLD fills them, for a build without warnings.
+- D4C's voicing bands and StoneMask's harmonics stay inside the spectrum: at low sample rates
+  they reached past the end of their buffers.

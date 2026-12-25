@@ -9,6 +9,8 @@
 //! The live link is a TCP socket on 127.0.0.1 with a random token; its port and token are in a
 //! private file (`link_path`) only the user can read.
 
+mod graph;
+mod pitch;
 mod song;
 mod stems;
 pub mod tools;
@@ -644,7 +646,220 @@ mod tests {
         assert_eq!(daw.project.clip(cid).unwrap().1.len, 4.0, "one undo step per call");
     }
 
+    /// Effect graphs, saved chains, an own cabinet, vibrato and scratch on a clip, live voices.
+    #[test]
+    fn graphs_chains_and_clip_moves() {
+        let dir = std::env::temp_dir().join(format!("karvus-mcp-graph-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("tone.wav");
+        let ch: Vec<f32> = (0..44100).map(|i| (i as f32 * 0.05).sin() * 0.4).collect();
+        crate::audio::save_wav(&wav, &crate::audio::AudioBuf::from_channels(vec![ch], 44100), crate::audio::WavFormat::Pcm16, &Default::default()).unwrap();
+        let mut daw = crate::daw::DawState::new();
+        let mut db = crate::plugins::db::PluginDb::new();
+        let mut call = |name: &str, args: Value| tool(&mut daw, &mut db, name, args);
+        let ok = |(err, v): (bool, Value)| {
+            assert!(!err, "{v}");
+            v
+        };
+        ok(call("add_track", json!({ "kind": "audio", "name": "A" })));
+        let clip = ok(call("add_audio_clip", json!({ "track": "A", "path": wav, "start": 0 })))["clip"].clone();
+        let g = ok(call("add_effect", json!({ "track": "A", "plugin": "builtin:karvus.graph" })))["effect"].clone();
+        let v = ok(call("effect_graph", json!({ "effect": g, "ops": [
+            { "op": "add", "split": "bands", "as": "split", "between": ["in", "out"] },
+            { "op": "add", "plugin": "builtin:karvus.utility", "as": "low" },
+            { "op": "disconnect", "from": "split", "from_port": "Low", "to": "out" },
+            { "op": "connect", "from": "split", "from_port": "low", "to": "low" },
+            { "op": "connect", "from": "low", "to": "out", "level": 0.5 },
+            { "op": "set", "node": "split", "low": 300 },
+            { "op": "set", "node": "low", "params": { "Gain": 0.25 } },
+            { "op": "name_macro", "macro": 1, "name": "Boom" },
+            { "op": "link", "macro": 1, "node": "low", "param": "Gain", "amount": 0.5 },
+            { "op": "modulator", "kind": "lfo", "as": "wob", "sync": "1/8", "shape": "Square" },
+            { "op": "link", "modulator": "wob", "node": "low", "param": "Gain", "amount": -0.1 },
+        ] })));
+        assert_eq!((v["nodes"].as_array().unwrap().len(), v["wires"].as_array().unwrap().len(), v["links"].as_array().unwrap().len()), (4, 5, 2), "{v}");
+        assert_eq!((&v["modulators"][0]["sync"], &v["macros"][0]["name"]), (&json!("1/8"), &json!("Boom")));
+        assert!((v["nodes"][3]["params"]["Gain"]["value"].as_f64().unwrap() - 0.25).abs() < 1e-3, "{v}");
+        // a loop, and anything else wrong, changes nothing
+        for bad in [json!({ "op": "connect", "from": "Utility", "to": "Utility" }), json!({ "op": "link", "macro": 9, "node": "Utility", "param": 0, "amount": 1 }), json!({ "op": "add", "plugin": "builtin:karvus.graph" }), json!({ "op": "set", "node": "Utility", "gain": 1 })] {
+            assert!(call("effect_graph", json!({ "effect": g, "ops": [{ "op": "remove", "node": "Utility" }, bad] })).0, "{bad}");
+        }
+        assert_eq!(ok(call("effect_graph", json!({ "effect": g }))), v);
+        ok(call("effect_graph", json!({ "effect": g, "ops": [{ "op": "remove", "node": "Utility" }] })));
+        ok(call("undo", json!({})));
+        assert_eq!(ok(call("effect_graph", json!({ "effect": g })))["nodes"].as_array().unwrap().len(), 4);
+        ok(call("set_param", json!({ "device": g, "param": "Macro 1", "value": 0.8 })));
+
+        // a cabinet of one's own
+        let amp = ok(call("add_effect", json!({ "track": "A", "plugin": "builtin:karvus.amp" })))["effect"].clone();
+        assert_eq!(ok(call("set_effect", json!({ "effect": amp, "cabinet": wav })))["cabinet"], json!("tone"));
+        assert!(call("set_effect", json!({ "effect": g, "cabinet": wav })).0);
+        // Karvus's own chains
+        let chains = ok(call("effect_chains", json!({})));
+        let name = chains[0]["name"].clone();
+        ok(call("effect_chains", json!({ "track": "A", "load": name })));
+        assert!(call("effect_chains", json!({ "track": "A", "load": "no such thing" })).0);
+        // vibrato and scratch on a clip
+        ok(call("set_clip", json!({ "clip": clip, "vibrato": { "on": true, "depth_cents": 80.0 }, "scratch": { "on": true } })));
+        assert!(call("set_clip", json!({ "clip": clip, "vibrato": { "deep": 1 } })).0);
+        // a live voice with warped notes
+        ok(call("add_track", json!({ "kind": "instrument", "name": "V" })));
+        let s = ok(call("load_sample", json!({ "track": "V", "path": wav })))["instrument"].clone();
+        ok(call("set_sampler", json!({ "track": "V", "instrument": s, "settings": { "pitch": { "algo": "LiveGrains" }, "warp": { "fm": 1.0, "shape": "Fold" } } })));
+        assert!(call("set_sampler", json!({ "track": "V", "instrument": s, "settings": { "warp": { "fmm": 1.0 } } })).0);
+        let p = dir.join("p.karvus");
+        ok(call("save", json!({ "path": p })));
+        let mut daw = crate::daw::DawState::new();
+        crate::daw::file::load(&mut daw, &p).unwrap();
+        daw.mark_saved();
+        let t: Vec<_> = daw.project.tracks.iter().filter(|t| t.name == "A").collect();
+        assert!(t[0].clips[0].fx.is_empty() && matches!(&t[0].clips[0].data, crate::daw::project::ClipData::Audio(a) if a.moves.vibrato.on && a.moves.scratch.on));
+        let sh = t[0].fx[0].builtin.clone().unwrap();
+        let g = sh.graph().unwrap();
+        assert_eq!((g.nodes.len(), g.links.len(), g.names[0].as_str()), (4, 2, "Boom"));
+        assert!((sh.norm(0) - 0.8).abs() < 1e-3);
+        assert_eq!(crate::plugins::builtin::amp::cabinet_name(&t[0].fx[1].builtin.as_ref().unwrap().data()).as_deref(), Some("tone"));
+        daw.settle();
+        assert!(!daw.unsaved(), "what was opened is what was saved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The timeline, clips, routing, racks, automation, freeze / bounce and parts of renders.
+    #[test]
+    fn pitch_curves_and_tuning() {
+        let mut daw = crate::daw::DawState::new();
+        let mut db = crate::plugins::db::PluginDb::new();
+        let mut run = |name: &str, args: Value| tool(&mut daw, &mut db, name, args);
+        let track = run("add_track", json!({ "kind": "instrument", "name": "Lead" })).1["track"].clone();
+        let clip = run("add_midi_clip", json!({ "track": track, "start": 0, "length": 4 })).1["clip"].clone();
+        let curve = json!([{ "at": 0.0, "semitones": -2.0, "bend": 0.5 }, { "at": 1.0, "semitones": 0.0 }]);
+        let (err, v) = run("set_notes", json!({ "clip": clip, "notes": [
+            { "pitch": 60.25, "start": 0, "length": 2, "curve": curve, "vibrato": { "depth": 50, "synced": true } },
+            { "key": "E5", "tune": -14, "start": 2, "length": 1 },
+        ] }));
+        assert!(!err, "{v}");
+        let n = run("get_notes", json!({ "clip": clip })).1["result"].clone();
+        assert_eq!((&n[0]["key"], &n[0]["tune"], &n[0]["curve"]), (&json!(60), &json!(25.0), &curve), "{n}");
+        assert_eq!((&n[0]["vibrato"]["depth"], &n[0]["vibrato"]["synced"], &n[1]["key"]), (&json!(50.0), &json!(true), &json!(64)));
+        assert!(n[1].get("curve").is_none());
+        // scales by name, of this tuning and others
+        let (err, v) = run("list_scales", json!({ "search": "porcupine", "edo": 22 }));
+        assert!(!err && v["found"].as_u64() > Some(3) && v["scales"][0]["edo"] == 22, "{v}");
+        assert!(!run("set_project", json!({ "scale": "Phrygian dominant", "key": "D" })).0);
+        assert_eq!(run("get_project", json!({})).1["scale"], "Phrygian dominant");
+        assert!(!run("set_project", json!({ "scale": "Maqam Rast" })).0);
+        let p = run("get_project", json!({})).1;
+        assert_eq!((&p["scale"], &p["edo"]), (&json!("Maqam Rast"), &json!(24)));
+        assert!(run("set_project", json!({ "scale": "Nonsense" })).0);
+        assert!(!run("set_project", json!({ "edo": 12, "scale": "Chromatic", "key": "C" })).0);
+        // a SoundFont and its instruments
+        let dir = std::env::temp_dir().join(format!("karvus_mcp_sf_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("small.sf2");
+        std::fs::write(&file, crate::soundfont::tests::small(44_100)).unwrap();
+        let sf = run("add_instrument", json!({ "track": track, "plugin": "builtin:karvus.soundfont" })).1["instrument"].clone();
+        assert!(run("set_soundfont", json!({ "track": track, "instrument": sf })).0, "no file yet");
+        let (err, v) = run("set_soundfont", json!({ "track": track, "instrument": sf, "path": file, "program": "low" }));
+        assert!(!err && v["plays"] == "0:6 Low" && v["in_all"] == 2, "{v}");
+        assert_eq!(run("set_soundfont", json!({ "track": track, "instrument": sf, "program": "0:5" })).1["plays"], "0:5 Tone");
+        assert!(run("set_soundfont", json!({ "track": track, "instrument": sf, "program": "Tuba" })).0);
+        assert!(run("set_instrument", json!({ "track": track, "instrument": sf, "copies": 4 })).0, "Karvus's own need none");
+        assert!(!run("remove_instrument", json!({ "track": track, "instrument": sf })).0);
+        let _ = std::fs::remove_dir_all(&dir);
+        // formulas, triggers, versions
+        let (err, v) = run("make_notes", json!({ "clip": clip, "formula": "slider(\"N\", 0, 9, 1) + [0, 2][n]", "grid": 1, "add": true, "sliders": { "N": 2 } }));
+        assert!(!err && v["notes_made"] == 4, "{v}");
+        assert!(run("make_notes", json!({ "clip": clip, "script": "note(" })).0);
+        let (err, v) = run("set_triggers", json!({ "clip": clip, "on": true, "sync": 1, "triggers": [{ "key": "C3", "len": 2 }] }));
+        assert!(!err && v["triggers"][0]["key"] == 36 && v["mode"]["sync"] == 1.0, "{v}");
+        assert!(run("set_triggers", json!({ "clip": clip, "triggers": [{ "key": 1, "len": -2 }] })).0);
+        assert!(!run("set_automation", json!({ "target": { "kind": "track_version", "track": "Lead" }, "points": [{ "beat": 0, "value": 1 }] })).0);
+        assert!(!run("set_notes", json!({ "clip": clip, "notes": n })).0);
+        // what get_notes gives can be set again
+        assert!(!run("set_notes", json!({ "clip": clip, "notes": n })).0);
+        assert_eq!(run("get_notes", json!({ "clip": clip })).1["result"].clone(), n);
+        // expression, the same way round
+        let pan = json!([{ "at": 0.0, "value": -1.0 }, { "at": 1.0, "value": 1.0, "bend": 0.5 }]);
+        assert!(!run("set_notes", json!({ "clip": clip, "append": true, "notes": [{ "key": 72, "start": 3, "length": 1, "pan": pan, "pressure": [{ "at": 0, "value": 0.5 }] }] })).0);
+        let x = run("get_notes", json!({ "clip": clip })).1["result"].clone();
+        assert_eq!((&x[2]["pan"], &x[2]["pressure"][0]["value"]), (&pan, &json!(0.5)), "{x}");
+        assert!(x[2].get("curve").is_none() && x[2].get("slide").is_none());
+        assert!(run("set_notes", json!({ "clip": clip, "notes": [{ "key": 72, "start": 3, "length": 1, "slide": [{ "at": 0, "value": -0.5 }] }] })).0);
+        let (err, v) = run("transform_notes", json!({ "clips": [clip], "tool": "Lfo", "params": { "On": "Slide", "Waves a beat": 1 } }));
+        assert!(!err, "{v}");
+        assert!(run("get_notes", json!({ "clip": clip })).1["result"][2]["slide"].as_array().unwrap().len() > 4);
+        assert!(!run("set_notes", json!({ "clip": clip, "notes": n })).0);
+        // chords
+        let k = run("add_midi_clip", json!({ "track": track, "start": 8, "length": 8 })).1["clip"].clone();
+        for (at, ch) in [(0, "C"), (1, "Am7"), (2, "F"), (3, "G/B")] {
+            let (err, v) = run("place_chord", json!({ "clip": k, "chord": ch, "start": at, "length": 1 }));
+            assert!(!err, "{v}");
+        }
+        assert!(run("place_chord", json!({ "clip": k, "chord": "Xy", "start": 0, "length": 1 })).0);
+        let v = run("find_chords", json!({ "clip": k })).1;
+        assert_eq!(v["chords"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect::<Vec<_>>(), ["C", "Am7", "F", "G/B"], "{v}");
+        assert_eq!((&v["keys"][0]["key"], &v["next"][0]["chord"]), (&json!("C"), &json!("C")), "{v}");
+        // what the rows sound at
+        let v = run("retune", json!({ "a4": 432, "just": 7, "over": "key" })).1;
+        assert_eq!((&v["a4"], &v["just"], &v["over"]), (&json!(432.0), &json!(7), &json!("key")), "{v}");
+        assert!(run("retune", json!({ "just": 6 })).0 && run("retune", json!({ "scl": "/nowhere.scl" })).0);
+        assert!(!run("retune", json!({ "a4": 440, "just": "off" })).0);
+        // lanes, key switches and versions
+        assert!(!run("set_lane", json!({ "clip": clip, "lane": "wheel", "points": [{ "at": 0, "value": 1 }] })).0);
+        assert!(run("set_lane", json!({ "clip": clip, "lane": 128, "points": [] })).0 && run("set_lane", json!({ "clip": clip, "lane": 1, "points": [{ "at": 0, "value": 2 }] })).0);
+        assert!(!run("set_articulations", json!({ "track": track, "articulations": [{ "name": "Short", "key": "C1" }, { "name": "Long", "cc": 32, "value": 1 }] })).0);
+        assert!(run("set_articulations", json!({ "track": track, "articulations": [{ "name": "Short" }] })).0);
+        assert_eq!(run("save_point", json!({ "clip": clip, "point": "b", "action": "save" })).1["saved"], json!(["B"]));
+        assert!(run("save_point", json!({ "clip": clip, "point": "A", "action": "play" })).0);
+        assert_eq!(run("save_point", json!({ "clip": clip, "point": "B", "action": "play" })).1["plays"], json!("B"));
+        assert!(!run("save_point", json!({ "clip": clip, "action": "play" })).0);
+        // nonsense is refused and changes nothing
+        for bad in [
+            json!({ "key": 60, "tune": 300 }), json!({ "pitch": "high" }), json!({ "key": 60, "curve": [{ "at": 9, "semitones": 0 }] }), json!({ "key": 60, "curve": [{ "at": 0, "semitones": 99 }] }),
+            json!({ "key": 60, "curve": [{ "at": 1, "semitones": 0 }, { "at": 0, "semitones": 0 }] }), json!({ "key": 60, "vibrato": { "rate": -1 } }), json!({ "key": 60, "vibrato": 3 }),
+        ] {
+            let mut bad = bad;
+            (bad["start"], bad["length"]) = (json!(0), json!(2));
+            assert!(run("set_notes", json!({ "clip": clip, "notes": [bad] })).0, "{bad}");
+        }
+        assert_eq!(run("get_notes", json!({ "clip": clip })).1["result"].clone(), n);
+        // the tuning
+        let (err, v) = run("set_project", json!({ "edo": 31, "key": "D+", "scale_steps": [5, 4, 4, 5, 4, 5, 4] }));
+        assert!(!err, "{v}");
+        let p = run("get_project", json!({})).1;
+        assert_eq!((&p["edo"], &p["key"], &p["scale_steps"]), (&json!(31), &json!("D+"), &json!([5, 4, 4, 5, 4, 5, 4])));
+        for bad in [json!({ "edo": 4 }), json!({ "edo": 31.5 }), json!({ "scale_steps": [5, 5] }), json!({ "scale_steps": [0, 31] }), json!({ "key": 31 }), json!({ "key": "H" })] {
+            assert!(run("set_project", bad.clone()).0, "{bad}");
+        }
+        assert_eq!(run("fit_to_tuning", json!({ "clips": [clip] })).1["moved"], 2);
+        assert!(run("fit_to_tuning", json!({ "clips": [999_999] })).0);
+        let n = run("get_notes", json!({ "clip": clip })).1["result"].clone();
+        assert!((n[0]["pitch"].as_f64().unwrap() * 31.0 / 12.0 - 156.0).abs() < 1e-3, "{n}");
+        assert_eq!(run("shape_notes", json!({ "clip": clip, "shape": "glide to next", "notes": [0] })).1["shaped"], 1);
+        let g = run("get_notes", json!({ "clip": clip })).1["result"].clone();
+        let last = g[0]["curve"].as_array().unwrap().last().unwrap()["semitones"].as_f64().unwrap();
+        assert!((last - (n[1]["pitch"].as_f64().unwrap() - n[0]["pitch"].as_f64().unwrap())).abs() < 1e-3, "{g}");
+        assert!(run("shape_notes", json!({ "clip": clip, "shape": "Scoop", "notes": [7] })).0 && run("shape_notes", json!({ "clip": clip, "shape": "Wiggle" })).0);
+        // each of those was one undo step
+        daw.undo();
+        daw.undo();
+        let mut run = |name: &str, args: Value| tool(&mut daw, &mut db, name, args);
+        let u = run("get_notes", json!({ "clip": clip })).1["result"].clone();
+        assert_eq!(u[0]["tune"], 25.0, "{u}");
+        // a voice: A5 for a second
+        let dir = std::env::temp_dir().join(format!("karvus_trace_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("voice.wav");
+        let x: Vec<f32> = (0..48_000).map(|i| 0.4 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin()).collect();
+        crate::audio::save_wav(&wav, &crate::audio::AudioBuf { channels: vec![x], sample_rate: 48_000 }, crate::audio::WavFormat::Float32, &Default::default()).unwrap();
+        let v = run("add_audio_clip", json!({ "path": wav.display().to_string(), "start": 4 })).1;
+        let (err, t) = run("trace_pitch", json!({ "clip": v["clip"], "track": "Lead" }));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!err && t["status"] == "done" && t["notes"] == 1, "{v} {t}");
+        assert_eq!(run("get_notes", json!({ "clip": t["clip"] })).1["result"][0]["key"], 69);
+        assert!(run("trace_pitch", json!({ "clip": clip })).0, "not a sound");
+    }
+
     #[test]
     fn mcp_reaches_the_rest_of_the_song() {
         let mut daw = crate::daw::DawState::new();

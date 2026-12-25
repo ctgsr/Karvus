@@ -84,6 +84,7 @@ impl DawState {
                 path: None,
                 video,
                 video_at,
+                moves: from.as_ref().map_or_else(Default::default, |f| f.6.moves.clone()),
                 fade_in: from.as_ref().map_or_else(Default::default, |f| f.6.fade_in),
                 fade_out: from.as_ref().map_or_else(Default::default, |f| f.6.fade_out),
             };
@@ -131,7 +132,7 @@ mod tests {
         {
             let tr = d.project.track_mut(t).unwrap();
             (tr.parent, tr.volume) = (Some(g), 0.7);
-            let data = ClipData::Audio(AudioClip { buf: buf.clone(), offset: sr as usize, gain: 0.8, path: None, video: Some("v.mp4".into()), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() });
+            let data = ClipData::Audio(AudioClip { buf: buf.clone(), offset: sr as usize, gain: 0.8, path: None, video: Some("v.mp4".into()), moves: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() });
             tr.clips.push(Clip { id: c, name: "Song".into(), start: 4.0, len: 4.0, data, ..Default::default() });
         }
         d.project.bpm = 120.0;

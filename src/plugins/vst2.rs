@@ -95,6 +95,11 @@ static mut TIME_INFO: VstTimeInfo = VstTimeInfo {
 };
 static mut SAMPLE_RATE: f64 = 44100.0;
 
+thread_local! {
+    /// What the plugin that is processing on this thread sends.
+    static MADE: std::cell::RefCell<Vec<MidiEvent>> = std::cell::RefCell::new(Vec::with_capacity(super::MAX_MADE));
+}
+
 unsafe extern "C" fn host_callback(effect: *mut AEffect, opcode: i32, index: i32, value: isize, ptr: *mut c_void, _opt: f32) -> isize {
     unsafe {
         match opcode {
@@ -104,6 +109,21 @@ unsafe extern "C" fn host_callback(effect: *mut AEffect, opcode: i32, index: i32
             7 => {
                 TIME_INFO.sample_rate = SAMPLE_RATE;
                 &raw mut TIME_INFO as isize
+            }
+            8 => {
+                // audioMasterProcessEvents
+                let Some(ev) = (ptr as *const VstEvents).as_ref() else { return 0 };
+                let list = std::ptr::addr_of!((*ev).events) as *const *const VstMidiEvent;
+                let _ = MADE.try_with(|m| {
+                    let Ok(mut m) = m.try_borrow_mut() else { return };
+                    for i in 0..ev.num_events.clamp(0, MAX_EVENTS as i32) as usize {
+                        let Some(e) = (*list.add(i)).as_ref().filter(|e| e.type_ == 1) else { continue };
+                        if let Some(e) = super::made_event(e.delta_frames.max(0) as u32, [e.midi_data[0], e.midi_data[1], e.midi_data[2]]).filter(|_| m.len() < super::MAX_MADE) {
+                            m.push(e);
+                        }
+                    }
+                });
+                1
             }
             15 => {
                 // audioMasterSizeWindow
@@ -127,7 +147,7 @@ unsafe extern "C" fn host_callback(effect: *mut AEffect, opcode: i32, index: i32
                 if ptr.is_null() { return 0; }
                 let s = CStr::from_ptr(ptr as *const c_char).to_string_lossy();
                 match s.as_ref() {
-                    "sendVstEvents" | "sendVstTimeInfo" | "sizeWindow" | "supplyIdle" | "offline" => 1,
+                    "sendVstEvents" | "sendVstMidiEvent" | "receiveVstEvents" | "receiveVstMidiEvent" | "sendVstTimeInfo" | "sizeWindow" | "supplyIdle" | "offline" => 1,
                     _ => 0,
                 }
             }
@@ -174,6 +194,8 @@ pub struct Vst2Plugin {
     out_bufs: Vec<Vec<f32>>,
     midi: Box<[VstMidiEvent; MAX_EVENTS]>,
     events: Box<VstEvents>,
+    /// Notes it sent in the last block.
+    made: Vec<MidiEvent>,
 }
 
 // The AEffect is only touched while holding the plugin's mutex.
@@ -211,6 +233,7 @@ impl Vst2Plugin {
                 out_bufs: Vec::new(),
                 midi: Box::new([zero; MAX_EVENTS]),
                 events: Box::new(VstEvents { num_events: 0, reserved: 0, events: [std::ptr::null_mut(); MAX_EVENTS] }),
+                made: Vec::with_capacity(super::MAX_MADE),
             };
             p.dispatch(EFF_OPEN, 0, 0, std::ptr::null_mut(), 0.0);
             p.dispatch(EFF_SET_SAMPLE_RATE, 0, 0, std::ptr::null_mut(), sample_rate as f32);
@@ -384,12 +407,17 @@ impl Plugin for Vst2Plugin {
         for (i, b) in self.out_bufs.iter_mut().take(16).enumerate() {
             op[i] = b.as_mut_ptr();
         }
+        MADE.with(|m| m.borrow_mut().clear());
         unsafe {
             if let Some(f) = (*self.effect).process_replacing {
                 f(self.effect, ip.as_mut_ptr(), op.as_mut_ptr(), frames as i32);
             }
         }
+        MADE.with(|m| std::mem::swap(&mut self.made, &mut *m.borrow_mut()));
         super::copy_outputs(&self.out_bufs, output, frames);
+    }
+    fn made_notes(&mut self, out: &mut Vec<MidiEvent>) {
+        out.append(&mut self.made);
     }
 
     fn save_state(&mut self) -> Option<Vec<u8>> {

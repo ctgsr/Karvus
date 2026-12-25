@@ -480,8 +480,9 @@ impl Writer<'_> {
         let key = if self.rendered.contains(&id) { "n" } else { "t" };
         let (a, b) = (self.id(), self.id());
         let _ = write!(self.x, "<Lanes track=\"{key}{id}\" id=\"{a}\">\n<Clips id=\"{b}\">\n");
+        let versions = self.d.project.versions();
         for c in &t.clips {
-            self.clip(c, false, true);
+            self.clip(&crate::daw::trigger::versioned(c, versions.get(&id)), false, true);
         }
         self.x += "</Clips>\n</Lanes>\n";
     }
@@ -501,21 +502,40 @@ impl Writer<'_> {
         match &c.data {
             ClipData::Midi(notes) => {
                 // (room before the pattern's start has no place in the format)
-                let (notes, offset) = if c.offset >= 0.0 { (notes.clone(), c.offset) } else { (c.played_notes(), 0.0) };
+                let (mut notes, offset) = if c.offset >= 0.0 && c.plays == 0 { (notes.clone(), c.offset) } else { (c.played_notes(), 0.0) };
+                // (as they sound: the format has no tunings)
+                if let Some((r, ks)) = self.d.project.tuned() {
+                    notes = r.notes(notes, &ks);
+                }
                 let lp = if session && looped { format!(" loopStart=\"{}\" loopEnd=\"{}\"", n(offset), n(offset + c.len)) } else { String::new() };
                 let id = self.id();
                 let _ = write!(self.x, "<Clip time=\"{}\" duration=\"{}\" contentTimeUnit=\"beats\" playStart=\"{}\"{lp}{off} name=\"{name}\">\n<Notes id=\"{id}\">\n", n(time), n(c.len), n(offset));
+                let bps = self.d.project.tempo().bpm(c.start) / 60.0;
                 for k in &notes {
+                    if k.mute {
+                        self.lost.insert("muted notes".into());
+                        continue;
+                    }
                     if k.slide {
                         self.lost.insert("slide notes".into());
                         continue;
                     }
-                    let v = n((k.vel as f64 / 127.0 * 1e6).round() / 1e6);
-                    let _ = writeln!(self.x, "<Note time=\"{}\" duration=\"{}\" channel=\"0\" key=\"{}\" vel=\"{v}\" rel=\"{v}\"/>", n(k.start), n(k.len), k.key);
+                    let (v, rel) = (n((k.vel as f64 / 127.0 * 1e6).round() / 1e6), if k.rel > 0 { k.rel } else { k.vel });
+                    let rel = n((rel as f64 / 127.0 * 1e6).round() / 1e6);
+                    let _ = write!(self.x, "<Note time=\"{}\" duration=\"{}\" channel=\"0\" key=\"{}\" vel=\"{v}\" rel=\"{rel}\"", n(k.start), n(k.len), k.key);
+                    if !k.is_bent() {
+                        self.x += "/>\n";
+                        continue;
+                    }
+                    self.note_curves(k, bps);
+                    self.x += "</Note>\n";
                 }
                 self.x += "</Notes>\n</Clip>\n";
             }
             ClipData::Audio(a) => {
+                if a.moves.active() {
+                    self.lost.insert("clip vibrato and scratch".into());
+                }
                 let sr = a.buf.sample_rate.max(1);
                 let from = a.offset as f64 / sr as f64;
                 let lp = if session && looped { format!(" loopStart=\"{}\" loopEnd=\"{}\"", n(from), n(from + self.d.project.tempo().dur(0.0, c.len))) } else { String::new() };
@@ -536,10 +556,37 @@ impl Writer<'_> {
         }
     }
 
+    /// A note's exact pitch, line, vibrato and expression, as the format's note expressions.
+    fn note_curves(&mut self, k: &Note, bps: f64) {
+        use crate::daw::bend::{self, Point};
+        use crate::plugins::Expr;
+        let mut k = k.clone();
+        crate::daw::noteshape::bake_vibrato(&mut k, bps);
+        let b = k.bend.as_deref().cloned().unwrap_or_default();
+        let tune = k.tune / 100.0;
+        let line = if b.points.is_empty() { vec![Point::default()] } else { b.points.clone() };
+        let curves = [("transpose", "semitones", line, tune, 1.0), ("pressure", "normalized", b.curve(Expr::Pressure).clone(), 0.0, 1.0), ("timbre", "normalized", b.curve(Expr::Slide).clone(), 0.0, 1.0), ("pan", "normalized", b.curve(Expr::Pan).clone(), 0.5, 0.5)];
+        let id = self.id();
+        let _ = write!(self.x, ">\n<Lanes id=\"{id}\" timeUnit=\"beats\">\n");
+        for (what, unit, points, add, by) in curves {
+            if points.is_empty() || (what == "transpose" && add == 0.0 && b.points.is_empty()) {
+                continue;
+            }
+            let id = self.id();
+            let _ = write!(self.x, "<Points unit=\"{unit}\" id=\"{id}\">\n<Target expression=\"{what}\"/>\n");
+            for p in bend::straight(&points) {
+                let _ = writeln!(self.x, "<RealPoint time=\"{}\" value=\"{}\" interpolation=\"linear\"/>", n(p.t), n((p.semis * by + add) as f64));
+            }
+            self.x += "</Points>\n";
+        }
+        self.x += "</Lanes>\n";
+    }
+
     fn automation(&mut self) {
         let d = self.d;
         for l in d.project.automation.lanes.iter().filter(|l| l.enabled) {
-            if l.target.is_video() {
+            // (versions are written out as the notes they play)
+            if l.target.is_video() || matches!(l.target, Target::Version(_)) {
                 continue;
             }
             // clips are written out as points

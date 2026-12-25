@@ -8,6 +8,9 @@ pub mod db;
 pub mod jsfx;
 pub mod ladspa;
 pub mod lv2;
+pub mod mts;
+pub mod copies;
+pub mod rawmidi;
 pub mod ports;
 pub mod vst2;
 pub mod vst3;
@@ -88,11 +91,13 @@ pub struct Transport {
     pub beats_per_bar: u32,
     /// Song position at the start of the block, in samples.
     pub sample_pos: u64,
+    /// A render, not what is heard now.
+    pub offline: bool,
 }
 
 impl Default for Transport {
     fn default() -> Self {
-        Self { bpm: 120.0, beat: 0.0, playing: false, beats_per_bar: 4, sample_pos: 0 }
+        Self { bpm: 120.0, beat: 0.0, playing: false, beats_per_bar: 4, sample_pos: 0, offline: false }
     }
 }
 
@@ -149,7 +154,101 @@ pub const SLICE: u8 = 0xF6;
 /// Only sampler slots receive it.
 pub const SUB: u8 = 0xF7;
 
+/// Not a MIDI status: the expression of key `d1` (`d2`: which, see `Expr`), sent after its note
+/// on. An instrument starts every note without any.
+pub const EXPR: u8 = 0xF4;
+
+/// What moves in a note besides its pitch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Expr {
+    /// 0..1
+    Pressure,
+    /// 0..1
+    Slide,
+    /// -1..1
+    Pan,
+}
+
+impl Expr {
+    pub const ALL: [Expr; 3] = [Expr::Pressure, Expr::Slide, Expr::Pan];
+    pub fn name(self) -> &'static str {
+        match self {
+            Expr::Pressure => "Pressure",
+            Expr::Slide => "Slide",
+            Expr::Pan => "Pan",
+        }
+    }
+    pub fn range(self) -> (f32, f32) {
+        if self == Expr::Pan { (-1.0, 1.0) } else { (0.0, 1.0) }
+    }
+}
+
+/// The expression of a voice in Karvus's own instruments, moving smoothly: a loudness factor,
+/// octaves for the filter and a pan position.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Touch {
+    to: [f32; 3],
+    now: [f32; 3],
+    begun: bool,
+    /// It has had some.
+    pub any: bool,
+    /// Its slide was set.
+    pub slid: bool,
+}
+
+impl Default for Touch {
+    fn default() -> Self {
+        Self { to: [1.0, 0.5, 0.0], now: [1.0, 0.5, 0.0], begun: false, any: false, slid: false }
+    }
+}
+
+impl Touch {
+    pub fn set(&mut self, e: Expr, v: f64) {
+        let (lo, hi) = e.range();
+        let v = if v.is_finite() { (v as f32).clamp(lo, hi) } else { return };
+        self.to[e as usize] = v;
+        // the note starts there
+        if !self.begun {
+            self.now[e as usize] = v;
+        }
+        self.any = true;
+        self.slid |= e == Expr::Slide;
+    }
+    /// How far it moves in a sample, for `next`.
+    pub fn speed(sr: f64) -> f32 {
+        (1.0 - (-1.0 / (0.004 * sr)).exp()) as f32
+    }
+    /// The next sample's gains, left and right.
+    #[inline]
+    pub fn next(&mut self, k: f32) -> [f32; 2] {
+        self.begun = true;
+        if !self.any {
+            return [1.0, 1.0];
+        }
+        for i in 0..3 {
+            self.now[i] += (self.to[i] - self.now[i]) * k;
+        }
+        let p = self.now[2];
+        [self.now[0] * (1.0 - p).min(1.0), self.now[0] * (1.0 + p).min(1.0)]
+    }
+    /// Octaves the slide moves the filter.
+    pub fn octaves(&self) -> f32 {
+        (self.now[1] - 0.5) * 8.0
+    }
+}
+
 impl MidiEvent {
+    pub fn expr(offset: u32, key: u8, e: Expr, v: f64) -> Self {
+        Self { offset, status: EXPR, d1: key.min(127), d2: e as u8, tuning: (v * 10_000.0).round() as i32 }
+    }
+    pub fn is_expr(&self) -> bool {
+        self.status == EXPR
+    }
+    pub fn expr_info(&self) -> Option<(Expr, f64)> {
+        let e = Expr::ALL.get(self.d2 as usize).filter(|_| self.is_expr())?;
+        Some((*e, self.tuning as f64 / 10_000.0))
+    }
     /// The sub-sampler for the next note on of `key`.
     pub fn sub(offset: u32, key: u8, sub: u8) -> Self {
         Self { offset, status: SUB, d1: key.min(127), d2: sub, tuning: 0 }
@@ -254,6 +353,18 @@ pub trait Plugin: Send {
     fn vst2_id(&self) -> Option<(i32, i32)> {
         None
     }
+    /// It can bend one note and leave the others (by `TUNING` events); else the notes share a
+    /// pitch bend.
+    fn note_pitch(&mut self) -> bool {
+        !self.format().bends()
+    }
+    /// It is several copies of one plugin, one for each note.
+    fn copies(&mut self) -> Option<&mut copies::Copies> {
+        None
+    }
+    /// Audio thread, after `process_block`: the notes and controllers the plugin made in that
+    /// block (arpeggiators, sequencers) go onto `out`.
+    fn made_notes(&mut self, _out: &mut Vec<MidiEvent>) {}
     /// Audio thread, before `process_block`: tempo and song position.
     fn set_transport(&mut self, _t: &Transport) {}
     /// Whether the plugin listens to a sidechain (key) input.
@@ -309,6 +420,17 @@ pub trait Plugin: Send {
     }
 }
 
+/// Most events taken from a plugin for one block.
+pub const MAX_MADE: usize = 1024;
+
+/// Plain MIDI from a plugin: on one channel, as Karvus's own notes are. None for what isn't a
+/// note, a controller or a bend.
+pub(crate) fn made_event(offset: u32, data: [u8; 3]) -> Option<MidiEvent> {
+    let [s, d1, d2] = data;
+    let e = MidiEvent { offset, status: s & 0xF0, d1: d1 & 127, d2: d2 & 127, tuning: 0 };
+    matches!(e.status, 0x80 | 0x90 | 0xB0 | 0xD0 | 0xE0).then_some(e)
+}
+
 /// Map stereo input onto a plugin's `n` input channels (into preallocated buffers).
 pub(crate) fn fill_inputs(input: [&[f32]; 2], bufs: &mut [Vec<f32>], frames: usize) {
     match bufs.len() {
@@ -356,13 +478,24 @@ pub type SharedPlugin = std::sync::Arc<parking_lot::Mutex<Box<dyn Plugin>>>;
 pub struct Caps {
     pub has_editor: bool,
     pub takes_sidechain: bool,
+    /// See `Plugin::note_pitch`.
+    pub note_pitch: bool,
+    /// How many copies play its notes, and the bend range they were told.
+    pub copies: (u8, u8),
+}
+
+type Seen = std::collections::HashMap<usize, (std::sync::Weak<parking_lot::Mutex<Box<dyn Plugin>>>, Caps)>;
+thread_local! {
+    static SEEN: std::cell::RefCell<Seen> = std::cell::RefCell::new(Default::default());
+}
+
+/// Ask this instance again (it became several copies, or one again).
+fn forget_caps(p: &SharedPlugin) {
+    let key = std::sync::Arc::as_ptr(p) as *const () as usize;
+    SEEN.with(|s| s.borrow_mut().remove(&key));
 }
 
 pub fn caps(p: &SharedPlugin) -> Caps {
-    type Seen = std::collections::HashMap<usize, (std::sync::Weak<parking_lot::Mutex<Box<dyn Plugin>>>, Caps)>;
-    thread_local! {
-        static SEEN: std::cell::RefCell<Seen> = std::cell::RefCell::new(Default::default());
-    }
     let key = std::sync::Arc::as_ptr(p) as *const () as usize;
     SEEN.with(|s| {
         let mut s = s.borrow_mut();
@@ -373,7 +506,7 @@ pub fn caps(p: &SharedPlugin) -> Caps {
         }
         let c = {
             let mut g = p.lock();
-            Caps { has_editor: g.has_editor(), takes_sidechain: g.takes_sidechain() }
+            Caps { has_editor: g.has_editor(), takes_sidechain: g.takes_sidechain(), note_pitch: g.note_pitch(), copies: g.copies().map_or((1, 0), |c| (c.count(), c.range())) }
         };
         // forget instances that are gone now and then
         if s.len() > 256 {

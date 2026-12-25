@@ -526,6 +526,27 @@ impl App {
                 // GUI checks: with the piano roll open, show the first pattern in it
                 if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("pianoroll")).unwrap_or(false) {
                     app.daw.selected_clip = app.daw.patterns().first().map(|p| p.first_clip);
+                    // ... with "PitchLines" too, the notes' pitch lines open for editing
+                    app.daw.pr.pitch = std::env::var("KARVUS_WINDOWS").is_ok_and(|w| w.to_lowercase().contains("pitchlines"));
+                    let has = |x: &str| std::env::var("KARVUS_WINDOWS").is_ok_and(|w| w.to_lowercase().split(',').any(|w| w == x));
+                    // ... with "Chords" the chord bar and the names of the chords, with "Fold" only the scale's rows
+                    (app.daw.pr.chords.on, app.daw.pr.chord_names) = (has("chords"), has("chords"));
+                    (app.daw.pr.fold, app.daw.pr.degrees) = (has("fold"), has("fold"));
+                    // ... with "Formula" the panel that makes notes from one
+                    if let Some(c) = app.daw.selected_clip.filter(|_| has("formula")) {
+                        crate::ui::daw::maker::toggle(&mut app.daw, c);
+                    }
+                    if has("chords") {
+                        app.daw.pr.colours = crate::ui::daw::rollview::Colours::Interval;
+                    }
+                    // ... and the lane under them (KARVUS_LANE=Pressure, Slide or Pan)
+                    if let Ok(l) = std::env::var("KARVUS_LANE") {
+                        use crate::ui::daw::cclane::Lane;
+                        app.daw.pr.lane = match l.parse::<u8>() {
+                            Ok(c) => Lane::Cc(c),
+                            _ => crate::plugins::Expr::ALL.into_iter().find(|e| e.name().eq_ignore_ascii_case(&l)).map_or(Lane::Velocity, Lane::Expr),
+                        };
+                    }
                     // ... with "NoteTool" too, a note tool open on it (KARVUS_NOTE_TOOL=NAME, else Chop)
                     if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("notetool")).unwrap_or(false) {
                         if let Some(c) = app.daw.selected_clip {
@@ -555,7 +576,7 @@ impl App {
                     let clip = app.daw.project.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| !c.is_midi()).map(|c| c.id);
                     if let Some(c) = clip {
                         ui::daw::transcribe::open_clip(&mut app, c);
-                        app.daw.transcribe.muscriptor = true;
+                        app.daw.transcribe.pick = if std::env::var("KARVUS_TRACE").is_ok() { ui::daw::transcribe::Pick::Trace } else { ui::daw::transcribe::Pick::MuScriptor };
                         app.daw.transcribe.size = crate::models::ModelSize::Small;
                     }
                 }
@@ -621,6 +642,14 @@ impl App {
             *shared.midi_targets.lock() = targets.clone();
         }
         shared.midi_sub.store(d.pr.sub, std::sync::atomic::Ordering::Relaxed);
+        let ranges: Vec<(u8, u8)> = targets.iter().filter_map(|&t| d.project.track(t)).flat_map(|t| t.instruments.iter().map(|s| (s.key_lo, s.key_hi))).collect();
+        let tuning = (d.live_tuning(), ranges);
+        {
+            let mut now = shared.midi_tuning.lock();
+            if *now != tuning {
+                *now = tuning;
+            }
+        }
         // learned controllers go to the knobs, not the instruments
         let learned: std::collections::HashSet<(u8, u8)> = d.project.midi_map.iter().map(|x| (x.ch, x.cc)).collect();
         if *m.learned().lock() != learned {
@@ -630,11 +659,9 @@ impl App {
         if msgs.is_empty() {
             return;
         }
-        for (_, msg) in &msgs {
-            if let crate::midi_in::MidiMsg::NoteOn { key, .. } = msg {
-                for &t in &targets {
-                    d.request_key(t, *key);
-                }
+        for key in m.played() {
+            for &t in &targets {
+                d.request_key(t, key);
             }
         }
         d.midi_in(&msgs);
@@ -1474,7 +1501,7 @@ impl eframe::App for App {
         // dropped), record a step if the project changed. Typing into a field
         // counts as one step, taken when the field loses focus.
         // (not while a note tool is being tried: Apply or Cancel makes it one step)
-        if self.mode != Mode::Editor && self.daw.commit_pending && !pointer_down && !ctx.egui_wants_keyboard_input() && self.confirm.is_none() && self.daw.pr.tool.is_none() {
+        if self.mode != Mode::Editor && self.daw.commit_pending && !pointer_down && !ctx.egui_wants_keyboard_input() && self.confirm.is_none() && self.daw.pr.tool.is_none() && self.daw.pr.maker.is_none() {
             self.daw.commit_pending = false;
             let _p = crate::prof::scope("checkpoint");
             self.daw.checkpoint();

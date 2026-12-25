@@ -143,11 +143,20 @@ pub struct MidiSettings {
     pub all: bool,
     /// The inputs used when `all` is off (by port name).
     pub inputs: Vec<String>,
+    /// Keyboards send MPE: each note on a channel of its own, with its own bend, pressure and
+    /// slide. (Ones that say so themselves are heard that way anyhow.)
+    pub mpe: bool,
+    pub mpe_range: f32,
+    /// How far recorded notes with pitch are pulled to the key, 0..1.
+    pub pull: f32,
+    /// Playing by voice.
+    pub voice: crate::voice_in::VoiceSettings,
+    pub voice_presets: Vec<(String, crate::voice_in::VoiceSettings)>,
 }
 
 impl Default for MidiSettings {
     fn default() -> Self {
-        Self { all: true, inputs: Vec::new() }
+        Self { all: true, inputs: Vec::new(), mpe: false, mpe_range: 48.0, pull: 0.0, voice: Default::default(), voice_presets: Vec::new() }
     }
 }
 

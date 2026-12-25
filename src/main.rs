@@ -9,7 +9,9 @@ mod desktop;
 mod dsp;
 mod playback;
 mod plugins;
+mod midi2;
 mod midi_in;
+mod voice_in;
 mod models;
 mod multisample;
 mod nostr;
@@ -22,6 +24,7 @@ mod mcp;
 mod recent;
 mod sandbox;
 mod separate;
+mod soundfont;
 mod settings;
 mod ui;
 mod video;
@@ -535,9 +538,10 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "--transcribe" => {
-            // audio -> MIDI: --transcribe FILE [melody|small|medium|large] [OUT.mid]
+            // audio -> MIDI: --transcribe FILE [melody|trace|small|medium|large] [OUT.mid]
             let path = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing FILE"))?);
             let engine = match args.get(2).map(|s| s.to_lowercase()).as_deref() {
+                Some("trace") => daw::transcribe::Engine::Trace(Default::default()),
                 None | Some("melody") => daw::transcribe::Engine::Melody,
                 Some("small") => daw::transcribe::Engine::MuScriptor(models::ModelSize::Small),
                 Some("medium") => daw::transcribe::Engine::MuScriptor(models::ModelSize::Medium),
@@ -556,8 +560,16 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             };
             eprintln!();
             let t = r?;
-            println!("{} notes in {:.1} s on {}", t.notes.len(), t0.elapsed().as_secs_f64(), t.device);
-            let parts = daw::transcribe::to_parts(&t, &daw::transcribe::at_bpm(120.0));
+            println!("{} notes in {:.1} s on {}", t.trace.as_ref().map_or(t.notes.len(), |t| t.notes.len()), t0.elapsed().as_secs_f64(), t.device);
+            if let Some(t) = &t.trace {
+                for n in &t.notes {
+                    println!("  {:7.2} s  {:5.2} s  {:6.2}  {} points", n.start, n.len, n.pitch(), n.bend.as_ref().map_or(0, |b| b.points.len()));
+                }
+            }
+            let parts = match &t.trace {
+                Some(t) => vec![("Pitch line".to_string(), t.notes_in(&daw::transcribe::at_bpm(120.0), &Default::default(), false))],
+                None => daw::transcribe::to_parts(&t, &daw::transcribe::at_bpm(120.0)),
+            };
             for (name, notes) in &parts {
                 println!("  {name:<24} {} notes", notes.len());
             }

@@ -48,12 +48,19 @@ pub struct VoiceMods {
     pub spb: f64,
     /// Seconds per scratch-curve unit for this note.
     pub unit: f64,
+    /// An audio clip's vibrato and scratch: where in its sound it is (`src_start` is the video
+    /// time of the sound's start), and how far into them the clip starts.
+    pub way: Option<crate::daw::clipmove::Path>,
+    pub from: f64,
 }
 
 impl Event {
     /// File position at song time `t`: a scratch moves it back and forth.
     pub fn src_time(&self, t: f64) -> f64 {
         let dt = t - self.start;
+        if let Some(w) = self.mods.as_ref().and_then(|m| m.way.as_ref()) {
+            return self.src_start + self.rate * w.held(dt.max(0.0));
+        }
         match &self.mods {
             Some(m) if m.scratch.active() => {
                 let pos = self.src_start + m.scratch.offset(dt, m.unit) * self.rate;
@@ -67,12 +74,12 @@ impl Event {
     }
     /// The vibrato's LFO (-1..1) at song time `t`, 0 without one.
     pub fn vibrato(&self, t: f64) -> f64 {
-        self.mods.as_ref().map(|m| m.vibrato.lfo(t - self.start, m.spb)).unwrap_or(0.0)
+        self.mods.as_ref().map(|m| m.vibrato.lfo(t - self.start + m.from, m.spb)).unwrap_or(0.0)
     }
     /// The scratch's playback rate at song time `t` (1 = normal), and how far it has moved.
     pub fn scratch(&self, t: f64) -> Option<(f64, f64)> {
         let m = self.mods.as_ref().filter(|m| m.scratch.active())?;
-        let dt = t - self.start;
+        let dt = t - self.start + m.from;
         Some((m.scratch.rate(dt, m.unit), m.scratch.offset(dt, m.unit)))
     }
 }
@@ -397,6 +404,7 @@ impl VideoSnap {
         let spb = 60.0 / p.bpm.max(1.0);
         let tempo = Arc::new(p.tempo());
         let tm = &*tempo;
+        let versions = p.versions();
         let any_solo = p.tracks.iter().any(|t| t.solo);
         let mut layers = Vec::new();
         for t in &p.tracks {
@@ -443,7 +451,7 @@ impl VideoSnap {
                                 if !c.is_midi() {
                                     continue;
                                 }
-                                let notes = c.played_notes();
+                                let notes = crate::daw::trigger::versioned(c, versions.get(&t.id)).played_notes();
                                 let cfx = clip_fx(c);
                                 for n in notes.iter().filter(|n| !n.slide && n.start < c.len && n.key >= slot.key_lo && n.key <= slot.key_hi && unit_of(n) == unit) {
                                     let start = tm.secs(c.start + n.start);
@@ -489,7 +497,7 @@ impl VideoSnap {
                                     if let Some(sm) = sm.filter(|sm| sm.settings.vibrato.active() || sm.settings.scratch.active()) {
                                         let spb = tm.dur(c.start + n.start, c.start + n.start + 1.0);
                                         let st = &sm.settings;
-                                        let m = VoiceMods { vibrato: st.vibrato.clone(), scratch: st.scratch.clone(), spb, unit: st.scratch.unit(end - start, spb) };
+                                        let m = VoiceMods { vibrato: st.vibrato.clone(), scratch: st.scratch.clone(), spb, unit: st.scratch.unit(end - start, spb), way: None, from: 0.0 };
                                         // a scratch that starts backwards starts from the far end (as the sampler does)
                                         if m.scratch.active() && m.scratch.rate(0.0, m.unit) < 0.0 && e.src_hi < 1e9 {
                                             e.src_start = e.src_lo + e.src_hi - e.src_start;
@@ -530,7 +538,14 @@ impl VideoSnap {
                                 sources.len() - 1
                             }
                         };
-                        let off = a.video_at.time(a.offset as f64 / a.buf.sample_rate.max(1) as f64) + v.offset;
+                        let way = a.way(c.start, c.end(), &tm);
+                        let from = if way.is_some() { 0.0 } else { a.offset as f64 / a.buf.sample_rate.max(1) as f64 };
+                        let off = a.video_at.time(from) + v.offset;
+                        let mods = way.map(|w| {
+                            let spb = 60.0 / tm.bpm(c.start).max(1.0);
+                            let whole = if a.moves.whole > 0.0 { a.moves.whole } else { tm.dur(c.start, c.end()) };
+                            Arc::new(VoiceMods { vibrato: a.moves.vibrato.clone(), scratch: a.moves.scratch.clone(), spb, unit: a.moves.scratch.unit(whole, spb), way: Some(w), from: a.moves.from })
+                        });
                         // the clip's fades fade its picture too (after its own effects)
                         let mut fx = clip_fx(c);
                         if a.fade_in.len > 0.0 || a.fade_out.len > 0.0 {
@@ -541,7 +556,7 @@ impl VideoSnap {
                             list.push(fade);
                             fx = Some(Arc::new(list));
                         }
-                        events.push(Event { start: tm.secs(c.start), end: tm.secs(c.end()), index: 0, steps: [0, 0], key: 60, vel: 100, source: si, src_start: off, rate: a.video_at.rate(), src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1, mods: None, fx });
+                        events.push(Event { start: tm.secs(c.start), end: tm.secs(c.end()), index: 0, steps: [0, 0], key: 60, vel: 100, source: si, src_start: off, rate: a.video_at.rate(), src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1, mods, fx });
                     }
                 }
             }
@@ -661,7 +676,7 @@ mod tests {
             id: 7,
             start: 2.0,
             len: 4.0,
-            data: ClipData::Audio(AudioClip { buf: buf.clone(), offset: 0, gain: 1.0, path: None, video: Some("a.mp4".into()), video_at: Default::default(), fade_in: Fade { len: fin, curve: 0.0 }, fade_out: Fade { len: fout, curve: 0.0 } }),
+            data: ClipData::Audio(AudioClip { buf: buf.clone(), offset: 0, gain: 1.0, path: None, video: Some("a.mp4".into()), moves: Default::default(), video_at: Default::default(), fade_in: Fade { len: fin, curve: 0.0 }, fade_out: Fade { len: fout, curve: 0.0 } }),
             ..Default::default()
         };
         p.track_mut(t).unwrap().clips.push(clip(0.0, 0.0));

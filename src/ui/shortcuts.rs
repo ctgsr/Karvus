@@ -90,6 +90,7 @@ commands! {
     WinRender, "win_render", "Render", Daw, ["F5"];
     WinInstrument, "win_instrument", "Instrument", Daw, ["F6"];
     WinPianoRoll, "win_piano_roll", "Piano roll", Daw, ["F7"];
+    RollPitch, "roll_pitch", "Pitch lines in the piano roll", Daw, ["Alt+P"];
     WinPatterns, "win_patterns", "Patterns", Daw, ["F8"];
     WinMixer, "win_mixer", "Mixer", Daw, ["F9"];
     WinAutomation, "win_automation", "Automation", Daw, ["F10"];

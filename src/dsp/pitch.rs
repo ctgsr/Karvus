@@ -35,13 +35,18 @@ pub enum PitchAlgo {
     VoiceFilter,
     /// Voice: Rubber Band on what has a pitch, consonants left as they are.
     VoiceClear,
+    /// Voice, pitched while it plays: grains.
+    LiveGrains,
+    /// Voice, pitched while it plays: source + filter.
+    LiveFilter,
 }
 
 impl PitchAlgo {
-    pub const ALL: [PitchAlgo; 12] = [
+    pub const ALL: [PitchAlgo; 14] = [
         PitchAlgo::Resample, PitchAlgo::StretchResample, PitchAlgo::Psola, PitchAlgo::Spectral,
         PitchAlgo::FrequencyShift, PitchAlgo::RubberBand, PitchAlgo::Harmonic, PitchAlgo::ZeroPadded,
         PitchAlgo::VoiceWorld, PitchAlgo::VoiceHarmonics, PitchAlgo::VoiceFilter, PitchAlgo::VoiceClear,
+        PitchAlgo::LiveGrains, PitchAlgo::LiveFilter,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -57,10 +62,20 @@ impl PitchAlgo {
             PitchAlgo::VoiceHarmonics => "Voice: harmonics + breath",
             PitchAlgo::VoiceFilter => "Voice: source + filter (LPC)",
             PitchAlgo::VoiceClear => "Voice: keep consonants (Rubber Band)",
+            PitchAlgo::LiveGrains => "Live voice: grains",
+            PitchAlgo::LiveFilter => "Live voice: source + filter",
         }
     }
     pub fn from_index(i: usize) -> Self {
         Self::ALL[i.min(Self::ALL.len() - 1)]
+    }
+    /// Pitched while it plays, without rendering keys.
+    pub fn live(self) -> Option<super::live::Engine> {
+        match self {
+            PitchAlgo::LiveGrains => Some(super::live::Engine::Grains),
+            PitchAlgo::LiveFilter => Some(super::live::Engine::Filter),
+            _ => None,
+        }
     }
     pub fn supports_varying(self) -> bool {
         !matches!(self, PitchAlgo::StretchResample)
@@ -145,6 +160,8 @@ pub fn rb_opts(p: &PitchParams) -> crate::dsp::rubberband::RbOptions {
 /// Time-varying shift; `ratio_at(sample_pos)` gives the frequency ratio at an input position.
 pub fn shift_curve(buf: &AudioBuf, ratio_at: &(dyn Fn(usize) -> f64 + Sync), p: &PitchParams) -> AudioBuf {
     match p.algo {
+        PitchAlgo::LiveGrains => super::live::shift(buf, super::live::Engine::Grains, ratio_at, p.formant_shift),
+        PitchAlgo::LiveFilter => super::live::shift(buf, super::live::Engine::Filter, ratio_at, p.formant_shift),
         PitchAlgo::Resample => {
             let mono_len = buf.len();
             buf.map_channels(|_, c| {

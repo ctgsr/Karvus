@@ -6,7 +6,7 @@ use super::synth::{self, Ev, Voiced};
 use super::{Cx, Desc, Dsp};
 use crate::dsp::effects::{choice, int, lin, log, ParamDesc};
 use crate::dsp::rt::{db_to_gain, Noise};
-use crate::plugins::MidiEvent;
+use crate::plugins::{MidiEvent, Touch};
 use std::f32::consts::{PI, TAU};
 
 const VOICES: usize = 8;
@@ -81,6 +81,7 @@ struct Voice {
     noise_lp: f32,
     modes: [Mode; MODES],
     level: f32,
+    touch: Touch,
 }
 
 #[derive(Default)]
@@ -151,6 +152,7 @@ impl Voiced for Modal {
     fn event(&mut self, e: &MidiEvent) {
         match synth::parse(e) {
             Ev::On(k, vel) => {
+                self.tune[k as usize] = 0.0;
                 let vs = &self.voices;
                 let i = synth::pick_voice(VOICES, |i| (vs[i].active, !vs[i].held, vs[i].level, vs[i].age));
                 self.age += 1;
@@ -174,6 +176,7 @@ impl Voiced for Modal {
             }
             Ev::Bend(b) => self.bend = b,
             Ev::Tune(k, c) => self.tune[k as usize] = c,
+            Ev::Touch(k, x, v) => self.voices.iter_mut().filter(|o| o.held && o.key == k).for_each(|o| o.touch.set(x, v)),
             Ev::Panic => {
                 for v in self.voices.iter_mut() {
                     v.active = false;
@@ -185,6 +188,7 @@ impl Voiced for Modal {
 
     fn render(&mut self, l: &mut [f32], r: &mut [f32]) {
         let sr = self.sr;
+        let touch = Touch::speed(sr as f64);
         let hard = self.p[6] / 100.0;
         // mallet contact time: 8 ms (soft) .. 0.2 ms (hard)
         let contact = ((0.008 * (1.0 - hard) + 0.0002 * hard) * sr).max(1.0);
@@ -220,8 +224,9 @@ impl Voiced for Modal {
                         out[c] += y;
                     }
                 }
-                l[i] += out[0] * vol;
-                r[i] += out[1] * vol;
+                let g = v.touch.next(touch);
+                l[i] += out[0] * vol * g[0];
+                r[i] += out[1] * vol * g[1];
                 peak = peak.max(out[0].abs()).max(out[1].abs());
             }
             v.level = peak;

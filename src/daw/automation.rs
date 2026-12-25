@@ -35,6 +35,9 @@ pub enum Target {
     VideoFx { track: u64, fx: u64, param: u32 },
     /// A parameter of a Karvus Sampler in a rack slot (`param`: index into `SParam::ALL`).
     Sampler { track: u64, slot: u64, param: u8 },
+    /// Which version (save point) the patterns of a track play: 0 = what each clip says, then
+    /// A to H in eighths. Lanes only: it is worked out when the snapshot is built.
+    Version(u64),
 }
 
 impl Target {
@@ -55,12 +58,13 @@ impl Target {
             }
             Target::VideoFx { track: t, fx, param } => Target::VideoFx { track: track(t)?, fx, param },
             Target::Sampler { track: t, slot, param } => Target::Sampler { track: track(t)?, slot: plugin(Some(t), slot)?, param },
+            Target::Version(t) => Target::Version(track(t)?),
         })
     }
     pub fn track(self) -> Option<u64> {
         match self {
             Target::MasterVolume => None,
-            Target::TrackVolume(t) | Target::TrackPan(t) | Target::SlotVolume(t, _) | Target::SlotPan(t, _) => Some(t),
+            Target::TrackVolume(t) | Target::TrackPan(t) | Target::Version(t) | Target::SlotVolume(t, _) | Target::SlotPan(t, _) => Some(t),
             Target::Param { track, .. } => track,
             Target::VideoFx { track, .. } | Target::Sampler { track, .. } => Some(track),
         }
@@ -94,10 +98,14 @@ pub enum SParam {
     FilterEnv,
     Detune,
     Drive,
+    FmAmount,
+    RingAmount,
+    WarpDrive,
+    Formant,
 }
 
 impl SParam {
-    pub const ALL: [SParam; 17] = [
+    pub const ALL: [SParam; 21] = [
         SParam::Volume,
         SParam::Pan,
         SParam::Pitch,
@@ -115,8 +123,12 @@ impl SParam {
         SParam::FilterEnv,
         SParam::Detune,
         SParam::Drive,
+        SParam::FmAmount,
+        SParam::RingAmount,
+        SParam::WarpDrive,
+        SParam::Formant,
     ];
-    pub const COUNT: usize = 17;
+    pub const COUNT: usize = 21;
 
     pub fn of(i: u8) -> Option<SParam> {
         Self::ALL.get(i as usize).copied()
@@ -143,6 +155,10 @@ impl SParam {
             SParam::FilterEnv => "Filter envelope",
             SParam::Detune => "Unison detune",
             SParam::Drive => "Drive",
+            SParam::FmAmount => "FM amount",
+            SParam::RingAmount => "Ring mod mix",
+            SParam::WarpDrive => "Note distortion",
+            SParam::Formant => "Formant (live voices)",
         }
     }
     /// Normalised 0..1 -> the parameter's own unit (dB, -1..1, semitones, Hz, ms, 0..1, cents).
@@ -161,7 +177,9 @@ impl SParam {
             SParam::PitchEnv => n * 96.0 - 48.0,
             SParam::FilterEnv => n * 16.0 - 8.0,
             SParam::Detune => n * n * 200.0,
-            SParam::Drive => n,
+            SParam::Drive | SParam::RingAmount | SParam::WarpDrive => n,
+            SParam::FmAmount => n * n * super::voicing::MOST_FM,
+            SParam::Formant => n * 48.0 - 24.0,
         }
     }
     pub fn to_norm(self, v: f64) -> f32 {
@@ -178,7 +196,9 @@ impl SParam {
             SParam::PitchEnv => (v + 48.0) / 96.0,
             SParam::FilterEnv => (v + 8.0) / 16.0,
             SParam::Detune => (v.max(0.0) / 200.0).sqrt(),
-            SParam::Drive => v,
+            SParam::Drive | SParam::RingAmount | SParam::WarpDrive => v,
+            SParam::FmAmount => (v.max(0.0) / super::voicing::MOST_FM).sqrt(),
+            SParam::Formant => (v + 24.0) / 48.0,
         };
         n.clamp(0.0, 1.0) as f32
     }
@@ -202,6 +222,10 @@ impl SParam {
             SParam::FilterEnv => s.filter_env.amount,
             SParam::Detune => s.unison.detune_cents,
             SParam::Drive => s.drive,
+            SParam::FmAmount => s.warp.fm,
+            SParam::RingAmount => s.warp.ring,
+            SParam::WarpDrive => s.warp.drive,
+            SParam::Formant => s.pitch.formant_shift as f64,
         }
     }
     /// Set the sampler's own value (the inverse of `base`; Pitch and Start have none).
@@ -223,6 +247,10 @@ impl SParam {
             SParam::FilterEnv => s.filter_env.amount = v,
             SParam::Detune => s.unison.detune_cents = v,
             SParam::Drive => s.drive = v,
+            SParam::FmAmount => s.warp.fm = v,
+            SParam::RingAmount => s.warp.ring = v,
+            SParam::WarpDrive => s.warp.drive = v,
+            SParam::Formant => s.pitch.formant_shift = v as f32,
         }
     }
     pub fn text(self, v: f64) -> String {
@@ -231,12 +259,13 @@ impl SParam {
             SParam::Pan => {
                 if v.abs() < 0.01 { "C".into() } else if v < 0.0 { format!("L{:.0}", -v * 100.0) } else { format!("R{:.0}", v * 100.0) }
             }
-            SParam::Pitch | SParam::PitchEnv => format!("{v:+.2} st"),
+            SParam::Pitch | SParam::PitchEnv | SParam::Formant => format!("{v:+.2} st"),
             SParam::FilterEnv => format!("{v:+.1} oct"),
             SParam::Detune => format!("{v:.0} c"),
             SParam::Cutoff => if v >= 1000.0 { format!("{:.2} kHz", v / 1000.0) } else { format!("{v:.0} Hz") },
-            SParam::Resonance | SParam::Sustain | SParam::Start | SParam::Drive => format!("{:.0}%", v * 100.0),
+            SParam::Resonance | SParam::Sustain | SParam::Start | SParam::Drive | SParam::RingAmount | SParam::WarpDrive => format!("{:.0}%", v * 100.0),
             SParam::Attack | SParam::Decay | SParam::Release | SParam::Glide => format!("{v:.0} ms"),
+            SParam::FmAmount => format!("{v:.2}"),
             SParam::VibratoDepth => format!("{v:.0} c"),
             SParam::VibratoRate => format!("{v:.2} Hz"),
         }

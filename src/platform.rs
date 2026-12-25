@@ -58,6 +58,16 @@ pub fn exe_name(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
+/// Bytes of memory programs can still take without others losing theirs, where the system says so.
+pub fn free_memory() -> Option<u64> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.trim().trim_end_matches("kB").trim().parse::<u64>().ok()?;
+    Some(kb << 10)
+}
+
 /// This thread's work can wait for the sound's and the window's (threads it starts too on Linux).
 pub fn low_priority() {
     #[cfg(target_os = "linux")]

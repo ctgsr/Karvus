@@ -10,6 +10,8 @@ use std::os::raw::c_int;
 
 /// WORLD's frame period (ms).
 pub const FRAME_MS: f64 = 5.0;
+/// WORLD's bands reach 4 kHz: slower sounds are left as they are.
+pub const MIN_RATE: u32 = 8000;
 
 pub struct Analysis {
     pub fs: u32,
@@ -93,16 +95,8 @@ fn sanitize(sp: &mut [Vec<f64>], ap: &mut [Vec<f64>]) {
 
 /// WORLD's synthesiser, `len` samples long.
 pub fn synthesize(f0: &[f64], sp: &mut [Vec<f64>], ap: &mut [Vec<f64>], fft: usize, fs: u32, len: usize) -> Vec<f64> {
-    let mut y = vec![0.0; len];
-    if f0.is_empty() || len == 0 {
-        return y;
-    }
-    let sp_p: Vec<*const f64> = sp.iter().map(|r| r.as_ptr()).collect();
-    let ap_p: Vec<*const f64> = ap.iter().map(|r| r.as_ptr()).collect();
-    unsafe {
-        w::Synthesis(f0.as_ptr(), f0.len() as c_int, sp_p.as_ptr(), ap_p.as_ptr(), fft as c_int, FRAME_MS, fs as c_int, len as c_int, y.as_mut_ptr());
-    }
-    y
+    let at: Vec<usize> = (0..f0.len()).collect();
+    synthesize_at(f0, &at, sp, ap, fft, fs, len)
 }
 
 /// The FFT size of WORLD's envelopes at a sample rate.
@@ -120,8 +114,12 @@ pub fn fft_size(fs: u32) -> usize {
 /// copy of every envelope.
 pub fn synthesize_at(f0: &[f64], at: &[usize], sp: &[Vec<f64>], ap: &[Vec<f64>], fft: usize, fs: u32, len: usize) -> Vec<f64> {
     let mut y = vec![0.0; len];
-    if f0.is_empty() || len == 0 || at.len() != f0.len() || sp.is_empty() {
+    if f0.is_empty() || len == 0 || at.len() != f0.len() || sp.is_empty() || ap.is_empty() {
         return y;
+    }
+    // WORLD reads the last two frames, so a single one is given twice
+    if let ([f], [i]) = (f0, at) {
+        return synthesize_at(&[*f; 2], &[*i; 2], sp, ap, fft, fs, len);
     }
     let row = |m: &[Vec<f64>]| -> Vec<*const f64> { at.iter().map(|i| m[(*i).min(m.len() - 1)].as_ptr()).collect() };
     let (sp_p, ap_p) = (row(sp), row(ap));
@@ -565,7 +563,7 @@ pub struct Tuned {
 /// Retunes mono audio to `target_hz`.
 pub fn tune(x: &[f32], fs: u32, target_hz: f64, s: &Settings) -> Tuned {
     let pass = || Tuned { audio: x.to_vec(), f0: None };
-    if (x.len() as f64) < 0.1 * fs as f64 || target_hz <= 0.0 {
+    if (x.len() as f64) < 0.1 * fs as f64 || fs < MIN_RATE || target_hz <= 0.0 {
         return pass();
     }
     let xd: Vec<f64> = x.iter().map(|v| *v as f64).collect();
@@ -630,7 +628,7 @@ pub fn tune(x: &[f32], fs: u32, target_hz: f64, s: &Settings) -> Tuned {
 /// Breathiness on its own: WORLD resynthesis at the sound's own pitch with the aperiodicity
 /// reshaped (`amount` 0..5, 1 = unchanged).
 pub fn breathe(x: &[f32], fs: u32, amount: f64, hf_bias: f64) -> Vec<f32> {
-    if (x.len() as f64) < 0.1 * fs as f64 || (amount - 1.0).abs() < 1e-9 {
+    if (x.len() as f64) < 0.1 * fs as f64 || fs < MIN_RATE || (amount - 1.0).abs() < 1e-9 {
         return x.to_vec();
     }
     let xd: Vec<f64> = x.iter().map(|v| *v as f64).collect();
@@ -659,6 +657,24 @@ mod tests {
 
     fn hz(x: &[f32], sr: u32) -> f32 {
         detect_hz(x, sr, &DetectSettings::default(), Summary::Median).unwrap()
+    }
+
+    /// Low rates and a single frame used to reach past WORLD's buffers.
+    #[test]
+    fn low_rates_and_one_frame_are_safe() {
+        for sr in [2000, 4000, 7999] {
+            let x = voice(sr, 0.5);
+            assert_eq!(tune(&x, sr, 220.0, &Settings::default()).audio, x);
+            assert_eq!(breathe(&x, sr, 3.0, 0.0), x);
+        }
+        for sr in [8000, 11025, 16000] {
+            let x: Vec<f64> = voice(sr, 0.5).iter().map(|v| *v as f64).collect();
+            let (a, b) = (analyze(&x, sr), analyze(&x, sr));
+            assert!(a.f0.iter().chain(a.ap.iter().flatten()).all(|v| v.is_finite()));
+            assert_eq!((&a.f0, &a.ap), (&b.f0, &b.ap), "{sr}");
+            let y = synthesize_at(&[200.0], &[20], &a.sp, &a.ap, a.fft, sr, 30);
+            assert!(y.len() == 30 && y.iter().all(|v| v.is_finite()));
+        }
     }
 
     #[test]

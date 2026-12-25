@@ -200,7 +200,7 @@ impl Page {
             Page::Pitch => "How flatten works, and the pitch engine's settings",
             Page::Stretch => "The stretch engine's settings",
             Page::Envelopes => "The shape of volume, pitch and filter over each note",
-            Page::Voices => "Unison, how a glide moves, how many notes",
+            Page::Voices => "Unison, FM / ring modulation / distortion of each note, how a glide moves",
             Page::Motion => "Vibrato and scratch",
             Page::Sample => "Fades, channels, velocity, random differences, clean-up, finding the root",
             Page::Syllables => "Numbered parts of the sample that notes can pick",
@@ -213,7 +213,7 @@ impl Page {
             Page::Pitch => s.flatten,
             Page::Stretch => s.stretch.mode != StretchMode::Off,
             Page::Envelopes => s.pitch_env.on || s.filter_env.on,
-            Page::Voices => s.unison.count() > 1,
+            Page::Voices => s.unison.count() > 1 || s.warp.active(),
             Page::Motion => s.vibrato.on || s.scratch.on,
             Page::Sample => s.chance != Default::default() || s.fade_in > 0.0 || s.fade_out > 0.0 || s.channels != Channels::Stereo || s.prep.cleanup.active(),
             Page::Syllables => !s.syllables.is_empty(),
@@ -226,7 +226,7 @@ impl Page {
             Page::Pitch => &[Card::Flatten, Card::PitchOptions],
             Page::Stretch => &[Card::StretchOptions],
             Page::Envelopes => &[Card::VolumeEnv, Card::PitchEnv, Card::FilterEnv],
-            Page::Voices => &[Card::Unison, Card::Glide],
+            Page::Voices => &[Card::Unison, Card::Warp, Card::Glide],
             Page::Motion => &[Card::Vibrato, Card::Scratch],
             Page::Sample => &[Card::Sample, Card::Cleanup, Card::Chance, Card::Follow, Card::Root],
             Page::Syllables => &[Card::Syllables],
@@ -245,6 +245,7 @@ enum Card {
     Cleanup,
     Root,
     Unison,
+    Warp,
     Glide,
     Vibrato,
     Scratch,
@@ -269,7 +270,9 @@ fn draw_card(ui: &mut Ui, c: Card, s: &mut Sampler, conv: OctaveConvention, sid:
         Card::PitchOptions => module(ui, "PITCH ENGINE", |ui| pitch_params(ui, &mut s.settings, sid)),
         Card::StretchOptions => module(ui, "STRETCH ENGINE", |ui| {
             stretch_quick(ui, s);
-            stretch_params(ui, s, sid);
+            if s.settings.live().is_none() {
+                stretch_params(ui, s, sid);
+            }
         }),
         Card::VolumeEnv => module(ui, "VOLUME ENVELOPE", |ui| {
             // (as tall as the part of the tab that is in view)
@@ -281,9 +284,10 @@ fn draw_card(ui: &mut Ui, c: Card, s: &mut Sampler, conv: OctaveConvention, sid:
         Card::Cleanup => cleanup_module(ui, &mut s.settings),
         Card::Root => root_module(ui, s, conv, sid, df),
         Card::Unison => unison_module(ui, &mut s.settings),
+        Card::Warp => warp_module(ui, &mut s.settings),
         Card::Glide => glide_module(ui, &mut s.settings),
-        Card::Vibrato => vibrato_module(ui, &mut s.settings, sid),
-        Card::Scratch => scratch_module(ui, &mut s.settings, sid),
+        Card::Vibrato => vibrato_module(ui, &mut s.settings.vibrato, sid, true),
+        Card::Scratch => scratch_module(ui, &mut s.settings.scratch, sid, "note"),
         Card::Sample => sample_module(ui, &mut s.settings),
         Card::Follow => follow_module(ui, &mut s.settings),
         Card::Chance => chance_module(ui, &mut s.settings),
@@ -338,7 +342,7 @@ pub(super) fn panel(app: &mut App, ui: &mut Ui, tid: u64, sid: u64) {
     let conv = app.convention;
     let mut df = Deferred::default();
     let col = app.daw.project.track(tid).map(|t| track_color(t.color)).unwrap_or(pal::accent());
-    let held: Vec<u8> = app.daw.held_live.iter().filter(|(t, _)| *t == tid).map(|(_, k)| *k).collect();
+    let held: Vec<u8> = app.daw.held_live.iter().filter(|h| h.0 == tid).map(|h| h.1).collect();
     let (act, changed) = {
         let Some(main) = app.daw.project.track_mut(tid).and_then(|t| t.instruments.iter_mut().find(|x| x.id == sid)).and_then(|x| x.sampler_mut()) else { return };
         body(ui, main, col, conv, sid, &held, &mut df)
@@ -497,6 +501,7 @@ fn wide(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention, sid:
                     pitch_options(ui, &mut s.settings, sid);
                 });
                 if full {
+                    warp_module(ui, &mut s.settings);
                     cleanup_module(ui, &mut s.settings);
                     root_module(ui, s, conv, sid, df);
                     sample_module(ui, &mut s.settings);
@@ -906,6 +911,7 @@ fn stretch_params(ui: &mut Ui, s: &mut Sampler, sid: u64) {
 
 /// Stretch, its engine and all of that engine's settings.
 fn stretch_group(ui: &mut Ui, s: &mut Sampler, sid: u64) {
+    let live = s.settings.live().is_some();
     let x = &mut s.settings.stretch;
     ui.horizontal(|ui| {
         title(ui, "STRETCH");
@@ -917,6 +923,10 @@ fn stretch_group(ui: &mut Ui, s: &mut Sampler, sid: u64) {
         stretch_quick(ui, s);
     });
     let x = &mut s.settings.stretch;
+    if live {
+        ui.add(egui::Label::new(RichText::new("The live pitch engine stretches too: nothing is rendered.").small().color(pal::text_dim())).wrap());
+        return;
+    }
     ui.add_enabled_ui(x.mode != StretchMode::Off, |ui| {
         title(ui, "ENGINE");
         engine_menu(ui, "sengine", &mut x.engine.algo, STRETCH);
@@ -1700,7 +1710,7 @@ fn root_module(ui: &mut Ui, s: &mut Sampler, conv: OctaveConvention, sid: u64, d
             ui.label("to");
             ui.add(egui::DragValue::new(&mut st.pitch.detect.max_hz).range(50.0..=8000.0).suffix(" Hz"));
         });
-        if st.pitch.algo != PitchAlgo::Resample {
+        if st.pitch.algo != PitchAlgo::Resample && st.live().is_none() {
             let mut u = (st.unrendered == Unrendered::Resample) as usize;
             ui.label(RichText::new("Keys render in the background; until then they").small().color(pal::text_dim()));
             if combo(ui, &format!("sunr{sid}"), &mut u, &["Stay silent", "Preview with resampling"]) {
@@ -1724,6 +1734,10 @@ const PITCH: Engines<PitchAlgo> = &[
         (PitchAlgo::Spectral, "Spectral", "A phase vocoder with formant control"),
         (PitchAlgo::Harmonic, "Harmonic shift", "Pitched sounds: sharp harmonics"),
         (PitchAlgo::ZeroPadded, "Zero-padded vocoder", "Smooth, noise left alone"),
+    ]),
+    ("LIVE VOICE", &[
+        (PitchAlgo::LiveGrains, "Live: grains", "Plays every key at once, nothing to render. Slides, glide and vibrato change the pitch only; the words keep their speed"),
+        (PitchAlgo::LiveFilter, "Live: source + filter", "Plays every key at once. The voice's buzz at a new pitch through the same throat: smooth far away, a little synthetic"),
     ]),
     ("VOICE", &[
         (PitchAlgo::VoiceClear, "Keep consonants", "Rubber Band on what has a pitch; s, t and breath stay as they were, so words are clear"),
@@ -1992,6 +2006,31 @@ fn unison_module(ui: &mut Ui, st: &mut SamplerSettings) {
     });
 }
 
+/// Modulator speeds that stay in tune, or don't.
+fn times(ui: &mut Ui, v: &mut f64, default: f64, name: &str) -> egui::Response {
+    knob(ui, v, 0.0, 16.0, default, false, name, |v| format!("×{v:.2}"))
+}
+
+fn warp_module(ui: &mut Ui, st: &mut SamplerSettings) {
+    module(ui, "NOTE WARP  (each note by itself)", |ui| {
+        let w = &mut st.warp;
+        ui.horizontal(|ui| {
+            let r = knob(ui, &mut w.fm, 0.0, crate::daw::voicing::MOST_FM, 0.0, false, "FM", |v| SParam::FmAmount.text(v)).hint("Frequency modulation by a sine that follows the note: from a shimmer to bells and growls");
+            automatable(ui, &r, SParam::FmAmount);
+            times(ui, &mut w.fm_ratio, 1.0, "Speed").hint("The modulator's pitch, times the note's. Whole numbers stay in tune");
+            knob(ui, &mut w.fm_decay_ms, 0.0, 3000.0, 0.0, false, "Falls in", |v| if v < 1.0 { "Stays".into() } else { format!("{v:.0}ms") }).hint("The modulation fades away over each note, for plucks and bells");
+        });
+        ui.horizontal(|ui| {
+            let r = knob(ui, &mut w.ring, 0.0, 1.0, 0.0, false, "Ring", pct).hint("Ring modulation by a sine that follows the note");
+            automatable(ui, &r, SParam::RingAmount);
+            times(ui, &mut w.ring_ratio, 1.5, "Speed").hint("The sine's pitch, times the note's");
+            let r = knob(ui, &mut w.drive, 0.0, 1.0, 0.0, false, "Distort", pct).hint("Distortion of each note before a chord comes together, so chords stay clear");
+            automatable(ui, &r, SParam::WarpDrive);
+            choice(ui, "warpshape", 64.0, &mut w.shape, &crate::daw::voicing::WarpShape::ALL, crate::daw::voicing::WarpShape::label, crate::daw::voicing::WarpShape::hint);
+        });
+    });
+}
+
 fn syllable_module(ui: &mut Ui, s: &mut Sampler, sid: u64) {
     let sample = s.sample.clone();
     let st = &mut s.settings;
@@ -2029,9 +2068,9 @@ fn syllable_module(ui: &mut Ui, s: &mut Sampler, sid: u64) {
     });
 }
 
-fn vibrato_module(ui: &mut Ui, st: &mut SamplerSettings, sid: u64) {
+/// (`auto`: its knobs can be automated, which a clip's can't.)
+pub(super) fn vibrato_module(ui: &mut Ui, v: &mut voicemod::Vibrato, sid: u64, auto: bool) {
     use voicemod::{Shape, SYNC_DIVISIONS};
-    let v = &mut st.vibrato;
     module(ui, "VIBRATO  (turntable wobble)", |ui| {
         ui.horizontal(|ui| {
             let l = if v.on { "On" } else { "Off" };
@@ -2051,10 +2090,14 @@ fn vibrato_module(ui: &mut Ui, st: &mut SamplerSettings, sid: u64) {
         ui.add_enabled_ui(v.on, |ui| {
             ui.horizontal(|ui| {
                 let r = knob(ui, &mut v.depth_cents, 0.0, 1200.0, 50.0, false, "Depth", |x| format!("{x:.0}c"));
-                automatable(ui, &r, SParam::VibratoDepth);
+                if auto {
+                    automatable(ui, &r, SParam::VibratoDepth);
+                }
                 if v.sync_beats <= 0.0 {
                     let r = knob(ui, &mut v.rate_hz, 0.1, 20.0, 5.5, true, "Rate", |x| format!("{x:.1}Hz"));
+                    if auto {
                     automatable(ui, &r, SParam::VibratoRate);
+                }
                 }
                 knob(ui, &mut v.phase, 0.0, 1.0, 0.0, false, "Phase", |x| format!("{:.0}°", x * 360.0));
                 knob(ui, &mut v.delay_ms, 0.0, 2000.0, 0.0, false, "Delay", |x| format!("{x:.0}ms"));
@@ -2063,10 +2106,10 @@ fn vibrato_module(ui: &mut Ui, st: &mut SamplerSettings, sid: u64) {
     });
 }
 
-fn scratch_module(ui: &mut Ui, st: &mut SamplerSettings, sid: u64) {
+/// (`what` it runs over: a note or a clip.)
+pub(super) fn scratch_module(ui: &mut Ui, sc: &mut voicemod::Scratch, sid: u64, what: &str) {
     use voicemod::{Edge, TimeMode, SCRATCH_MAX_RATE};
-    let sc = &mut st.scratch;
-    module(ui, "SCRATCH  (speed over the note)", |ui| {
+    module(ui, &format!("SCRATCH  (speed over the {what})"), |ui| {
         ui.horizontal(|ui| {
             let l = if sc.on { "On" } else { "Off" };
             ui.toggle_value(&mut sc.on, l);
@@ -2134,7 +2177,7 @@ fn scratch_module(ui: &mut Ui, st: &mut SamplerSettings, sid: u64) {
             }
         });
         ui.data_mut(|d| d.insert_temp(sel_id, sel));
-        ui.label(RichText::new(format!("Speed (1 = normal, below 0 = backwards) over {}. The video scrubs along.", match sc.time { TimeMode::Note => "the note", TimeMode::Seconds => "seconds", TimeMode::Beats => "beats" })).small().color(pal::text_dim()));
+        ui.label(RichText::new(format!("Speed (1 = normal, below 0 = backwards) over {}. The video scrubs along.", match sc.time { TimeMode::Note => format!("the {what}"), TimeMode::Seconds => "seconds".into(), TimeMode::Beats => "beats".into() })).small().color(pal::text_dim()));
     });
 }
 
@@ -2276,23 +2319,23 @@ fn apply_deferred(app: &mut App, ui: &mut Ui, tid: u64, sid: u64, df: Deferred) 
     // audition (whole rack of the track)
     let down = ui.input(|i| i.pointer.primary_down());
     let kb_held = ui.input(|i| crate::ui::keyboard::KEYMAP.iter().any(|(k, _)| i.key_down(*k)));
-    let mouse_keys: Vec<(u64, u8)> = app.daw.held_live.iter().filter(|(t, _)| *t == tid).copied().collect();
+    let mouse_keys: Vec<(u64, u8, f64)> = app.daw.held_live.iter().filter(|h| h.0 == tid).copied().collect();
     if let Some(k) = df.audition {
         if !kb_held {
-            for (t, old) in mouse_keys.iter().filter(|(_, o)| *o != k) {
-                app.daw.live_note(*t, *old, false);
+            for (t, _, old) in mouse_keys.iter().filter(|h| h.1 != k) {
+                app.daw.live_pitch(*t, *old, false);
             }
-            app.daw.held_live.retain(|(t, o)| *t != tid || *o == k);
+            app.daw.held_live.retain(|h| h.0 != tid || h.1 == k);
         }
-        if !app.daw.held_live.contains(&(tid, k)) {
+        if !app.daw.held_live.iter().any(|h| (h.0, h.1) == (tid, k)) {
             app.daw.live_note(tid, k, true);
-            app.daw.held_live.push((tid, k));
+            app.daw.held_live.push((tid, k, k as f64));
         }
     } else if !down && !kb_held && !mouse_keys.is_empty() {
-        for (t, k) in mouse_keys {
-            app.daw.live_note(t, k, false);
+        for (t, _, p) in mouse_keys {
+            app.daw.live_pitch(t, p, false);
         }
-        app.daw.held_live.retain(|(t, _)| *t != tid);
+        app.daw.held_live.retain(|h| h.0 != tid);
     }
 }
 
@@ -2576,7 +2619,7 @@ mod tests {
     #[test]
     fn everything_at_once_when_big() {
         let b = Bench::new(vec2(1900.0, 960.0));
-        for l in ["VOLUME ENVELOPE", "PITCH ENVELOPE", "CLEAN-UP", "UNISON", "FILTER FOLLOWS", "SAMPLE"] {
+        for l in ["VOLUME ENVELOPE", "PITCH ENVELOPE", "CLEAN-UP", "UNISON", "NOTE WARP  (each note by itself)", "FILTER FOLLOWS", "SAMPLE"] {
             b.find(l);
             assert_eq!(b.labels.iter().filter(|x| x.0 == l).count(), 1, "{l}");
         }

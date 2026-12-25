@@ -5,7 +5,7 @@
 use crate::presets::merge;
 use super::song;
 use crate::daw::project::{ClipData, InstKind, Note, TrackKind};
-use crate::daw::DawState;
+use crate::daw::{ChainAt, DawState};
 use crate::plugins::PluginRef;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -41,14 +41,24 @@ fn track_arg() -> Value {
 fn notes_arg() -> Value {
     json!({
         "type": "array",
-        "description": "Notes. key: MIDI number or a name like C5 (middle C is C5 by default, as in FL Studio), F#4, Bb3. start and length are in beats (quarter notes) from the clip start; velocity 1-127 (default 100); sub: which sample of a sampler plays it (0 = the main sample, 1.. = its sub-samplers, as get_project lists them; default 0).",
+        "description": "Notes. key: MIDI number or a name like C5 (middle C is C5 by default, as in FL Studio), F#4, Bb3. start and length are in beats (quarter notes) from the clip start; velocity 1-127 (default 100); sub: which sample of a sampler plays it (0 = the main sample, 1.. = its sub-samplers, as get_project lists them; default 0). The exact pitch, all optional: pitch (instead of key and tune: a MIDI number with a fraction, 60.39) or tune (cents above key, -100 to 100); curve: how the pitch moves, points {at (beats from the note's start), semitones (from its pitch), bend (-1 to 1, how curved the way to the next point is)}; vibrato {depth (cents), rate (Hz, or waves a beat with synced: true), delay, fade (beats)}; pressure, slide (0 to 1) and pan (-1 to 1): curves of points {at, value, bend} that instruments follow while the note sounds (in the Sampler: loudness, the filter with 0.5 as set, and place); mute: it stays silent; release: how fast its key is let go, 1-127; articulation: number of one of the track's articulations (set_articulations), 0 or left out: as the note before.",
         "items": { "type": "object", "properties": {
             "key": { "type": ["integer", "string"] },
             "start": { "type": "number" },
             "length": { "type": "number" },
             "velocity": { "type": "integer" },
-            "sub": { "type": "integer" }
-        }, "required": ["key", "start", "length"] }
+            "sub": { "type": "integer" },
+            "pitch": { "type": "number" },
+            "tune": { "type": "number" },
+            "curve": { "type": "array", "items": { "type": "object", "properties": { "at": { "type": "number" }, "semitones": { "type": "number" }, "bend": { "type": "number" } }, "required": ["at", "semitones"] } },
+            "pressure": { "type": "array", "items": { "type": "object" } },
+            "slide": { "type": "array", "items": { "type": "object" } },
+            "pan": { "type": "array", "items": { "type": "object" } },
+            "mute": { "type": "boolean" },
+            "release": { "type": "integer" },
+            "articulation": { "type": "integer" },
+            "vibrato": { "type": "object", "properties": { "depth": { "type": "number" }, "rate": { "type": "number" }, "synced": { "type": "boolean" }, "delay": { "type": "number" }, "fade": { "type": "number" } } }
+        }, "required": ["start", "length"] }
     })
 }
 
@@ -86,8 +96,106 @@ pub fn all() -> &'static [Tool] {
         },
         Tool { name: "get_notes", description: "The notes of a MIDI clip (key as MIDI number and name, start / length in beats, velocity).", schema: || obj(json!({ "clip": { "type": "integer" } }), &["clip"]), run: get_notes, edits: false },
         Tool {
+            name: "shape_notes",
+            description: "Give notes of a MIDI clip a ready-made pitch movement: Scoop (slide up into the note), Fall (drop at its end), Glide to next (slide to the next note's pitch), Flatten (take curve and vibrato away), Simplify (fewer points). notes: which ones, by index from get_notes (default all). For any other curve use curve and vibrato in set_notes.",
+            schema: || obj(json!({ "clip": { "type": "integer" }, "shape": { "type": "string", "enum": ["Scoop", "Fall", "Glide to next", "Flatten", "Simplify"] }, "notes": { "type": "array", "items": { "type": "integer" } } }), &["clip", "shape"]),
+            run: super::pitch::shape_notes,
+            edits: true,
+        },
+        Tool {
+            name: "set_lane",
+            description: "Set a controller's curve over a MIDI clip's pattern (all its linked copies). lane: a controller number 0-127, \"pressure\" or \"wheel\" (the pitch wheel, 0.5 is its middle). points: {at (beats from the pattern's start), value 0-1, bend (-1 to 1, how curved the way to the next point is)}; an empty list removes it. The Sampler follows 7, 10, 11 and the wheel, plugins what they know.",
+            schema: || obj(json!({ "clip": { "type": "integer" }, "lane": { "type": ["integer", "string"] }, "points": { "type": "array", "items": { "type": "object" } } }), &["clip", "lane", "points"]),
+            run: super::pitch::set_lane,
+            edits: true,
+        },
+        Tool {
+            name: "set_articulations",
+            description: "The ways of playing a track's instruments switch between, replacing its list: each a name and the key that is pressed for it (number or name), or cc and value. Notes ask for one by its number (from 1) in articulation.",
+            schema: || obj(json!({ "track": track_arg(), "articulations": { "type": "array", "items": { "type": "object", "properties": { "name": { "type": "string" }, "key": { "type": ["integer", "string"] }, "cc": { "type": "integer" }, "value": { "type": "integer" } }, "required": ["name"] } } }), &["track", "articulations"]),
+            run: super::pitch::set_articulations,
+            edits: true,
+        },
+        Tool {
+            name: "save_point",
+            description: "Save points A to H of a MIDI clip's pattern (its notes and lanes). action: save, load (put it back into the pattern), clear, or play: this copy of the pattern plays that version (point null: the pattern as it is). Without an action: which there are.",
+            schema: || obj(json!({ "clip": { "type": "integer" }, "point": { "type": ["string", "null"] }, "action": { "type": "string", "enum": ["save", "load", "clear", "play"] } }), &["clip"]),
+            run: super::pitch::save_point,
+            edits: true,
+        },
+        Tool {
+            name: "list_scales",
+            description: "Scales by name: modes, ragas, maqams, makams, gamelan, temperament scales and more. search: words of a name or group (Maqam, Makam, Ragas, Pentatonic, Gamelan, Temperaments…); edo: only those of one tuning. Gives name, other names, group, edo and steps. Use a name as the scale of set_project or of ChangeScale.",
+            schema: || obj(json!({ "search": { "type": "string" }, "edo": { "type": "integer" } }), &[]),
+            run: super::pitch::list_scales,
+            edits: false,
+        },
+        Tool {
+            name: "find_chords",
+            description: "The chords in a MIDI clip (from, to in the pattern's beats, name), the keys its notes fit best, and chords that may come next in the song's key.",
+            schema: || obj(json!({ "clip": { "type": "integer" }, "sevenths": { "type": "boolean" } }), &["clip"]),
+            run: super::pitch::find_chords,
+            edits: false,
+        },
+        Tool {
+            name: "place_chord",
+            description: "Put a chord into a MIDI clip. chord: a symbol like Am7, F#m7b5, G/B; or chord \"triad\", \"seventh\" or \"ninth\" with root (key number or name): stacked thirds of the song's scale. octave: 5 (default) has middle C. arp: up, down or updown, at rate beats a note; strum: beats between the notes.",
+            schema: || obj(json!({ "clip": { "type": "integer" }, "chord": { "type": "string" }, "start": { "type": "number" }, "length": { "type": "number" }, "root": { "type": ["integer", "string"] }, "octave": { "type": "integer" }, "inversion": { "type": "integer" }, "bass": { "type": "boolean" }, "open": { "type": "boolean" }, "arp": { "type": "string", "enum": ["up", "down", "updown"] }, "rate": { "type": "number" }, "strum": { "type": "number" }, "velocity": { "type": "integer" } }), &["clip", "chord", "start", "length"]),
+            run: super::pitch::place_chord,
+            edits: true,
+        },
+        Tool {
+            name: "retune",
+            description: "What pitch the rows of the piano roll sound at; the notes stay as written. a4: reference in Hz (440). scl: path of a Scala scale file, kbm: a keyboard mapping for it; the song gets as many rows to the octave as the scale has notes. just: pure ratios while it plays, off, 5, 7 or 11 (the highest prime), over: bass (the lowest note that sounds) or key. equal: true drops a scale from a file. bake: true writes the pitches into the notes and turns retuning off. Without arguments: how it is.",
+            schema: || obj(json!({ "a4": { "type": "number" }, "scl": { "type": "string" }, "kbm": { "type": "string" }, "just": { "type": ["string", "integer"] }, "over": { "type": "string", "enum": ["bass", "key"] }, "equal": { "type": "boolean" }, "bake": { "type": "boolean" } }), &[]),
+            run: super::pitch::retune,
+            edits: true,
+        },
+        Tool {
+            name: "set_behind_notes",
+            description: "What lies behind the notes of the piano roll. layers: the whole list of spectra of audio tracks, each { track, on, look: Soft | Sharp | Ridges, hue (degrees), strength (0..1), depth (dB), shift_ms, cents }. picture: { path, opacity, with_notes, start (song beat), beats, low, high (keys) } or null for none. Without arguments: how it is.",
+            schema: || obj(json!({ "layers": { "type": "array", "items": { "type": "object" } }, "picture": { "type": ["object", "null"] } }), &[]),
+            run: super::pitch::set_behind,
+            edits: true,
+        },
+        Tool {
+            name: "make_notes",
+            description: "Make notes in a MIDI clip with a formula or a small script (as in the piano roll's Formula panel). formula: the pitch for every x (beats; n = grid step, p = 0..1), as steps of the song's scale from the root (degrees: false for semitones); a list is a chord, none a rest, a ? b : c a condition; glide: true makes long notes with pitch curves instead of one per grid step. script: variables, lists, for i in 0..8 { }, while, if / else, fn; note(start, pitch, length, velocity), then bend(t, semitones), press, slide, pan (t, value) for that note; scale(i), snap(p), rand(), rand(a, b), seed(s), choose(list), euclid(step, hits, steps); the clip's (selected) notes as count, start(i), pitch(i), length(i), vel(i); clip, bar, grid, root. slider(\"Name\", lo, hi, usual) takes its value from sliders. Replaces the clip's notes unless add is true.",
+            schema: || obj(json!({ "clip": { "type": "integer" }, "formula": { "type": "string" }, "script": { "type": "string" }, "glide": { "type": "boolean" }, "degrees": { "type": "boolean" }, "add": { "type": "boolean" }, "sliders": { "type": "object" }, "grid": { "type": "number", "description": "beats" } }), &["clip"]),
+            run: super::pitch::make_notes,
+            edits: true,
+        },
+        Tool {
+            name: "set_triggers",
+            description: "Trigger mode of an instrument track: keys played by hand start stretches of a clip's pattern. clip: the pattern whose stretches to set (triggers replaces its list: key 0..127 or a note name, from and len in pattern beats, hold: only while held (else once through), looped: round and round); on, mono (one at a time) and sync (start on multiples of these beats, 0 = at once) set the clip's track.",
+            schema: || obj(json!({ "clip": { "type": "integer" }, "triggers": { "type": "array", "items": { "type": "object" } }, "on": { "type": "boolean" }, "mono": { "type": "boolean" }, "sync": { "type": "number" } }), &["clip"]),
+            run: super::pitch::set_triggers,
+            edits: true,
+        },
+        Tool {
+            name: "export_midi",
+            description: "Write a MIDI clip as a .mid file. mpe (default true): each note on a channel of its own with its exact pitch, curves and expression; false: plain notes at the nearest keys.",
+            schema: || obj(json!({ "clip": { "type": "integer" }, "path": { "type": "string" }, "mpe": { "type": "boolean" } }), &["clip", "path"]),
+            run: super::pitch::export_midi,
+            edits: false,
+        },
+        Tool {
+            name: "fit_to_tuning",
+            description: "Move the notes of MIDI clips to the nearest steps of the song's tuning (set_project edo). Their curves stay.",
+            schema: || obj(json!({ "clips": { "type": "array", "items": { "type": "integer" } } }), &["clips"]),
+            run: super::pitch::fit_to_tuning,
+            edits: true,
+        },
+        Tool {
+            name: "trace_pitch",
+            description: "Write the voice in an audio clip (one voice, not a mix) as notes that follow its pitch, slides and vibrato included, on a new track or on track. strictness 0-1 (default 0.5: higher takes only clear pitches), detail 0-1 (default 0.5: how closely the curves follow), fit: put the notes on the song's scale and tuning. With the window open it runs in the background and answers with its progress: call again with the same clip until status is done. cancel: true stops it.",
+            schema: || obj(json!({ "clip": { "type": "integer" }, "track": track_arg(), "strictness": { "type": "number" }, "detail": { "type": "number" }, "fit": { "type": "boolean" }, "cancel": { "type": "boolean" } }), &["clip"]),
+            run: super::pitch::trace_pitch,
+            edits: true,
+        },
+        Tool {
             name: "transform_notes",
-            description: "Run a piano-roll note tool on MIDI clips (all their notes), as one undo step. Tools: Quantize, Humanize, Strum, Flam, Arpeggiate, Chop, Velocity, Length, Reverse, Mirror, Meter (time signature: From / To like \"4/4\" and \"3/4\", Mode \"Drop / repeat a beat\" or \"Squeeze / stretch bars\", Beat: 0 = the last, \"Set the song's signature\"), Swing (Rate 1/8 1/16 1/32, From / To in %: 50 straight, 66 triplet shuffle; From 66 To 50 straightens), Stretch (Amount %: 200 half time, 50 double time), ChangeScale (From key, From scale, To key, To scale: e.g. C Major to A \"Natural minor\"). params maps a parameter name to a number, or to a choice's label; leave one out for its default. Meter and Stretch move the clips too.",
+            description: "Run a piano-roll note tool on MIDI clips (all their notes), as one undo step. Tools: Quantize, Humanize, Strum, Flam, Arpeggiate, Chop, Velocity, Length, Reverse, Mirror, Meter (time signature: From / To like \"4/4\" and \"3/4\", Mode \"Drop / repeat a beat\" or \"Squeeze / stretch bars\", Beat: 0 = the last, \"Set the song's signature\"), Swing (Rate 1/8 1/16 1/32, From / To in %: 50 straight, 66 triplet shuffle; From 66 To 50 straightens), Stretch (Amount %: 200 half time, 50 double time), ChangeScale (From key, From scale, To key, To scale: e.g. C Major to A \"Natural minor\"), Lfo (waves on Pitch, Pressure, Slide or Pan: On, Shape Sine | Triangle | Saw up | Saw down | Square | Random | Pluck, Waves a beat, Speed at the end %, Depth %, Pitch range st, Depth at the start %, Depth at the end %, Middle %, Phase %, Seed; Shape Drawn takes Point 1 to Point 16, -100 to 100; running it again changes the LFO that is there), Join (Longest gap, Glide: notes that follow each other become one), Repeat (Times, Steps each time), Unison (Voices, Detune cents, Width %, Level %), Transform (Intervals %, Tilt st, Move steps, Lines %, Stay in the key), Timing (Shift ms, Longer ms, Speed up -1 to 1), Ramp (On, From %, To %, Curve, Over \"The phrase\" or \"Every note\", Pitch range), Polish (Pull to the note %, Wobble %, Faster than ms, Simplify cents), Bake (vibrato into points), Steps (A note for \"Every key passed\" or \"Every step\", Rate, Shortest ms, In the key), Voicing (Inversion, Drop, Open, Near the chord before), Glide (Beats, Curve, Longest gap: the voices of each chord slide to the next), Just (Ratios, Over \"The bass\" or \"The key\", Amount %). params maps a parameter name to a number, or to a choice's label; leave one out for its default. Meter and Stretch move the clips too.",
             schema: || obj(json!({ "clips": { "type": "array", "items": { "type": "integer" }, "description": "MIDI clip ids" }, "tool": { "type": "string" }, "params": { "type": "object" } }), &["clips", "tool"]),
             run: transform_notes,
             edits: true,
@@ -200,7 +308,7 @@ pub fn all() -> &'static [Tool] {
         },
         Tool {
             name: "set_sampler",
-            description: "Change a sampler's settings: settings is an object with the fields to change, as get_sampler shows them (nested objects merge), e.g. {\"flatten\": true, \"loop_mode\": \"PingPong\", \"loop_start\": 0.3, \"loop_end\": 0.8, \"release_ms\": 80}. sub: 0 = the main sample (default), 1.. = a sub-sampler, \"all\" = every one. preset: start from a sampler preset by name (a wrong name lists them); settings then change it. stretch: {mode: Off | Amount (amount times as long) | Beats (beats long, follows the tempo) | Note (as long as each note), engine: {algo, …}}: the pitch stays and the video follows. Stretch algos: Resample, Ola, Wsola, PhaseVocoder, PhaseLocked, PvTransient, PaulStretch, Granular, RubberBand, Psola, Cyclic (old hardware), HitsTone, MultiRes, Slices, VoiceWorld, VoiceGrains, VoiceSpeech (vowels stretch, consonants stay short). Pitch algos: Resample, StretchResample, Psola, Spectral, FrequencyShift, RubberBand, Harmonic, ZeroPadded, and for voices VoiceWorld, VoiceHarmonics, VoiceFilter, VoiceClear (consonants left alone). glide_mode: Off | Always | Sounding | Overlap, glide_shape: Smooth | EvenTime | EvenSpeed, glide_ms; mono with legato carries on through the sample. hold_ms; pitch_env (amount in semitones) and filter_env (octaves): {on, amount, attack_ms, decay_ms, sustain, release_ms}. unison {voices 1-8, detune_cents, width}, chance {pitch_cents, start_ms, volume_db, pan} (random per note), drive (0-1), loop_fade (0-0.5 of the loop), loop_exit (letting go plays the end), fade_in / fade_out (shares of the region), channels: Stereo | Mono | Left | Right | Swap | Sides. Settings that change the rendered sound (flatten, pitch engine, region…) re-render in the background.",
+            description: "Change a sampler's settings: settings is an object with the fields to change, as get_sampler shows them (nested objects merge), e.g. {\"flatten\": true, \"loop_mode\": \"PingPong\", \"loop_start\": 0.3, \"loop_end\": 0.8, \"release_ms\": 80}. sub: 0 = the main sample (default), 1.. = a sub-sampler, \"all\" = every one. preset: start from a sampler preset by name (a wrong name lists them); settings then change it. stretch: {mode: Off | Amount (amount times as long) | Beats (beats long, follows the tempo) | Note (as long as each note), engine: {algo, …}}: the pitch stays and the video follows. Stretch algos: Resample, Ola, Wsola, PhaseVocoder, PhaseLocked, PvTransient, PaulStretch, Granular, RubberBand, Psola, Cyclic (old hardware), HitsTone, MultiRes, Slices, VoiceWorld, VoiceGrains, VoiceSpeech (vowels stretch, consonants stay short). Pitch algos: Resample, StretchResample, Psola, Spectral, FrequencyShift, RubberBand, Harmonic, ZeroPadded, and for voices VoiceWorld, VoiceHarmonics, VoiceFilter, VoiceClear (consonants left alone), and LiveGrains or LiveFilter: played without rendering, slides, glide and vibrato change the pitch only. glide_mode: Off | Always | Sounding | Overlap, glide_shape: Smooth | EvenTime | EvenSpeed, glide_ms; mono with legato carries on through the sample. hold_ms; pitch_env (amount in semitones) and filter_env (octaves): {on, amount, attack_ms, decay_ms, sustain, release_ms}. unison {voices 1-8, detune_cents, width}, chance {pitch_cents, start_ms, volume_db, pan} (random per note), drive (0-1), warp (each note by itself, before a chord comes together: fm 0-12, fm_ratio times the note, fm_decay_ms, ring 0-1, ring_ratio, drive 0-1, shape: Warm | Clip | Fold | Crush), loop_fade (0-0.5 of the loop), loop_exit (letting go plays the end), fade_in / fade_out (shares of the region), channels: Stereo | Mono | Left | Right | Swap | Sides. Settings that change the rendered sound (flatten, pitch engine, region…) re-render in the background.",
             schema: || obj(json!({ "track": track_arg(), "instrument": { "type": "integer" }, "sub": { "type": ["integer", "string"] }, "settings": { "type": "object" }, "preset": { "type": "string" } }), &["track"]),
             run: set_sampler,
             edits: true,
@@ -234,10 +342,31 @@ pub fn all() -> &'static [Tool] {
             edits: true,
         },
         Tool {
+            name: "set_soundfont",
+            description: "The file and instrument of a SoundFont player (add_instrument builtin:karvus.soundfont): path of a .sf2, .sf3 or .sfz file, program: a name (or part of it) or bank:number like 0:40. With neither: what it plays. Returns its instruments; search shortens the list.",
+            schema: || obj(json!({ "track": track_arg(), "instrument": { "type": "integer" }, "path": { "type": "string" }, "program": { "type": "string" }, "search": { "type": "string" } }), &["track", "instrument"]),
+            run: song::set_soundfont,
+            edits: true,
+        },
+        Tool {
             name: "add_effect",
             description: "Add an effect at the end of a track's insert chain (no track: the master), or with clip: an audio clip's own chain. plugin is a device id (builtin:karvus.reverb) or a plugin's name. Returns the effect id.",
             schema: || obj(json!({ "track": track_arg(), "clip": { "type": "integer" }, "plugin": { "type": "string" } }), &["plugin"]),
             run: add_effect,
+            edits: true,
+        },
+        Tool {
+            name: "effect_graph",
+            description: super::graph::HELP,
+            schema: || obj(json!({ "effect": { "type": "integer" }, "ops": { "type": "array", "items": { "type": "object" } } }), &["effect"]),
+            run: super::graph::effect_graph,
+            edits: true,
+        },
+        Tool {
+            name: "effect_chains",
+            description: "Saved effect chains (Karvus's own and the user's), each with its effects. load: put one on a track (no track: the master) or an audio clip (clip), after what is there or with replace: true in its place. save: keep that chain, with all its effects and settings, under a name. delete: remove one of the user's. With none of these it lists them.",
+            schema: || obj(json!({ "track": track_arg(), "clip": { "type": "integer" }, "load": { "type": "string" }, "replace": { "type": "boolean" }, "save": { "type": "string" }, "delete": { "type": "string" } }), &[]),
+            run: effect_chains,
             edits: true,
         },
         Tool { name: "remove_effect", description: "Remove an effect from a track's chain (no track: the master; clip: that clip's).", schema: || obj(json!({ "track": track_arg(), "clip": { "type": "integer" }, "effect": { "type": "integer" } }), &["effect"]), run: remove_effect, edits: true },
@@ -314,15 +443,15 @@ pub fn all() -> &'static [Tool] {
         },
         Tool {
             name: "set_project",
-            description: "Settings of the whole song: master_volume (linear gain, 1 = 0 dB), key (C, F#…) and scale (Chromatic, Major, Natural minor, Dorian…) shown in the piano roll, snap_to_scale, metronome.",
-            schema: || obj(json!({ "master_volume": { "type": "number" }, "key": { "type": "string" }, "scale": { "type": "string" }, "snap_to_scale": { "type": "boolean" }, "metronome": { "type": "boolean" } }), &[]),
+            description: "Settings of the whole song: master_volume (linear gain, 1 = 0 dB), edo (the tuning: equal steps in an octave, 5 to 96, 12 is the usual; notes stay at their pitch, see fit_to_tuning), key (C, F#…; in other tunings also a name like D+ in 31 EDO, or the number of a step) and scale (Chromatic, Major, Natural minor, Dorian… or any name of list_scales; a scale of another tuning brings its edo along unless edo is given too) shown in the piano roll, scale_steps (an own scale by the sizes of its steps, adding up to edo; in 31 EDO for example 5 4 4 5 4 5 4 for Mohajira), snap_to_scale, one_step_per_key (a keyboard plays each step instead of the nearest to its keys), metronome.",
+            schema: || obj(json!({ "master_volume": { "type": "number" }, "edo": { "type": "integer" }, "key": { "type": ["string", "integer"] }, "scale": { "type": "string" }, "scale_steps": { "type": "array", "items": { "type": "integer" } }, "snap_to_scale": { "type": "boolean" }, "one_step_per_key": { "type": "boolean" }, "metronome": { "type": "boolean" } }), &[]),
             run: song::set_project,
             edits: true,
         },
         Tool {
             name: "set_clip",
-            description: "Change a clip: name, key (number key 1-9 that places a copy, 0 = none); audio clips: gain (linear), fade_in / fade_out (beats) and their curves (-1 fast start, 0 straight, 1 slow start). move_clip changes its place, length and mute.",
-            schema: || obj(json!({ "clip": { "type": "integer" }, "name": { "type": "string" }, "key": { "type": "integer" }, "gain": { "type": "number" }, "fade_in": { "type": "number" }, "fade_out": { "type": "number" }, "fade_in_curve": { "type": "number" }, "fade_out_curve": { "type": "number" } }), &["clip"]),
+            description: "Change a clip: name, key (number key 1-9 that places a copy, 0 = none); audio clips: gain (linear), fade_in / fade_out (beats) and their curves (-1 fast start, 0 straight, 1 slow start), vibrato {on, depth_cents, rate_hz, sync_beats (beats per cycle, 0: rate_hz), shape: Sine | Triangle | SawUp | SawDown | Square, phase, delay_ms} and scratch {on, time: Note (the clip's length) | Seconds | Beats, points: [[time, speed]] (speed 1 = normal, negative = backwards), edge: Silence | Wrap | PingPong}: the clip keeps its length and its picture follows. move_clip changes its place, length and mute.",
+            schema: || obj(json!({ "clip": { "type": "integer" }, "name": { "type": "string" }, "key": { "type": "integer" }, "gain": { "type": "number" }, "fade_in": { "type": "number" }, "fade_out": { "type": "number" }, "fade_in_curve": { "type": "number" }, "fade_out_curve": { "type": "number" }, "vibrato": { "type": "object" }, "scratch": { "type": "object" } }), &["clip"]),
             run: song::set_clip,
             edits: true,
         },
@@ -370,15 +499,15 @@ pub fn all() -> &'static [Tool] {
         },
         Tool {
             name: "set_effect",
-            description: "Change an effect in its chain (track, master or clip): on, mix (0..1 dry to wet), position (0 = first), sidechain (the track that drives it, for effects with a key input; null: none). set_param changes its parameters.",
-            schema: || obj(json!({ "effect": { "type": "integer" }, "on": { "type": "boolean" }, "mix": { "type": "number" }, "position": { "type": "integer" }, "sidechain": { "type": ["integer", "string", "null"] } }), &["effect"]),
+            description: "Change an effect in its chain (track, master or clip): on, mix (0..1 dry to wet), position (0 = first), sidechain (the track that drives it, for effects with a key input; null: none), cabinet (guitar amp: a sound file with a speaker's impulse response, picked at once). set_param changes its parameters.",
+            schema: || obj(json!({ "effect": { "type": "integer" }, "on": { "type": "boolean" }, "mix": { "type": "number" }, "position": { "type": "integer" }, "sidechain": { "type": ["integer", "string", "null"] }, "cabinet": { "type": "string" } }), &["effect"]),
             run: song::set_effect,
             edits: true,
         },
         Tool {
             name: "set_instrument",
-            description: "An instrument's place in a track's rack, where all play together: on, volume (linear), pan, transpose (semitones), key_low / key_high (the keys it answers to), position (0 = first).",
-            schema: || obj(json!({ "track": track_arg(), "instrument": { "type": "integer" }, "on": { "type": "boolean" }, "volume": { "type": "number" }, "pan": { "type": "number" }, "transpose": { "type": "integer" }, "key_low": { "type": ["integer", "string"] }, "key_high": { "type": ["integer", "string"] }, "position": { "type": "integer" } }), &["track", "instrument"]),
+            description: "An instrument's place in a track's rack, where all play together: on, volume (linear), pan, transpose (semitones), key_low / key_high (the keys it answers to), position (0 = first), mpe (a plugin that knows MPE gets a channel for each note, so each has its own pitch and expression: for VST2, LV2 and most VST3 synths, which else bend all notes together), copies (1 to 16: that many copies of a synth without MPE share the notes out, so each has a bend of its own; bend_range must match the synth's own), mts_esp (a synth that takes its tuning from MTS-ESP, where that is installed, is told the song's), makes_notes (an arpeggiator or sequencer plugin: the notes it sends play the instruments below it in the rack, in place of the track's).",
+            schema: || obj(json!({ "track": track_arg(), "instrument": { "type": "integer" }, "mpe": { "type": "boolean" }, "copies": { "type": "integer" }, "bend_range": { "type": "integer" }, "mts_esp": { "type": "boolean" }, "makes_notes": { "type": "boolean" }, "on": { "type": "boolean" }, "volume": { "type": "number" }, "pan": { "type": "number" }, "transpose": { "type": "integer" }, "key_low": { "type": ["integer", "string"] }, "key_high": { "type": ["integer", "string"] }, "position": { "type": "integer" } }), &["track", "instrument"]),
             run: song::set_instrument,
             edits: true,
         },
@@ -533,7 +662,11 @@ fn parse_notes(v: Option<&Value>) -> Result<Vec<Note>> {
     let list = v.as_array().ok_or_else(|| anyhow!("notes must be a list"))?;
     let mut out = Vec::with_capacity(list.len());
     for n in list {
-        let key = parse_key(n.get("key").ok_or_else(|| anyhow!("a note has no key"))?)?;
+        let key = match n.get("key").filter(|k| !k.is_null()) {
+            Some(k) => parse_key(k)?,
+            None if n.get("pitch").is_some_and(|p| p.is_number()) => 60,
+            None => bail!("a note has no key (or pitch)"),
+        };
         let start = need_num(n, "start")?.max(0.0);
         let len = need_num(n, "length")?;
         if len <= 0.0 {
@@ -544,13 +677,15 @@ fn parse_notes(v: Option<&Value>) -> Result<Vec<Note>> {
         if sub > crate::daw::sampler::MAX_SUBS as u64 {
             bail!("a note's sub is 0 (the main sample) to {}", crate::daw::sampler::MAX_SUBS);
         }
-        out.push(Note { start, len, key, vel, sub: sub as u8, ..Default::default() });
+        let mut note = Note { start, len, key, vel, sub: sub as u8, ..Default::default() };
+        super::pitch::read_pitch(n, &mut note)?;
+        out.push(note);
     }
     Ok(out)
 }
 
 /// A plugin by `builtin:ID`, a device's id or name, or an installed plugin's name.
-fn plugin_of(db: &mut crate::plugins::db::PluginDb, name: &str) -> Result<PluginRef> {
+pub(super) fn plugin_of(db: &mut crate::plugins::db::PluginDb, name: &str) -> Result<PluginRef> {
     if let Some(id) = name.strip_prefix("builtin:") {
         return crate::plugins::builtin::find(id).map(|d| crate::plugins::builtin::plugin_ref(&d)).ok_or_else(|| anyhow!("no Karvus device {id}"));
     }
@@ -624,8 +759,10 @@ fn get_project(c: &mut Ctx, _: &Value) -> Result<Value> {
         "loop": { "start": p.loop_start, "end": p.loop_end, "on": p.loop_on },
         "markers": p.markers.iter().map(|m| json!({ "beat": m.beat, "name": m.name })).collect::<Vec<_>>(),
         "master_volume": p.master_volume,
-        "key": crate::dsp::notes::NOTE_NAMES[p.key_scale.root as usize % 12],
-        "scale": p.key_scale.scale.label(),
+        "edo": p.key_scale.edo,
+        "key": crate::daw::tuning::root_name(p.key_scale.root, p.key_scale.edo),
+        "scale": p.key_scale.label(),
+        "scale_steps": p.key_scale.steps().steps(p.key_scale.edo),
         "length_beats": p.song_end(),
         "note_names": format!("{} (middle C = {})", conv.label(), conv.midi_to_name(60)),
         "tracks": tracks,
@@ -774,7 +911,7 @@ fn transform_notes(c: &mut Ctx, a: &Value) -> Result<Value> {
             params[i] = match (v, pd.kind) {
                 (Value::Number(n), _) => n.as_f64().unwrap_or(0.0) as f32,
                 (Value::Bool(b), _) => *b as u8 as f32,
-                (Value::String(s), PK::Choice(opts)) => opts.iter().position(|o| norm(o) == norm(s)).ok_or_else(|| anyhow!("{k}: {s:?} is not one of {}", opts.join(", ")))? as f32,
+                (Value::String(s), PK::Choice(opts)) => opts.iter().position(|o| norm(o) == norm(s)).ok_or_else(|| anyhow!("{k}: {s:?} is not one of {}{}", opts[..opts.len().min(40)].join(", "), if opts.len() > 40 { "… (list_scales has them all)" } else { "" }))? as f32,
                 _ => bail!("{k}: give a number"),
             }
             .clamp(pd.min, pd.max);
@@ -797,7 +934,12 @@ fn get_notes(c: &mut Ctx, a: &Value) -> Result<Value> {
     let clip = id_arg(a, "clip")?;
     let conv = crate::settings::get().note_names;
     let list = midi_notes_mut(c.daw, clip)?;
-    Ok(json!(list.iter().filter(|n| !n.slide).map(|n| json!({ "key": n.key, "name": conv.midi_to_name(n.key as i32), "start": n.start, "length": n.len, "velocity": n.vel, "sub": n.sub })).collect::<Vec<_>>()))
+    let of = |(i, n): (usize, &Note)| {
+        let mut o = json!({ "index": i, "key": n.key, "name": conv.midi_to_name(n.key as i32), "start": n.start, "length": n.len, "velocity": n.vel, "sub": n.sub });
+        super::pitch::write_pitch(&mut o, n);
+        o
+    };
+    Ok(json!(list.iter().enumerate().filter(|n| !n.1.slide).map(of).collect::<Vec<_>>()))
 }
 
 fn move_clip(c: &mut Ctx, a: &Value) -> Result<Value> {
@@ -926,7 +1068,7 @@ fn get_sampler(c: &mut Ctx, a: &Value) -> Result<Value> {
 }
 
 /// The first key of `patch` (at any depth) that `base` has no field for.
-fn unknown_key(base: &Value, patch: &Value, at: &str) -> Option<String> {
+pub(super) fn unknown_key(base: &Value, patch: &Value, at: &str) -> Option<String> {
     let (Value::Object(b), Value::Object(p)) = (base, patch) else { return None };
     p.iter().find_map(|(k, v)| {
         let path = if at.is_empty() { k.clone() } else { format!("{at}.{k}") };
@@ -1770,6 +1912,36 @@ fn add_effect(c: &mut Ctx, a: &Value) -> Result<Value> {
     new.map(|id| json!({ "effect": id })).ok_or_else(|| anyhow!(c.daw.status.clone().unwrap_or_else(|| "couldn't add it".into())))
 }
 
+fn effect_chains(c: &mut Ctx, a: &Value) -> Result<Value> {
+    let at = match a.get("clip").filter(|v| !v.is_null()) {
+        Some(_) => ChainAt::Clip(id_arg(a, "clip")?),
+        None => ChainAt::Track(opt_track(c.daw, a)?),
+    };
+    if ["load", "save", "delete"].iter().filter(|k| str_arg(a, k).is_some()).count() > 1 {
+        bail!("one of load, save and delete at a time");
+    }
+    let all = crate::presets::fx_chains();
+    let find = |n: &str, own: bool| all.iter().rev().find(|x| (x.user || !own) && x.name.eq_ignore_ascii_case(n)).ok_or_else(|| anyhow!("no saved chain {n}"));
+    if let Some(n) = str_arg(a, "load") {
+        let replace = a.get("replace").and_then(|v| v.as_bool()).unwrap_or(false);
+        let n = c.daw.load_fx_chain(at, find(n, false)?, replace).map_err(|e| anyhow!(e))?;
+        let chain: Vec<Value> = c.daw.fx_at(at).into_iter().flatten().map(|s| json!({ "id": s.id, "name": s.name, "on": s.enabled })).collect();
+        return Ok(json!({ "loaded": n, "chain": chain, "status": c.daw.status }));
+    }
+    if let Some(n) = str_arg(a, "save") {
+        if c.daw.fx_at(at).is_none() {
+            bail!("no effect chain there");
+        }
+        crate::presets::save_fx_chain(n, &c.daw.copy_fx_at(at, None))?;
+        return Ok(json!("saved"));
+    }
+    if let Some(n) = str_arg(a, "delete") {
+        crate::presets::delete_fx_chain(&find(n, true)?.name)?;
+        return Ok(json!("deleted"));
+    }
+    Ok(all.iter().map(|x| json!({ "name": x.name, "own": x.user, "effects": x.fx.iter().map(|f| f.plugin.name.clone()).collect::<Vec<_>>() })).collect())
+}
+
 fn remove_effect(c: &mut Ctx, a: &Value) -> Result<Value> {
     let track = opt_track(c.daw, a)?;
     let id = id_arg(a, "effect")?;
@@ -1789,7 +1961,7 @@ fn remove_effect(c: &mut Ctx, a: &Value) -> Result<Value> {
 }
 
 /// A device (effect, clip effect or plugin instrument) by its id.
-fn device(d: &DawState, id: u64) -> Option<crate::daw::project::PluginSlot> {
+pub(super) fn device(d: &DawState, id: u64) -> Option<crate::daw::project::PluginSlot> {
     let p = &d.project;
     let tracks = p.tracks.iter();
     p.master_fx

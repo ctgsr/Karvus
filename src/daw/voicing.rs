@@ -96,6 +96,95 @@ impl SampleStretch {
     }
 }
 
+// ------------------------------------------------------------------ warp
+
+/// The most frequency modulation (index).
+pub const MOST_FM: f64 = 12.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WarpShape {
+    #[default]
+    Warm,
+    Clip,
+    Fold,
+    Crush,
+}
+
+impl WarpShape {
+    pub const ALL: [WarpShape; 4] = [WarpShape::Warm, WarpShape::Clip, WarpShape::Fold, WarpShape::Crush];
+    pub fn label(self) -> &'static str {
+        match self {
+            WarpShape::Warm => "Warm",
+            WarpShape::Clip => "Clip",
+            WarpShape::Fold => "Fold",
+            WarpShape::Crush => "Crush",
+        }
+    }
+    pub fn hint(self) -> &'static str {
+        match self {
+            WarpShape::Warm => "Rounds the peaks off",
+            WarpShape::Clip => "Cuts the peaks off: hard and buzzy",
+            WarpShape::Fold => "Folds the peaks back: metallic, moves with the level",
+            WarpShape::Crush => "Fewer and fewer steps, like an old sampler",
+        }
+    }
+}
+
+/// Changes to every note by itself, before the notes of a chord come together. The modulators
+/// follow each note's pitch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NoteWarp {
+    /// Frequency modulation (index, 0..`MOST_FM`) by a sine at `fm_ratio` times the note.
+    pub fm: f64,
+    pub fm_ratio: f64,
+    /// It falls away over each note in this time (0: it stays).
+    pub fm_decay_ms: f64,
+    /// Ring modulation (0..1, dry to wet) by a sine at `ring_ratio` times the note.
+    pub ring: f64,
+    pub ring_ratio: f64,
+    /// Distortion, 0..1.
+    pub drive: f64,
+    pub shape: WarpShape,
+}
+
+impl Default for NoteWarp {
+    fn default() -> Self {
+        Self { fm: 0.0, fm_ratio: 1.0, fm_decay_ms: 0.0, ring: 0.0, ring_ratio: 1.5, drive: 0.0, shape: WarpShape::Warm }
+    }
+}
+
+impl NoteWarp {
+    pub fn active(&self) -> bool {
+        self.fm > 0.0 || self.ring > 0.0 || self.drive > 0.0
+    }
+    /// Modulator speeds, as times the note's own.
+    pub fn ratios(&self) -> (f64, f64) {
+        (sane(self.fm_ratio, 0.0, 32.0, 1.0), sane(self.ring_ratio, 0.0, 32.0, 1.0))
+    }
+    /// How much of the modulation is left `t` seconds into a note.
+    pub fn fall(&self, t: f64) -> f64 {
+        if self.fm_decay_ms > 0.0 { (-3.0 * t * 1000.0 / self.fm_decay_ms).exp() } else { 1.0 }
+    }
+    /// One sample through the distortion at `drive` (0..1).
+    #[inline]
+    pub fn distort(&self, x: f32, drive: f32) -> f32 {
+        let d = 1.0 + 30.0 * drive * drive;
+        // (a sound at half level keeps about its level)
+        let y = match self.shape {
+            WarpShape::Warm => (d * x).tanh() * 0.5 / (0.5 * d).tanh(),
+            WarpShape::Clip => (d * x).clamp(-1.0, 1.0) * 0.5 / (0.5 * d).min(1.0),
+            WarpShape::Fold => (std::f32::consts::FRAC_PI_2 * d * x).sin() * 0.7,
+            WarpShape::Crush => {
+                let steps = 2f32.powf(9.0 - 8.0 * drive);
+                (x * steps).round() / steps
+            }
+        };
+        // (it comes in over the first few percent, so 0 is the sound itself)
+        x + (y - x) * (drive * 20.0).min(1.0)
+    }
+}
+
 // ------------------------------------------------------------------ glide
 
 /// Which notes glide.

@@ -492,20 +492,24 @@ impl Launcher {
     /// The launched clips of every track, for the snapshot: what plays and what's queued.
     pub fn snaps(&self, p: &super::project::Project) -> HashMap<u64, Vec<LaunchSnap>> {
         let mut out: HashMap<u64, Vec<LaunchSnap>> = HashMap::new();
+        if self.playing.is_empty() && self.queued.is_empty() {
+            return out;
+        }
+        let (tempo, tuned) = (p.tempo(), p.tuned());
         for (t, pl) in &self.playing {
-            if let Some(s) = slot(p, *t, pl.slot) {
-                out.entry(*t).or_default().push(LaunchSnap { clip: super::project::clip_snap(&s.clip), start: pl.start, stop: pl.stop, phase: pl.phase });
+            if let Some((s, tr)) = slot(p, *t, pl.slot).zip(p.track(*t)) {
+                out.entry(*t).or_default().push(LaunchSnap { clip: super::project::clip_snap(&s.clip, tr, &tempo, &tuned, None), start: pl.start, stop: pl.stop, phase: pl.phase });
             }
         }
         for (t, q) in &self.queued {
             let Some(row) = q.slot else { continue };
-            let Some(s) = slot(p, *t, row) else { continue };
+            let Some((s, tr)) = slot(p, *t, row).zip(p.track(*t)) else { continue };
             let len = s.clip.len.max(1e-6);
             let phase = match self.playing.get(t) {
                 Some(o) if q.legato => ((q.at - o.start + o.phase) % len + len) % len,
                 _ => 0.0,
             };
-            out.entry(*t).or_default().push(LaunchSnap { clip: super::project::clip_snap(&s.clip), start: q.at, stop: None, phase });
+            out.entry(*t).or_default().push(LaunchSnap { clip: super::project::clip_snap(&s.clip, tr, &tempo, &tuned, None), start: q.at, stop: None, phase });
         }
         out
     }
@@ -921,7 +925,7 @@ impl DawState {
                 return Err("MIDI files go on instrument tracks".into());
             }
             let f = super::midi_import::read(path).map_err(|e| format!("{e:#}"))?;
-            let mut notes: Vec<super::project::Note> = f.parts.iter().flat_map(|p| p.notes.iter().copied()).collect();
+            let mut notes: Vec<super::project::Note> = f.parts.iter().flat_map(|p| p.notes.iter().cloned()).collect();
             notes.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.key.cmp(&b.key)));
             let bar = self.project.beats_per_bar.max(1) as f64;
             let end = notes.iter().map(|n| n.start + n.len).fold(0.0, f64::max);
@@ -938,7 +942,7 @@ impl DawState {
         let secs = buf.len() as f64 / buf.sample_rate.max(1) as f64;
         let len = self.project.tempo().add_secs(0.0, secs);
         let video = Some(path.to_path_buf()).filter(|p| crate::video::is_video(p));
-        let c = Clip { name, len, data: ClipData::Audio(super::project::AudioClip { buf, offset: 0, gain: 1.0, video, path: Some(path.to_path_buf()), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() }), ..Default::default() };
+        let c = Clip { name, len, data: ClipData::Audio(super::project::AudioClip { buf, offset: 0, gain: 1.0, video, path: Some(path.to_path_buf()), moves: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() }), ..Default::default() };
         self.push_undo();
         self.put_slot(tid, row, &c);
         Ok(())
@@ -1009,9 +1013,9 @@ impl DawState {
                                         for n in c.played_notes().iter() {
                                             let at = c.start + n.start;
                                             if at >= a - 1e-9 && at < b - 1e-9 {
-                                                let mut n = *n;
+                                                let mut n = n.clone();
                                                 n.start = at - a;
-                                                n.len = n.len.min(c.len - (at - c.start)).min(b - at);
+                                                n.trim(n.len.min(c.len - (at - c.start)).min(b - at));
                                                 notes.push(n);
                                             }
                                         }
@@ -1155,6 +1159,9 @@ impl DawState {
                         }
                         ClipData::Audio(a) => {
                             let secs = tempo.secs(pos + phase) - tempo.secs(pos);
+                            if a.moves.active() {
+                                a.moves = a.moves.split(tempo.dur(pos, pos + pass + phase), secs).1;
+                            }
                             a.offset += (secs * a.buf.sample_rate as f64).round() as usize;
                         }
                     }

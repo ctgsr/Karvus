@@ -553,6 +553,10 @@ impl AtomBuf {
     }
     /// Each event the plugin wrote: (type, body).
     fn events(&self) -> impl Iterator<Item = (u32, &[u8])> {
+        self.timed().map(|e| (e.1, e.2))
+    }
+    /// The same, with the frame each is at.
+    fn timed(&self) -> impl Iterator<Item = (u32, u32, &[u8])> {
         let b = self.bytes();
         let end = if word(b, 4) == u().sequence { (word(b, 0) as usize).saturating_add(8).min(b.len()) } else { 0 };
         let mut at = 16;
@@ -562,8 +566,9 @@ impl AtomBuf {
             }
             let (n, kind) = (word(b, at + 8) as usize, word(b, at + 12));
             let body = b.get(at + 16..(at + 16).checked_add(n)?).filter(|_| at + 16 + n <= end)?;
+            let frame = i64::from_ne_bytes(b[at..at + 8].try_into().ok()?).clamp(0, u32::MAX as i64) as u32;
             at += 16 + pad(n);
-            Some((kind, body))
+            Some((frame, kind, body))
         })
     }
 }
@@ -966,6 +971,8 @@ pub struct Lv2Plugin {
     editor: Option<ui::Editor>,
     /// Atoms from the plugin for its editor: port and type, then the body.
     to_ui: Vec<u8>,
+    /// Notes it sent in the last block.
+    made: Vec<MidiEvent>,
     /// Atoms from the editor, the same way.
     from_ui: Vec<u8>,
 }
@@ -1113,6 +1120,7 @@ impl Lv2Plugin {
             mail: Vec::with_capacity(MAIL),
             editor: None,
             to_ui: Vec::with_capacity(MAIL),
+            made: Vec::with_capacity(super::MAX_MADE),
             from_ui: Vec::with_capacity(MAIL),
             audio_in,
             audio_out,
@@ -1303,7 +1311,14 @@ impl Lv2Plugin {
     fn read_atoms(&mut self) {
         let u = u();
         let listen = self.editor.is_some();
+        self.made.clear();
         for (port, a) in self.atoms.iter().filter(|a| !self.info.ports[a.0].input) {
+            for (at, _, b) in a.timed().filter(|e| e.1 == u.midi && !e.2.is_empty()) {
+                let b = [b[0], b.get(1).copied().unwrap_or(0), b.get(2).copied().unwrap_or(0)];
+                if let Some(e) = super::made_event(at, b).filter(|_| self.made.len() < super::MAX_MADE) {
+                    self.made.push(e);
+                }
+            }
             for (kind, body) in a.events() {
                 if kind == u.object || kind == u.blank {
                     let what = word(body, 4);
@@ -1504,6 +1519,9 @@ impl Plugin for Lv2Plugin {
         super::copy_outputs(&self.outs, output, frames);
     }
 
+    fn made_notes(&mut self, out: &mut Vec<MidiEvent>) {
+        out.append(&mut self.made);
+    }
     fn set_transport(&mut self, t: &Transport) {
         self.transport = *t;
     }

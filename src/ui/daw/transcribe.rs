@@ -5,6 +5,8 @@ use crate::ui::HintExt as _;
 use crate::app::App;
 use crate::audio::AudioBuf;
 use crate::daw::project::{ClipData, TrackKind};
+use crate::daw::DawState;
+use crate::daw::trace::TraceOptions;
 use crate::daw::transcribe::{self, Device, Engine, Job, Options};
 use crate::models::{Downloads, ModelSize, Phase};
 use crate::ui::theme::*;
@@ -29,10 +31,18 @@ pub enum Target {
     Track(u64),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    Melody,
+    Trace,
+    MuScriptor,
+}
+
 pub struct TranscribeUi {
     pub source: Option<Source>,
     pub opts: Options,
-    pub muscriptor: bool,
+    pub pick: Pick,
+    pub trace: TraceOptions,
     pub size: ModelSize,
     pub target: Target,
     pub job: Option<Job>,
@@ -45,18 +55,25 @@ pub struct TranscribeUi {
 
 impl Default for TranscribeUi {
     fn default() -> Self {
-        Self { source: None, opts: Options::default(), muscriptor: false, size: ModelSize::Medium, target: Target::NewTracks, job: None, downloads: Downloads::default(), instruments: Default::default(), listing: false, error: None }
+        Self { source: None, opts: Options::default(), pick: Pick::Melody, trace: TraceOptions::default(), size: ModelSize::Medium, target: Target::NewTracks, job: None, downloads: Downloads::default(), instruments: Default::default(), listing: false, error: None }
+    }
+}
+
+impl Source {
+    /// The part of its audio a clip plays.
+    pub fn of_clip(d: &DawState, clip: u64) -> Option<Source> {
+        let (_, c) = d.project.clip(clip)?;
+        let ClipData::Audio(a) = &c.data else { return None };
+        let end = a.offset + (d.project.tempo().dur(c.start, c.end()) * a.buf.sample_rate as f64) as usize;
+        Some(Source { name: c.name.clone(), buf: a.buf.clone(), start: a.offset, end: end.min(a.buf.len()), beat: c.start })
     }
 }
 
 /// Open the window for an audio clip (the part of its audio the clip plays).
 pub fn open_clip(app: &mut App, clip: u64) {
     let d = &mut app.daw;
-    let tempo = d.project.tempo();
-    let Some((_, c)) = d.project.clip(clip) else { return };
-    let ClipData::Audio(a) = &c.data else { return };
-    let end = a.offset + (tempo.dur(c.start, c.end()) * a.buf.sample_rate as f64) as usize;
-    d.transcribe.source = Some(Source { name: c.name.clone(), buf: a.buf.clone(), start: a.offset, end: end.min(a.buf.len()), beat: c.start });
+    let Some(src) = Source::of_clip(d, clip) else { return };
+    d.transcribe.source = Some(src);
     d.transcribe.target = Target::NewTracks;
     d.transcribe.error = None;
     d.transcribe.opts.device = if crate::settings::get().transcribe_gpu { Device::Auto } else { Device::Cpu };
@@ -102,11 +119,23 @@ fn body(app: &mut App, ui: &mut Ui) {
     ui.add_space(4.0);
     let busy = t.job.is_some();
     ui.add_enabled_ui(!busy, |ui| {
-        ui.radio_value(&mut t.muscriptor, false, "Melody: one voice (built in)").hint("Follows the pitch of a single voice or instrument: vocals, a lead, a bass line. Fast, and always there.");
-        ui.radio_value(&mut t.muscriptor, true, "MuScriptor: many instruments and drums").hint("A neural network that writes out a whole mix, instrument by instrument, drums included. Needs a model download, and takes a while.");
+        ui.radio_value(&mut t.pick, Pick::Melody, "Melody: one voice (built in)").hint("Follows the pitch of a single voice or instrument: vocals, a lead, a bass line. Fast, and always there.");
+        ui.radio_value(&mut t.pick, Pick::Trace, "Pitch line: one voice, with its slides and vibrato (built in)").hint("Traces how the pitch of a voice moves, and writes notes that follow it with pitch curves.");
+        ui.radio_value(&mut t.pick, Pick::MuScriptor, "MuScriptor: many instruments and drums").hint("A neural network that writes out a whole mix, instrument by instrument, drums included. Needs a model download, and takes a while.");
         ui.add_space(4.0);
-        if t.muscriptor {
+        if t.pick == Pick::MuScriptor {
             muscriptor_options(t, ui);
+        } else if t.pick == Pick::Trace {
+            egui::Grid::new("tr_trace").num_columns(2).show(ui, |ui| {
+                let percent = |v: f64, _: std::ops::RangeInclusive<usize>| format!("{:.0}%", v * 100.0);
+                ui.label(RichText::new("Strictness").small().color(pal::text_dim()));
+                ui.add(egui::Slider::new(&mut t.trace.strictness, 0.0..=1.0).custom_formatter(percent)).hint("Higher: only clear, loud pitches count. Lower: quiet and breathy ones too");
+                ui.end_row();
+                ui.label(RichText::new("Detail").small().color(pal::text_dim()));
+                ui.add(egui::Slider::new(&mut t.trace.detail, 0.0..=1.0).custom_formatter(percent)).hint("How closely the curves follow the voice: more detail, more points");
+                ui.end_row();
+            });
+            ui.checkbox(&mut t.trace.fit, "Notes on the scale").hint("Put each note on the song's scale and tuning; its curve keeps its shape");
         } else {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Shortest note").small().color(pal::text_dim()));
@@ -146,9 +175,13 @@ fn body(app: &mut App, ui: &mut Ui) {
             finished = Some(r);
         }
     } else {
-        let ready = !t.muscriptor || (t.size.installed() && crate::models::helper().is_some());
+        let ready = t.pick != Pick::MuScriptor || (t.size.installed() && crate::models::helper().is_some());
         if ui.add_enabled(ready, egui::Button::new(RichText::new("Convert").strong())).on_disabled_hover_text("Download the model first").clicked() {
-            t.opts.engine = if t.muscriptor { Engine::MuScriptor(t.size) } else { Engine::Melody };
+            t.opts.engine = match t.pick {
+                Pick::Melody => Engine::Melody,
+                Pick::Trace => Engine::Trace(t.trace),
+                Pick::MuScriptor => Engine::MuScriptor(t.size),
+            };
             t.error = None;
             t.job = Some(transcribe::start(buf.clone(), range.0, range.1, t.opts.clone()));
         }
@@ -156,7 +189,16 @@ fn body(app: &mut App, ui: &mut Ui) {
     if let Some(r) = finished {
         t.job = None;
         match r {
-            Ok(tr) => place(app, tr),
+            Ok(tr) => {
+                let d = &mut app.daw;
+                let (target, fit) = (d.transcribe.target, d.transcribe.trace.fit);
+                if let Some(src) = d.transcribe.source.take() {
+                    if place(d, &src, target, fit, tr).is_none() {
+                        d.transcribe.error = Some("No notes found".into());
+                        d.transcribe.source = Some(src);
+                    }
+                }
+            }
             Err(e) => app.daw.transcribe.error = Some(format!("{e:#}")),
         }
     }
@@ -284,36 +326,43 @@ fn instrument_picker(t: &mut TranscribeUi, ui: &mut Ui) {
     });
 }
 
-/// Put a finished transcription into the project.
-fn place(app: &mut App, tr: transcribe::Transcript) {
-    let d = &mut app.daw;
-    let t = &mut d.transcribe;
-    let Some(src) = t.source.take() else { return };
-    let target = t.target;
+/// Put a finished transcription into the project (`fit`: a traced line's notes on the scale).
+/// Returns the first clip made; None if there were no notes.
+pub fn place(d: &mut DawState, src: &Source, target: Target, fit: bool, tr: transcribe::Transcript) -> Option<u64> {
     // through the tempo map, from where the audio starts
     let tempo = d.project.tempo();
     let s0 = tempo.secs(src.beat);
-    let parts = transcribe::to_parts(&tr, &|s| tempo.beat(s0 + s) - src.beat);
+    let beats = |s: f64| tempo.beat(s0 + s) - src.beat;
+    let parts = match &tr.trace {
+        Some(t) => vec![("Pitch line".to_string(), t.notes_in(&beats, &d.project.key_scale, fit))],
+        None => transcribe::to_parts(&tr, &beats),
+    };
     let total: usize = parts.iter().map(|p| p.1.len()).sum();
     if total == 0 {
-        d.transcribe.error = Some("No notes found".into());
-        d.transcribe.source = Some(src);
-        return;
+        return None;
     }
     let f = crate::daw::midi_import::MidiFile {
         parts: parts.into_iter().map(|(name, notes)| crate::daw::midi_import::Part { name: format!("{} – {name}", src.name), notes, ..Default::default() }).collect(),
         ..Default::default()
     };
-    match target {
+    let made = match target {
         Target::NewTracks => {
             let ids = crate::daw::midi_import::import_tracks(d, &f, &src.name, src.beat);
-            d.status = Some(format!("{total} notes on {} new tracks (ran on {})", ids.len(), tr.device));
+            d.status = Some(format!("{total} notes on {} new track{} (ran on {})", ids.len(), if ids.len() == 1 { "" } else { "s" }, tr.device));
+            ids.first().and_then(|&t| d.project.track(t)).and_then(|t| t.clips.last()).map(|c| c.id)
         }
         Target::Track(id) => {
-            crate::daw::midi_import::import_clip(d, &f, &format!("{} (MIDI)", src.name), id, src.beat);
             d.status = Some(format!("{total} notes (ran on {})", tr.device));
+            crate::daw::midi_import::import_clip(d, &f, &format!("{} (MIDI)", src.name), id, src.beat)
         }
+    };
+    if let (Some(t), Some(id)) = (&tr.trace, made) {
+        // the line behind its notes, ready to edit
+        d.pr.traced.insert(id, t.line_in(&beats));
+        d.pr.pitch = true;
+        super::arrange::focus_piano_roll(d, id);
     }
+    made
 }
 
 #[cfg(test)]
@@ -341,6 +390,31 @@ mod tests {
     }
     fn input(t: f64, events: Vec<Event>) -> RawInput {
         RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(460.0, 900.0))), time: Some(t), events, ..Default::default() }
+    }
+
+    /// A traced clip: one track, one undo step, at the clip's place in the song.
+    #[test]
+    fn trace_onto_a_track() {
+        let mut d = DawState::new();
+        let sr = 48_000u32;
+        // half a second of silence, then a second of A5
+        let x: Vec<f32> = (0..72_000).map(|i| if i < 24_000 { 0.0 } else { 0.4 * (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin() }).collect();
+        let buf = Arc::new(AudioBuf { channels: vec![x], sample_rate: sr });
+        d.checkpoint();
+        let tracks = d.project.tracks.len();
+        let src = Source { name: "Voice".into(), buf: buf.clone(), start: 0, end: 72_000, beat: 4.0 };
+        let job = transcribe::start(buf, 0, 72_000, Options { engine: Engine::Trace(TraceOptions::default()), ..Default::default() });
+        assert!(place(&mut d, &src, Target::NewTracks, false, job.rx.recv().unwrap().unwrap()).is_some());
+        assert_eq!(d.project.tracks.len(), tracks + 1);
+        let c = d.project.tracks.last().unwrap().clips[0].clone();
+        let ClipData::Midi(n) = &c.data else { panic!() };
+        assert_eq!((c.start, n.len(), n[0].key), (4.0, 1, 69));
+        let tempo = d.project.tempo();
+        assert!((tempo.secs(c.start + n[0].start) - tempo.secs(4.0) - 0.5).abs() < 0.03, "{n:?}");
+        assert!(d.pr.traced[&c.id].len() > 50 && d.selected_clip == Some(c.id));
+        d.checkpoint();
+        d.undo();
+        assert_eq!(d.project.tracks.len(), tracks);
     }
 
     #[test]

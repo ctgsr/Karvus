@@ -68,7 +68,7 @@ fn worked(a: &AudioClip, len: usize, back: bool, pitch: i8) -> AudioClip {
     let secs = |s: usize| s as f64 / sr as f64;
     let video_at = if back { VideoAt { secs: a.video_at.time(secs(to)), back: !a.video_at.back } } else { VideoAt { secs: a.video_at.time(secs(from)), back: a.video_at.back } };
     let (fade_in, fade_out) = if back { (a.fade_out, a.fade_in) } else { (a.fade_in, a.fade_out) };
-    AudioClip { buf: Arc::new(buf), offset: 0, gain: a.gain, path: None, video: a.video.clone(), video_at, fade_in, fade_out }
+    AudioClip { buf: Arc::new(buf), offset: 0, gain: a.gain, path: None, video: a.video.clone(), video_at, moves: a.moves.clone(), fade_in, fade_out }
 }
 
 impl DawState {
@@ -117,7 +117,7 @@ impl DawState {
                         *notes = project::window_notes(&was, src.offset, if src.offset == 0.0 { len } else { src.len.min(len) });
                         for n in notes.iter_mut() {
                             n.selected = false;
-                            n.len = n.len.min(len - n.start);
+                            n.trim(n.len.min(len - n.start));
                             if t.back {
                                 n.start = (len - n.start - n.len).max(0.0);
                             }

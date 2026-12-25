@@ -546,7 +546,7 @@ impl Builder<'_> {
             let t = &self.tempo;
             let beats = notes.iter().map(|n| {
                 let a = f.beat(t, n.start);
-                Note { start: a - from, len: (f.beat(t, n.start + n.len) - a).max(1e-3), ..*n }
+                Note { start: a - from, len: (f.beat(t, n.start + n.len) - a).max(1e-3), ..n.clone() }
             });
             clip.data = ClipData::Midi(beats.filter(|n| n.start > -1e-6 && n.start < to - from).map(|n| Note { start: n.start.max(0.0), ..n }).collect());
             clip.pattern = self.d.project.new_id();
@@ -797,7 +797,7 @@ impl Builder<'_> {
                 start,
                 len,
                 muted: u.muted,
-                data: ClipData::Audio(AudioClip { buf, offset: (at * sr).round() as usize, gain: if u.gain.is_finite() { u.gain.clamp(0.0, 16.0) } else { 1.0 }, video, path, video_at: Default::default(), fade_in: fade(u.fade_in), fade_out: fade(u.fade_out) }),
+                data: ClipData::Audio(AudioClip { buf, offset: (at * sr).round() as usize, gain: if u.gain.is_finite() { u.gain.clamp(0.0, 16.0) } else { 1.0 }, video, path, moves: Default::default(), video_at: Default::default(), fade_in: fade(u.fade_in), fade_out: fade(u.fade_out) }),
                 ..Default::default()
             };
             self.put(u.track, u.slot, clip);

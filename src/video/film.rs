@@ -2590,10 +2590,11 @@ impl Builder<'_> {
 /// When the notes of a track (or its audio clips) start.
 fn note_starts(p: &Project, id: u64, t: &Tempo) -> Option<Onsets> {
     let tr = p.track(id)?;
+    let versions = p.versions();
     let mut v: Vec<(f64, f32)> = Vec::new();
     for c in tr.clips.iter().filter(|c| !c.muted) {
         if c.is_midi() {
-            v.extend(c.played_notes().iter().filter(|n| !n.slide && n.start < c.len).map(|n| (t.secs(c.start + n.start), n.vel as f32 / 127.0)));
+            v.extend(crate::daw::trigger::versioned(c, versions.get(&id)).played_notes().iter().filter(|n| !n.slide && n.start < c.len).map(|n| (t.secs(c.start + n.start), n.vel as f32 / 127.0)));
         } else {
             v.push((t.secs(c.start), 1.0));
         }

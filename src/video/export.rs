@@ -124,30 +124,29 @@ fn open_sources(snap: &VideoSnap, cache: &VideoCache, cancel: &AtomicBool) -> Re
 /// whole processor already.
 fn at_once((w, h): (u32, u32)) -> usize {
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let fit = (6 * 1920 * 1080) / (w as usize * h as usize).max(1);
+    let fit = (12 * 1920 * 1080) / (w as usize * h as usize).max(1);
     if super::gpu_in_use() { (cores / 2).min(fit).clamp(1, 6) } else { 1 }
 }
 
 /// Frames on their way from those who draw them to the one who takes them in order.
-#[derive(Default)]
-struct Belt {
+struct Belt<T> {
     /// The next one to draw, and to take.
     draw: u64,
     take: u64,
-    done: HashMap<u64, Image>,
-    spare: Vec<Image>,
+    done: HashMap<u64, T>,
+    spare: Vec<T>,
     stop: bool,
 }
 
 /// Draws `total` frames, several at once, and gives them to `take` in order. It returns false to
-/// stop. (A few are always drawn ahead, also while one is written.)
-fn in_order(total: u64, size: (u32, u32), workers: usize, draw: impl Fn(u64, &mut Image) + Sync, mut take: impl FnMut(u64, &Image) -> bool) {
+/// stop. (A few are always drawn ahead, also while one is written.) `new` makes an empty one.
+fn in_order<T: Send>(total: u64, new: impl Fn() -> T + Sync, workers: usize, draw: impl Fn(u64, &mut T) + Sync, mut take: impl FnMut(u64, &T) -> bool) {
     use parking_lot::{Condvar, Mutex};
     let ahead = workers as u64 + 2;
-    let (belt, moved) = (Mutex::new(Belt::default()), Condvar::new());
+    let (belt, moved) = (Mutex::new(Belt { draw: 0, take: 0, done: HashMap::new(), spare: Vec::new(), stop: false }), Condvar::new());
     // however a thread ends, nobody waits for it
-    struct Stop<'a>(&'a Mutex<Belt>, &'a Condvar, bool);
-    impl Drop for Stop<'_> {
+    struct Stop<'a, T>(&'a Mutex<Belt<T>>, &'a Condvar, bool);
+    impl<T> Drop for Stop<'_, T> {
         fn drop(&mut self) {
             if self.2 || std::thread::panicking() {
                 self.0.lock().stop = true;
@@ -169,8 +168,9 @@ fn in_order(total: u64, size: (u32, u32), workers: usize, draw: impl Fn(u64, &mu
                             return;
                         }
                         b.draw += 1;
-                        (b.draw - 1, b.spare.pop().unwrap_or_else(|| Image::new(size.0, size.1)))
+                        (b.draw - 1, b.spare.pop())
                     };
+                    let mut img = img.take().unwrap_or_else(&new);
                     draw(n, &mut img);
                     belt.lock().done.insert(n, img);
                     moved.notify_all();
@@ -212,6 +212,7 @@ pub fn bench(snap: &VideoSnap, cache: &VideoCache, (w, h): (u32, u32), parts: us
     let (sources, _streams) = open_sources(snap, cache, &cancel)?;
     println!("{} files ready in {:.1} s", sources.len(), began.elapsed().as_secs_f64());
     let get = |p: &Path| sources.get(p).cloned();
+    let _room = super::media::Roomy::new();
     let mut img = Image::new(w, h);
     let mut slow = Vec::new();
     crate::prof::measure();
@@ -232,12 +233,18 @@ pub fn bench(snap: &VideoSnap, cache: &VideoCache, (w, h): (u32, u32), parts: us
     // as a render does it: side by side, places as long as before one after the other
     let began = std::time::Instant::now();
     let at = |n: u64| snap.end_secs * ((n / run as u64) as f64 + 0.5) / parts as f64 + (n % run as u64) as f64 / snap.fps.max(1) as f64;
-    in_order((parts * run) as u64, (w, h), at_once((w, h)), |n, img| super::render(snap, at(n), img, &get), |_, _| true);
+    in_order((parts * run) as u64, Vec::new, at_once((w, h)), |n, out| super::render_yuv(snap, at(n), (w, h), out, &get), |_, _| true);
     println!("{:.1} ms a frame, {} at once", began.elapsed().as_secs_f64() * 1e3 / (parts * run) as f64, at_once((w, h)));
     println!("{:.1} ms a frame (the first of a place: {:.1})", slow.iter().map(|s| s.0).sum::<f64>() / parts as f64, slow.iter().map(|s| s.1).sum::<f64>() / parts as f64);
     slow.iter().for_each(|(ms, first, t)| println!("  at {t:7.2} s: {ms:7.1} ms, first {first:7.1}"));
     lines.iter().for_each(|l| println!("{l}"));
     Ok(())
+}
+
+/// Whether an encoder with these arguments keeps colours at half the size (it gets the frames that
+/// way, then).
+fn halves_colours(codec: &[String]) -> bool {
+    codec.iter().any(|a| a == "yuv420p" || a == "nv12" || a.starts_with("format=nv12"))
 }
 
 /// Render `snap` from `t0` seconds for `secs` seconds with `audio` into `out`, encoded
@@ -251,6 +258,7 @@ pub fn render_to_file(snap: &VideoSnap, audio: &AudioBuf, out: &Path, cache: &Vi
     // 1. decode every file at the size it's needed
     progress(0.0, "Decoding video");
     let (sources, _streams) = open_sources(snap, cache, cancel)?;
+    let _room = super::media::Roomy::new();
     // 2. audio to a temporary WAV
     // padded to the video's length, so both streams end together
     let output = super::local_output(out)?;
@@ -262,16 +270,21 @@ pub fn render_to_file(snap: &VideoSnap, audio: &AudioBuf, out: &Path, cache: &Vi
     }
     save_wav(&tmp.0, &padded, WavFormat::Float32, &SampleMeta::default())?;
     let (w, h) = (snap.width & !1, snap.height & !1);
+    let yuv = halves_colours(codec) && super::gpu_in_use() && super::gpu::get().is_some_and(|g| g.takes_yuv((w, h)));
     let mut cmd = Command::new(super::tool("ffmpeg"));
     // frames come through stdin (pipe), the audio and the output are local files only
-    cmd.args(["-v", "error", "-y", "-protocol_whitelist", "pipe", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{w}x{h}"), "-r", &snap.fps.to_string(), "-i", "pipe:0", "-protocol_whitelist", "file", "-i"]).arg(format!("file:{}", tmp.0.display()));
+    cmd.args(["-v", "error", "-y", "-protocol_whitelist", "pipe", "-f", "rawvideo", "-pix_fmt", if yuv { "yuv420p" } else { "rgba" }, "-s", &format!("{w}x{h}"), "-r", &snap.fps.to_string(), "-i", "pipe:0", "-protocol_whitelist", "file", "-i"]).arg(format!("file:{}", tmp.0.display()));
     cmd.args(codec).args(["-protocol_whitelist", "file"]).arg(output);
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().context("running ffmpeg (is ffmpeg installed?)")?;
     let mut stdin = child.stdin.take().expect("piped stdin");
     let get = |p: &Path| sources.get(p).cloned();
     crate::platform::widen_pipe(&stdin);
     let mut result = Ok(());
-    in_order(frames_total, (w, h), at_once((w, h)), |n, img| super::render(snap, t0 + n as f64 / fps, img, &get), |n, img| {
+    let draw = |n: u64, img: &mut Image| {
+        let t = t0 + n as f64 / fps;
+        if yuv { super::render_yuv(snap, t, (w, h), &mut img.px, &get) } else { super::render(snap, t, img, &get) }
+    };
+    in_order(frames_total, || if yuv { Image { w, h, px: Vec::new() } } else { Image::new(w, h) }, at_once((w, h)), draw, |n, img| {
         if cancel.load(Ordering::Relaxed) {
             result = Err(anyhow!("cancelled"));
         } else if let Err(e) = stdin.write_all(&img.px) {
@@ -300,6 +313,15 @@ pub fn render_to_file(snap: &VideoSnap, audio: &AudioBuf, out: &Path, cache: &Vi
 mod tests {
     use super::*;
 
+    /// Every encoder but ProRes gets frames with small colour planes.
+    #[test]
+    fn who_gets_yuv() {
+        use crate::daw::render::{Quality, VideoFormat};
+        for f in [VideoFormat::Mp4H264, VideoFormat::Mp4H265, VideoFormat::WebmVp9, VideoFormat::MovProRes] {
+            assert_eq!(halves_colours(&f.args(Quality::High, 192)), f != VideoFormat::MovProRes);
+        }
+    }
+
     /// Frames drawn side by side arrive in order, never many ahead; stopping early or a thread
     /// that falls over leaves nobody waiting.
     #[test]
@@ -317,12 +339,12 @@ mod tests {
             assert_eq!(taken.fetch_add(1, Ordering::SeqCst), n);
             n < 60
         };
-        in_order(50, (2, 1), 4, draw, next);
+        in_order(50, || Image::new(2, 1), 4, draw, next);
         assert_eq!(taken.swap(0, Ordering::SeqCst), 50);
-        in_order(1000, (2, 1), 4, draw, next);
+        in_order(1000, || Image::new(2, 1), 4, draw, next);
         assert_eq!(taken.load(Ordering::SeqCst), 61);
-        in_order(0, (2, 1), 4, draw, next);
-        let fell = std::panic::catch_unwind(|| in_order(50, (2, 1), 4, |n, _| assert!(n != 5, "on purpose"), |_, _| true));
+        in_order(0, || Image::new(2, 1), 4, draw, next);
+        let fell = std::panic::catch_unwind(|| in_order(50, || Image::new(2, 1), 4, |n, _| assert!(n != 5, "on purpose"), |_, _| true));
         assert!(fell.is_err());
     }
 }
