@@ -114,6 +114,48 @@ are baked into the binary, so afterwards `./target/release/karvus` runs without 
 It also provides CMake, the Vulkan headers and the pinned sources that MuScriptor (audio to
 MIDI) is built from, so it's built into Karvus without a download.
 
+### As a package (flakes)
+
+`flake.nix` has two packages for x86-64 Linux, both with ffmpeg, Rubber Band and the app menu entry:
+
+| Package | What it builds |
+|---|---|
+| `latest` (also `default`) | the commit the flake is taken from: the newest on `main` |
+| `release` | the newest release |
+
+```sh
+nix run github:ctgsr/Karvus                  # the newest commit
+nix run github:ctgsr/Karvus#release          # the newest release
+nix run github:ctgsr/Karvus/COMMIT           # one commit (any since flake.nix came)
+nix profile install github:ctgsr/Karvus#release
+```
+
+(Without flakes turned on, add `--extra-experimental-features 'nix-command flakes'`. Nix looks
+for new commits once an hour; `--refresh` looks now.)
+
+In a NixOS or Home Manager flake, add the input and pick a package:
+
+```nix
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs.karvus.url = "github:ctgsr/Karvus";
+
+  outputs = { nixpkgs, karvus, ... }: {
+    nixosConfigurations.HOSTNAME = nixpkgs.lib.nixosSystem {
+      modules = [
+        ./configuration.nix
+        { environment.systemPackages = [ karvus.packages.x86_64-linux.release ]; }  # or .latest
+      ];
+    };
+  };
+}
+```
+
+It stays at the version in your `flake.lock` until `nix flake update karvus`. Karvus brings its own
+nixpkgs; with `inputs.karvus.inputs.nixpkgs.follows = "nixpkgs"` it uses yours, which then
+needs Rust 1.96 or newer. There are no ready-made builds for Nix, so your computer compiles
+Karvus at every update.
+
 ## Other Linux distributions
 
 Install the equivalents of:

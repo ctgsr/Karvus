@@ -20,10 +20,11 @@ nix-shell --run 'cargo test --release'
 
 - `./build.sh [linux|windows] [--nix|--no-nix]` builds Linux and the MinGW Windows cross build (`target/x86_64-pc-windows-gnu/release/karvus.exe`, MuScriptor on the CPU only: `build.rs` passes CMake the MinGW compilers and links libstdc++ and the thread library statically; check with `wine … --muscriptor-helper --devices`); it keeps the project shell's Linux paths out of the Windows build.
 - Rust 1.96+ (`rust-version` in `Cargo.toml`; eframe's font provider needs it). Outside nix, plain `cargo build --release` works on any Linux (with a C and C++ compiler for WORLD, `pkg-config` and the ALSA headers: the only system library linked at build time) and on Windows (MSVC build tools). Rubber Band is loaded at run time and ffmpeg run as a program. `BUILDING.md` has the per-distribution steps: keep it in step when build or runtime dependencies change.
+- `flake.nix` packages Karvus for Nix (`nix/package.nix`): `latest` is the flake's own commit, `release` the input `karvus-release`, which the Build workflow moves to each new release (it commits `flake.nix` and `flake.lock` to `main`: pull after a release). A new build dependency goes into `shell.nix` and `nix/package.nix`; check with `nix build .#latest` (new files must be `git add`ed first).
 - Use release builds. The DSP is far too slow in debug for the tests and CLIs.
 - Keep the build at **zero warnings**.
 - `egui::Id::new` and `Ui::id` are deprecated in egui 0.38. Use `ui.scope_id().with(..)` or `Id::NULL.with(..)`.
-- Add a new runtime library to `runtimeLibs` in `shell.nix`. `build.rs` bakes those directories into the binary's RPATH and into `KARVUS_LIB_DIRS` (only on Linux, only for `/nix/store` paths: elsewhere both stay empty).
+- Add a new runtime library to `nix/runtime-libs.nix` (shared by `shell.nix` and the flake's package). `build.rs` bakes those directories into the binary's RPATH and into `KARVUS_LIB_DIRS` (only on Linux, only for `/nix/store` paths: elsewhere both stay empty).
 
 ### Platforms
 

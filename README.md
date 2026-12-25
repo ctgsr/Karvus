@@ -36,7 +36,21 @@ Ready-made builds for Linux and Windows are on the [releases page](https://githu
 
 To build it yourself: Karvus builds with plain `cargo` and **Rust 1.96 or newer** (install it with [rustup](https://rustup.rs); distribution packages are often older). **[BUILDING.md](BUILDING.md)** has the steps for Debian / Ubuntu, Fedora, Arch, openSUSE, NixOS, other distributions and Windows.
 
-**NixOS / nix:**
+**NixOS / nix, with flakes:** try it with `nix run github:ctgsr/Karvus` (the newest commit) or `nix run github:ctgsr/Karvus#release` (the newest release). To install it, add it to your flake:
+
+```nix
+inputs.karvus.url = "github:ctgsr/Karvus";
+
+# in your NixOS configuration (home.packages in Home Manager):
+environment.systemPackages = [
+  inputs.karvus.packages.x86_64-linux.latest     # the newest commit
+  # inputs.karvus.packages.x86_64-linux.release  # or the newest release
+];
+```
+
+`nix flake update karvus` brings the newest one. Karvus is built on your computer, which takes a while. More in [BUILDING.md](BUILDING.md#nixos--nix).
+
+**NixOS / nix, from a clone:**
 
 ```sh
 nix-shell --run 'cargo build --release'   # provides ALSA, JACK, X11/Wayland, GL, Rubber Band, ffmpeg

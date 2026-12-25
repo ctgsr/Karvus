@@ -1,16 +1,7 @@
 # Dev shell for Karvus.  Usage:  nix-shell   (then)  cargo run --release
 { pkgs ? import <nixpkgs> {} }:
 let
-  runtimeLibs = with pkgs; [
-    alsa-lib libGL libxkbcommon wayland vulkan-loader rubberband
-    libx11 libxcursor libxrandr libxi libxcb
-    # dlopen()ed by hosted plugins (JUCE, DPF, ...) for their editor windows
-    libxext libxinerama libxrender libxfixes freetype fontconfig curl
-    # JACK clients through PipeWire (libjack is loaded at run time by the JACK backend)
-    pipewire.jack
-    # file dialogs: rfd talks to the desktop portal through a dlopen()ed libdbus
-    dbus
-  ];
+  runtimeLibs = import ./nix/runtime-libs.nix pkgs;
   # sources of the MuScriptor helper ("Convert to MIDI"), which build.rs builds with CMake
   muscriptorSources = import ./tools/muscriptor/sources.nix { inherit pkgs; };
 in pkgs.mkShell {

@@ -1,6 +1,6 @@
 # Builds Karvus for Linux and Windows on GitHub's machines, runs the tests, and keeps the
 # programs as downloads on the run's page (Actions tab). A pushed tag like v0.2.0 also
-# makes a GitHub Release with them attached.
+# makes a GitHub Release with them attached, and points flake.nix at it.
 name: Build
 
 on:
@@ -11,7 +11,7 @@ on:
     branches: [main]
   workflow_dispatch: # the "Run workflow" button
 
-# read-only by default; only the release job may write (to create the release)
+# read-only by default; only the release jobs may write (the release, and its place in flake.nix)
 permissions:
   contents: read
 
@@ -117,3 +117,29 @@ jobs:
           # written by hand: release-notes/v1.0.0.md for the tag v1.0.0 (without it, only the generated part)
           body_path: release-notes/${{ github.ref_name }}.md
           generate_release_notes: true
+
+  # flake.nix has a package of the newest release: point it at the one just made
+  nix-release:
+    # (not for v2.0.0-beta1 and the like)
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Move the release in flake.nix
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          sed -i "s|github:ctgsr/Karvus/v[^\"]*|github:ctgsr/Karvus/$TAG|" flake.nix
+          nix flake lock
+          nix eval --raw .#release.name
+          git diff --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Nix: the newest release is $TAG" flake.nix flake.lock
+          git push
