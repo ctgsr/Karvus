@@ -53,7 +53,7 @@ use std::sync::Arc;
 pub const MASTER_PEAK: u64 = u64::MAX;
 
 /// The DAW's floating windows.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Win {
     Instrument,
     Devices,
@@ -1344,7 +1344,7 @@ impl DawState {
                 }
                 self.status = Some("Recording…".into());
             }
-            Err(e) => self.status = Some(format!("Can't record: {e:#} (Settings > Audio devices)")),
+            Err(e) => self.status = Some(format!("Can't record: {e:#} (Settings > Audio)")),
         }
     }
 

@@ -3,6 +3,7 @@
 use crate::ui::HintExt as _;
 use super::shortcuts::{on, Cmd};
 use super::theme::*;
+use super::tutorial::{mark, Spot};
 use crate::app::{App, JobTarget, Mode, Tab};
 use crate::dsp::effects::EffectType;
 use egui::{RichText, Ui};
@@ -15,14 +16,18 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
                 app.about_open = !app.about_open;
             }
             ui.add_space(6.0);
+            let mut pages = egui::Rect::NOTHING;
             for (m, l) in [(Mode::Daw, "DAW"), (Mode::Video, "Video"), (Mode::Editor, "Sample editor")] {
                 let on = app.mode == m;
                 // (strong text has its own colour, which may not read on the chosen fill)
                 let text = RichText::new(l).strong();
-                if ui.selectable_label(on, if on { text.color(pal::selected_text()) } else { text }).clicked() {
+                let r = ui.selectable_label(on, if on { text.color(pal::selected_text()) } else { text });
+                pages |= r.rect;
+                if r.clicked() {
                     app.mode = m;
                 }
             }
+            mark(ui.ctx(), Spot::Modes, pages);
             ui.separator();
             match app.mode {
                 Mode::Daw => super::daw::menus(app, ui),
@@ -32,7 +37,9 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
             if ui.add(egui::Button::new("Find sounds").selected(app.finder.open)).hint("Look through a long video or recording for drums, notes and noises to sample").clicked() {
                 app.finder.open = !app.finder.open;
             }
-            if ui.add(egui::Button::new("Settings").selected(app.settings_open)).hint(format!("Theme, transcription models, autosave, note names… ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Settings))).clicked() {
+            let r = ui.add(egui::Button::new("Settings").selected(app.settings_open)).hint(format!("Theme, audio devices, plugin folders, shortcuts, tutorials… ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Settings)));
+            mark(ui.ctx(), Spot::Settings, r.rect);
+            if r.clicked() {
                 app.settings_open = !app.settings_open;
             }
         });
@@ -71,8 +78,12 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     });
     egui::Panel::right("side").resizable(true).default_size(430.0).size_range(340.0..=760.0)
         .frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::same(10)))
-        .show(ui, |ui| side_panel(app, ui));
+        .show(ui, |ui| {
+            mark(ui.ctx(), Spot::EditorSide, ui.max_rect());
+            side_panel(app, ui)
+        });
     egui::CentralPanel::default().frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::same(8))).show(ui, |ui| {
+        mark(ui.ctx(), Spot::EditorWave, ui.max_rect());
         super::waveform::view(app, ui);
     });
 }
@@ -326,18 +337,23 @@ fn transport(app: &mut App, ui: &mut Ui) {
             ui.checkbox(&mut app.send_video, RichText::new(if edited { "Video (edited)" } else { "Video" }).color(col)).hint(tip);
         }
         if let Some(l) = app.link_label() {
-            if ui.add(egui::Button::new(RichText::new("Send back to DAW").color(super::color::polarity_text(pal::apply()))).fill(pal::apply())).hint(format!("Replace the {l} with this edited sample{}", if app.send_video && app.video_src.is_some() { " and its video" } else { "" })).clicked() {
+            let r = ui.add(egui::Button::new(RichText::new("Send back to DAW").color(super::color::polarity_text(pal::apply()))).fill(pal::apply())).hint(format!("Replace the {l} with this edited sample{}", if app.send_video && app.video_src.is_some() { " and its video" } else { "" }));
+            mark(ui.ctx(), Spot::EditorSend, r.rect);
+            if r.clicked() {
                 app.send_back_to_daw();
             }
         } else if !app.buf.is_empty() {
             let sel = app.selection.is_some_and(|(a, b)| b > a);
             let part = if sel { "the selection" } else { "this sample" };
             // like the Find sounds rows: where the sound goes, as small buttons
+            let from = ui.cursor().min;
             ui.label(RichText::new(if sel { "Selection to DAW:" } else { "To DAW:" }).small().color(pal::text_dim()));
             if ui.small_button("Sampler").hint(format!("A new instrument track with a sampler playing {part} (tuned to its note)")).clicked() {
                 app.send_to_daw(true);
             }
-            if ui.small_button("Clip").hint(format!("Put {part} on an audio track at the playhead (the selected audio track, else a new one)")).clicked() {
+            let r = ui.small_button("Clip").hint(format!("Put {part} on an audio track at the playhead (the selected audio track, else a new one)"));
+            mark(ui.ctx(), Spot::EditorSend, egui::Rect::from_min_max(from, r.rect.max));
+            if r.clicked() {
                 app.send_to_daw(false);
             }
             if ui.small_button("MIDI…").hint("Write this sample's notes out as MIDI in the DAW (a melody, or a whole mix with MuScriptor)").clicked() {
@@ -439,6 +455,11 @@ fn side_panel(app: &mut App, ui: &mut Ui) {
     if !matches!(app.tab, Tab::Plugins | Tab::Settings) {
         ui.label(RichText::new(scope).color(pal::text_dim()).small());
     }
+    // (Settings scrolls its page under its own tabs)
+    if app.tab == Tab::Settings {
+        super::settings::panel(app, ui);
+        return;
+    }
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match app.tab {
         Tab::Tune => super::tune::panel(app, ui),
         Tab::StretchPitch => super::stretch::panel(app, ui),
@@ -446,7 +467,7 @@ fn side_panel(app: &mut App, ui: &mut Ui) {
         Tab::Plugins => super::plugins::panel(app, ui),
         Tab::Drums => super::drums::panel(app, ui),
         Tab::Sandbox => super::sandbox::panel(app, ui),
-        Tab::Settings => super::settings::panel(app, ui),
+        Tab::Settings => {}
     });
 }
 

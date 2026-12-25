@@ -40,6 +40,7 @@ use crate::ui::HintExt as _;
 use super::theme::*;
 use crate::app::{App, Pending};
 use crate::daw::Win;
+use crate::ui::tutorial::{mark, Spot};
 use egui::{Color32, Id, Key, Modifiers, RichText, Ui};
 
 /// How many track colours there are (`Track::color` indexes them, wrapping).
@@ -111,6 +112,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
             .frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::same(6)))
             .show(ui, |ui| {
                 let _p = crate::prof::scope("browser");
+                mark(ui.ctx(), Spot::Browser, ui.max_rect());
                 side_browser(app, ui)
             });
     }
@@ -121,6 +123,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     if !dock::central(app, ui) {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(pal::bg_deep())).show(ui, |ui| {
             let _p = crate::prof::scope("arrange");
+            mark(ui.ctx(), Spot::Arrangement, ui.max_rect());
             arrange::view(app, ui)
         });
     }
@@ -295,7 +298,9 @@ fn window_buttons(app: &mut App, ui: &mut Ui) {
         None => "Render…".into(),
     };
     let b = egui::Button::new(RichText::new(label).strong().color(if app.daw.is_open(Win::Render) { pal::primary_text() } else { pal::primary() })).fill(if app.daw.is_open(Win::Render) { pal::primary() } else { pal::bg_raised() });
-    if ui.add(b).hint(format!("Render the song to an audio or video file ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::WinRender))).clicked() {
+    let r = ui.add(b).hint(format!("Render the song to an audio or video file ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::WinRender)));
+    mark(ui.ctx(), Spot::RenderButton, r.rect);
+    if r.clicked() {
         app.daw.toggle(Win::Render);
     }
 }
@@ -819,7 +824,9 @@ pub fn transport(app: &mut App, ui: &mut Ui) {
     ui.horizontal_wrapped(|ui| {
         let playing = d.engine.shared.is_playing();
         let big = |t: &str| egui::Button::new(RichText::new(t).size(ts(16.0))).min_size(egui::vec2(52.0, 34.0));
-        if ui.add(big(if playing { "Pause" } else { "Play" }).selected(playing)).hint(format!("Play / pause ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Play))).clicked() {
+        let r = ui.add(big(if playing { "Pause" } else { "Play" }).selected(playing)).hint(format!("Play / pause ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Play)));
+        mark(ui.ctx(), Spot::Play, r.rect);
+        if r.clicked() {
             if playing {
                 d.finish_recording();
                 d.engine.shared.stop();
@@ -951,7 +958,9 @@ pub fn transport(app: &mut App, ui: &mut Ui) {
         ui.toggle_value(&mut d.inspector.open, "Inspector").hint(format!("The selected track's and clip's settings, on the left ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Inspector)));
         ui.toggle_value(&mut d.inspector.browser, "Browser").hint(format!("Files, the project bin and plugins, on the right ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Browser)));
         if app.mode == crate::app::Mode::Video {
-            if ui.toggle_value(&mut app.daw.is_open(Win::Render), "Render").hint(crate::ui::shortcuts::with_key("Render the project to a video or audio file", crate::ui::shortcuts::Cmd::WinRender)).clicked() {
+            let r = ui.toggle_value(&mut app.daw.is_open(Win::Render), "Render").hint(crate::ui::shortcuts::with_key("Render the project to a video or audio file", crate::ui::shortcuts::Cmd::WinRender));
+            mark(ui.ctx(), Spot::RenderButton, r.rect);
+            if r.clicked() {
                 app.daw.toggle(Win::Render);
             }
             return;
@@ -1055,12 +1064,12 @@ pub fn status(app: &mut App, ui: &mut Ui) {
             if lat > 0 {
                 chip(ui, format!("PDC {:.1} ms", lat as f64 * 1000.0 / sr), pal::text_dim(), "Plugin delay compensation: tracks are lined up with the slowest plugin's look-ahead");
             }
-            chip(ui, format!("{} Hz", e.sample_rate()), pal::text_dim(), "Sample rate (Settings > Audio devices)");
+            chip(ui, format!("{} Hz", e.sample_rate()), pal::text_dim(), "Sample rate (Settings > Audio)");
             if e.buffer > 0 {
                 chip(ui, format!("{} · {:.1} ms", e.buffer, e.buffer as f64 * 1000.0 / sr), pal::text_dim(), "Buffer size and its latency");
             }
             if !e.device_name.is_empty() {
-                chip(ui, format!("{} · {}", e.host, e.device_name), pal::text_dim(), "Audio backend and device (Settings > Audio devices)");
+                chip(ui, format!("{} · {}", e.host, e.device_name), pal::text_dim(), "Audio backend and device (Settings > Audio)");
             }
         });
     });

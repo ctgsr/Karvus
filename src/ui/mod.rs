@@ -28,6 +28,7 @@ pub mod stretch;
 pub mod theme;
 pub mod themes;
 pub mod tune;
+pub mod tutorial;
 pub mod tune_clean;
 pub mod tune_export;
 pub mod waveform;

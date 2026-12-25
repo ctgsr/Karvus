@@ -99,7 +99,7 @@ Claude Code or Claude Desktop can build and change projects: tracks, MIDI clips 
 and effects (Karvus devices and installed plugins), device parameters, automation, sends, video, tempo, loop and
 markers, transport, freeze and bounce, undo, save and render.
 
-- With **Settings > Assistants (MCP) > Let assistants work on the open project** on, `karvus --mcp` works on the
+- With **Settings > Sharing > Let assistants work on the open project** on, `karvus --mcp` works on the
   project open in the running Karvus window: changes show up live and each one is an undo step there.
 - Otherwise, or with a project file given, it works headless on that file (`save` writes it; renders finish
   before the call returns).

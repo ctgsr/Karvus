@@ -64,6 +64,7 @@ fn contents(app: &mut App, ui: &mut Ui) {
     ui.add_space(2.0);
     let tab = app.daw.windows.tab;
     let body = ui.available_rect_before_wrap();
+    crate::ui::tutorial::mark(ui.ctx(), crate::ui::tutorial::Spot::Panel(tab), body);
     if ui.input(|i| i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|p| body.contains(p))) {
         app.daw.windows.focus = tab;
     }

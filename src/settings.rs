@@ -84,8 +84,25 @@ pub struct Settings {
     pub video_hw_encode: bool,
     /// Keep preview-size copies of videos in the cache, so projects open quickly.
     pub video_proxies: bool,
+    /// Tutorials: whether they come by themselves, and the ones that did.
+    pub tutorials: Tutorials,
     /// Changed keyboard shortcuts: command id -> keys ("Ctrl+Shift+S"); the rest keep their defaults.
     pub shortcuts: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// Which tutorials (`ui::tutorial`) still come by themselves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tutorials {
+    pub on: bool,
+    /// Ids of the ones seen or skipped.
+    pub seen: std::collections::BTreeSet<String>,
+}
+
+impl Default for Tutorials {
+    fn default() -> Self {
+        Self { on: true, seen: Default::default() }
+    }
 }
 
 /// How the live video preview is decoded and drawn. Lower values keep long videos and big
@@ -284,6 +301,7 @@ impl Default for Settings {
             video_gpu: true,
             video_hw_encode: true,
             video_proxies: true,
+            tutorials: Default::default(),
             shortcuts: Default::default(),
         }
     }
@@ -387,7 +405,7 @@ mod tests {
 
     #[test]
     fn settings_round_trip() {
-        let mut s = Settings { ui_scale: 9.0, models_dir: Some(PathBuf::from("/x/models")), autosave_secs: 1, ..Default::default() };
+        let mut s = Settings { ui_scale: 9.0, models_dir: Some(PathBuf::from("/x/models")), autosave_secs: 1, tutorials: Tutorials { on: false, seen: ["tour".to_string()].into() }, ..Default::default() };
         s.palette.accent = [1, 2, 3];
         s.look = crate::ui::theme::presets::find("Terminal").unwrap().theme().look;
         s.sanitize();
@@ -397,5 +415,6 @@ mod tests {
         // older / partial files fill in the rest
         let partial: Settings = serde_json::from_str(r#"{"ui_scale": 1.25}"#).unwrap();
         assert_eq!((partial.ui_scale, partial.autosave, partial.palette), (1.25, true, Palette::default()));
+        assert!(partial.tutorials.on && partial.tutorials.seen.is_empty());
     }
 }

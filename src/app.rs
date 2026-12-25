@@ -236,6 +236,9 @@ pub struct App {
     /// MIDI inputs (None until the app starts).
     pub midi: Option<crate::midi_in::MidiIn>,
     pub settings_open: bool,
+    pub settings_tab: ui::settings::Tab,
+    /// Tutorials: the one that shows, and what may start one.
+    pub guide: ui::tutorial::Guide,
     /// The About window (click KARVUS in the top-left corner).
     pub about_open: bool,
     /// The Theme window.
@@ -387,6 +390,8 @@ impl App {
             prefs: prefs.clone(),
             midi: None,
             settings_open: false,
+            settings_tab: Default::default(),
+            guide: ui::tutorial::Guide::new(),
             about_open: false,
             themes: Default::default(),
             models_change: None,
@@ -402,6 +407,10 @@ impl App {
         app.daw.film_ui.row_h = prefs.film_row;
         // GUI checks: KARVUS_WINDOWS with "Settings" opens the Settings window
         app.settings_open = std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("settings")).unwrap_or(false);
+        // ... KARVUS_SETTINGS_TAB=NAME: on that page
+        if let Some(t) = std::env::var("KARVUS_SETTINGS_TAB").ok().and_then(|n| ui::settings::Tab::ALL.into_iter().find(|t| t.name().eq_ignore_ascii_case(&n))) {
+            app.settings_tab = t;
+        }
         // ... with "About", the About window
         app.about_open = std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("about")).unwrap_or(false);
         // ... with "Themes", the Theme window; KARVUS_THEME=NAME uses a built-in theme
@@ -441,6 +450,9 @@ impl App {
             }
             if w.split(',').any(|x| x.trim() == "drums") {
                 app.tab = Tab::Drums;
+            }
+            if w.split(',').any(|x| x.trim() == "editorsettings") {
+                app.tab = Tab::Settings;
             }
             if w.split(',').any(|x| x.trim() == "sandbox") {
                 app.tab = Tab::Sandbox;
@@ -1584,6 +1596,7 @@ impl eframe::App for App {
             ui::layout::draw(self, ui);
             ui::daw::confirm_dialog(self, ui);
             ui::daw::recover_dialog(self, ui);
+            ui::tutorial::show(self, ui.ctx());
         }
         crate::prof::frame_end();
     }

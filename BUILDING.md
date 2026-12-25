@@ -13,7 +13,7 @@ To **build** Karvus you need:
 To **run** it, you can also install:
 
 - **ffmpeg** (and `ffprobe`): needed for anything with video, and for MP3 / Ogg / Opus / FLAC renders. Karvus runs it as a program, so it is found on the `PATH` or in `KARVUS_FFMPEG_DIR`.
-- **JACK** (optional, Linux): JACK itself or PipeWire's JACK (`pipewire-jack`). Karvus loads `libjack` when you pick the JACK backend in Settings > Audio devices; without it only ALSA is offered.
+- **JACK** (optional, Linux): JACK itself or PipeWire's JACK (`pipewire-jack`). Karvus loads `libjack` when you pick the JACK backend in Settings > Audio; without it only ALSA is offered.
 - **Rubber Band 3.0 or newer** (optional): Karvus loads it when it starts. Without it, the Rubber Band choices use Karvus's own phase vocoder (stretching) and spectral shifter (pitch), and their panel says so. `KARVUS_RUBBERBAND=/path/to/library` picks a specific file.
 
 The build takes a few minutes the first time. Always build with `--release`: the DSP is
@@ -327,5 +327,5 @@ The models download from inside the app.
 | cargo warning: `MuScriptor (Convert to MIDI) is not built in` | Install CMake and a C++23 compiler ([above](#audio-to-midi-muscriptor)); the warning names a log with CMake's output. |
 | Rubber Band panel says the library isn't installed | Install Rubber Band 3.0+, or set `KARVUS_RUBBERBAND` to the library file. |
 | Open / Save dialogs don't appear (Linux) | Install `xdg-desktop-portal` and a backend (see [above](#what-the-desktop-has-to-provide)). |
-| No sound | Karvus plays through the device picked in **Settings > Audio devices** (Ctrl+,): by default the system's default output, through ALSA (PipeWire or PulseAudio behind it) on Linux and WASAPI on Windows. Pick another backend (JACK), device or buffer size there and press **Apply**. `karvus --audio-devices` lists what it finds. |
-| A MIDI keyboard does nothing | Check **Settings > MIDI inputs**: "All inputs" uses every port (`karvus --midi-inputs` lists them). Notes play the selected instrument track, or the armed ones. |
+| No sound | Karvus plays through the device picked in **Settings > Audio** (Ctrl+,): by default the system's default output, through ALSA (PipeWire or PulseAudio behind it) on Linux and WASAPI on Windows. Pick another backend (JACK), device or buffer size there and press **Apply**. `karvus --audio-devices` lists what it finds. |
+| A MIDI keyboard does nothing | Check **Settings > MIDI**: "All inputs" uses every port (`karvus --midi-inputs` lists them). Notes play the selected instrument track, or the armed ones. |

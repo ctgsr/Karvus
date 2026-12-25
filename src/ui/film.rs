@@ -10,6 +10,7 @@ use crate::ui::shortcuts::{self, on, with_key, Cmd};
 use super::space::SceneKey;
 use crate::video::space::P3;
 use crate::ui::theme::*;
+use crate::ui::tutorial::{mark, Spot};
 use crate::ui::fxpanel::{self, FxCx};
 use crate::ui::icons::{self, Icon};
 use crate::ui::HintExt as _;
@@ -234,9 +235,15 @@ fn page(app: &mut App, ui: &mut Ui) {
     follow_selection(&mut app.daw);
     // (the settings have the whole height: there are many of them)
     if app.daw.inspector.open {
-        egui::Panel::right("film_props").resizable(true).default_size(300.0).size_range(240.0..=460.0).frame(side).show(ui, |ui| properties(&mut app.daw, ui));
+        egui::Panel::right("film_props").resizable(true).default_size(300.0).size_range(240.0..=460.0).frame(side).show(ui, |ui| {
+            mark(ui.ctx(), Spot::FilmSide, ui.max_rect());
+            properties(&mut app.daw, ui)
+        });
     }
-    egui::Panel::bottom("film_timeline").resizable(true).default_size((h * 0.38).max(220.0)).size_range(150.0..=(h * 0.75).max(160.0)).frame(side).show(ui, |ui| timeline(&mut app.daw, ui));
+    egui::Panel::bottom("film_timeline").resizable(true).default_size((h * 0.38).max(220.0)).size_range(150.0..=(h * 0.75).max(160.0)).frame(side).show(ui, |ui| {
+        mark(ui.ctx(), Spot::Timeline, ui.max_rect());
+        timeline(&mut app.daw, ui)
+    });
     remember(app, ui);
     if app.daw.film_ui.graph.open {
         egui::Panel::bottom("film_graph").resizable(true).default_size((h * 0.3).max(180.0)).size_range(110.0..=(h * 0.6).max(140.0)).frame(side).show(ui, |ui| super::graph::view(&mut app.daw, ui, HEAD_W));
@@ -800,7 +807,9 @@ fn toolbar(d: &mut DawState, ui: &mut Ui) {
             }
         });
         ui.separator();
-        ui.menu_button("+ Add", |ui| add_menu(d, ui, at)).response.hint("Footage, text, colours, the song's picture and notes, 3D scenes, tracks: at the playhead");
+        let add = ui.menu_button("+ Add", |ui| add_menu(d, ui, at)).response;
+        mark(ui.ctx(), Spot::FilmAdd, add.rect);
+        add.hint("Footage, text, colours, the song's picture and notes, 3D scenes, tracks: at the playhead");
         ui.separator();
         for (t, name) in [(SongTab::Tracks, "Song tracks"), (SongTab::Notes, "Notes")] {
             let open = d.film_ui.song == Some(t);

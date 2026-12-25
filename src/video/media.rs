@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-/// Decode height of the live preview by default (Settings > Video preview changes it).
+/// Decode height of the live preview by default (Settings > Video changes it).
 pub const PREVIEW_H: u32 = 360;
 /// Frame-rate cap of the live preview by default.
 pub const PREVIEW_FPS: f64 = 30.0;
