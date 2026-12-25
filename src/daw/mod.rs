@@ -3632,11 +3632,10 @@ impl DawState {
 
     /// Reads a Scala scale (and a keyboard mapping) as the song's tuning.
     pub fn load_scala(&mut self, scl: &Path, kbm: Option<&Path>) -> Result<(), String> {
-        let read = |p: &Path| {
+        let read = |p: &Path| -> Result<String, String> {
+            // (looked at before it is read: a scale is small)
+            let p = crate::video::media::local_file(p, 1 << 20).map_err(|e| format!("{e:#}"))?;
             let b = std::fs::read(p).map_err(|e| e.to_string())?;
-            if b.len() > 1 << 20 {
-                return Err("the file is too big for a scale".to_string());
-            }
             Ok(String::from_utf8_lossy(&b).into_owned())
         };
         let (name, scale) = retune::read_scl(&read(scl)?)?;

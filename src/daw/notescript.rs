@@ -720,6 +720,11 @@ impl Run<'_> {
             }
             ("choose", _) => return bad("choose takes a list"),
             ("join", v) => {
+                // (counted before anything is copied)
+                let n = v.iter().fold(0usize, |n, v| n.saturating_add(if let Val::List(l) = v { l.len() } else { 1 }));
+                if self.items.saturating_add(n) > MAX_ITEMS {
+                    return bad("the lists are too long");
+                }
                 let v = v.iter().flat_map(|v| if let Val::List(l) = v { l.to_vec() } else { vec![v.clone()] }).collect();
                 return self.list(v, line);
             }
@@ -1075,7 +1080,8 @@ mod tests {
         let s = |t: &str| with(&[], &[], |w| script(t, w)).err();
         for (t, why) in [
             ("while 1 { }", "too long"), ("fn f(a) { return f(a) }\nf(1)", "itself"), ("x = 1 +", "missing"), ("\n\nfoo(1)", "line 3"), ("note(1)", "note goes"),
-            ("a = [0]\nwhile 1 { a = join(a, a) }", "too long"), ("for i in 0..1e9 { }", "\"{\" is missing"), ("for i in 0..1000000000 { }", "too long"), ("if 1 { note(0, 60)", "missing at the end"),
+            ("a = [0]\nwhile 1 { a = join(a, a) }", "too long"),
+            (&format!("a = 0..400000\nb = join(a{})", ", a".repeat(6000)), "too long"), ("for i in 0..1e9 { }", "\"{\" is missing"), ("for i in 0..1000000000 { }", "too long"), ("if 1 { note(0, 60)", "missing at the end"),
             ("for i in 0..200000 { note(0, 60) }", "too many notes"), ("bend(0, 1)", "after a note"), ("print(pitch(3))", "no note 3"), ("x = \"a", "closing"), ("a = [1, 2] ? 1 : 2", "not a list"),
         ] {
             let e = s(t).unwrap_or_else(|| panic!("{t} went through"));

@@ -14,6 +14,8 @@ const MAX_FILE: u64 = 4 << 30;
 /// Unpacked samples of one file.
 const MAX_SOUND: u64 = 3 << 30;
 const MAX_ZONES: usize = 200_000;
+/// Settings read and pairs of zones tried, in all: parts of a damaged file can overlap.
+const MAX_WORK: usize = 20_000_000;
 const MAX_PROGRAMS: usize = 4096;
 
 pub enum Pcm {
@@ -388,11 +390,21 @@ fn sf2(b: &[u8]) -> Result<Bank> {
     let (inst, ibag, igen) = (part(b"inst"), part(b"ibag"), part(b"igen"));
     let (phdr, pbag, pgen) = (part(b"phdr"), part(b"pbag"), part(b"pgen"));
     // the zones of a program or an instrument, the one for all of them first
-    let bags = |bag: &[u8], gens: &[u8], from: usize, to: usize, end: usize| -> (Gens, Vec<Gens>) {
+    let (read, work) = (std::cell::Cell::new(0usize), std::cell::Cell::new(0usize));
+    let spend = |n: usize| {
+        work.set(work.get().saturating_add(n));
+        if work.get() > MAX_WORK { Err(anyhow!("the file's zones are damaged")) } else { Ok(()) }
+    };
+    let bags = |bag: &[u8], gens: &[u8], from: usize, to: usize, end: usize| -> Result<Vec<Gens>> {
         let mut all = Gens([None; 60]);
         let mut out = Vec::new();
         for z in from..to.min(bag.len() / 4).min(from.saturating_add(4096)) {
             let (a, b) = (u16_at(bag, z * 4) as usize, u16_at(bag, z * 4 + 4) as usize);
+            read.set(read.get() + 1);
+            if read.get() > MAX_ZONES {
+                bail!("too many zones");
+            }
+            spend(b.min(gens.len() / 4).saturating_sub(a))?;
             let mut g = all.clone();
             let mut done = false;
             for k in a..b.min(gens.len() / 4) {
@@ -411,7 +423,7 @@ fn sf2(b: &[u8]) -> Result<Bank> {
                 all = g;
             }
         }
-        (all, out)
+        Ok(out)
     };
     let mut made: HashMap<usize, Arc<Vec<Gens>>> = HashMap::new();
     let mut programs = Vec::new();
@@ -420,12 +432,18 @@ fn sf2(b: &[u8]) -> Result<Bank> {
         let h = &phdr[p * 38..];
         let (from, to) = (u16_at(h, 24) as usize, u16_at(h, 38 + 24) as usize);
         let mut zones = Vec::new();
-        for pg in bags(pbag, pgen, from, to, 41).1 {
+        for pg in bags(pbag, pgen, from, to, 41)? {
             let i = pg.get(41).unwrap_or(0) as u16 as usize;
-            let list = made.entry(i).or_insert_with(|| {
-                let (a, b) = (u16_at(inst, i * 22 + 20) as usize, u16_at(inst, i * 22 + 42) as usize);
-                Arc::new(if (i + 2) * 22 <= inst.len() { bags(ibag, igen, a, b, 53).1 } else { Vec::new() })
-            });
+            let list = match made.get(&i) {
+                Some(l) => l.clone(),
+                None => {
+                    let (a, b) = (u16_at(inst, i * 22 + 20) as usize, u16_at(inst, i * 22 + 42) as usize);
+                    let l = Arc::new(if (i + 2) * 22 <= inst.len() { bags(ibag, igen, a, b, 53)? } else { Vec::new() });
+                    made.insert(i, l.clone());
+                    l
+                }
+            };
+            spend(list.len())?;
             for ig in list.iter() {
                 let Some(head) = heads.get(ig.get(53).unwrap_or(-1) as u16 as usize) else { continue };
                 if let Some(z) = zone(&pg, ig, head) {
@@ -525,15 +543,29 @@ mod sfz {
     use super::*;
 
     const MAX_TEXT: usize = 32 << 20;
+    const MAX_LINE: usize = 100_000;
+    const MAX_INCLUDES: usize = 10_000;
+
+    /// What was read so far, over all files that include each other.
+    #[derive(Default)]
+    struct Spent {
+        files: usize,
+        bytes: usize,
+    }
 
     type Ops = HashMap<String, String>;
 
     /// The text with what it includes, its comments gone and its definitions put in.
-    fn whole(path: &Path, folder: &Path, deep: usize, defs: &mut Vec<(String, String)>, out: &mut String) -> Result<()> {
+    fn whole(path: &Path, folder: &Path, deep: usize, defs: &mut Vec<(String, String)>, spent: &mut Spent, out: &mut String) -> Result<()> {
         if deep > 16 {
             bail!("files that include each other");
         }
         let p = crate::video::media::local_file(path, MAX_TEXT as u64)?;
+        spent.files += 1;
+        spent.bytes = spent.bytes.saturating_add(std::fs::metadata(&p)?.len() as usize);
+        if spent.files > MAX_INCLUDES || spent.bytes > MAX_TEXT {
+            bail!("the instrument includes too much");
+        }
         let raw = String::from_utf8_lossy(&std::fs::read(&p)?).into_owned();
         // block comments
         let mut t = String::with_capacity(raw.len());
@@ -562,18 +594,20 @@ mod sfz {
             let mut line = line.to_string();
             if line.contains('$') {
                 for (k, v) in defs.iter() {
-                    if line.contains(k.as_str()) {
+                    let n = line.matches(k.as_str()).count();
+                    if n > 0 {
+                        // (before it is made)
+                        if line.len().saturating_add(n.saturating_mul(v.len())) > MAX_LINE {
+                            bail!("a line grows without end");
+                        }
                         line = line.replace(k.as_str(), v);
-                    }
-                    if line.len() > 100_000 {
-                        bail!("a line grows without end");
                     }
                 }
             }
             if let Some(f) = line.strip_prefix("#include") {
                 let f = f.trim().trim_matches('"').replace('\\', "/");
                 if let Some(f) = find(folder, &f) {
-                    whole(&f, folder, deep + 1, defs, out)?;
+                    whole(&f, folder, deep + 1, defs, spent, out)?;
                 }
                 continue;
             }
@@ -655,7 +689,7 @@ mod sfz {
     pub fn read(path: &Path) -> Result<Bank> {
         let folder = path.parent().context("no folder")?;
         let mut t = String::new();
-        whole(path, folder, 0, &mut Vec::new(), &mut t)?;
+        whole(path, folder, 0, &mut Vec::new(), &mut Spent::default(), &mut t)?;
         let (mut control, mut global, mut master, mut group, mut region) = (Ops::new(), Ops::new(), Ops::new(), Ops::new(), Ops::new());
         let mut at = String::new();
         let mut list: Vec<Ops> = Vec::new();
@@ -890,16 +924,20 @@ pub mod tests {
     /// A SoundFont with one looped sine of `rate / 100` Hz at key 69, played by program 5
     /// ("Tone", an octave of keys at half the level) and 6 ("Low").
     pub fn small(rate: u32) -> Vec<u8> {
+        // for all its zones: 12 semitones up; keys 60..=71, the instrument; then the other
+        font(rate, 3, &words(&[0, 0, 1, 0, 3, 0, 5, 0]), &words(&[51, 12, 43, 60 | 71 << 8, 41, 0, 51, -12, 41, 0, 0, 0]))
+    }
+    /// The same with other zones for its programs, `bags` of them.
+    fn font(rate: u32, bags: i32, pbag: &[u8], pgen: &[u8]) -> Vec<u8> {
         let wave: Vec<u8> = (0..1000).flat_map(|i| (((i as f32 / 100.0 * std::f32::consts::TAU).sin() * 16_384.0) as i16).to_le_bytes()).chain([0; 92]).collect();
         let list = |k: &[u8; 4], c: Vec<Vec<u8>>| chunk(b"LIST", &[k.to_vec(), c.concat()].concat());
         let head = |n: &str, v: [u32; 5], key: u8, cents: i8, kind: u16| named(n, &[v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(), vec![key, cents as u8, 0, 0], kind.to_le_bytes().to_vec()].concat());
         let prog = |n: &str, number: i32, bag: i32| named(n, &[words(&[number, 0, bag]), vec![0; 12]].concat());
         let pdta = vec![
-            chunk(b"phdr", &[prog("Tone", 5, 0), prog("Low", 6, 2), prog("EOP", 0, 3)].concat()),
-            chunk(b"pbag", &words(&[0, 0, 1, 0, 3, 0, 5, 0])),
+            chunk(b"phdr", &[prog("Tone", 5, 0), prog("Low", 6, 2), prog("EOP", 0, bags)].concat()),
+            chunk(b"pbag", pbag),
             chunk(b"pmod", &[0; 10]),
-            // for all its zones: 12 semitones up; keys 60..=71, the instrument; then the other
-            chunk(b"pgen", &words(&[51, 12, 43, 60 | 71 << 8, 41, 0, 51, -12, 41, 0, 0, 0])),
+            chunk(b"pgen", pgen),
             chunk(b"inst", &[named("Sine", &words(&[0])), named("EOI", &words(&[1]))].concat()),
             chunk(b"ibag", &words(&[0, 0, 5, 0])),
             chunk(b"imod", &[0; 10]),
@@ -920,6 +958,14 @@ pub mod tests {
         let z = &p.zones[0];
         assert!(z.key == (60, 71) && z.root == 69.0 && z.tune == 0.0 && z.looped == (100, 900) && z.mode == Mode::Loop && z.pan == -1.0 && (z.gain + 6.0).abs() < 1e-3, "{z:?}");
         assert_eq!((b.programs[1].zones[0].tune, b.programs[1].zones[0].key), (-24.0, (0, 127)));
+    }
+
+    /// Zones that all read the same long stretch of settings.
+    #[test]
+    fn overlapping_zones_are_refused() {
+        let pbag: Vec<i32> = (0..4002).flat_map(|z| [if z % 2 == 0 { 0 } else { 40_000 }, 0]).collect();
+        let e = sf2(&font(44_100, 4001, &words(&pbag), &vec![0; 160_004])).err().map(|e| format!("{e:#}")).unwrap_or_default();
+        assert!(e.contains("damaged"), "{e}");
     }
 
     /// Damaged files are errors or leave something out: never a panic.
@@ -972,6 +1018,16 @@ pub mod tests {
         assert!(z[1].key == (40, 40) && z[1].gain == 0.0 && z[1].mode == Mode::Loop && (z[1].amp.sustain - 6.02).abs() < 0.01 && z[1].turn == (2, 2));
         std::fs::write(dir.join("i.sfz"), "#include \"more.sfz\"").unwrap();
         assert!(read(&dir.join("i.sfz")).is_err(), "round and round");
+        // files that include the next one many times, and a line that would grow to gigabytes
+        for i in 0..12 {
+            std::fs::write(dir.join(format!("n{i}.sfz")), format!("#include \"n{}.sfz\"\n", i + 1).repeat(10)).unwrap();
+        }
+        std::fs::write(dir.join("n12.sfz"), "").unwrap();
+        let e = read(&dir.join("n0.sfz")).err().map(|e| format!("{e:#}")).unwrap_or_default();
+        assert!(e.contains("includes too much"), "{e}");
+        std::fs::write(dir.join("i.sfz"), format!("#define $A {}\n{}\n", "x".repeat(90_000), "$A".repeat(40_000))).unwrap();
+        let e = read(&dir.join("i.sfz")).err().map(|e| format!("{e:#}")).unwrap_or_default();
+        assert!(e.contains("grows without end"), "{e}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
