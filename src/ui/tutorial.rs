@@ -511,6 +511,7 @@ fn facts(app: &App, ctx: &egui::Context, watch: Option<Watch>) -> Facts {
         || app.job.is_some()
         || app.confirm.is_some()
         || !app.recover.is_empty()
+        || app.relink.is_some()
         || app.settings_open
         || app.about_open
         || app.themes.open;

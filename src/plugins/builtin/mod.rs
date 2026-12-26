@@ -418,6 +418,11 @@ struct State {
     graph: Option<graph::GraphFile>,
 }
 
+/// The data block in a device's saved state.
+pub fn saved_data(state: &[u8]) -> Option<Vec<u8>> {
+    from_hex(&serde_json::from_slice::<State>(state).ok()?.data)
+}
+
 fn to_hex(d: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }

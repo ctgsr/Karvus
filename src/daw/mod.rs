@@ -31,6 +31,7 @@ pub mod transcribe;
 pub mod scales;
 pub mod tuning;
 pub mod project;
+pub mod relink;
 pub mod render;
 pub mod retune;
 pub mod renderpool;
@@ -4599,7 +4600,7 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].original, Some("/somewhere/song.karvus".into()));
         let mut e = DawState::new();
-        file::recover(&mut e, &found[0]).unwrap();
+        file::recover(&mut e, &found[0], &Default::default()).unwrap();
         assert_eq!(e.project.bpm, 134.0);
         assert_eq!(e.project.path, Some("/somewhere/song.karvus".into()));
         assert!(e.project.tracks[0].instruments[0].sampler().unwrap().sample.is_some());

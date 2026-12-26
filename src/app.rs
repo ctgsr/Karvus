@@ -171,6 +171,8 @@ pub struct App {
     pub confirm: Option<Pending>,
     /// Autosaves left by a crash, offered at start.
     pub recover: Vec<crate::daw::file::AutosaveInfo>,
+    /// A project waiting to be opened: some of its files are missing.
+    pub relink: Option<crate::daw::relink::Relink>,
     /// Assistants working on the open project (MCP), when allowed in Settings.
     pub mcp: Option<crate::mcp::LiveServer>,
     /// Whether the project had changes when the question opened (computed once).
@@ -304,6 +306,7 @@ impl App {
             dirty: false,
             confirm: None,
             recover: Vec::new(),
+            relink: None,
             mcp: None,
             confirm_project: None,
             allow_close: false,
@@ -1596,6 +1599,7 @@ impl eframe::App for App {
             ui::layout::draw(self, ui);
             ui::daw::confirm_dialog(self, ui);
             ui::daw::recover_dialog(self, ui);
+            ui::daw::relink::dialog(self, ui);
             ui::tutorial::show(self, ui.ctx());
         }
         crate::prof::frame_end();

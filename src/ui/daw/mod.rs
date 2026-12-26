@@ -25,6 +25,7 @@ pub mod rollview;
 pub mod pitchlines;
 pub mod scalepick;
 pub mod exprlane;
+pub mod relink;
 pub mod render;
 pub mod sampler;
 pub mod session;
@@ -1217,13 +1218,7 @@ pub fn recover_dialog(app: &mut App, ui: &mut Ui) {
         Some((i, true)) => {
             let r = app.recover.remove(i);
             app.mode = crate::app::Mode::Daw;
-            match crate::daw::file::recover(&mut app.daw, &r) {
-                Ok(w) => {
-                    app.daw.recovered = Some(r.file.clone());
-                    app.daw.status = Some(if w.is_empty() { format!("Recovered “{}”: save it to keep it", r.name) } else { format!("Recovered “{}” with warnings: {}", r.name, w.join("; ")) });
-                }
-                Err(e) => app.daw.status = Some(format!("Couldn't recover: {e:#}")),
-            }
+            relink::open(app, crate::daw::relink::Source::Autosave(r));
             // only one project can be open: keep the rest for next time
             app.recover.clear();
         }
@@ -1392,11 +1387,5 @@ pub fn open_project_path(app: &mut App, p: &std::path::Path) {
         }
         return;
     }
-    match crate::daw::file::load(&mut app.daw, p) {
-        Ok(w) => {
-            app.daw.status = Some(if w.is_empty() { format!("Opened {}", p.display()) } else { format!("Opened with problems: {}", w.join("; ")) });
-            crate::recent::add(p);
-        }
-        Err(e) => app.daw.status = Some(format!("Open failed: {e:#}")),
-    }
+    relink::open(app, crate::daw::relink::Source::Project(p.to_path_buf()));
 }

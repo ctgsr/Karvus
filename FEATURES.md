@@ -261,6 +261,7 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 ### Projects
 - `.karvus` JSON plus a `_files/` folder with the audio and plugin states.
 - Opening a project is safe with files from others: it only loads plugins that are installed (standard plugin folders, scanned folders, or ones you loaded this session; others are skipped with a warning, unless Settings allows any plugin), only reads files inside its own `_files/` folder, and never touches network paths.
+- Missing files: when a project's audio, plugin settings, videos, pictures, LUTs, fonts, 3D models, SoundFonts or bin files aren't where they were, a window lists them with what uses them before the project opens. Locate one by hand (others missing are taken from the same folder), or search a folder and everything in it by name; then open with what was found, open without the rest, or cancel and keep the project that is open.
 - Asks before throwing away unsaved changes, including unsaved changes in the sample editor.
 - Undo / redo of every project change, built-in device knobs included.
 - Autosave every minute while there are unsaved changes, and crash recovery that keeps the original file path.

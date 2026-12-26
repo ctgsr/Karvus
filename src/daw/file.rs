@@ -3,6 +3,7 @@
 
 use crate::video::film::SOUND_POS;
 use super::project::*;
+use super::relink::{Found, Missing, Named};
 use super::sampler::SamplerSettings;
 use super::DawState;
 use crate::audio::{load_file, save_wav, AudioBuf, SampleMeta, WavFormat};
@@ -226,7 +227,7 @@ fn clip_file(w: &mut Writer, c: &Clip) -> Result<ClipFile> {
 
 /// Everything loading a clip needs besides the clip.
 struct ClipLoad<'a> {
-    dir: &'a Path,
+    own: &'a Own<'a>,
     sr: u32,
     plugin: &'a dyn Fn(&mut DawState, &PluginFile, &mut Vec<String>) -> Option<PluginSlot>,
     audio: &'a mut HashMap<String, Arc<AudioBuf>>,
@@ -245,7 +246,7 @@ fn load_clip(d: &mut DawState, cf: &ClipFile, l: &mut ClipLoad) -> (Option<Clip>
         ClipKind::Audio { file, offset, gain, video, video_at, fade_in, fade_out, moves } => {
             let buf = match l.audio.get(file) {
                 Some(b) => b.clone(),
-                None => match project_file(l.dir, file).and_then(|f| DawState::load_audio(&f, l.sr).map_err(|e| anyhow!("{e}"))) {
+                None => match l.own.file(file).and_then(|f| DawState::load_audio(&f, l.sr).map_err(|e| anyhow!("{e}"))) {
                     Ok((b, _)) => {
                         l.audio.insert(file.clone(), b.clone());
                         b
@@ -354,6 +355,166 @@ fn project_file(dir: &Path, name: &str) -> Result<PathBuf> {
         (Some(std::path::Component::Normal(n)), None) if !name.contains(['/', '\\', ':']) && n == p.as_os_str() => Ok(dir.join(n)),
         _ => Err(anyhow!("not a file of this project: {name}")),
     }
+}
+
+/// The project's own files, and what stands in for those that were missing.
+struct Own<'a> {
+    dir: &'a Path,
+    found: &'a Found,
+}
+
+impl Own<'_> {
+    fn file(&self, name: &str) -> Result<PathBuf> {
+        match self.found.own.get(name) {
+            Some(p) => Ok(p.clone()),
+            None => project_file(self.dir, name),
+        }
+    }
+}
+
+/// A file named somewhere in a project.
+enum Place<'a> {
+    Path(&'a mut PathBuf),
+    /// Audio in `NAME_files/`.
+    Audio(&'a str),
+    Plugin(&'a PluginFile),
+}
+
+/// Every file a project names, with what uses it. (Whatever new thing names a file goes in
+/// here, or nobody is asked about it when it is missing.)
+fn each_file(f: &mut ProjectFile, go: &mut dyn FnMut(Place, &str)) {
+    use crate::video::film::FilmKind;
+    use crate::video::fx::VideoFx;
+    use crate::video::space::What;
+    type Go<'a> = &'a mut dyn FnMut(Place, &str);
+    fn path(p: &mut PathBuf, at: &str, go: Go) {
+        if let Some(mut t) = crate::video::text::source_text(p) {
+            if let Some(font) = &mut t.font {
+                let old = font.clone();
+                go(Place::Path(font), at);
+                if *font != old {
+                    *p = crate::video::text::text_source(&t);
+                }
+            }
+        } else if !p.as_os_str().is_empty() && !crate::video::is_generated(p) {
+            go(Place::Path(p), at);
+        }
+    }
+    fn effects(fx: &mut [VideoFx], at: &str, go: Go) {
+        for x in fx {
+            let at = format!("{at}, {}", x.kind.name());
+            x.file.iter_mut().chain(x.files.values_mut()).for_each(|p| path(p, &at, go));
+        }
+    }
+    fn instrument(i: &mut InstrumentFile, track: &str, go: Go) {
+        match i {
+            InstrumentFile::None => {}
+            InstrumentFile::Plugin(p) => go(Place::Plugin(p), &format!("{track}: {}", p.name)),
+            InstrumentFile::Sampler { sample, name, video, subs, .. } => {
+                let at = format!("{track}: {name}");
+                sample.iter().for_each(|s| go(Place::Audio(s), &at));
+                video.iter_mut().for_each(|p| path(p, &at, go));
+                for u in subs {
+                    let at = format!("{track}: {}", u.name);
+                    u.sample.iter().for_each(|s| go(Place::Audio(s), &at));
+                    u.video.iter_mut().for_each(|p| path(p, &at, go));
+                }
+            }
+        }
+    }
+    for t in &mut f.tracks {
+        let track = t.name.clone();
+        t.video.legacy_source.iter_mut().for_each(|p| path(p, &track, go));
+        effects(&mut t.video.fx, &track, go);
+        t.instrument.iter_mut().for_each(|i| instrument(i, &track, go));
+        for s in &mut t.instruments {
+            instrument(&mut s.inst, &track, go);
+            s.video.iter_mut().for_each(|p| path(p, &track, go));
+        }
+        t.fx.iter().for_each(|p| go(Place::Plugin(p), &format!("{track}: {}", p.name)));
+        for c in t.clips.iter_mut().chain(t.slots.iter_mut().flatten().map(|s| &mut s.clip)) {
+            let at = format!("{track}: {}", c.name);
+            if let ClipKind::Audio { file, video, .. } = &mut c.kind {
+                go(Place::Audio(file), &at);
+                video.iter_mut().for_each(|p| path(p, &at, go));
+            }
+            c.fx.iter().for_each(|p| go(Place::Plugin(p), &format!("{at}, {}", p.name)));
+            effects(&mut c.video_fx, &at, go);
+        }
+        t.frozen.iter().for_each(|z| go(Place::Audio(&z.file), &format!("{track}: frozen")));
+    }
+    f.master_fx.iter().for_each(|p| go(Place::Plugin(p), &format!("Master: {}", p.name)));
+    for c in f.video.film.all_tracks_mut().flat_map(|t| t.clips.iter_mut()) {
+        let at = format!("Video: {}", c.name);
+        effects(&mut c.fx, &at, go);
+        match &mut c.kind {
+            FilmKind::Media(p) => path(p, &at, go),
+            FilmKind::Space(s) => {
+                for n in &mut s.nodes {
+                    let at = format!("{at}, {}", n.name);
+                    for w in std::iter::once(&mut n.what).chain(&mut n.skin).chain(n.sides.iter_mut().flat_map(|s| &mut s.skin)) {
+                        match w {
+                            What::Picture { path: p, .. } | What::Model { path: p } => path(p, &at, go),
+                            What::Text(t) => t.font.iter_mut().for_each(|p| path(p, &at, go)),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    f.behind.picture.iter_mut().for_each(|p| path(&mut p.path, "Piano roll picture", go));
+    f.bin.iter_mut().for_each(|b| path(&mut b.path, "Project bin", go));
+}
+
+/// The files the project at `path` names that aren't there. Nothing is loaded.
+pub fn missing(path: &Path) -> Result<Vec<Missing>> {
+    missing_with(path, &Found::default())
+}
+
+/// What is still missing with these files in place of others: plugin settings that were found
+/// can name a SoundFont that is gone too.
+pub fn missing_with(path: &Path, found: &Found) -> Result<Vec<Missing>> {
+    let mut f = parse(path)?;
+    let dir = files_dir(path);
+    let own = Own { dir: &dir, found };
+    let gone_path = |p: &Path| !crate::platform::is_project_file(found.paths.get(p).map_or(p, |x| x));
+    let mut out: std::collections::BTreeMap<Named, Vec<String>> = Default::default();
+    let mut gone = |n: Named, at: &str| {
+        let v = out.entry(n).or_default();
+        if !v.iter().any(|x| x == at) {
+            v.push(at.into());
+        }
+    };
+    // (names that lead out of the folder are refused by `project_file`, not missing)
+    let lost = |name: &str| own.file(name).is_ok_and(|p| !crate::platform::is_project_file(&p));
+    each_file(&mut f, &mut |p, at| match p {
+        Place::Path(p) if gone_path(p) => gone(Named::Path(p.clone()), at),
+        Place::Path(_) => {}
+        Place::Audio(n) if lost(n) => gone(Named::Audio(n.into()), at),
+        Place::Audio(_) => {}
+        Place::Plugin(p) => {
+            let Some(n) = &p.state_file else { return };
+            if lost(n) {
+                gone(Named::State(n.clone()), at);
+            } else if let Some(c) = soundfont(p, &|n| own.file(n)) {
+                if gone_path(&c.path) {
+                    gone(Named::Path(c.path), at);
+                }
+            }
+        }
+    });
+    Ok(super::relink::list(out))
+}
+
+/// The SoundFont a plugin in a project plays, if it is that device.
+fn soundfont(p: &PluginFile, file: &dyn Fn(&str) -> Result<PathBuf>) -> Option<crate::plugins::builtin::sfplayer::Choice> {
+    use crate::plugins::builtin::{saved_data, sfplayer};
+    if parse_format(&p.format) != Format::Builtin || p.sub_id.as_deref() != Some(sfplayer::ID) {
+        return None;
+    }
+    sfplayer::Choice::of(&saved_data(&std::fs::read(file(p.state_file.as_ref()?).ok()?).ok()?)?)
 }
 
 pub fn files_dir(path: &Path) -> PathBuf {
@@ -618,7 +779,22 @@ fn parse_format(s: &str) -> Format {
 
 /// Load a project into `d` (replacing the current one). Returns warnings.
 pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
-    read(d, path, false)
+    load_with(d, path, &Found::default())
+}
+
+/// `load`, with other files in place of missing ones. The project then has changes to save:
+/// where its files are now.
+pub fn load_with(d: &mut DawState, path: &Path, found: &Found) -> Result<Vec<String>> {
+    let w = read(d, path, false, found)?;
+    if !found.is_empty() {
+        d.saved = 0;
+    }
+    Ok(w)
+}
+
+fn parse(path: &Path) -> Result<ProjectFile> {
+    let text = std::fs::read_to_string(path)?;
+    serde_json::from_str(&text).map_err(|e| anyhow!("not a Karvus project: {e}"))
 }
 
 /// Add the tracks of the project at `path` (a track template) after the current project's
@@ -627,14 +803,23 @@ pub fn load(d: &mut DawState, path: &Path) -> Result<Vec<String>> {
 /// track ids and warnings.
 pub fn append_tracks(d: &mut DawState, path: &Path) -> Result<(Vec<u64>, Vec<String>)> {
     let before: Vec<u64> = d.project.tracks.iter().map(|t| t.id).collect();
-    let w = read(d, path, true)?;
+    let w = read(d, path, true, &Found::default())?;
     Ok((d.project.tracks.iter().map(|t| t.id).filter(|id| !before.contains(id)).collect(), w))
 }
 
-fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
-    let text = std::fs::read_to_string(path)?;
-    let f: ProjectFile = serde_json::from_str(&text).map_err(|e| anyhow!("not a Karvus project: {e}"))?;
+fn read(d: &mut DawState, path: &Path, append: bool, found: &Found) -> Result<Vec<String>> {
+    let mut f = parse(path)?;
+    if !found.paths.is_empty() {
+        each_file(&mut f, &mut |p, _| {
+            if let Place::Path(p) = p {
+                if let Some(new) = found.paths.get(p) {
+                    *p = new.clone();
+                }
+            }
+        });
+    }
     let dir = files_dir(path);
+    let own = Own { dir: &dir, found };
     let sr = d.engine.sample_rate();
     let mut warnings = Vec::new();
     let mut audio_cache: HashMap<String, Arc<AudioBuf>> = HashMap::new();
@@ -666,7 +851,7 @@ fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
                 slot.sidechain = pf.sidechain.map(|i| i as u64);
                 let mut restored = false;
                 if let Some(sf) = &pf.state_file {
-                    if let Ok(data) = project_file(&dir, sf).and_then(|f| Ok(std::fs::read(f)?)) {
+                    if let Ok(data) = own.file(sf).and_then(|f| Ok(std::fs::read(f)?)) {
                         restored = slot.plugin.lock().load_state(&data);
                     }
                 }
@@ -674,6 +859,11 @@ fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
                     let mut pl = slot.plugin.lock();
                     for (i, v) in pf.params.iter().enumerate() {
                         pl.set_param(i, *v);
+                    }
+                }
+                if let (Some(b), false) = (&slot.builtin, found.paths.is_empty()) {
+                    if let Some((c, new)) = soundfont(pf, &|n| own.file(n)).and_then(|c| Some((c.clone(), found.paths.get(&c.path)?.clone()))) {
+                        b.set_data(crate::plugins::builtin::sfplayer::Choice { path: new, ..c }.data());
                     }
                 }
                 Some(slot)
@@ -713,7 +903,7 @@ fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
                 InstrumentFile::Sampler { sample, name, settings, subs, .. } => {
                     let mut load_sample = |file: &String, warnings: &mut Vec<String>| match native_cache.get(file) {
                         Some(b) => Some(b.clone()),
-                        None => match project_file(&dir, file).and_then(|f| load_file(&f)) {
+                        None => match own.file(file).and_then(|f| load_file(&f)) {
                             Ok((b, _)) => {
                                 let b = Arc::new(b);
                                 native_cache.insert(file.clone(), b.clone());
@@ -772,7 +962,7 @@ fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
         let mut cids: Vec<Option<u64>> = Vec::new();
         let mut slots = Vec::new();
         {
-            let mut l = ClipLoad { dir: &dir, sr, plugin: &load_plugin, audio: &mut audio_cache, patterns: &mut pattern_ids, warnings: &mut warnings };
+            let mut l = ClipLoad { own: &own, sr, plugin: &load_plugin, audio: &mut audio_cache, patterns: &mut pattern_ids, warnings: &mut warnings };
             for cf in &tf.clips {
                 let (c, ids) = load_clip(d, cf, &mut l);
                 // effect ids by the clip's index in the file (automation maps by it)
@@ -850,7 +1040,7 @@ fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
         }
     }
     if append {
-        return Ok(finish_append(d, &f, &ids, &dir, sr, warnings));
+        return Ok(finish_append(d, &f, &ids, &own, sr, warnings));
     }
     for f in d.project.master_fx.iter_mut() {
         f.sidechain = f.sidechain.and_then(|i| ids.get(i as usize).copied());
@@ -911,7 +1101,7 @@ fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
     for i in 0..d.project.markers.len() {
         d.project.markers[i].id = d.project.new_id();
     }
-    load_frozen(d, &f, &ids, &dir, sr, &mut warnings);
+    load_frozen(d, &f, &ids, &own, sr, &mut warnings);
     d.video.scene = None;
     d.forget_unused_video();
     d.selected_track = d.project.tracks.first().map(|t| t.id);
@@ -923,10 +1113,10 @@ fn read(d: &mut DawState, path: &Path, append: bool) -> Result<Vec<String>> {
 }
 
 /// Frozen tracks (after the tempo and every clip are in: the key is made from them).
-fn load_frozen(d: &mut DawState, f: &ProjectFile, ids: &[u64], dir: &Path, sr: u32, warnings: &mut Vec<String>) {
+fn load_frozen(d: &mut DawState, f: &ProjectFile, ids: &[u64], own: &Own, sr: u32, warnings: &mut Vec<String>) {
     for (tf, &id) in f.tracks.iter().zip(ids) {
         let Some(ff) = &tf.frozen else { continue };
-        match project_file(dir, &ff.file).and_then(|p| DawState::load_audio(&p, sr).map_err(|e| anyhow!("{e}"))) {
+        match own.file(&ff.file).and_then(|p| DawState::load_audio(&p, sr).map_err(|e| anyhow!("{e}"))) {
             Ok((audio, _)) => {
                 let key = if ff.stale { 0 } else { d.project.freeze_key(id, sr) };
                 if let Some(t) = d.project.track_mut(id) {
@@ -939,8 +1129,8 @@ fn load_frozen(d: &mut DawState, f: &ProjectFile, ids: &[u64], dir: &Path, sr: u
 }
 
 /// The end of an append: frozen audio, the first new track selected.
-fn finish_append(d: &mut DawState, f: &ProjectFile, ids: &[u64], dir: &Path, sr: u32, mut warnings: Vec<String>) -> Vec<String> {
-    load_frozen(d, f, ids, dir, sr, &mut warnings);
+fn finish_append(d: &mut DawState, f: &ProjectFile, ids: &[u64], own: &Own, sr: u32, mut warnings: Vec<String>) -> Vec<String> {
+    load_frozen(d, f, ids, own, sr, &mut warnings);
     if let Some(&id) = ids.first() {
         d.selected_track = Some(id);
     }
@@ -1098,8 +1288,8 @@ fn process_alive(pid: u32) -> bool {
 
 /// Open an autosave as the current project: it keeps the project's own path (so Save
 /// writes there) and counts as unsaved. The autosave files stay until it is saved again.
-pub fn recover(d: &mut DawState, info: &AutosaveInfo) -> Result<Vec<String>> {
-    let w = load(d, &info.file)?;
+pub fn recover(d: &mut DawState, info: &AutosaveInfo, found: &Found) -> Result<Vec<String>> {
+    let w = load_with(d, &info.file, found)?;
     d.project.path = info.original.clone();
     d.project.name = info.name.clone();
     d.saved = 0;
@@ -1118,5 +1308,90 @@ mod tests {
         for bad in ["../x.wav", "a/b.wav", "a\\b.wav", "/etc/passwd", "C:x.wav", "\\\\host\\share\\x.wav", "..", ".", ""] {
             assert!(project_file(dir, bad).is_err(), "{bad} accepted");
         }
+    }
+
+    /// Every kind of missing file is listed, found in another folder, and read from there;
+    /// the clip whose audio had gone is still there.
+    #[test]
+    fn missing_files_are_found_again() {
+        use crate::daw::relink::{Relink, Source};
+        use crate::plugins::builtin::{plugin_ref, sfplayer, utility};
+        use crate::video::fx::{VideoFx, VideoFxType};
+        let root = std::env::temp_dir().join(format!("karvus_relink_{}", std::process::id()));
+        let (old, new) = (root.join("old"), root.join("new/deeper"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        for n in ["clip.mp4", "look.cube", "loop.wav", "font.sf2", "type.ttf"] {
+            std::fs::write(old.join(n), b"x").unwrap();
+        }
+        let mut d = DawState::new();
+        let sr = d.engine.sample_rate();
+        let tone = Arc::new(AudioBuf::from_channels(vec![(0..4000).map(|i| (i as f32 * 0.05).sin()).collect()], sr));
+        let t = d.project.add_track(TrackKind::Audio, "Voice");
+        d.add_audio_clip(Some(t), 0.0, tone, "Hello", None);
+        let c = d.project.track_mut(t).unwrap().clips.last_mut().unwrap();
+        let ClipData::Audio(a) = &mut c.data else { panic!() };
+        a.video = Some(old.join("clip.mp4"));
+        let mut lut = VideoFx::new(VideoFxType::ALL[0]);
+        lut.file = Some(old.join("look.cube"));
+        c.video_fx.push(lut);
+        d.add_fx(Some(t), &plugin_ref(&&utility::DESC));
+        d.project.track(t).unwrap().fx[0].builtin.as_ref().unwrap().set(0, -12.0);
+        let i = d.project.add_track(TrackKind::Instrument, "Keys");
+        d.add_instrument_plugin(i, &plugin_ref(&&sfplayer::DESC)).unwrap();
+        let font = |d: &DawState| match &d.project.tracks.iter().find(|t| t.name == "Keys").unwrap().instruments.last().unwrap().kind {
+            InstKind::Plugin(p) => p.builtin.clone().unwrap(),
+            _ => panic!(),
+        };
+        font(&d).set_data(sfplayer::Choice { path: old.join("font.sf2"), bank: 0, number: 3 }.data());
+        let words = crate::video::text::TextSpec { font: Some(old.join("type.ttf")), ..Default::default() };
+        d.project.track_mut(i).unwrap().instruments.last_mut().unwrap().video = Some(crate::video::text::text_source(&words));
+        d.project.bin.push(BinItem { id: 0, name: "loop".into(), path: old.join("loop.wav"), folder: String::new() });
+        let file = root.join("song.karvus");
+        save(&d, &file).unwrap();
+        assert!(missing(&file).unwrap().is_empty(), "{:?}", missing(&file).unwrap());
+
+        // the project's own files and the others go to other places
+        std::fs::rename(files_dir(&file), new.join("kept")).unwrap();
+        for e in std::fs::read_dir(&old).unwrap().flatten() {
+            std::fs::rename(e.path(), new.join(e.file_name())).unwrap();
+        }
+        let m = missing(&file).unwrap();
+        // (a SoundFont is named in its device's settings, which are missing too)
+        assert_eq!(m.iter().filter(|m| matches!(m.named, Named::Path(_))).count(), 4, "{m:?}");
+        assert!(m.iter().any(|m| matches!(m.named, Named::Audio(_)) && m.used == ["Voice: Hello"]), "{m:?}");
+        assert!(m.iter().filter(|m| matches!(m.named, Named::State(_))).count() >= 2, "{m:?}");
+        let mut r = Relink::new(Source::Project(file.clone()), m);
+        r.look_in(&root.join("new"));
+        while r.search.is_some() {
+            r.poll();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(r.left(), 0, "{:?}", r.items);
+        // the device's settings were found: they name a SoundFont, asked for once
+        assert!(r.ask_more());
+        assert_eq!(r.items.last().unwrap().named, Named::Path(old.join("font.sf2")));
+        assert!(r.left() == 1 && !r.ask_more());
+        let w = load_with(&mut d, &file, &crate::daw::relink::found(&r.items)).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert!(d.unsaved(), "where the files are now is to be saved");
+        let t = d.project.tracks.iter().find(|t| t.name == "Voice").unwrap();
+        assert_eq!(t.fx[0].builtin.as_ref().unwrap().get(0), -12.0);
+        let ClipData::Audio(a) = &t.clips[0].data else { panic!() };
+        assert_eq!((a.buf.len(), a.video.clone()), (4000, Some(new.join("clip.mp4"))));
+        assert_eq!(t.clips[0].video_fx[0].file, Some(new.join("look.cube")));
+        assert_eq!(d.project.bin[0].path, new.join("loop.wav"));
+        let words = d.project.tracks.iter().find(|t| t.name == "Keys").unwrap().instruments.last().unwrap().video.clone().unwrap();
+        assert_eq!(crate::video::text::source_text(&words).unwrap().font, Some(new.join("type.ttf")));
+
+        // saved again, all is there but the SoundFont: now it can be asked for
+        save(&d, &file).unwrap();
+        let mut m = missing(&file).unwrap();
+        assert_eq!(m.iter().map(|m| m.named.clone()).collect::<Vec<_>>(), [Named::Path(old.join("font.sf2"))]);
+        m[0].new = Some(new.join("font.sf2"));
+        load_with(&mut d, &file, &crate::daw::relink::found(&m)).unwrap();
+        let c = sfplayer::Choice::of(&font(&d).data()).unwrap();
+        assert_eq!((c.path, c.number), (new.join("font.sf2"), 3));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
