@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::mpsc as chan;
 use tokio::time::timeout;
 
@@ -34,6 +34,8 @@ const MAX_QUEUE: usize = 4096;
 /// People at the door at once.
 const MAX_KNOCKS: usize = 16;
 const CHUNK: usize = 1 << 16;
+/// How long a question for a file waits for it to get here.
+const PATIENCE: Duration = Duration::from_secs(8);
 pub const MAX_POST_RELAYS: usize = 4;
 /// Why a connection was ended by the one at the other end.
 const BYE: u32 = 1;
@@ -80,11 +82,34 @@ pub struct Shelf {
     pub allowed: Mutex<HashSet<String>>,
     pub ask_above: u64,
     dir: PathBuf,
+    /// Files on their way in, by name: they can be passed on already.
+    parts: Mutex<HashMap<String, Arc<Growing>>>,
+    /// What is in the folders of earlier sessions.
+    before: Mutex<HashMap<PathBuf, HashMap<String, String>>>,
+}
+
+/// A file that is still being received.
+struct Growing {
+    path: PathBuf,
+    size: u64,
+    /// Bytes that are on disk.
+    done: AtomicU64,
+    /// It won't get any further.
+    dead: AtomicBool,
+}
+
+/// Takes a file off the list of those on their way, however it ends.
+struct Arriving<'a>(&'a Shelf, String, Arc<Growing>);
+impl Drop for Arriving<'_> {
+    fn drop(&mut self) {
+        self.2.dead.store(true, Ordering::Release);
+        self.0.parts.lock().remove(&self.1);
+    }
 }
 
 impl Shelf {
     pub fn new(dir: PathBuf, max_file: u64, room: u64, ask_above: u64) -> Self {
-        Self { files: Default::default(), folders: Default::default(), max_file, room: AtomicU64::new(room), allowed: Default::default(), ask_above, dir }
+        Self { files: Default::default(), folders: Default::default(), max_file, room: AtomicU64::new(room), allowed: Default::default(), ask_above, dir, parts: Default::default(), before: Default::default() }
     }
 }
 
@@ -169,6 +194,8 @@ struct Inner {
     stop: AtomicBool,
     /// Host: messages over Nostr.
     post: Option<Post>,
+    /// Files fetched out of folders at once.
+    fetches: tokio::sync::Semaphore,
 }
 
 /// Called when there is something in `rx`.
@@ -199,7 +226,11 @@ async fn endpoint(relays: &Relays) -> Result<Endpoint> {
     let quic = QuicTransportConfig::builder()
         .keep_alive_interval(Duration::from_secs(5))
         .max_idle_timeout(Some(Duration::from_secs(30).try_into()?))
-        .max_concurrent_bidi_streams(16u32.into())
+        .max_concurrent_bidi_streams(32u32.into())
+        // (room for a fast line over a long way: 100 MB/s at 80 ms)
+        .stream_receive_window((8u32 << 20).into())
+        .receive_window((32u32 << 20).into())
+        .send_window(32 << 20)
         .max_concurrent_uni_streams(0u32.into())
         .build();
     let b = Endpoint::builder(presets::Minimal).secret_key(SecretKey::from_bytes(&nostr::random()?)).relay_mode(mode).transport_config(quic).alpns(vec![ALPN.to_vec()]);
@@ -268,7 +299,7 @@ impl Net {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("multiplayer").enable_all().build()?;
         let (ev, rx) = mpsc::channel();
         let ep = rt.block_on(async { timeout(Duration::from_secs(10), endpoint(&relays)).await })??;
-        let inner = Arc::new(Inner { host, ep, ev, wake, links: Default::default(), next: AtomicU64::new(1), door, shelf, me: AtomicU64::new(0), stop: AtomicBool::new(false), post });
+        let inner = Arc::new(Inner { host, ep, ev, wake, links: Default::default(), next: AtomicU64::new(1), door, shelf, me: AtomicU64::new(0), stop: AtomicBool::new(false), post, fetches: tokio::sync::Semaphore::new(4) });
         Ok(Net { inner, rx, rt: Some(rt) })
     }
 
@@ -401,7 +432,7 @@ impl Net {
         d.invited.remove(npub);
         drop(d);
         let gone: Vec<u64> = self.inner.links.lock().iter().filter(|(_, l)| l.npub == npub).map(|(c, _)| *c).collect();
-        gone.into_iter().for_each(|c| self.close(c, "The host removed you from the session"));
+        gone.into_iter().for_each(|c| self.close(c, REMOVED));
     }
 
     /// To some guests (host), or to the host (`&[0]`).
@@ -440,6 +471,11 @@ impl Net {
     pub fn get(&self, file: &str, from: Vec<u64>) {
         let (i, file) = (self.inner.clone(), file.to_string());
         self.spawn(async move {
+            // from an earlier session?
+            let (sh, f) = (i.shelf.clone(), file.clone());
+            if let Ok(true) = tokio::task::spawn_blocking(move || sh.from_before(&f)).await {
+                return i.tell(Ev::File { file, r: Ok(()) });
+            }
             let mut why = "nobody here has it".to_string();
             for c in from {
                 let conn = match i.conn(c) {
@@ -449,7 +485,7 @@ impl Net {
                         continue;
                     }
                 };
-                match i.take(&conn, &Ask::File(file.clone()), &file, Some(&file)).await {
+                match i.take(&conn, None, &file, Some(&file)).await {
                     Ok(Got::File(..)) => return i.tell(Ev::File { file, r: Ok(()) }),
                     Ok(Got::Big(size)) => return i.tell(Ev::Big { file, size }),
                     Err(e) => why = format!("{e:#}"),
@@ -490,7 +526,8 @@ impl Net {
         self.spawn(async move {
             let name = at.last().cloned().unwrap_or_default();
             let r = async {
-                match i.take(&conn?, &Ask::Fetch { who, id: folder, at }, &name, None).await? {
+                let _turn = i.fetches.acquire().await?;
+                match i.take(&conn?, Some(Ask::Fetch { who, id: folder, at }), &name, None).await? {
                     Got::File(n, size) => Ok((n, size)),
                     Got::Big(_) => bail!("too big"),
                 }
@@ -510,7 +547,7 @@ impl Net {
         self.inner.stop.store(true, Ordering::Relaxed);
         let mut by_post = false;
         for (_, l) in self.inner.links.lock().drain() {
-            l.line.close(BYE, if why.is_empty() && self.inner.host { "The host ended the session" } else { why });
+            l.line.close(BYE, if why.is_empty() && self.inner.host { ENDED } else { why });
             by_post |= matches!(l.line, Line::Post(_));
         }
         let ep = self.inner.ep.clone();
@@ -553,12 +590,51 @@ async fn ask(c: &Connection, a: &Ask) -> Result<(SendStream, RecvStream)> {
     Ok((s, r))
 }
 
-/// A file being received: gone if it isn't finished.
-struct Part(PathBuf);
+/// A file being received: gone if it isn't finished, unless the rest can still come.
+struct Part(PathBuf, bool);
 impl Drop for Part {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if !self.1 {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
+}
+
+impl Shelf {
+    /// Take a file from the folder of another session on this computer, if one has it.
+    fn from_before(&self, file: &str) -> bool {
+        let Some(all) = self.dir.parent().filter(|_| blobs::is_name(file)) else { return false };
+        for d in std::fs::read_dir(all).into_iter().flatten().flatten() {
+            let name = self.before.lock().entry(d.path()).or_insert_with(|| blobs::index(&d.path())).get(file).cloned();
+            let p = d.path().join(name.as_deref().unwrap_or(file));
+            if d.path() == self.dir || !std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && m.len() <= self.max_file) {
+                continue;
+            }
+            // (it may have been changed since)
+            if blobs::name_file(&p, self.max_file).is_ok_and(|n| n == file) {
+                let to = self.dir.join(file);
+                if std::fs::hard_link(&p, &to).is_ok() || std::fs::copy(&p, &to).is_ok() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Forget what was only half received.
+    pub fn clear_parts(&self) {
+        for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            if e.path().extension().is_some_and(|x| x == "part") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+/// End a file that can't be sent to its end, so that nobody takes what else would be said for
+/// a part of it.
+fn broken(s: &mut SendStream) {
+    let _ = s.reset(1u32.into());
 }
 
 impl Inner {
@@ -602,6 +678,7 @@ impl Inner {
     /// Host: a guest's connection, from the door to the end.
     async fn guest(self: &Arc<Self>, conn: Connection, mut tx: SendStream, mut rx: RecvStream, npub: String, name: String) {
         let (id, mut queue) = self.arrive(Line::Iroh(conn.clone()), npub, name);
+        let _ = tx.set_priority(10);
         let write = async {
             while let Some(m) = queue.recv().await {
                 timeout(Duration::from_secs(120), tx.write_all(&m)).await??;
@@ -672,6 +749,8 @@ impl Inner {
     async fn visit(self: &Arc<Self>, invite: &Invite, keys: &Keys, name: &str, was_up: &AtomicBool) -> Result<(String, bool)> {
         let conn = timeout(Duration::from_secs(25), self.ep.connect(invite.addr.clone(), ALPN)).await.map_err(|_| anyhow!("the host can't be reached"))?.map_err(|e| anyhow!("the host can't be reached: {e}"))?;
         let (mut tx, mut rx) = conn.open_bi().await?;
+        // (words and edits go before files)
+        let _ = tx.set_priority(10);
         let tags = proof_tags(&invite.secret, &invite.addr.id.to_string(), &self.ep.id().to_string());
         let proof = keys.sign(PROOF, tags, String::new(), nostr::now())?;
         tx.write_all(&frame(&ToHost::Hello { version: VERSION, name: name.into(), proof })?).await?;
@@ -718,6 +797,7 @@ impl Inner {
         let (ex, inbox) = relay::Outbox::start(Arc::new(p.keys.duplicate()), &p.relays, post::KIND);
         let ex = Arc::new(ex);
         let mut boxes: HashMap<String, chan::Sender<Event>> = HashMap::new();
+        let strangers = Arc::new(tokio::sync::Semaphore::new(2 * MAX_KNOCKS));
         let mut new = std::collections::VecDeque::new();
         while !self.stop.load(Ordering::Relaxed) {
             let Ok(ev) = inbox.rx.recv_timeout(Duration::from_millis(300)) else { continue };
@@ -729,9 +809,10 @@ impl Inner {
             }
             // strangers are only looked at now and then
             new.retain(|t: &std::time::Instant| t.elapsed().as_secs() < 30);
-            if new.len() >= 2 * MAX_KNOCKS || boxes.len() >= 2 * MAX_KNOCKS {
+            if new.len() >= 2 * MAX_KNOCKS {
                 continue;
             }
+            let Ok(turn) = strangers.clone().try_acquire_owned() else { continue };
             new.push_back(std::time::Instant::now());
             let Ok(wire) = Wire::new(p.keys.duplicate(), &ev.pubkey) else { continue };
             let (tx, rx) = chan::channel(64);
@@ -739,12 +820,12 @@ impl Inner {
             let _ = tx.try_send(ev);
             boxes.insert(from.clone(), tx);
             let (i, ex, host) = (self.clone(), ex.clone(), p.keys.pubkey_hex());
-            rt.spawn(async move { i.pen_friend(wire, rx, &ex, &host, &from).await });
+            rt.spawn(async move { i.pen_friend(wire, rx, &ex, &host, &from, turn).await });
         }
     }
 
     /// Host: one guest who writes.
-    async fn pen_friend(self: Arc<Self>, mut wire: Wire, mut rx: chan::Receiver<Event>, ex: &relay::Outbox, host: &str, guest: &str) {
+    async fn pen_friend(self: Arc<Self>, mut wire: Wire, mut rx: chan::Receiver<Event>, ex: &relay::Outbox, host: &str, guest: &str, turn: tokio::sync::OwnedSemaphorePermit) {
         // who are they?
         let hello = async {
             loop {
@@ -761,6 +842,8 @@ impl Inner {
         if self.check(host, guest, &proof).is_err() {
             return;
         }
+        // (no stranger any more)
+        drop(turn);
         if version != VERSION {
             if let Ok(e) = wire.bye("You and the host need the same version of Karvus") {
                 ex.send(e);
@@ -899,10 +982,24 @@ impl Inner {
         let go = async {
             let Some(q) = timeout(Duration::from_secs(20), message::<Ask>(&mut r, 1 << 16)).await?? else { return Ok(()) };
             match q {
-                Ask::File(n) => {
-                    let p = self.shelf.files.lock().get(&n).cloned().context("not here yet")?;
-                    let size = crate::platform::stat(&p)?.len();
-                    self.give(&mut s, std::fs::File::open(&p)?, size).await
+                Ask::File { file, from } => {
+                    let t = std::time::Instant::now();
+                    loop {
+                        let here = self.shelf.files.lock().get(&file).cloned();
+                        if let Some(p) = here {
+                            let size = crate::platform::stat(&p)?.len();
+                            return self.give(&mut s, std::fs::File::open(&p)?, size, from, None).await;
+                        }
+                        // on its way: passed on as it comes
+                        let part = self.shelf.parts.lock().get(&file).cloned();
+                        if let Some(g) = part {
+                            return self.give(&mut s, std::fs::File::open(&g.path)?, g.size, from, Some(&g)).await;
+                        }
+                        if t.elapsed() > PATIENCE || !blobs::is_name(&file) {
+                            bail!("not here yet");
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                 }
                 Ask::Look { who, id, at } if self.mine(who) => {
                     let root = self.folder(id)?;
@@ -913,7 +1010,7 @@ impl Inner {
                 Ask::Fetch { who, id, at } if self.mine(who) => {
                     let (root, max) = (self.folder(id)?, self.shelf.max_file);
                     let (f, size) = tokio::task::spawn_blocking(move || folders::fetch(&root, &at, max)).await??;
-                    self.give(&mut s, f, size).await
+                    self.give(&mut s, f, size, 0, None).await
                 }
                 // someone else's folder: the host passes it on
                 Ask::Look { who, .. } | Ask::Fetch { who, .. } => {
@@ -922,10 +1019,17 @@ impl Inner {
                     }
                     let c = self.links.lock().values().find(|l| l.who == Some(who)).context("they are gone")?.line.iroh()?;
                     let (_s, mut from) = ask(&c, &q).await?;
+                    let _ = s.set_priority(-1);
                     let mut left = self.shelf.max_file + (4 << 20);
-                    while let Some(b) = timeout(Duration::from_secs(60), from.read_chunk(CHUNK)).await?? {
-                        left = left.checked_sub(b.len() as u64).context("too big")?;
-                        s.write_chunk(b).await?;
+                    let pass = async {
+                        while let Some(b) = timeout(Duration::from_secs(60), from.read_chunk(CHUNK)).await?? {
+                            left = left.checked_sub(b.len() as u64).context("too big")?;
+                            timeout(Duration::from_secs(60), s.write_chunk(b)).await??;
+                        }
+                        anyhow::Ok(())
+                    };
+                    if pass.await.is_err() {
+                        broken(&mut s);
                     }
                     Ok(())
                 }
@@ -951,48 +1055,143 @@ impl Inner {
         self.shelf.folders.lock().get(&id).cloned().context("no such folder")
     }
 
-    async fn give(&self, s: &mut SendStream, f: std::fs::File, size: u64) -> Result<()> {
+    /// Send a file from byte `from` on. `growing`: it is still being received here.
+    async fn give(&self, s: &mut SendStream, f: std::fs::File, size: u64, from: u64, growing: Option<&Growing>) -> Result<()> {
+        if from > size {
+            bail!("there isn't that much of it");
+        }
         s.write_all(&frame(&Answer::File { size })?).await?;
         let _ = s.set_priority(-1);
-        let mut f = tokio::fs::File::from_std(f).take(size);
-        let mut b = vec![0u8; CHUNK];
-        loop {
-            let n = f.read(&mut b).await?;
-            if n == 0 {
-                return Ok(());
+        let go = async {
+            let mut f = tokio::fs::File::from_std(f);
+            f.seek(std::io::SeekFrom::Start(from)).await?;
+            let mut b = vec![0u8; CHUNK * 4];
+            let mut at = from;
+            while at < size {
+                let ready = match growing {
+                    Some(g) => {
+                        // (in this order: the last bytes come before the end)
+                        let dead = g.dead.load(Ordering::Acquire);
+                        let done = g.done.load(Ordering::Acquire);
+                        if done <= at {
+                            if dead {
+                                bail!("it stopped coming");
+                            }
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                            continue;
+                        }
+                        done
+                    }
+                    None => size,
+                };
+                let most = (ready - at).min(b.len() as u64) as usize;
+                let n = f.read(&mut b[..most]).await?;
+                if n == 0 {
+                    bail!("it got shorter");
+                }
+                at += n as u64;
+                timeout(Duration::from_secs(60), s.write_all(&b[..n])).await??;
             }
-            timeout(Duration::from_secs(60), s.write_all(&b[..n])).await??;
+            anyhow::Ok(())
+        };
+        if go.await.is_err() {
+            broken(s);
         }
+        Ok(())
     }
 
     /// Ask for a file and take it in. `want`: its name in the session, when it is known (else
-    /// it gets one, with the ending of `called`).
-    async fn take(&self, conn: &Connection, q: &Ask, called: &str, want: Option<&str>) -> Result<Got> {
-        let (_s, mut r) = ask(conn, q).await?;
+    /// `q` asks for it, and it gets a name with the ending of `called`).
+    async fn take(&self, conn: &Connection, q: Option<Ask>, called: &str, want: Option<&str>) -> Result<Got> {
+        let shelf = &self.shelf;
+        // what came before a break is still here
+        let (path, had) = match want {
+            Some(w) if blobs::is_name(w) => {
+                let p = shelf.dir.join(format!("{w}.part"));
+                let n = std::fs::symlink_metadata(&p).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
+                (p, n)
+            }
+            Some(_) => bail!("no such file"),
+            None => (shelf.dir.join(format!("{}.part", blobs::hash_hex(nostr::random::<8>()?))), 0),
+        };
+        if want.is_some_and(|w| shelf.parts.lock().contains_key(w)) {
+            bail!("it is on its way already");
+        }
+        let q = q.unwrap_or_else(|| Ask::File { file: called.into(), from: had });
+        let (_s, mut r) = ask(conn, &q).await?;
         let size = match timeout(Duration::from_secs(30), message::<Answer>(&mut r, 1 << 16)).await?? {
             Some(Answer::File { size }) => size,
-            Some(Answer::No(w)) => bail!(clean_text(&w, 200)),
+            Some(Answer::No(w)) => {
+                // (more of it than there is: it can't be the start of this one)
+                if had > 0 && w.contains("isn't that much") {
+                    let _ = std::fs::remove_file(&path);
+                }
+                bail!(clean_text(&w, 200))
+            }
             _ => bail!("no answer"),
         };
-        let shelf = &self.shelf;
         if size > shelf.max_file {
             bail!("it is larger than {} MB", shelf.max_file >> 20);
         }
-        if let Some(w) = want.filter(|w| size > shelf.ask_above && !shelf.allowed.lock().contains(*w)) {
+        if want.is_some_and(|w| size > shelf.ask_above && !shelf.allowed.lock().contains(w)) {
             let _ = r.stop(0u32.into());
-            let _ = w;
             return Ok(Got::Big(size));
         }
         if shelf.room.try_update(Ordering::Relaxed, Ordering::Relaxed, |x| x.checked_sub(size)).is_err() {
             bail!("the session's files take too much room");
         }
+        let r = self.take_in(r, path, had, size, called, want).await;
+        if r.is_err() {
+            shelf.room.fetch_add(size, Ordering::Relaxed);
+        }
+        Ok(Got::File(r?, size))
+    }
+
+    /// The bytes themselves, after the `had` that are here. Returns the file's name.
+    async fn take_in(&self, mut r: RecvStream, path: PathBuf, had: u64, size: u64, called: &str, want: Option<&str>) -> Result<String> {
+        let shelf = &self.shelf;
         let ext = Path::new(called).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        let id: String = blobs::hash_hex(nostr::random::<8>()?);
-        let part = Part(shelf.dir.join(format!("{id}.part")));
-        let got = async {
-            let mut f = tokio::fs::File::from_std(crate::platform::create_private(&part.0)?);
-            let (mut h, mut head, mut done, mut told) = (Sha256::new(), Vec::new(), 0u64, std::time::Instant::now());
-            while let Some(b) = timeout(Duration::from_secs(60), r.read_chunk(CHUNK)).await?? {
+        let mut part = Part(path, false);
+        let (mut h, mut head) = (Sha256::new(), Vec::new());
+        let file = if had > 0 {
+            let p = part.0.clone();
+            let (f, a, b) = tokio::task::spawn_blocking(move || -> Result<_> {
+                use std::io::Read;
+                let mut f = std::fs::OpenOptions::new().read(true).append(true).open(&p)?;
+                let (mut h, mut head, mut b, mut left) = (Sha256::new(), Vec::new(), vec![0u8; 1 << 18], had);
+                while left > 0 {
+                    let n = f.read(&mut b)?.min(left as usize);
+                    if n == 0 {
+                        bail!("it got shorter");
+                    }
+                    if head.len() < 512 {
+                        head.extend_from_slice(&b[..n.min(512)]);
+                    }
+                    h.update(&b[..n]);
+                    left -= n as u64;
+                }
+                if f.metadata()?.len() != had {
+                    bail!("it changed");
+                }
+                Ok((f, h, head))
+            }).await??;
+            (h, head) = (a, b);
+            f
+        } else {
+            let _ = std::fs::remove_file(&part.0);
+            crate::platform::create_private(&part.0)?
+        };
+        let g = Arc::new(Growing { path: part.0.clone(), size, done: AtomicU64::new(had), dead: AtomicBool::new(false) });
+        let arriving = want.map(|w| {
+            shelf.parts.lock().insert(w.into(), g.clone());
+            Arriving(shelf, w.into(), g.clone())
+        });
+        // (what is here is worth keeping when only the connection fails)
+        part.1 = want.is_some();
+        let mut f = tokio::fs::File::from_std(file);
+        let (mut done, mut told) = (had, std::time::Instant::now());
+        let come = async {
+            while let Some(b) = timeout(Duration::from_secs(60), r.read_chunk(CHUNK * 4)).await?? {
                 done += b.len() as u64;
                 if done > size {
                     bail!("it is larger than it said");
@@ -1002,33 +1201,40 @@ impl Inner {
                 }
                 h.update(&b);
                 f.write_all(&b).await?;
+                f.flush().await?;
+                g.done.store(done, Ordering::Release);
                 if told.elapsed().as_millis() > 100 {
                     told = std::time::Instant::now();
                     self.tell(Ev::Progress { file: want.unwrap_or(called).into(), done, size });
                 }
             }
-            f.flush().await?;
-            f.sync_all().await?;
-            if done != size {
-                bail!("it was cut off");
-            }
-            head.truncate(512);
-            if !blobs::is_what_it_says(&ext, &head) {
-                bail!("it isn't a .{ext} file");
-            }
-            let name = format!("{}.{ext}", blobs::hash_hex(h.finalize()));
-            if !blobs::is_name(&name) || want.is_some_and(|w| w != name) {
-                bail!("it isn't the file it should be");
-            }
-            Ok(name)
+            anyhow::Ok(())
         };
-        let r: Result<String> = got.await;
-        if r.is_err() {
-            shelf.room.fetch_add(size, Ordering::Relaxed);
+        let r = come.await;
+        if done > size {
+            part.1 = false;
         }
-        let name = r?;
-        std::fs::rename(&part.0, shelf.dir.join(&name))?;
-        Ok(Got::File(name, size))
+        r?;
+        if done != size {
+            bail!("it was cut off");
+        }
+        part.1 = false;
+        f.sync_all().await?;
+        head.truncate(512);
+        if !blobs::is_what_it_says(&ext, &head) {
+            bail!("it isn't a .{ext} file");
+        }
+        let name = format!("{}.{ext}", blobs::hash_hex(h.finalize()));
+        if !blobs::is_name(&name) || want.is_some_and(|w| w != name) {
+            bail!("it isn't the file it should be");
+        }
+        drop(f);
+        let to = shelf.dir.join(&name);
+        std::fs::rename(&part.0, &to)?;
+        // others can have it right away
+        shelf.files.lock().insert(name.clone(), to);
+        drop(arriving);
+        Ok(name)
     }
 }
 
@@ -1040,7 +1246,10 @@ mod tests {
 
     fn shelf(dir: &Path) -> Arc<Shelf> {
         std::fs::create_dir_all(dir).unwrap();
-        Arc::new(Shelf::new(dir.into(), 1 << 20, 1 << 21, 100_000))
+        // (not side by side: files of other sessions here are used, too)
+        let dir = dir.join("s");
+        std::fs::create_dir_all(&dir).unwrap();
+        Arc::new(Shelf::new(dir, 1 << 20, 1 << 21, 100_000))
     }
 
     fn invite(host: &Net, door: &Mutex<Door>, k: &Keys, until: u64) -> Invite {
@@ -1144,12 +1353,55 @@ mod tests {
         let f = put(&a.1, &wav(50_000), None);
         b.0.get(&f, vec![0]);
         assert!(got(&b.0, &f).unwrap_err().contains("not here yet"));
+        // one that an earlier session left here, unless it was changed since
+        assert!(!b.1.from_before("../x.wav"));
+        let old = format!("{}.wav", blobs::hash_hex(Sha256::digest(wav(77))));
+        std::fs::create_dir_all(dir.join("g2/earlier")).unwrap();
+        std::fs::write(dir.join("g2/earlier").join(&old), wav(78)).unwrap();
+        assert!(!b.1.from_before(&old));
+        std::fs::write(dir.join("g2/earlier").join(&old), wav(77)).unwrap();
+        b.0.get(&old, vec![0]);
+        got(&b.0, &old).unwrap();
+        assert_eq!(std::fs::read(dir.join("g2/s").join(&old)).unwrap(), wav(77));
         host.get(&f, vec![b.2, a.2]);
         got(&host, &f).unwrap();
-        assert_eq!(std::fs::read(dir.join("h").join(&f)).unwrap(), wav(50_000));
-        hs.files.lock().insert(f.clone(), dir.join("h").join(&f));
+        assert_eq!(std::fs::read(dir.join("h/s").join(&f)).unwrap(), wav(50_000));
         b.0.get(&f, vec![0]);
         got(&b.0, &f).unwrap();
+        // the rest of one that was cut off: what is here isn't sent again
+        let f = put(&hs, &wav(90_000), None);
+        std::fs::write(dir.join("g2/s").join(format!("{f}.part")), &wav(90_000)[..70_000]).unwrap();
+        b.0.get(&f, vec![0]);
+        got(&b.0, &f).unwrap();
+        assert_eq!(std::fs::read(dir.join("g2/s").join(&f)).unwrap(), wav(90_000));
+        // a wrong start is noticed, and the next try is a fresh one
+        let f = put(&hs, &wav(90_001), None);
+        std::fs::write(dir.join("g2/s").join(format!("{f}.part")), [9; 60_000]).unwrap();
+        b.0.get(&f, vec![0]);
+        assert!(got(&b.0, &f).is_err());
+        b.0.get(&f, vec![0]);
+        got(&b.0, &f).unwrap();
+        // passed on while it is still coming, and broken off when it stops
+        let data = wav(80_000);
+        for whole in [true, false] {
+            let f = format!("{}.wav", blobs::hash_hex(Sha256::digest(&data)));
+            let _ = std::fs::remove_file(dir.join("g2/s").join(&f));
+            let p = dir.join("growing");
+            std::fs::write(&p, &data[..30_000]).unwrap();
+            let g = Arc::new(Growing { path: p.clone(), size: data.len() as u64, done: AtomicU64::new(30_000), dead: AtomicBool::new(false) });
+            hs.parts.lock().insert(f.clone(), g.clone());
+            b.0.get(&f, vec![0]);
+            std::thread::sleep(Duration::from_millis(300));
+            if whole {
+                std::fs::write(&p, &data).unwrap();
+                g.done.store(data.len() as u64, Ordering::Release);
+            }
+            g.dead.store(true, Ordering::Release);
+            hs.parts.lock().clear();
+            assert_eq!(got(&b.0, &f).is_ok(), whole);
+            assert_eq!(dir.join("g2/s").join(format!("{f}.part")).exists(), !whole);
+        }
+        b.1.clear_parts();
         // a large one asks first
         let big = put(&hs, &wav(200_000), None);
         b.0.get(&big, vec![0]);
@@ -1168,8 +1420,8 @@ mod tests {
         }
         b.0.get("../../etc/passwd", vec![0]);
         assert!(got(&b.0, "../../etc/passwd").is_err());
-        let left: Vec<String> = std::fs::read_dir(dir.join("g2")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
-        assert_eq!(left.len(), 2, "nothing half done stays: {left:?}");
+        let left: Vec<String> = std::fs::read_dir(dir.join("g2/s")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert_eq!(left.len(), 5, "nothing half done stays: {left:?}");
 
         // folders: the host's, and one guest's for the other
         let root = dir.join("shared/samples");
@@ -1192,7 +1444,7 @@ mod tests {
             wait(n, |e| if let Ev::Fetched { id: 3, r, .. } = e { Some(r) } else { None })
         };
         let (name, _) = fetch(&b.0, &["drums", "kick.wav"]).unwrap();
-        assert_eq!(std::fs::read(dir.join("g2").join(name)).unwrap(), wav(10));
+        assert_eq!(std::fs::read(dir.join("g2/s").join(name)).unwrap(), wav(10));
         assert!(fetch(&b.0, &["..", "secret.wav"]).is_err());
         a.1.folders.lock().clear();
         assert!(look(&b.0, 1, 4, &["drums"]).is_err(), "sharing has ended");

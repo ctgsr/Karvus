@@ -6,7 +6,9 @@ use super::theme::*;
 use crate::app::{App, KindFilter};
 use crate::plugins::db::{format_rank, key_of, score, Entry};
 use crate::plugins::{Format, PluginRef};
+use crate::collab::common::{self, Common};
 use egui::{Color32, Key, RichText, Sense, Ui};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PickerMode {
@@ -52,6 +54,25 @@ fn badge(f: Format) -> (Color32, &'static str) {
     }
 }
 
+fn common_id() -> egui::Id {
+    egui::Id::NULL.with("plugins_everyone_has")
+}
+
+/// Who has which plugins, while in a session.
+pub fn common(ctx: &egui::Context) -> Option<Arc<Common>> {
+    ctx.data(|d| d.get_temp(common_id()))
+}
+
+/// Keep that up to date for the lists of plugins (once a frame).
+pub fn set_common(ctx: &egui::Context, now: Option<Common>) {
+    ctx.data_mut(|d| match now {
+        Some(c) => {
+            d.insert_temp(common_id(), Arc::new(c));
+        }
+        None => d.remove::<Arc<Common>>(common_id()),
+    });
+}
+
 /// A plugin shown once, with every format it exists in.
 struct Group {
     name: String,
@@ -61,6 +82,25 @@ struct Group {
     refs: Vec<PluginRef>,
     score: i32,
     fav: bool,
+    /// In a session: who lacks each of `refs` (empty: nobody).
+    lack: Vec<String>,
+}
+
+impl Group {
+    /// The versions that can be added, best first.
+    fn usable(&self, strict: bool) -> impl Iterator<Item = &PluginRef> {
+        self.refs.iter().zip(&self.lack).filter(move |(_, l)| !strict || l.is_empty()).map(|(r, _)| r)
+    }
+
+    fn sort(&mut self, common: Option<&Common>) {
+        self.refs.sort_by_key(|r| format_rank(r.format));
+        self.lack = self.refs.iter().map(|r| common.map_or(String::new(), |c| common::why(&c.lacking(r)))).collect();
+    }
+
+    /// Someone lacks it, in every format.
+    fn lacked(&self) -> bool {
+        !self.lack.is_empty() && self.lack.iter().all(|l| !l.is_empty())
+    }
 }
 
 /// The menu with a tick for every kind of plugin (Karvus's own first). It stays open while
@@ -99,6 +139,8 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
             app.status = format!("Could not save the settings: {e}");
         }
     }
+    let everyone = common(ui.ctx());
+    let strict = everyone.as_ref().is_some_and(|c| c.strict);
     let b = &mut app.browser;
     // ---- search row
     let search = ui.add(egui::TextEdit::singleline(&mut b.filter).hint_text("search name, vendor, type (reverb, synth, eq…)").desired_width(f32::INFINITY).id_salt(("plugin_search", id)));
@@ -163,7 +205,7 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
             }
             None => {
                 index.insert(k, groups.len());
-                groups.push(Group { name: e.r.name.clone(), vendor: e.vendor.clone(), category: e.category.clone(), instrument: e.instrument, refs: vec![e.r.clone()], score: sc, fav });
+                groups.push(Group { name: e.r.name.clone(), vendor: e.vendor.clone(), category: e.category.clone(), instrument: e.instrument, refs: vec![e.r.clone()], score: sc, fav, lack: Vec::new() });
             }
         }
     }
@@ -171,12 +213,14 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
         groups.retain(|g| g.fav);
     }
     for g in groups.iter_mut() {
-        g.refs.sort_by_key(|r| format_rank(r.format));
+        g.sort(everyone.as_deref());
     }
     let recent_rank = |g: &Group| g.refs.iter().filter_map(|r| recent.iter().position(|k| *k == key_of(r))).min().unwrap_or(usize::MAX);
     groups.sort_by(|a, b| {
-        b.fav
-            .cmp(&a.fav)
+        // (what not everyone in the session has comes last)
+        a.lacked()
+            .cmp(&b.lacked())
+            .then(b.fav.cmp(&a.fav))
             .then(if q.is_empty() { recent_rank(a).cmp(&recent_rank(b)) } else { std::cmp::Ordering::Equal })
             .then(b.score.cmp(&a.score))
             .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
@@ -197,6 +241,12 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
     }
     b.highlight = b.highlight.min(n_rows.saturating_sub(1));
     let highlight = b.highlight;
+    if everyone.is_some() {
+        let n = groups.iter().filter(|g| g.lacked()).count();
+        if n > 0 {
+            ui.label(RichText::new(format!("{n} aren't on everyone's computer in this session{}", if strict { " and can't be added" } else { "" })).small().color(pal::text_dim()));
+        }
+    }
     ui.label(RichText::new(format!("{} plugins{}", groups.len(), if q.is_empty() { "" } else { " match" })).small().color(pal::text_dim()));
 
     let mut toggle_fav: Option<String> = None;
@@ -227,6 +277,7 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
         }
         for g in groups.iter().take(400) {
             let hl = highlight == row;
+            let off = g.usable(strict).next().is_none();
             let mut chosen: Option<PluginRef> = None;
             let resp = ui.scope_builder(egui::UiBuilder::new().id_salt(("pick_row", id, row)).sense(Sense::click()), |ui| {
             egui::Frame::new().fill(if hl { pal::bg_raised() } else { Color32::TRANSPARENT }).corner_radius(cr(4.0)).inner_margin(egui::Margin::symmetric(4, 3)).show(ui, |ui| {
@@ -240,20 +291,26 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
                         Some(false) => pal::text(),
                         None => pal::text_dim(),
                     };
+                    let col = if off { col.gamma_multiply(0.4) } else { col };
                     ui.label(RichText::new(&g.name).strong().color(col));
                     if !g.vendor.is_empty() {
                         ui.label(RichText::new(&g.vendor).small().color(pal::text_dim()));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        for r in g.refs.iter().rev() {
+                        for (r, lack) in g.refs.iter().zip(&g.lack).rev() {
                             let (c, t) = badge(r.format);
-                            if ui.add(egui::Button::new(RichText::new(t).small().monospace().color(c)).small().frame(false)).hint(format!("Load the {t} version\n{}", r.path.display())).clicked() {
+                            let ok = !strict || lack.is_empty();
+                            let c = if lack.is_empty() { c } else { c.gamma_multiply(0.4) };
+                            let tip = if lack.is_empty() { format!("Load the {t} version\n{}", r.path.display()) } else { format!("{t}: {lack}") };
+                            if ui.add(egui::Button::new(RichText::new(t).small().monospace().color(c)).small().frame(false)).hint(tip).clicked() && ok {
                                 chosen = Some(r.clone());
                             }
                         }
                     });
                 });
-                if !g.category.is_empty() {
+                if g.lacked() {
+                    ui.label(RichText::new(&g.lack[0]).small().color(pal::warn()));
+                } else if !g.category.is_empty() {
                     let tags: String = g.category.split_whitespace().filter(|t| !["stereo", "mono", "Stereo", "Mono", "Fx", "Instrument"].contains(t)).take(5).collect::<Vec<_>>().join(" · ");
                     if !tags.is_empty() {
                         ui.label(RichText::new(tags).small().color(pal::text_dim().gamma_multiply(0.8)));
@@ -266,7 +323,7 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
                 resp.scroll_to_me(None);
             }
             if chosen.is_none() && (resp.clicked() || (hl && enter)) {
-                chosen = Some(g.refs[0].clone());
+                chosen = g.usable(strict).next().cloned();
             }
             if let Some(r) = chosen {
                 pick = Some(Pick::Plugin(r));
@@ -356,6 +413,27 @@ fn star(ui: &mut Ui, filled: bool, col: Color32) -> egui::Response {
 mod tests {
     use super::*;
     use egui::{Event, Pos2, RawInput};
+
+    /// In a session, a version that everyone has is taken before one that someone lacks.
+    #[test]
+    fn plugins_not_everyone_has() {
+        let r = |format| PluginRef { format, path: Default::default(), sub_id: None, name: "Verb".into() };
+        let mut g = Group { name: "Verb".into(), vendor: String::new(), category: String::new(), instrument: None, refs: vec![r(Format::Vst2), r(Format::Clap)], score: 0, fav: false, lack: Vec::new() };
+        g.sort(None);
+        assert!(!g.lacked() && g.usable(true).count() == 2);
+        let first = g.refs[0].format;
+        let other = g.refs[1].clone();
+        let entry = |r: &PluginRef| Entry { r: r.clone(), vendor: String::new(), category: String::new(), instrument: None };
+        let mut c = Common { strict: true, ..Default::default() };
+        let mut have = |l: &[Entry]| {
+            c.people.insert(1, ("Mika".into(), Some(common::numbers_for_test(l))));
+            g.sort(Some(&c));
+            (g.lacked(), g.usable(true).next().map(|r| r.format), g.usable(false).count())
+        };
+        assert_eq!(have(&[entry(&other)]), (false, Some(other.format), 2));
+        assert_eq!(have(&[]), (true, None, 2));
+        assert_ne!(first, other.format);
+    }
 
     /// Several kinds can be ticked in one go (Karvus's own too): the menu stays open.
     #[test]

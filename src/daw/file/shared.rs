@@ -66,6 +66,61 @@ pub struct Memory {
     seen: HashMap<u64, Seen>,
     /// Plugins whose settings are too large to share.
     pub too_large: HashSet<String>,
+    /// Plugins (`plugin_key`) that may read settings from the others: those are read by code
+    /// that isn't Karvus's, so the user says yes to each plugin first.
+    pub allowed: HashSet<String>,
+    /// The ones that wait for that, with their names.
+    pub asks: BTreeMap<String, String>,
+    /// Slots with settings that weren't put in.
+    held: HashSet<u64>,
+    /// Settings that come from the plugins here (hashes): going back to them needs no yes.
+    own: HashSet<u64>,
+    /// Muted or not in the shared song, by track: as it was when the session began or the
+    /// track was made. What each person mutes after that is theirs.
+    muted: HashMap<u64, bool>,
+}
+
+/// What the user's yes to a plugin is for.
+fn plugin_key(r: &PluginRef) -> String {
+    format!("{}:{}", r.format.label(), r.sub_id.as_deref().unwrap_or(&r.name))
+}
+
+fn is_stand_in(s: &PluginSlot) -> bool {
+    use crate::plugins::missing::{SUFFIX, WAITS};
+    [SUFFIX, WAITS].iter().any(|x| s.name.ends_with(x))
+}
+
+fn state_hash(d: &Dev) -> u64 {
+    hash_of(&d.state)
+}
+
+impl Memory {
+    /// May these settings go into the plugin? Else it is noted down to be asked about.
+    /// `here`: the plugin as this computer knows it. What the song says about it is no ground
+    /// for a yes: it could give one plugin the id or name of another.
+    fn may_load(&mut self, here: &PluginRef) -> bool {
+        let key = plugin_key(here);
+        let ok = here.format == Format::Builtin || self.allowed.contains(&key);
+        if !ok && self.asks.len() < 200 {
+            self.asks.insert(key, crate::collab::proto::clean_name(&here.name));
+        }
+        ok
+    }
+
+    /// The same for the plugins inside an effect graph.
+    fn may_load_graph(&mut self, g: &Value) -> bool {
+        let Ok(mut g) = serde_json::from_value::<graph::GraphFile>(g.clone()) else { return false };
+        let refs: Vec<PluginRef> = g.effects_mut().map(|e| e.plugin.clone()).collect();
+        refs.iter().fold(true, |ok, r| installed(r.format, r.sub_id.as_deref(), &r.name).is_none_or(|here| self.may_load(&here)) && ok)
+    }
+
+    /// The user said yes to all that wait. True: the song has to be put in again (`adopt`
+    /// without an old one).
+    pub fn allow(&mut self) -> Vec<String> {
+        let new: Vec<String> = std::mem::take(&mut self.asks).into_keys().collect();
+        self.allowed.extend(new.iter().cloned());
+        new
+    }
 }
 
 /// What a plugin that isn't Karvus's own was like the last time.
@@ -152,7 +207,7 @@ pub fn describe(d: &mut DawState, store: &mut Store, mem: &mut Memory, ask: bool
     let p = &d.project;
     let mut waiting = false;
     let mut names = Names { sounds: HashMap::new(), devs: HashMap::new() };
-    let mut sound = |b: &Arc<AudioBuf>| match store.sound(b) {
+    let mut sound = |b: &Arc<AudioBuf>, name: &str| match store.sound(b, name) {
         Some(n) => {
             names.sounds.insert(Arc::as_ptr(b) as usize, n);
         }
@@ -160,11 +215,11 @@ pub fn describe(d: &mut DawState, store: &mut Store, mem: &mut Memory, ask: bool
     };
     for c in all_clips(p) {
         if let ClipData::Audio(a) = &c.data {
-            sound(&a.buf);
+            sound(&a.buf, &c.name);
         }
     }
     for s in p.tracks.iter().flat_map(|t| &t.instruments).filter_map(|i| i.sampler()) {
-        (0..=s.subs.len()).filter_map(|i| s.unit(i)?.sample.as_ref()).for_each(&mut sound);
+        (0..=s.subs.len()).filter_map(|i| s.unit(i)).filter_map(|u| Some((u.sample.as_ref()?, &u.sample_name))).for_each(|(b, n)| sound(b, n));
     }
     let ask = ask && mem.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
     if ask {
@@ -192,6 +247,13 @@ pub fn describe(d: &mut DawState, store: &mut Store, mem: &mut Memory, ask: bool
             (None, Some(d)) if !ask || !mem.seen.entry(s.id).or_default().changed(s, &moved) => d.clone(),
             _ => {
                 let d = other_dev(s, &mut mem.too_large);
+                if mem.own.len() > 20_000 {
+                    mem.own.clear();
+                }
+                // (a stand-in only holds what someone else sent)
+                if !is_stand_in(s) {
+                    mem.own.insert(state_hash(&d));
+                }
                 // (some write the same settings differently each time)
                 match (had, mem.seen.entry(s.id).or_default().is_new(&d)) {
                     (Some(h), false) => h.clone(),
@@ -212,6 +274,9 @@ pub fn describe(d: &mut DawState, store: &mut Store, mem: &mut Memory, ask: bool
     f.midi_map.clear();
     for t in &mut f.tracks {
         (t.folded, t.show_auto) = (false, false);
+        // (solo is for one's own ears from the start)
+        t.solo = false;
+        t.mute = t.id.map_or(t.mute, |id| *mem.muted.entry(id).or_insert(t.mute));
     }
     each_file(&mut f, &mut |p, _| {
         if let Place::Path(p) = p {
@@ -323,18 +388,12 @@ fn own_dev(sh: &builtin::Shared, store: &mut Store, had: Option<&Dev>) -> Option
         dev.graph.clone_from(&h.graph);
         return Some(dev);
     }
-    dev.graph = g.and_then(|g| serde_json::to_value(g.save()).ok()).map(|mut g| {
-        for r in inner(&mut g) {
-            r["path"] = "".into();
-        }
-        g
+    dev.graph = g.and_then(|g| {
+        let mut f = g.save();
+        f.effects_mut().for_each(|e| e.plugin.path = PathBuf::new());
+        serde_json::to_value(f).ok()
     });
     Some(dev)
-}
-
-/// The plugins a graph names.
-fn inner(g: &mut Value) -> impl Iterator<Item = &mut Value> {
-    g.get_mut("nodes").and_then(Value::as_array_mut).into_iter().flatten().filter_map(|n| n.pointer_mut("/fx/plugin")).filter(|r| r.is_object())
 }
 
 fn other_dev(s: &PluginSlot, too_large: &mut HashSet<String>) -> Dev {
@@ -351,6 +410,10 @@ fn other_dev(s: &PluginSlot, too_large: &mut HashSet<String>) -> Dev {
 
 /// The plugin as it is installed here. Never by a path from someone else.
 fn installed(format: Format, sub_id: Option<&str>, name: &str) -> Option<PluginRef> {
+    #[cfg(test)]
+    if let Some(r) = tests::HERE.with_borrow(|h| h.iter().find(|r| r.format == format && r.sub_id.as_deref() == sub_id).cloned()) {
+        return Some(r);
+    }
     if format == Format::Builtin {
         return builtin::find(sub_id?).map(|d| builtin::plugin_ref(&d));
     }
@@ -387,13 +450,15 @@ fn set_dev(s: &PluginSlot, dev: &Dev, was: Option<&Dev>, store: &Store, sr: f64)
         sh.set_data(sfplayer::Choice { path: store.local(path), bank: *bank, number: *number }.data());
     }
     if let Some(g) = dev.graph.as_ref().filter(|_| was.is_none_or(|w| w.graph != dev.graph)) {
-        let mut g = g.clone();
-        for r in inner(&mut g) {
-            if let Some(here) = serde_json::from_value::<PluginRef>(r.clone()).ok().and_then(|r| installed(r.format, r.sub_id.as_deref(), &r.name)) {
-                *r = serde_json::to_value(here).unwrap_or_default();
+        if let Ok(mut f) = serde_json::from_value::<graph::GraphFile>(g.clone()) {
+            for e in f.effects_mut() {
+                let r = &mut e.plugin;
+                match installed(r.format, r.sub_id.as_deref(), &r.name) {
+                    Some(here) => *r = here,
+                    // (one that isn't here becomes a plain way through)
+                    None => r.path = PathBuf::new(),
+                }
             }
-        }
-        if let Ok(f) = serde_json::from_value::<graph::GraphFile>(g) {
             let _ = sh.set_graph(graph::Graph::load_over(f, sr, sh.graph().as_ref()));
         }
     }
@@ -479,10 +544,16 @@ fn parse(new: &Arc<Node>, old: Option<&Arc<Node>>) -> Result<Parsed> {
         Place::Plugin(p) => {
             bad |= !p.path.as_os_str().is_empty() || p.state_file.is_some() || p.dev.as_ref().is_some_and(|d| d.font.as_ref().is_some_and(|f| !blobs::is_shared_path(&f.0)));
             // its data is a path: only `font` may say which file
+            // a graph is only in Karvus's own, a state only in others'
+            bad |= p.dev.as_ref().is_some_and(|d| if parse_format(&p.format) == Format::Builtin { d.state.is_some() } else { d.graph.is_some() });
             bad |= p.sub_id.as_deref() == Some(sfplayer::ID) && p.dev.as_ref().is_some_and(|d| !d.data.is_empty());
-            if let Some(mut g) = p.dev.as_ref().and_then(|d| d.graph.clone()) {
-                // (a SoundFont player is no effect: its state would name a file)
-                bad |= inner(&mut g).any(|r| r["path"] != "" || r["sub_id"] == sfplayer::ID);
+            if let Some(g) = p.dev.as_ref().and_then(|d| d.graph.clone()) {
+                // (read just as the loader does: JSON has more than one way to write a struct)
+                bad |= match serde_json::from_value::<graph::GraphFile>(g) {
+                    // (a SoundFont player is no effect: its state would name a file)
+                    Ok(mut g) => g.effects_mut().any(|e| !e.plugin.path.as_os_str().is_empty() || e.plugin.sub_id.as_deref() == Some(sfplayer::ID)),
+                    Err(_) => true,
+                };
             }
         }
     });
@@ -670,19 +741,38 @@ impl Cx<'_> {
         let sr = self.sr as f64;
         let dev = f.dev.clone().unwrap_or_default();
         let had = self.plugins.get(&id).filter(|s| s.r.format == format && s.r.sub_id == f.sub_id && s.r.name == f.name).cloned();
+        let waits = |s: &PluginSlot| s.name.ends_with(crate::plugins::missing::WAITS);
+        let foreign = format != Format::Builtin && dev.state.is_some() && !self.mem.own.contains(&state_hash(&dev));
+        // (one that waited for a yes is loaded once there is one)
+        let here = installed(format, f.sub_id.as_deref(), &f.name);
+        let had = had.filter(|s| !waits(s) || !here.as_ref().is_some_and(|h| self.mem.may_load(h)));
         let same = had.is_some();
         let mut s = had.unwrap_or_else(|| {
             let r = PluginRef { format, path: PathBuf::new(), sub_id: f.sub_id.clone(), name: f.name.clone() };
-            let here = installed(format, f.sub_id.as_deref(), &f.name).and_then(|here| self.d.load_plugin(&here).ok());
-            match here {
+            if foreign && here.as_ref().is_some_and(|h| !self.mem.may_load(h)) {
+                return PluginSlot { id, name: format!("{}{}", r.name, crate::plugins::missing::WAITS), plugin: crate::plugins::share(Box::new(NotHere::new(r.clone(), instrument))), r, enabled: true, mix: 1.0, builtin: None, sidechain: None };
+            }
+            match here.as_ref().and_then(|here| self.d.load_plugin(here).ok()) {
                 // (by the name it has in the song, so it is the same everywhere)
                 Some(s) => PluginSlot { id, r: PluginRef { path: s.r.path.clone(), ..r }, ..s },
                 None => PluginSlot { id, name: format!("{}{}", r.name, crate::plugins::missing::SUFFIX), plugin: crate::plugins::share(Box::new(NotHere::new(r.clone(), instrument))), r, enabled: true, mix: 1.0, builtin: None, sidechain: None },
             }
         });
-        let was = self.mem.devs.get(&id).filter(|_| same);
-        if was != Some(&dev) {
-            set_dev(&s, &dev, was, self.store, sr);
+        // what couldn't be put in before is, all of it
+        let same = !self.mem.held.remove(&id) && same;
+        let was = self.mem.devs.get(&id).filter(|_| same).cloned();
+        let new = was.as_ref() != Some(&dev);
+        // (each on its own: a graph that is fine says nothing about the settings beside it)
+        let ok = !new || is_stand_in(&s) || {
+            let graph = dev.graph.as_ref().filter(|_| was.as_ref().is_none_or(|w| w.graph != dev.graph)).is_none_or(|g| self.mem.may_load_graph(g));
+            // (one of the user's own that the list of plugins doesn't have goes by itself)
+            let state = !foreign || self.mem.may_load(here.as_ref().unwrap_or(&s.r));
+            graph && state
+        };
+        if !ok {
+            self.mem.held.insert(id);
+        } else if new {
+            set_dev(&s, &dev, was.as_ref(), self.store, sr);
             if s.builtin.is_none() {
                 // what it says after that isn't an edit
                 let seen = self.mem.seen.entry(id).or_default();
@@ -702,7 +792,7 @@ impl Cx<'_> {
         let mut s = was.unwrap_or_default();
         let buf = sample.as_ref().map(|n| self.store.audio(n, None));
         let same = match (&buf, &s.sample) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || (self.store.waits_for(a).is_some() && self.store.sound(b).as_ref() == sample.as_ref()),
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || (self.store.waits_for(a).is_some() && self.store.sound(b, "").as_ref() == sample.as_ref()),
             (None, None) => true,
             _ => false,
         };
@@ -726,7 +816,7 @@ impl Cx<'_> {
                     Some(ClipData::Audio(a)) => Some(a),
                     _ => None,
                 };
-                let keep = had.as_ref().filter(|a| self.store.sound(&a.buf).as_ref() == Some(file) && self.store.waits_for(&a.buf).is_none());
+                let keep = had.as_ref().filter(|a| self.store.sound(&a.buf, "").as_ref() == Some(file) && self.store.waits_for(&a.buf).is_none());
                 let buf = keep.map_or_else(|| self.store.audio(file, Some(self.sr)), |a| a.buf.clone());
                 match audio_data(&cf.kind, buf) {
                     ClipData::Audio(a) => ClipData::Audio(AudioClip { path: had.and_then(|a| a.path), ..a }),
@@ -738,6 +828,9 @@ impl Cx<'_> {
     }
 
     fn track(&mut self, id: u64, tf: &TrackFile, was: Option<Track>) -> Track {
+        // (the blank project of someone who just came in may have a track with this number)
+        let known = self.mem.muted.insert(id, tf.mute).is_some();
+        let mine = was.as_ref().filter(|_| known).map(|t| (t.mute, t.solo));
         let mut t = was.filter(|t| t.kind == tf.kind).unwrap_or_else(|| {
             let mut q = Project { next_id: id - 1, ..Default::default() };
             q.add_track(tf.kind, &tf.name);
@@ -748,6 +841,7 @@ impl Cx<'_> {
         });
         t.name.clone_from(&tf.name);
         fill_track(&mut t, tf);
+        (t.mute, t.solo) = mine.unwrap_or((tf.mute, false));
         let mut had: HashMap<u64, InstSlot> = t.instruments.drain(..).map(|s| (s.id, s)).collect();
         for sf in &tf.instruments {
             let id = sf.id.unwrap_or(0);
@@ -835,13 +929,22 @@ pub fn waiting(p: &Project, store: &Store) -> usize {
     clips.chain(samples).filter(|b| store.waits_for(b).is_some()).count()
 }
 
-/// The plugins of a track that aren't installed here.
+/// The plugins of a track that aren't installed here, or not loaded yet.
 pub fn not_here(t: &Track) -> Vec<&str> {
+    without(t, &[crate::plugins::missing::SUFFIX, crate::plugins::missing::WAITS])
+}
+
+/// Those that aren't installed.
+pub fn not_installed(t: &Track) -> Vec<&str> {
+    without(t, &[crate::plugins::missing::SUFFIX])
+}
+
+fn without<'a>(t: &'a Track, ends: &[&str]) -> Vec<&'a str> {
     let slots = t.instruments.iter().filter_map(|i| match &i.kind {
         InstKind::Plugin(p) => Some(p),
         _ => None,
     });
-    slots.chain(&t.fx).filter_map(|s| s.name.strip_suffix(crate::plugins::missing::SUFFIX)).collect()
+    slots.chain(&t.fx).filter_map(|s| ends.iter().find_map(|e| s.name.strip_suffix(e))).collect()
 }
 
 #[cfg(test)]
@@ -849,6 +952,11 @@ pub(crate) mod tests {
     use super::*;
     use crate::daw::automation::{Lane, Target};
     use crate::video::film::Op as FilmOp;
+
+    thread_local! {
+        /// Plugins that count as installed (they can't be loaded).
+        pub static HERE: std::cell::RefCell<Vec<PluginRef>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
 
     pub struct Peer {
         pub d: DawState,
@@ -1053,6 +1161,93 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Settings someone else made only reach a plugin once the user agrees.
+    #[test]
+    fn plugin_settings_wait_for_a_yes() {
+        let dir = scratch("yes");
+        let (mut a, mut b) = (Peer::new(&dir, "a"), Peer::new(&dir, "b"));
+        let r = PluginRef { format: Format::Vst3, path: "/usr/lib/vst3/Secret.vst3".into(), sub_id: Some("ABCD".into()), name: "Secret Synth".into() };
+        let state = |p: &Peer| p.d.project.tracks[0].fx[0].plugin.lock().save_state().unwrap();
+        let set = |p: &Peer, x: &[u8]| {
+            p.d.project.tracks[0].fx[0].plugin.lock().load_state(x);
+        };
+        let id = a.d.project.new_id();
+        a.d.project.tracks[0].fx.push(PluginSlot { id, plugin: crate::plugins::share(Box::new(NotHere::new(r.clone(), false))), r: r.clone(), name: "Secret Synth".into(), enabled: true, mix: 0.5, builtin: None, sidechain: None });
+        set(&a, b"one");
+        let one = a.look();
+        HERE.set(vec![r]);
+        b.take(&one, None);
+        assert_eq!(b.d.project.tracks[0].fx[0].name, "Secret Synth (not loaded)");
+        assert_eq!(b.mem.asks.values().collect::<Vec<_>>(), ["Secret Synth"]);
+        assert_eq!(tree::diff(&one, &tree::align(&one, b.look())), [], "waiting is no edit");
+        assert!(b.mem.own.is_empty(), "what a stand-in holds isn't from here");
+        b.take(&one, None);
+        assert_eq!(b.d.project.tracks[0].fx[0].name, "Secret Synth (not loaded)");
+        // yes: now it is loaded (here: tried)
+        assert_eq!(b.mem.allow().len(), 1);
+        b.take(&one, None);
+        assert_eq!(b.d.project.tracks[0].fx[0].name, "Secret Synth (not installed)");
+        // the owner's own plugin keeps its settings until they agree, but goes back to its own
+        let change = |x: &[u8], from: &Arc<Node>| {
+            let mut j = from.to_json();
+            j["tracks"][0]["fx"][0]["dev"]["state"] = B64.encode(x).into();
+            Arc::new(Node::from_json(j))
+        };
+        let two = change(b"evil", &one);
+        a.take(&two, Some(&one));
+        assert_eq!((state(&a).as_slice(), a.mem.asks.len()), (&b"one"[..], 1));
+        a.take(&one, Some(&two));
+        assert_eq!(state(&a), b"one");
+        // a harmless graph beside it doesn't help
+        let mut j = two.to_json();
+        j["tracks"][0]["fx"][0]["dev"]["graph"] = json!({ "nodes": [], "wires": [] });
+        let both = Arc::new(Node::from_json(j));
+        assert!(check(&both, Some(&one)).is_err());
+        a.take(&two, Some(&one));
+        // nor does a yes to another plugin whose name or id the song claims
+        a.mem.allowed.extend(["VST3:Other".to_string(), "VST3:EFGH".into()]);
+        assert!(!a.mem.may_load(&HERE.with_borrow(|h| h[0].clone())));
+        a.mem.allow();
+        a.take(&two, None);
+        assert_eq!(state(&a), b"evil");
+        // one inside an effect graph has to be agreed to as well
+        a.mem.allowed.clear();
+        let g = json!({ "nodes": [{ "id": 1, "pos": [0, 0], "on": true, "mix": 1.0, "kind": "effect", "fx": { "plugin": { "format": "Vst3", "path": "", "sub_id": "ABCD", "name": "Secret Synth" }, "enabled": true, "mix": 1.0 } }], "wires": [] });
+        assert!(serde_json::from_value::<graph::GraphFile>(g.clone()).is_ok());
+        assert!(!a.mem.may_load_graph(&g) && a.mem.asks.len() == 1);
+        a.mem.allow();
+        assert!(a.mem.may_load_graph(&g));
+        HERE.take();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Solo and mute are for one's own ears; a newcomer gets the mutes the song came with.
+    #[test]
+    fn solo_and_mute_are_ones_own() {
+        let dir = scratch("mute");
+        let (mut a, mut b) = (Peer::new(&dir, "a"), Peer::new(&dir, "b"));
+        rich(&mut a, &dir);
+        a.d.project.tracks[1].mute = true;
+        a.d.project.tracks[0].solo = true;
+        let one = a.look();
+        b.take(&one, None);
+        let heard = |p: &Peer| p.d.project.tracks.iter().take(2).map(|t| (t.mute, t.solo)).collect::<Vec<_>>();
+        assert_eq!(heard(&b), [(false, false), (true, false)]);
+        a.d.project.tracks[1].mute = false;
+        a.d.project.tracks[0].mute = true;
+        b.d.project.tracks[1].solo = true;
+        assert_eq!(tree::diff(&one, &tree::align(&one, a.look())), [], "no edit");
+        assert_eq!(tree::diff(&one, &tree::align(&one, b.look())), [], "no edit");
+        // someone's real change leaves them alone
+        a.d.project.tracks[1].volume = 0.3;
+        a.d.project.tracks[0].volume = 0.4;
+        let two = tree::align(&one, a.look());
+        b.take(&two, Some(&one));
+        assert_eq!((b.d.project.tracks[1].volume, heard(&b)), (0.3, vec![(false, false), (true, true)]));
+        assert_eq!(heard(&a), [(true, true), (false, false)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn songs_cant_name_files() {
         let dir = scratch("evil");
@@ -1071,6 +1266,10 @@ pub(crate) mod tests {
             ("/tracks/1/clips/0/kind/Audio/file", json!("../../secret.wav")),
             ("/tracks/0/fx/0/path", json!("/tmp/evil.so")),
             ("/tracks/0/fx/1/dev/graph/nodes/2/fx/plugin/path", json!("/tmp/evil.so")),
+            // (a struct can be written as a list, too)
+            ("/tracks/0/fx/1/dev/graph/nodes/2/fx", json!([["Vst3", "/tmp/evil.so", null, "x"], true, 1.0])),
+            ("/tracks/0/fx/1/dev/graph/nodes/2/fx/plugin", json!(["Vst3", "/tmp/evil.so", null, "x"])),
+            ("/tracks/0/fx/1/dev/graph/nodes", json!(3)),
             ("/tracks/0/instruments", json!([{"id": 5}])),
             ("/tracks/0/volume", json!("loud")),
             ("/tracks", json!(3)),

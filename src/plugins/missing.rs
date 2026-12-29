@@ -5,6 +5,8 @@ use super::*;
 
 /// The end of a slot's name while its plugin isn't here.
 pub const SUFFIX: &str = " (not installed)";
+/// ... or while the user hasn't said yes to the settings someone else sent for it.
+pub const WAITS: &str = " (not loaded)";
 
 pub struct Missing {
     r: PluginRef,

@@ -215,6 +215,25 @@ impl Node {
     }
 }
 
+/// How deep a node goes.
+fn depth(n: &Node) -> usize {
+    match n {
+        Node::Leaf(_) => 0,
+        Node::Map(m) => m.values().map(|n| 1 + depth(n)).max().unwrap_or(0),
+        Node::List(l) => l.values().map(|i| 1 + depth(&i.node)).max().unwrap_or(0),
+    }
+}
+
+/// Does the song stay as shallow as `Node::from_wire` wants it, with this from someone else?
+/// (Many small edits could dig deeper than any one of them may.)
+pub fn fits(op: &Op) -> bool {
+    op.path().len() <= MAX_DEPTH
+        && match op {
+            Op::Put { p, v, .. } => p.len() + depth(v) <= MAX_DEPTH,
+            _ => true,
+        }
+}
+
 fn count(v: &Value) -> usize {
     match v {
         Value::Array(a) => a.iter().map(|v| 1 + count(v)).sum(),

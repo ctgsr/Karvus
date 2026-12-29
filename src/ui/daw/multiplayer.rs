@@ -1,11 +1,13 @@
 //! The Multiplayer window: host a song or join one, who is in it, the shared files and
-//! folders, and the chat. The session itself is `crate::collab::live`.
+//! folders; the chat is `super::chat`. The session itself is `crate::collab::live`.
 
 use crate::collab::live::{self, Coming, Config, Live, Spot};
 use crate::collab::net::{Invite, Way};
 use crate::collab::proto::*;
-use crate::collab::{blobs, folders};
-use crate::daw::{file::shared, DawState};
+use crate::collab::{blobs, folders, kept};
+use super::who::Who;
+use crate::daw::{file::shared, DawState, Win};
+use super::faces::{self, Faces};
 use crate::nostr::{self, relay::Inbox, Keys};
 use crate::settings::{Contact, Settings};
 use crate::ui::color;
@@ -14,8 +16,8 @@ use crate::ui::theme::*;
 use crate::ui::HintExt as _;
 use crate::ui::widgets::{drag_source, label_leaving};
 use egui::{vec2, Color32, RichText, Ui};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 
@@ -37,7 +39,7 @@ pub struct MultiUi {
     npub: String,
     nick: String,
     role: Role,
-    text: String,
+    pub(super) text: String,
     error: Option<String>,
     pick_files: Option<Asked<Option<Vec<PathBuf>>>>,
     pick_folder: Option<Asked<Option<PathBuf>>>,
@@ -45,9 +47,32 @@ pub struct MultiUi {
     offer: Option<(PathBuf, Receiver<usize>, Option<usize>)>,
     /// Asked before ending or leaving.
     leaving: bool,
-    /// Files of the session under readable names.
-    named: HashMap<String, PathBuf>,
+    pub(super) faces: Faces,
+    /// My own picture, by account.
+    own_face: Option<(String, Option<Arc<Vec<u8>>>)>,
+    /// A narrow window shows the chat (else people and files).
+    talk: bool,
+    /// "Not now" was said to loading settings for these plugins.
+    later: Vec<String>,
     ctx: Option<egui::Context>,
+    /// Whose profile is open (`super::who`).
+    pub who: Option<Who>,
+    /// Invitations to sessions that are over, not in the settings yet.
+    pub ended: Vec<String>,
+    /// Invitations whose host didn't answer.
+    pub silent: HashSet<String>,
+    kept: KeptUi,
+}
+
+/// What sessions left on this computer, in the settings.
+#[derive(Default)]
+struct KeptUi {
+    job: Option<Receiver<Vec<kept::Kept>>>,
+    list: Option<Vec<kept::Kept>>,
+    at: Option<std::time::Instant>,
+    /// Asked about: these.
+    sure: Vec<PathBuf>,
+    error: Option<String>,
 }
 
 /// What needs the rest of the app.
@@ -59,16 +84,26 @@ pub enum Act {
     Add(PathBuf),
     /// The settings changed.
     Save,
+    /// The Nostr page of the settings.
+    Profile,
 }
 
 pub fn view(app: &mut crate::app::App, ui: &mut Ui) {
     app.daw.multi.ctx.get_or_insert_with(|| ui.ctx().clone());
-    let act = body(&mut app.daw, &mut app.prefs, ui);
-    match act {
-        Some(Act::Host) => {
+    if let Some(a) = body(&mut app.daw, &mut app.prefs, ui) {
+        act(app, ui, a);
+    }
+}
+
+pub(super) fn act(app: &mut crate::app::App, ui: &mut Ui, a: Act) {
+    match a {
+        Act::Host => {
             let r = keys(&app.daw, &app.prefs).ok_or_else(|| anyhow::anyhow!("Unlock an account first")).and_then(|(k, name)| {
                 let cfg = Config::of(&app.prefs, &name, wake(ui.ctx()));
-                Live::host(&app.daw, k, cfg, live::new_dir()?)
+                {
+                    let dir = kept::new_dir(if app.daw.project.path.is_some() { &app.daw.project.name } else { "Untitled song" })?;
+                    Live::host(&app.daw, k, cfg, dir)
+                }
             });
             match r {
                 Ok(l) => app.daw.collab = Some(Box::new(l)),
@@ -76,23 +111,29 @@ pub fn view(app: &mut crate::app::App, ui: &mut Ui) {
             }
         }
         // (asks about unsaved work, then `join`)
-        Some(Act::Join) => super::replace_project(app, crate::app::Pending::Join),
-        Some(Act::Preview(p)) => {
+        Act::Join => super::replace_project(app, crate::app::Pending::Join),
+        Act::Preview(p) => {
             if super::is_audio(&p) {
                 app.daw.audition.click(&app.daw.engine.shared, ui.ctx(), &p, true);
             }
         },
-        Some(Act::Add(p)) => {
+        Act::Add(p) => {
             let beat = app.daw.position_beats();
             super::import_audio(app, &p, None, beat);
         }
-        Some(Act::Save) => {
+        Act::Save => {
             app.prefs.sanitize();
+            if let Some(c) = &mut app.daw.collab {
+                c.cfg.common_plugins = app.prefs.multiplayer.common_plugins;
+            }
             if let Err(e) = crate::settings::save(&app.prefs) {
                 app.daw.multi.error = Some(format!("Couldn't save the settings: {e}"));
             }
         }
-        None => {}
+        Act::Profile => {
+            app.settings_open = true;
+            app.settings_tab = crate::ui::settings::Tab::Nostr;
+        }
     }
 }
 
@@ -105,7 +146,10 @@ fn wake(ctx: &egui::Context) -> crate::collab::net::Wake {
 pub fn join(app: &mut crate::app::App) {
     let (Some(inv), Some(ctx)) = (app.daw.multi.joining.take(), app.daw.multi.ctx.clone()) else { return };
     app.daw.new_project();
-    let r = keys(&app.daw, &app.prefs).ok_or_else(|| anyhow::anyhow!("Unlock an account first")).and_then(|(k, name)| Live::join(inv, k, Config::of(&app.prefs, &name, wake(&ctx)), live::new_dir()?));
+    let r = keys(&app.daw, &app.prefs).ok_or_else(|| anyhow::anyhow!("Unlock an account first")).and_then(|(k, name)| {
+        let dir = kept::new_dir(&clean_name(&inv.title))?;
+        Live::join(inv, k, Config::of(&app.prefs, &name, wake(&ctx)), dir)
+    });
     match r {
         Ok(l) => app.daw.collab = Some(Box::new(l)),
         Err(e) => app.daw.multi.error = Some(format!("Couldn't join: {e:#}")),
@@ -119,11 +163,11 @@ fn keys(d: &DawState, p: &Settings) -> Option<(Arc<Keys>, String)> {
     Some((k, name))
 }
 
-fn dim(t: impl Into<String>) -> RichText {
+pub(super) fn dim(t: impl Into<String>) -> RichText {
     RichText::new(t).small().color(pal::text_dim())
 }
 
-fn note(ui: &mut Ui, t: impl Into<String>) {
+pub(super) fn note(ui: &mut Ui, t: impl Into<String>) {
     ui.add(egui::Label::new(dim(t)).wrap());
 }
 
@@ -141,15 +185,22 @@ pub struct Other {
     pub name: String,
     pub color: Color32,
     pub here: Here,
+    /// Where they are now (it goes on while they play).
+    pub beat: f64,
 }
 
 pub fn others(d: &DawState) -> Vec<Other> {
     let Some(c) = d.collab.as_ref() else { return Vec::new() };
-    c.here.iter().filter(|(w, _)| **w != c.me()).filter_map(|(w, h)| Some(Other { name: c.person(*w)?.name.clone(), color: color_of(*w), here: h.clone() })).collect()
+    let tempo = d.project.tempo();
+    let now = |w: &u32, h: &Here| match c.here_when.get(w).filter(|_| h.playing) {
+        Some(t) => tempo.add_secs(h.beat, t.elapsed().as_secs_f64().min(3.0)),
+        None => h.beat,
+    };
+    c.here.iter().filter(|(w, _)| **w != c.me()).filter_map(|(w, h)| Some(Other { name: c.person(*w)?.name.clone(), color: color_of(*w), here: h.clone(), beat: now(w, h) })).collect()
 }
 
 /// The name the user gave someone, or the one they gave themselves.
-fn called(p: &Settings, hex: &str, own: &str) -> String {
+pub(super) fn called(p: &Settings, hex: &str, own: &str) -> String {
     let npub = nostr::npub_of(hex);
     p.multiplayer.contacts.iter().find(|c| c.npub == npub && !c.name.is_empty()).map_or_else(|| own.to_string(), |c| c.name.clone())
 }
@@ -164,7 +215,7 @@ fn remember(p: &mut Settings, hex: &str, name: &str) -> bool {
     true
 }
 
-fn size(b: u64) -> String {
+pub(super) fn size(b: u64) -> String {
     if b >= 1_000_000_000 { format!("{:.1} GB", b as f64 / 1e9) } else if b >= 1_000_000 { format!("{:.0} MB", b as f64 / 1e6) } else { format!("{} KB", b.div_ceil(1000)) }
 }
 
@@ -207,6 +258,22 @@ fn lobby(m: &mut MultiUi, d: &mut DawState, prefs: &mut Settings, ui: &mut Ui) -
             act = Some(Act::Save);
         }
         ui.horizontal(|ui| {
+            let id = &prefs.nostr.current;
+            if m.own_face.as_ref().is_none_or(|f| f.0 != *id) || ui.ctx().cumulative_pass_nr() % 120 == 0 {
+                let new = nostr::profile::picture(id);
+                let same = m.own_face.as_ref().is_some_and(|f| f.0 == *id && f.1.as_deref() == new.as_ref());
+                if !same {
+                    m.own_face = Some((id.clone(), new.map(Arc::new)));
+                }
+            }
+            let pic = m.own_face.as_ref().and_then(|f| f.1.clone());
+            let tex = m.faces.get(ui.ctx(), faces::key(id), pic.as_ref());
+            faces::face(ui, tex.as_ref(), &prefs.multiplayer.name, pal::accent(), ts(30.0));
+            if ui.button("Picture…").hint("Your picture and profile, in the settings").clicked() {
+                act = Some(Act::Profile);
+            }
+        });
+        ui.horizontal(|ui| {
             ui.label(dim("Name the others see"));
             let own = prefs.nostr.accounts.iter().find(|a| a.id == prefs.nostr.current).map(|a| a.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Someone".into());
             if ui.add(egui::TextEdit::singleline(&mut prefs.multiplayer.name).hint_text(own).desired_width(ts(160.0)).char_limit(40)).lost_focus() {
@@ -214,7 +281,9 @@ fn lobby(m: &mut MultiUi, d: &mut DawState, prefs: &mut Settings, ui: &mut Ui) -
             }
         });
         let key = keys(d, prefs);
-        listen(m, key.as_ref().map(|k| &k.0), prefs);
+        if listen(m, key.as_ref().map(|k| &k.0), prefs) {
+            act = Some(Act::Save);
+        }
 
         super::render::heading(ui, "Host");
         let b = egui::Button::new(RichText::new("Host this song").strong().color(pal::primary_text())).fill(pal::primary()).min_size(vec2(ts(180.0), 26.0));
@@ -233,13 +302,17 @@ fn lobby(m: &mut MultiUi, d: &mut DawState, prefs: &mut Settings, ui: &mut Ui) -
                 (_, n) => format!("No invitations yet. Listening on {n} relay{}.", if n == 1 { "" } else { "s" }),
             });
         }
-        let mut gone = None;
+        let (mut gone, mut who) = (None, None);
         for (i, l) in m.letters.iter().enumerate() {
             let npub = nostr::npub_of(&l.from);
             let known = prefs.multiplayer.contacts.iter().any(|c| c.npub == npub);
             card(ui, |ui| {
-                ui.label(RichText::new(format!("{} invites you to “{}”", called(prefs, &l.from, &l.invite.name), l.invite.title)).strong());
+                let name = called(prefs, &l.from, &l.invite.name);
+                ui.add(egui::Label::new(RichText::new(format!("{name} invites you to “{}”", l.invite.title)).strong()).wrap());
                 ui.add(egui::Label::new(dim(&npub).monospace()).wrap());
+                if m.silent.contains(&live::invite_id(&l.invite.secret)) {
+                    ui.add(egui::Label::new(RichText::new("The host didn't answer the last time: the session may be over.").small().color(pal::warn())).wrap());
+                }
                 if !known {
                     ui.add(egui::Label::new(RichText::new("You haven't worked with this account before: check with them that it is theirs.").small().color(pal::warn())).wrap());
                 }
@@ -247,11 +320,17 @@ fn lobby(m: &mut MultiUi, d: &mut DawState, prefs: &mut Settings, ui: &mut Ui) -
                     if ui.button(RichText::new("Join").strong()).hint("Close the project here and open theirs").clicked() {
                         gone = Some((i, true));
                     }
-                    if ui.button("Ignore").clicked() {
+                    if ui.button("Ignore").hint("Take this invitation away for good").clicked() {
                         gone = Some((i, false));
+                    }
+                    if ui.button("Profile").hint("What this account says about itself on Nostr").clicked() {
+                        who = Some(Who::new(&l.from, &name, pal::accent(), None));
                     }
                 });
             });
+        }
+        if who.is_some() {
+            m.who = who;
         }
         if let Some((i, yes)) = gone {
             let l = m.letters.remove(i);
@@ -261,6 +340,9 @@ fn lobby(m: &mut MultiUi, d: &mut DawState, prefs: &mut Settings, ui: &mut Ui) -
                 }
                 m.joining = Some(l.invite);
                 act = Some(Act::Join);
+            } else {
+                forget(prefs, live::invite_id(&l.invite.secret));
+                act = Some(Act::Save);
             }
         }
         ui.horizontal(|ui| {
@@ -269,6 +351,7 @@ fn lobby(m: &mut MultiUi, d: &mut DawState, prefs: &mut Settings, ui: &mut Ui) -
             if ui.add_enabled(key.is_some() && !m.code.trim().is_empty(), egui::Button::new("Open")).clicked() {
                 let r = live::read_code(&m.code).and_then(|e| live::open_invite(&key.as_ref().ok_or_else(|| anyhow::anyhow!("Unlock an account first"))?.0, &e));
                 match r {
+                    Ok((_, i)) if is_over(prefs, &i) => m.error = Some("That session is over: ask for a new invitation".into()),
                     Ok((from, invite)) => {
                         m.code.clear();
                         add_letter(m, from, invite);
@@ -292,11 +375,33 @@ fn add_letter(m: &mut MultiUi, from: String, invite: Invite) {
     }
 }
 
-fn listen(m: &mut MultiUi, key: Option<&Arc<Keys>>, prefs: &Settings) {
+fn is_over(prefs: &Settings, i: &Invite) -> bool {
+    let id = live::invite_id(&i.secret);
+    prefs.multiplayer.over.iter().any(|o| o.0 == id)
+}
+
+/// Don't show this invitation again (relays keep it for a while). True: that is new.
+fn forget(prefs: &mut Settings, id: String) -> bool {
+    let l = &mut prefs.multiplayer.over;
+    l.retain(|o| o.1 > nostr::now());
+    let new = !l.iter().any(|o| o.0 == id);
+    if new {
+        // (longer than any invitation is good for)
+        l.push((id, nostr::now() + 3 * 24 * 3600));
+    }
+    new
+}
+
+/// Returns true when the settings changed.
+fn listen(m: &mut MultiUi, key: Option<&Arc<Keys>>, prefs: &mut Settings) -> bool {
+    let mut save = false;
+    for id in std::mem::take(&mut m.ended) {
+        save |= forget(prefs, id);
+    }
     let Some(k) = key else {
         m.inbox = None;
         m.letters.clear();
-        return;
+        return save;
     };
     let me = k.pubkey_hex();
     // (a test never talks to real relays)
@@ -304,9 +409,20 @@ fn listen(m: &mut MultiUi, key: Option<&Arc<Keys>>, prefs: &Settings) {
         m.letters.clear();
         m.inbox = Some((me, Inbox::start(k.clone(), &prefs.nostr.relays)));
     }
-    let new: Vec<_> = m.inbox.iter().flat_map(|i| i.1.rx.try_iter().take(50)).filter_map(|e| live::open_invite(k, &e).ok()).collect();
-    new.into_iter().for_each(|(f, i)| add_letter(m, f, i));
-    m.letters.retain(|l| l.invite.until > nostr::now());
+    let new: Vec<_> = m.inbox.iter().flat_map(|i| i.1.rx.try_iter().take(50)).collect();
+    for e in new {
+        match live::open_invite(k, &e) {
+            Ok((f, i)) if !is_over(prefs, &i) => add_letter(m, f, i),
+            Ok(_) => {}
+            Err(_) => {
+                for id in live::open_over(k, &e).unwrap_or_default() {
+                    save |= forget(prefs, id);
+                }
+            }
+        }
+    }
+    m.letters.retain(|l| l.invite.until > nostr::now() && !is_over(prefs, &l.invite));
+    save
 }
 
 fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -321,7 +437,7 @@ fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 fn session(m: &mut MultiUi, c: &mut Live, d: &mut DawState, prefs: &mut Settings, ui: &mut Ui) -> Option<Act> {
     // (invitations can wait; the relays needn't know who is at work)
     m.inbox = None;
-    c.unread = 0;
+    let all = ui.available_rect_before_wrap();
     let mut act = None;
     ui.horizontal(|ui| {
         let host = c.is_host();
@@ -354,7 +470,7 @@ fn session(m: &mut MultiUi, c: &mut Live, d: &mut DawState, prefs: &mut Settings
         note(ui, "You are here as a viewer: you can look, listen and talk. Changes you make go back.");
     }
     error(m, ui);
-    if (0..8).any(|i| i != c.me() && c.way(i) == Some(Way::Nostr)) {
+    if c.people.iter().any(|p| p.id != c.me() && c.way(p.id) == Some(Way::Nostr)) {
         note(ui, "Some of the connections go over Nostr: changes and chat work, files wait.");
     }
     let n = c.waiting(d);
@@ -362,34 +478,52 @@ fn session(m: &mut MultiUi, c: &mut Live, d: &mut DawState, prefs: &mut Settings
         note(ui, format!("{n} sound{} still on the way", if n == 1 { "" } else { "s" }));
     }
     for t in &d.project.tracks {
-        let l = shared::not_here(t);
+        let l = shared::not_installed(t);
         if !l.is_empty() && t.frozen.is_none() {
             note(ui, format!("{} isn't installed here, so “{}” plays without it. Someone who has it can right-click the track and send its sound.", l.join(", "), t.name));
         }
     }
+    plugins(m, c, prefs, ui, &mut act);
     ui.add_space(2.0);
-    // side by side when there is room, else below each other with the chat always in reach
-    let (w, h) = (ui.available_width(), ui.available_height());
-    if w >= ts(720.0) {
-        ui.columns(3, |u| {
+    // side by side when there is room, else one of the two in all the room there is
+    let apart = d.windows.is_open(Win::Chat);
+    if ui.available_width() >= ts(720.0) {
+        ui.columns(if apart { 2 } else { 3 }, |u| {
             for (i, u) in u.iter_mut().enumerate() {
                 u.push_id(("multi_col", i), |ui| match i {
-                    0 => scroll(ui, "multi_people", |ui| people(m, c, prefs, ui, &mut act)),
+                    0 => scroll(ui, "multi_people", |ui| {
+                        people(m, c, d, prefs, ui, &mut act);
+                        common_plugins(c, d, prefs, ui, &mut act);
+                    }),
                     1 => scroll(ui, "multi_files", |ui| files(m, c, ui, &mut act)),
-                    _ => chat(m, c, prefs, ui),
+                    _ => chat(m, c, d, prefs, ui, &mut act, true),
                 });
             }
         });
     } else {
-        let talk = (h * 0.4).clamp(ts(90.0), ts(260.0));
-        ui.allocate_ui(vec2(w, (h - talk).max(60.0)), |ui| {
+        if !apart {
+            ui.horizontal(|ui| {
+                let knocks = c.knocks.len();
+                ui.selectable_value(&mut m.talk, false, if knocks > 0 { format!("People & files ({knocks})") } else { "People & files".into() });
+                let t = if c.unread > 0 && !m.talk { format!("Chat ({})", c.unread) } else { "Chat".into() };
+                ui.selectable_value(&mut m.talk, true, t);
+                if m.talk {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| own_window(d, ui));
+                }
+            });
+            ui.separator();
+        }
+        if m.talk && !apart {
+            chat(m, c, d, prefs, ui, &mut act, false);
+        } else {
             scroll(ui, "multi_all", |ui| {
-                people(m, c, prefs, ui, &mut act);
+                people(m, c, d, prefs, ui, &mut act);
                 files(m, c, ui, &mut act);
-            })
-        });
-        chat(m, c, prefs, ui);
+                common_plugins(c, d, prefs, ui, &mut act);
+            });
+        }
     }
+    drops(m, c, ui, all);
     act
 }
 
@@ -397,9 +531,225 @@ fn scroll(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
     egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, add);
 }
 
-fn dot(ui: &mut Ui, col: Color32) {
-    let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), egui::Sense::hover());
-    ui.painter().circle_filled(r.center(), 4.0, col);
+/// Room for what is in a scroll area, beside its bar.
+pub(super) fn scroll_size(ui: &Ui) -> f32 {
+    (ui.available_width() - 8.0).max(20.0)
+}
+
+fn own_window(d: &mut DawState, ui: &mut Ui) {
+    if ui.small_button("Own window").hint("The chat in a window of its own, which can go into the dock too").clicked() {
+        d.show(Win::Chat);
+    }
+}
+
+fn chat(m: &mut MultiUi, c: &mut Live, d: &mut DawState, prefs: &Settings, ui: &mut Ui, act: &mut Option<Act>, head: bool) {
+    if head {
+        ui.horizontal(|ui| {
+            super::render::heading(ui, "Chat");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| own_window(d, ui));
+        });
+    }
+    super::chat::talk(m, c, d, prefs, ui, act);
+}
+
+/// Settings from the others for plugins that aren't Karvus's own wait for a yes.
+fn plugins(m: &mut MultiUi, c: &mut Live, prefs: &mut Settings, ui: &mut Ui, act: &mut Option<Act>) {
+    let names: Vec<String> = c.plugins_asked().into_iter().map(String::from).collect();
+    if names.is_empty() {
+        return;
+    }
+    let list = names.join(", ");
+    let mut yes = false;
+    if m.later == names {
+        ui.horizontal(|ui| {
+            label_leaving(ui, 70.0, egui::Label::new(dim(format!("Settings of {list} are waiting")))).hint(&list);
+            yes = ui.small_button("Load").hint("Put in the settings the others sent for these plugins").clicked();
+        });
+    } else {
+        card(ui, |ui| {
+            ui.add(egui::Label::new(format!("Load the settings the others sent for {list}?")).wrap());
+            ui.add(egui::Label::new(dim("A plugin reads these with its own code, so only say yes when you trust everyone here. Until then the song plays without them. Karvus remembers a yes.")).wrap());
+            ui.horizontal(|ui| {
+                yes = ui.button(RichText::new("Load").strong()).clicked();
+                if ui.button("Not now").clicked() {
+                    m.later = names;
+                }
+            });
+        });
+    }
+    if yes {
+        let new = c.allow_plugins();
+        prefs.multiplayer.plugins.extend(new);
+        *act = Some(Act::Save);
+    }
+}
+
+/// In a session, and allowed to share.
+pub fn can_share(d: &DawState) -> bool {
+    d.collab.as_ref().is_some_and(|c| c.sync.is_some() && !c.viewer())
+}
+
+/// Share files with everyone in the session, or ask about a folder.
+pub fn share(d: &mut DawState, paths: &[PathBuf], ctx: &egui::Context) {
+    let Some(c) = d.collab.as_mut() else { return };
+    let r = give(&mut d.multi, c, paths, ctx);
+    if d.multi.offer.is_some() {
+        d.multi.talk = false;
+        d.windows.show(Win::Multiplayer);
+    }
+    d.status = Some(match r {
+        Ok(0) if d.multi.offer.is_some() => "Share this folder? See Multiplayer".into(),
+        Ok(0) => "That is in the session already".into(),
+        Ok(n) => format!("Sharing {n} file{} with the session", if n == 1 { "" } else { "s" }),
+        Err(e) => format!("{e:#}"),
+    });
+}
+
+/// Returns how many files are new to the session.
+fn give(m: &mut MultiUi, c: &mut Live, paths: &[PathBuf], ctx: &egui::Context) -> anyhow::Result<usize> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        if crate::platform::stat(p).is_ok_and(|s| s.is_dir()) {
+            offer(m, p, ctx)?;
+        } else if !c.is_shared(p) {
+            files.push(p.clone());
+        }
+    }
+    c.share(&files)?;
+    Ok(files.len())
+}
+
+fn offer(m: &mut MultiUi, p: &Path, ctx: &egui::Context) -> anyhow::Result<()> {
+    let p = folders::may_share(p)?;
+    let (tx, rx) = channel();
+    let (q, ctx) = (p.clone(), ctx.clone());
+    std::thread::spawn(move || {
+        let _ = tx.send(folders::count(&q, 100_000));
+        ctx.request_repaint();
+    });
+    m.offer = Some((p, rx, None));
+    Ok(())
+}
+
+/// Files dropped anywhere on the panel are shared: from outside, the Files tab or the bin.
+fn drops(m: &mut MultiUi, c: &mut Live, ui: &mut Ui, all: egui::Rect) {
+    let mut files = super::dropped_on(ui, all);
+    let r = ui.interact(all, ui.scope_id().with("multi_drop"), egui::Sense::hover());
+    let ready = c.sync.is_some() && !c.viewer();
+    if ready && r.dnd_hover_payload::<PathBuf>().is_some_and(|p| !c.is_shared(&p)) {
+        ui.painter().rect_stroke(all, cr(6.0), egui::Stroke::new(lw(2.0), pal::accent()), egui::StrokeKind::Inside);
+    }
+    files.extend(r.dnd_release_payload::<PathBuf>().filter(|p| !p.as_os_str().is_empty()).map(|p| (*p).clone()));
+    if !files.is_empty() {
+        if let Err(e) = give(m, c, &files, ui.ctx()) {
+            m.error = Some(format!("{e:#}"));
+        }
+    }
+}
+
+/// The session's line in the project bin: what is on its way, and sharing what is added.
+pub fn in_the_bin(d: &mut DawState, ui: &mut Ui) {
+    let Some(mut c) = d.collab.take() else { return };
+    if c.sync.is_some() {
+        if !c.viewer() {
+            let mut on = c.shares_adds();
+            if ui.checkbox(&mut on, "Share what I add here").hint("Everyone in the multiplayer session gets a copy of what you add to this bin from now on").changed() {
+                c.share_adds(d, on);
+            }
+        }
+        let on_way: Vec<(f32, Option<f64>)> = c.bin.iter().filter_map(|b| match c.coming.get(&b.file)? {
+            Coming::Part { done, size } => Some((*done as f32 / (*size).max(1) as f32, c.pace(&b.file))),
+            Coming::Asked => Some((0.0, None)),
+            _ => None,
+        }).collect();
+        if !on_way.is_empty() {
+            let rate: f64 = on_way.iter().filter_map(|x| x.1).sum();
+            let n = on_way.len();
+            let t = format!("{n} shared file{} coming{}", if n == 1 { "" } else { "s" }, if rate > 0.0 { format!(", {}/s", size(rate as u64)) } else { String::new() });
+            ui.add(egui::ProgressBar::new(on_way.iter().map(|x| x.0).sum::<f32>() / n as f32).text(t));
+        }
+    }
+    d.collab = Some(c);
+}
+
+/// What happens in the session while its panels are closed: small cards at the lower right.
+pub fn toasts(app: &mut crate::app::App, ui: &mut Ui) {
+    const SECS: u64 = 7;
+    let open = app.daw.is_open(Win::Multiplayer) && app.mode != crate::app::Mode::Video;
+    let chat = open || (app.daw.is_open(Win::Chat) && app.mode != crate::app::Mode::Video);
+    let Some(c) = &mut app.daw.collab else { return };
+    c.news.retain(|(t, _)| !chat && t.elapsed().as_secs() < SECS);
+    if c.news.is_empty() && (open || c.knocks.is_empty()) {
+        return;
+    }
+    let (mut answer, mut show) = (None, None);
+    let m = &mut app.daw.multi;
+    let prefs = &app.prefs;
+    egui::Area::new(egui::Id::NULL.with("multi_toasts")).order(egui::Order::Foreground).anchor(egui::Align2::RIGHT_BOTTOM, vec2(-12.0, -36.0)).show(ui.ctx(), |ui| {
+        ui.set_width(ts(270.0));
+        for k in c.knocks.iter().filter(|_| !open).take(3) {
+            toast(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(format!("{} wants to join", called(prefs, &k.npub, &k.name))).strong()).wrap());
+                ui.add(egui::Label::new(dim(short(&nostr::npub_of(&k.npub))).monospace()).truncate()).hint(nostr::npub_of(&k.npub));
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Let in").strong()).hint("They get the song and all its files").clicked() {
+                        answer = Some((k.npub.clone(), true));
+                    }
+                    if ui.button("Refuse").clicked() {
+                        answer = Some((k.npub.clone(), false));
+                    }
+                });
+            });
+        }
+        for (_, l) in &c.news {
+            let name = c.person(l.who).map_or_else(|| l.name.clone(), |p| called(prefs, &p.npub, &p.name));
+            let text = match l.what {
+                What::Said => l.text.clone(),
+                What::Files => format!("shared {} file{}", l.files.len(), if l.files.len() == 1 { "" } else { "s" }),
+                What::Came => "joined".into(),
+                What::Went => "left".into(),
+            };
+            let r = toast(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let tex = m.faces.get(ui.ctx(), l.who as u64, c.faces.get(&l.who));
+                    faces::face(ui, tex.as_ref(), &name, color_of(l.who), ts(28.0));
+                    ui.vertical(|ui| {
+                        ui.add(egui::Label::new(RichText::new(&name).strong().color(color_of(l.who))).selectable(false).truncate());
+                        ui.add(egui::Label::new(text).selectable(false).truncate());
+                    });
+                });
+            });
+            if r.clicked() {
+                show = Some(l.what);
+            }
+        }
+    });
+    if let Some((who, yes)) = answer {
+        if let Err(e) = c.answer(&who, yes) {
+            m.error = Some(format!("{e:#}"));
+        }
+    }
+    if let Some(what) = show {
+        c.news.clear();
+        m.talk = what == What::Said;
+        // (the Video mode has no such panels)
+        if app.mode == crate::app::Mode::Video {
+            app.mode = crate::app::Mode::Daw;
+        }
+        app.daw.show(Win::Multiplayer);
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+}
+
+fn toast(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> egui::Response {
+    let r = ui.scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+    });
+    ui.add_space(4.0);
+    r.response
 }
 
 fn role_name(r: Role) -> &'static str {
@@ -418,9 +768,10 @@ fn role_box(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, r: &mut Rol
     was != *r
 }
 
-fn people(m: &mut MultiUi, c: &mut Live, prefs: &mut Settings, ui: &mut Ui, act: &mut Option<Act>) {
+fn people(m: &mut MultiUi, c: &mut Live, d: &mut DawState, prefs: &mut Settings, ui: &mut Ui, act: &mut Option<Act>) {
     super::render::heading(ui, "People");
     let mut answer = None;
+    let mut who = None;
     for k in &c.knocks {
         card(ui, |ui| {
             ui.label(RichText::new(format!("{} wants to join", called(prefs, &k.npub, &k.name))).strong());
@@ -431,6 +782,9 @@ fn people(m: &mut MultiUi, c: &mut Live, prefs: &mut Settings, ui: &mut Ui, act:
                 }
                 if ui.button("Refuse").clicked() {
                     answer = Some((k.npub.clone(), false));
+                }
+                if ui.button("Profile").hint("What this account says about itself on Nostr").clicked() {
+                    who = Some(Who::new(&k.npub, &k.name, pal::accent(), None));
                 }
             });
         });
@@ -443,39 +797,81 @@ fn people(m: &mut MultiUi, c: &mut Live, prefs: &mut Settings, ui: &mut Ui, act:
     let (me, host) = (c.me(), c.is_host());
     let mut put_out = None;
     let mut role = None;
+    let mut follow = None;
+    let tempo = d.project.tempo();
     for p in &c.people {
-        ui.horizontal(|ui| {
-            dot(ui, color_of(p.id));
-            let name = if p.id == me { format!("{} (you)", p.name) } else { called(prefs, &p.npub, &p.name) };
-            let conn = match c.way(p.id) {
-                Some(Way::Direct) => " · direct",
-                Some(Way::Relayed) => " · relayed",
-                Some(Way::Nostr) => " · over Nostr",
-                None => "",
-            };
-            let who = nostr::npub_of(&p.npub);
-            let own = p.id != me && host;
-            let what = if p.id == 0 { "host" } else if p.role == Role::Viewer { "viewer" } else { "editor" };
-            let t = if own { name } else { format!("{name} · {what}{conn}") };
-            let tip = format!("{who}\n{}{}", p.name, match conn {
-                " · direct" => ", connected directly",
-                " · relayed" => ", connected through a relay (it only passes on encrypted data)",
-                " · over Nostr" => ". No connection could be made, so changes and chat go over Nostr relays, encrypted: slower, and without files. Karvus keeps trying to connect",
-                _ => "",
-            });
-            label_leaving(ui, if own { 160.0 } else { 4.0 }, egui::Label::new(t)).hint(tip);
-            if own {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Remove").hint("End their connection. They keep the song as it is now, and need a new invitation to come back").clicked() {
-                        put_out = Some(p.id);
-                    }
-                    let mut r = p.role;
-                    if role_box(ui, ("role", p.id), &mut r) {
-                        role = Some((p.id, r));
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                let name = if p.id == me { format!("{} (you)", p.name) } else { called(prefs, &p.npub, &p.name) };
+                let tex = m.faces.get(ui.ctx(), p.id as u64, c.faces.get(&p.id));
+                let mut show = faces::face_button(ui, tex.as_ref(), &p.name, color_of(p.id), ts(34.0));
+                ui.vertical(|ui| {
+                    let (conn, tip) = match c.way(p.id) {
+                        Some(Way::Direct) => (" · direct", ", connected directly"),
+                        Some(Way::Relayed) => (" · relayed", ", connected through a relay (it only passes on encrypted data)"),
+                        Some(Way::Nostr) => (" · over Nostr", ". No connection could be made, so changes and chat go over Nostr relays, encrypted: slower, and without files. Karvus keeps trying to connect"),
+                        None => ("", ""),
+                    };
+                    let what = if p.id == 0 { "host" } else if p.role == Role::Viewer { "viewer" } else { "editor" };
+                    let own = p.id != me && host;
+                    let here = c.here.get(&p.id).filter(|_| p.id != me);
+                    ui.horizontal(|ui| {
+                        show |= label_leaving(ui, if p.id == me { 4.0 } else { 100.0 }, egui::Label::new(RichText::new(&name).strong()).sense(egui::Sense::click())).hint(format!("{}\n{}{tip}\nClick: their Nostr profile", nostr::npub_of(&p.npub), p.name)).clicked();
+                        if p.id != me {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let on = c.follow == Some(p.id);
+                                if ui.add_enabled(c.can_follow(p.id), egui::Button::new("Follow").small().selected(on)).hint("Keep the arrangement where they are").clicked() {
+                                    follow = Some((if on { None } else { Some(p.id) }, c.along));
+                                }
+                                if ui.add_enabled(here.is_some(), egui::Button::new("Go to").small()).hint("Show the place in the song where they are").clicked() {
+                                    if let Some(h) = here {
+                                        super::chat::go_to(d, h.beat);
+                                        d.selected_track = h.track.filter(|t| d.project.track(*t).is_some()).or(d.selected_track);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let mut t = format!("{}{conn}", if own { "" } else { what });
+                        if let Some(h) = here {
+                            t += &format!(" · {}bar {}", if h.playing { "playing, " } else { "" }, tempo.bar_beat_label(h.beat));
+                            if let Some(n) = h.track.and_then(|t| d.project.track(t)) {
+                                t += &format!(" · {}", n.name);
+                            }
+                        }
+                        let t = t.trim_start_matches(" · ").to_string();
+                        label_leaving(ui, if own { 150.0 } else { 4.0 }, egui::Label::new(dim(&t))).hint(&t);
+                        if own {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Remove").hint("End their connection. They keep the song as it is now, and need a new invitation to come back").clicked() {
+                                    put_out = Some(p.id);
+                                }
+                                let mut r = p.role;
+                                if role_box(ui, ("role", p.id), &mut r) {
+                                    role = Some((p.id, r));
+                                }
+                            });
+                        }
+                    });
+                    if c.follow == Some(p.id) {
+                        let mut along = c.along;
+                        if ui.checkbox(&mut along, "Listen along").hint("Play, stop and jump when they do").changed() {
+                            follow = Some((Some(p.id), along));
+                        }
                     }
                 });
-            }
+                if show {
+                    who = Some(Who::new(&p.npub, &called(prefs, &p.npub, &p.name), color_of(p.id), c.faces.get(&p.id).cloned()));
+                }
+            });
         });
+    }
+    if who.is_some() {
+        m.who = who;
+    }
+    if let Some((who, along)) = follow {
+        c.follow(who, along);
     }
     if let Some(w) = put_out {
         c.remove(w);
@@ -542,16 +938,8 @@ fn people(m: &mut MultiUi, c: &mut Live, prefs: &mut Settings, ui: &mut Ui, act:
 }
 
 /// Take a file of the session to a track, or listen to it.
-fn file_row(m: &mut MultiUi, c: &Live, ui: &mut Ui, file: &str, name: &str, tip: String, act: &mut Option<Act>) {
-    let here = c.store.file(file).is_some();
-    let path = match (here, m.named.get(file)) {
-        (true, Some(p)) => Some(p.clone()),
-        (true, None) => c.named(file, name).inspect(|p| {
-            m.named.insert(file.into(), p.clone());
-        }),
-        _ => None,
-    };
-    let Some(path) = path else {
+pub(super) fn file_row(c: &Live, ui: &mut Ui, file: &str, name: &str, tip: String, act: &mut Option<Act>) {
+    let Some(path) = c.store.file(file) else {
         ui.label(dim(name)).hint(tip);
         return;
     };
@@ -569,8 +957,40 @@ fn file_row(m: &mut MultiUi, c: &Live, ui: &mut Ui, file: &str, name: &str, tip:
     });
 }
 
+const COMMON_TIP: &str = "Plugins that someone lacks are gray in the lists. Off: they can be added, and are silent for who doesn't have them until you send them the track's sound";
+
+/// Which plugins of the song someone lacks.
+fn common_plugins(c: &Live, d: &DawState, prefs: &mut Settings, ui: &mut Ui, act: &mut Option<Act>) {
+    if c.people.len() < 2 {
+        return;
+    }
+    ui.add_space(6.0);
+    super::render::heading(ui, "Plugins");
+    if ui.checkbox(&mut prefs.multiplayer.common_plugins, "Only plugins everyone has").hint(COMMON_TIP).changed() {
+        *act = Some(Act::Save);
+    }
+    let all = c.common();
+    let silent: Vec<&str> = all.people.values().filter(|p| p.1.is_none()).map(|p| p.0.as_str()).collect();
+    if !silent.is_empty() {
+        ui.add(egui::Label::new(dim(format!("Not known yet what is installed at {}'s", silent.join(", ")))).truncate());
+    }
+    let used = crate::collab::common::plugins_of(&d.project);
+    let mut fine = true;
+    for r in &used {
+        let l = all.lacking(r);
+        if !l.is_empty() {
+            fine = false;
+            ui.horizontal(|ui| {
+                label_leaving(ui, 0.0, egui::Label::new(RichText::new(format!("{} ({}): {}", r.name, r.format.label(), crate::collab::common::why(&l))).small().color(pal::warn()))).hint(format!("Without it: {}. Right-click a track that plays it to send them its sound", l.join(", ")));
+            });
+        }
+    }
+    if fine && silent.is_empty() {
+        ui.label(dim(if used.is_empty() { "The song only uses Karvus's own devices so far." } else { "Everyone has the plugins of this song." }));
+    }
+}
+
 fn files(m: &mut MultiUi, c: &mut Live, ui: &mut Ui, act: &mut Option<Act>) {
-    let top = ui.next_widget_position();
     super::render::heading(ui, "Session bin");
     let ready = c.sync.is_some() && !c.viewer();
     let mut err = None;
@@ -578,14 +998,13 @@ fn files(m: &mut MultiUi, c: &mut Live, ui: &mut Ui, act: &mut Option<Act>) {
         if ui.add_enabled(ready && m.pick_files.is_none(), egui::Button::new("Share files…")).hint("Send everyone a copy of sounds, videos or pictures. Nothing else on your computer can be seen").clicked() {
             m.pick_files = Some(dialog::pick_files(dialog::new().add_filter("Sounds, videos, pictures", &blobs::KINDS)));
         }
-        if c.busy_sharing() {
+        if c.busy_sharing() > 0 {
             ui.spinner();
+            ui.label(dim(format!("{} to go", c.busy_sharing())));
         }
     });
-    for p in dialog::take(&mut m.pick_files, ui.ctx()).flatten().unwrap_or_default() {
-        if let Err(e) = c.share_file(&p) {
-            err = Some(format!("{e:#}"));
-        }
+    if let Some(l) = dialog::take(&mut m.pick_files, ui.ctx()).flatten() {
+        err = give(m, c, &l, ui.ctx()).err().map(|e| format!("{e:#}"));
     }
     let mut off = None;
     let mut allow = None;
@@ -593,11 +1012,11 @@ fn files(m: &mut MultiUi, c: &mut Live, ui: &mut Ui, act: &mut Option<Act>) {
         ui.horizontal(|ui| {
             let mine = b.who == c.me();
             let by = c.person(b.who).map_or("someone who left", |p| p.name.as_str()).to_string();
-            let room = if mine || c.is_host() { 84.0 } else { 60.0 };
+            let room = if mine || c.is_host() { 104.0 } else { 80.0 };
             let w = (ui.available_width() - ts(room)).max(30.0);
             ui.allocate_ui(vec2(w, ui.spacing().interact_size.y), |ui| {
                 ui.set_max_width(w);
-                file_row(m, c, ui, &b.file, &b.name, format!("{} · {} · from {by}", b.name, size(b.size)), act);
+                file_row(c, ui, &b.file, &b.name, format!("{} · {} · from {by}", b.name, size(b.size)), act);
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if (mine || c.is_host()) && ui.small_button("×").hint("Take it out of the bin. Who has it keeps it").clicked() {
@@ -608,14 +1027,7 @@ fn files(m: &mut MultiUi, c: &mut Live, ui: &mut Ui, act: &mut Option<Act>) {
         });
     }
     if c.bin.is_empty() {
-        note(ui, "Files shared or dropped here go to everyone in the session.");
-    }
-    // (from the Files tab, or a folder of someone's)
-    let area = egui::Rect::from_min_max(top, egui::pos2(ui.max_rect().right(), ui.next_widget_position().y));
-    if let Some(p) = ui.interact(area, ui.scope_id().with("multi_drop"), egui::Sense::hover()).dnd_release_payload::<PathBuf>() {
-        if let Err(e) = c.share_file(&p) {
-            err = Some(format!("{e:#}"));
-        }
+        note(ui, "Drop files on this panel, or right-click them in the Files tab: everyone in the session gets a copy, in their project bin too.");
     }
     // the song's own files that need a word
     let more: Vec<(String, Coming)> = c.coming.iter().filter(|(f, s)| matches!(s, Coming::Big(_)) && !c.bin.iter().any(|b| b.file == **f)).map(|(f, s)| (f.clone(), s.clone())).collect();
@@ -633,21 +1045,14 @@ fn files(m: &mut MultiUi, c: &mut Live, ui: &mut Ui, act: &mut Option<Act>) {
     }
 
     super::render::heading(ui, "Folders");
-    if ui.add_enabled(ready && m.pick_folder.is_none(), egui::Button::new("Share a folder…")).hint("Let the others look into a folder and get sounds, videos and pictures out of it. Read-only, until the session ends").clicked() {
+    // (in a row, so that it doesn't take all the width in a column)
+    let b = ui.horizontal(|ui| ui.add_enabled(ready && m.pick_folder.is_none(), egui::Button::new("Share a folder…"))).inner;
+    if b.hint("Let the others look into a folder and get sounds, videos and pictures out of it. Read-only, until the session ends").clicked() {
         m.pick_folder = Some(dialog::pick_folder(dialog::new()));
     }
     if let Some(p) = dialog::take(&mut m.pick_folder, ui.ctx()).flatten() {
-        match folders::may_share(&p) {
-            Ok(p) => {
-                let (tx, rx) = channel();
-                let (q, ctx) = (p.clone(), ui.ctx().clone());
-                std::thread::spawn(move || {
-                    let _ = tx.send(folders::count(&q, 100_000));
-                    ctx.request_repaint();
-                });
-                m.offer = Some((p, rx, None));
-            }
-            Err(e) => err = Some(format!("{e:#}")),
+        if let Err(e) = offer(m, &p, ui.ctx()) {
+            err = Some(format!("{e:#}"));
         }
     }
     let mut done = None;
@@ -710,7 +1115,11 @@ fn coming(c: &Live, ui: &mut Ui, file: &str, size_text: &str, allow: &mut Option
             ui.label(dim("…"));
         }
         Some(Coming::Part { done, size }) => {
-            ui.label(dim(format!("{:.0}%", *done as f64 / (*size).max(1) as f64 * 100.0)));
+            let k = *done as f32 / (*size).max(1) as f32;
+            let r = ui.add(egui::ProgressBar::new(k).desired_width(ts(56.0)).text(RichText::new(format!("{:.0}%", k * 100.0)).small()));
+            if let Some(p) = c.pace(file) {
+                r.hint(format!("{} a second", self::size(p as u64)));
+            }
         }
         Some(Coming::Big(n)) => {
             if ui.small_button(format!("Get {}", size(*n))).hint("It is large, so it waits for you to say so").clicked() {
@@ -750,6 +1159,17 @@ fn folder(m: &mut MultiUi, c: &mut Live, ui: &mut Ui, at: Spot, name: &str, act:
         if list.is_empty() {
             ui.label(dim("Nothing to share in here"));
         }
+        let left: Vec<Spot> = list.iter().filter(|e| !e.dir).map(|e| {
+            let mut s = at.clone();
+            s.2.push(e.name.clone());
+            s
+        }).filter(|s| !c.fetching(s) && !matches!(c.fetched.get(s), Some(Ok(_)))).take(200).collect();
+        if left.len() > 1 {
+            let bytes: u64 = list.iter().filter(|e| !e.dir && left.iter().any(|s| s.2.last() == Some(&e.name))).map(|e| e.size).sum();
+            if ui.small_button(format!("Get these {} ({})", left.len(), size(bytes))).hint("Copies of all files right in this folder").clicked() {
+                left.into_iter().for_each(|s| c.fetch(s));
+            }
+        }
         for e in list {
             let mut here = at.clone();
             here.2.push(e.name.clone());
@@ -763,7 +1183,7 @@ fn folder(m: &mut MultiUi, c: &mut Live, ui: &mut Ui, at: Spot, name: &str, act:
                 ui.allocate_ui(vec2(w, ui.spacing().interact_size.y), |ui| {
                     ui.set_max_width(w);
                     match &got {
-                        Some(Ok(f)) => file_row(m, c, ui, f, &e.name, format!("{} · {}", e.name, size(e.size)), act),
+                        Some(Ok(f)) => file_row(c, ui, f, &e.name, format!("{} · {}", e.name, size(e.size)), act),
                         _ => {
                             ui.add(egui::Label::new(&e.name).truncate()).hint(format!("{} · {}", e.name, size(e.size)));
                         }
@@ -787,56 +1207,12 @@ fn folder(m: &mut MultiUi, c: &mut Live, ui: &mut Ui, at: Spot, name: &str, act:
     });
 }
 
-fn chat(m: &mut MultiUi, c: &mut Live, prefs: &Settings, ui: &mut Ui) {
-    super::render::heading(ui, "Chat");
-    let h = (ui.available_height() - ui.spacing().interact_size.y - 10.0).max(30.0);
-    let me = c.me();
-    egui::ScrollArea::vertical().id_salt("multi_chat").max_height(h).min_scrolled_height(30.0).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-        if c.chat.is_empty() {
-            note(ui, "Only the people in the session can read this. It is gone when the session ends.");
-        }
-        for l in &c.chat {
-            let name = match c.person(l.who) {
-                Some(p) if p.id == me => "You".into(),
-                Some(p) => called(prefs, &p.npub, &p.name),
-                None => l.name.clone(),
-            };
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(RichText::new(name).strong().color(color_of(l.who)));
-                ui.label(dim(clock(l.at)));
-                ui.add(egui::Label::new(&l.text).wrap());
-            });
-        }
-    });
-    ui.horizontal(|ui| {
-        let w = (ui.available_width() - ts(56.0)).max(40.0);
-        let r = ui.add_enabled(c.sync.is_some(), egui::TextEdit::singleline(&mut m.text).hint_text("Message").desired_width(w).char_limit(MAX_CHAT));
-        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let send = ui.add_enabled(!m.text.trim().is_empty() && c.sync.is_some(), egui::Button::new("Send")).clicked();
-        if (enter || send) && !m.text.trim().is_empty() {
-            c.say(&m.text);
-            m.text.clear();
-        }
-        if enter {
-            r.request_focus();
-        }
-    });
-}
-
-/// Hours and minutes here.
-fn clock(at: u64) -> String {
-    let ago = nostr::now().saturating_sub(at);
-    match ago {
-        0..=59 => "now".into(),
-        60..=3599 => format!("{} min", ago / 60),
-        _ => format!("{} h", ago / 3600),
-    }
-}
-
 /// Multiplayer in the Settings window.
-pub fn settings(prefs: &mut Settings, ui: &mut Ui) {
+pub fn settings(d: &mut DawState, prefs: &mut Settings, ui: &mut Ui) {
     let s = &mut prefs.multiplayer;
+    ui.checkbox(&mut s.to_bin, "Put files that others share into the project bin").hint("In its folder “Shared”");
+    ui.checkbox(&mut s.common_plugins, "Only add plugins that everyone in the session has").hint(COMMON_TIP);
+    ui.checkbox(&mut s.pointer, "Let the others see my pointer in the arrangement");
     ui.horizontal(|ui| {
         ui.label(dim("Largest file"));
         ui.add(egui::DragValue::new(&mut s.max_file_mb).range(1..=16384).suffix(" MB"));
@@ -868,15 +1244,92 @@ pub fn settings(prefs: &mut Settings, ui: &mut Ui) {
             }
         });
     }
-    let used = std::fs::read_dir(live::sessions_dir()).map(|r| r.flatten().count()).unwrap_or(0);
-    if used > 0 {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(dim(format!("Files of {used} session{} are kept: songs saved from them play their videos from there.", if used == 1 { "" } else { "s" })));
-            if ui.small_button("Show").clicked() {
-                let _ = crate::platform::show_in_file_manager(&live::sessions_dir());
-            }
+    ui.separator();
+    let mut k = std::mem::take(&mut d.multi.kept);
+    if k.at.is_none_or(|t| t.elapsed().as_secs() >= 5) && k.job.is_none() {
+        k.at = Some(std::time::Instant::now());
+        let (used, ctx, (tx, rx)) = (crate::daw::file::used_files(d), ui.ctx().clone(), channel());
+        std::thread::spawn(move || {
+            let _ = tx.send(kept::list(&kept::sessions_dir(), &used, &crate::daw::file::autosave_dir()));
+            ctx.request_repaint();
         });
+        k.job = Some(rx);
     }
+    if let Some(l) = k.job.as_ref().and_then(|j| j.try_recv().ok()) {
+        (k.list, k.job) = (Some(l), None);
+    }
+    shared_files(&mut k, &kept::sessions_dir(), ui);
+    d.multi.kept = k;
+}
+
+/// The files sessions left here, and clearing them.
+fn shared_files(k: &mut KeptUi, all: &Path, ui: &mut Ui) {
+    let Some(list) = k.list.clone() else {
+        ui.label(dim("Looking at the files of earlier sessions…"));
+        return;
+    };
+    if let Some(e) = &k.error {
+        ui.add(egui::Label::new(RichText::new(e).small().color(pal::warn())).wrap());
+    }
+    if list.is_empty() {
+        ui.label(dim("No files of earlier sessions are kept."));
+        return;
+    }
+    let bytes = |l: &[&kept::Kept]| size(l.iter().map(|k| k.bytes).sum());
+    let free: Vec<&kept::Kept> = list.iter().filter(|k| k.busy.is_none()).collect();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("Files of sessions: {}", bytes(&list.iter().collect::<Vec<_>>())));
+        if ui.small_button("Show folder").clicked() {
+            let _ = crate::platform::show_in_file_manager(all);
+        }
+        if ui.add_enabled(!free.is_empty(), egui::Button::new("Clear all…").small()).hint("Delete the files of every session that isn't in use").clicked() {
+            k.sure = free.iter().map(|k| k.path.clone()).collect();
+        }
+    });
+    let sure: Vec<&kept::Kept> = free.iter().filter(|x| k.sure.contains(&x.path)).copied().collect();
+    if !sure.is_empty() {
+        let mut done = false;
+        card(ui, |ui| {
+            let what = match sure.as_slice() {
+                [one] => format!("“{}”", one.name),
+                l => format!("{} sessions", l.len()),
+            };
+            ui.add(egui::Label::new(RichText::new(format!("Delete the files of {what} ({})?", bytes(&sure))).strong()).wrap());
+            note(ui, "Songs you saved with this version have their own copies. Songs saved with an older one, and other songs you put these files into without saving them from the session, lose their videos and pictures.");
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Delete").color(pal::error())).clicked() {
+                    let bad: Vec<String> = sure.iter().filter_map(|x| kept::clear(all, x).err()).map(|e| format!("{e:#}")).collect();
+                    k.error = (!bad.is_empty()).then(|| bad.join("; "));
+                    done = true;
+                }
+                if ui.button("Keep").clicked() {
+                    k.sure.clear();
+                }
+            });
+        });
+        if done {
+            k.sure.clear();
+            (k.at, k.job) = (None, None);
+        }
+    }
+    egui::ScrollArea::vertical().id_salt("multi_kept").max_height(ts(160.0)).show(ui, |ui| {
+        for x in &list {
+            ui.horizontal(|ui| {
+                label_leaving(ui, 120.0, egui::Label::new(&x.name)).hint(format!("{}\n{} file{}", x.name, x.files, if x.files == 1 { "" } else { "s" }));
+                ui.label(dim(size(x.bytes)));
+                match x.busy {
+                    Some(why) => {
+                        ui.label(dim("in use")).hint(why);
+                    }
+                    None => {
+                        if ui.small_button("Clear…").clicked() {
+                            k.sure = vec![x.path.clone()];
+                        }
+                    }
+                }
+            });
+        }
+    });
 }
 
 #[cfg(test)]
@@ -924,7 +1377,7 @@ mod tests {
             // no account: nothing can be started
             assert_eq!(click(&ctx, &mut d, &mut p, vec2(size.x, 900.0), "Host this song"), None);
             let k = Arc::new(Keys::generate().unwrap());
-            p.nostr.accounts.push(crate::settings::NostrAccount { id: "aa".into(), name: "Me".into(), npub: k.npub() });
+            p.nostr.accounts.push(crate::settings::NostrAccount { id: "aa".into(), name: "Me".into(), npub: k.npub(), open: false });
             p.nostr.current = "aa".into();
             d.share.unlock_for_test("aa", k);
             assert_eq!(click(&ctx, &mut d, &mut p, vec2(size.x, 900.0), "Host this song"), Some(Act::Host));
@@ -933,8 +1386,53 @@ mod tests {
             add_letter(&mut d.multi, from.clone(), Invite { v: 1, secret: String::new(), title: "summer collab".into(), name: "Mika".into(), addr, until: u64::MAX, post: String::new(), relays: Vec::new() });
             assert_eq!(click(&ctx, &mut d, &mut p, vec2(size.x, 900.0), "Join"), Some(Act::Join));
             assert!(d.multi.joining.is_some() && d.multi.letters.is_empty());
+            // one that is over, or was turned down, doesn't come back
+            let i = |s: &str| Invite { secret: s.into(), ..d.multi.joining.clone().unwrap() };
+            let (a, b) = (i("a"), i("b"));
+            add_letter(&mut d.multi, from.clone(), a.clone());
+            d.multi.ended.push(live::invite_id("a"));
+            assert_eq!(frame(&ctx, &mut d, &mut p, size, vec![]).0, Some(Act::Save));
+            assert!(d.multi.letters.is_empty() && is_over(&p, &a) && !is_over(&p, &b));
+            add_letter(&mut d.multi, from.clone(), b.clone());
+            assert_eq!(click(&ctx, &mut d, &mut p, vec2(size.x, 900.0), "Ignore"), Some(Act::Save));
+            assert!(is_over(&p, &b));
             frame(&ctx, &mut d, &mut p, size, vec![]);
         }
+    }
+
+    #[test]
+    fn clearing_the_files_of_sessions() {
+        let all = scratch("multi_kept");
+        for n in ["one", "two"] {
+            std::fs::create_dir_all(all.join(n)).unwrap();
+            std::fs::write(all.join(n).join("kick.wav"), [0; 5000]).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut k = KeptUi { list: Some(kept::list(&all, &HashSet::from([all.join("two/kick.wav")]), &all.join("none"))), ..Default::default() };
+        let click = |k: &mut KeptUi, text: &str| {
+            let mut pos = None;
+            for i in 0..5 {
+                let events = match (i, pos) {
+                    (2, Some(p)) => vec![Event::PointerMoved(p)],
+                    (3 | 4, Some(pos)) => vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: i == 3, modifiers: Default::default() }],
+                    _ => vec![],
+                };
+                let input = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 500.0))), events, ..Default::default() };
+                let out = ctx.run_ui(input, |ui| shared_files(k, &all, ui));
+                pos = out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect().center()),
+                    _ => None,
+                }).or(pos);
+            }
+            assert!(pos.is_some(), "no {text}");
+        };
+        click(&mut k, "Clear…");
+        click(&mut k, "Keep");
+        assert!(all.join("one").exists() && k.sure.is_empty());
+        click(&mut k, "Clear all…");
+        click(&mut k, "Delete");
+        assert!(!all.join("one").exists() && all.join("two/kick.wav").exists() && k.error.is_none());
+        let _ = std::fs::remove_dir_all(&all);
     }
 
     #[test]
@@ -957,12 +1455,25 @@ mod tests {
         let ctx = egui::Context::default();
         for size in [vec2(1200.0, 700.0), vec2(330.0, 700.0)] {
             // (every part shows at a glance in both)
+            frame(&ctx, &mut h, &mut p, size, vec![]);
             let t = frame(&ctx, &mut h, &mut p, size, vec![]).1;
-            let t = if t.iter().any(|t| t.0 == "Send") { t } else { frame(&ctx, &mut h, &mut p, size, vec![]).1 };
-            for want in ["End session", "Remove", "Invite", "Send"] {
+            for want in ["End session", "Remove", "Invite", "Follow"] {
                 assert!(t.iter().any(|t| t.0 == want), "no {want} at {size:?}: {t:?}");
             }
+            assert_eq!(t.iter().any(|t| t.0 == "Send"), size.x > 1000.0);
         }
+        // a narrow window has the chat behind a tab, with all the room; or it is a window of its own
+        let small = vec2(330.0, 700.0);
+        click(&ctx, &mut h, &mut p, small, "Chat");
+        let t = frame(&ctx, &mut h, &mut p, small, vec![]).1;
+        assert!(t.iter().any(|t| t.0 == "Send" && t.1.top() > 600.0) && !t.iter().any(|t| t.0 == "Remove"), "{t:?}");
+        click(&ctx, &mut h, &mut p, small, "Own window");
+        assert!(h.windows.is_open(Win::Chat));
+        frame(&ctx, &mut h, &mut p, small, vec![]);
+        let t = frame(&ctx, &mut h, &mut p, small, vec![]).1;
+        assert!(!t.iter().any(|t| t.0 == "Send") && t.iter().any(|t| t.0 == "Remove"), "{t:?}");
+        h.windows.hide(Win::Chat);
+        h.multi.talk = false;
         let size = vec2(1200.0, 700.0);
         assert!(matches!(click(&ctx, &mut h, &mut p, size, "kick.wav"), Some(Act::Preview(f)) if f.exists()));
         // into the folder, and a file out of it
@@ -978,7 +1489,7 @@ mod tests {
         click(&ctx, &mut a, &mut p, size, "Message");
         frame(&ctx, &mut a, &mut p, size, vec![Event::Text("on it".into())]);
         click(&ctx, &mut a, &mut p, size, "Send");
-        until(&mut [&mut h, &mut a], "chat", |x| x[0].collab.as_ref().unwrap().chat.len() == 1);
+        until(&mut [&mut h, &mut a], "chat", |x| crate::collab::live::tests::said(x[0]).len() == 1);
         assert!(frame(&ctx, &mut h, &mut p, size, vec![]).1.iter().any(|t| t.0 == "on it"));
         // nothing to undo of the host's while the guest works; then out they go
         assert!(!h.can_undo());

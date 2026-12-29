@@ -68,10 +68,11 @@ pub enum Win {
     Render,
     Session,
     Multiplayer,
+    Chat,
 }
 
 impl Win {
-    pub const ALL: [Win; WIN_COUNT] = [Win::Instrument, Win::Devices, Win::PianoRoll, Win::Patterns, Win::Mixer, Win::Automation, Win::Video, Win::Preview, Win::Render, Win::Session, Win::Multiplayer];
+    pub const ALL: [Win; WIN_COUNT] = [Win::Instrument, Win::Devices, Win::PianoRoll, Win::Patterns, Win::Mixer, Win::Automation, Win::Video, Win::Preview, Win::Render, Win::Session, Win::Multiplayer, Win::Chat];
     pub fn title(self) -> &'static str {
         match self {
             Win::Instrument => "Instrument",
@@ -85,6 +86,7 @@ impl Win {
             Win::Render => "Render",
             Win::Session => "Session",
             Win::Multiplayer => "Multiplayer",
+            Win::Chat => "Chat",
         }
     }
     /// Function key that shows / hides the window.
@@ -103,11 +105,12 @@ impl Win {
             Win::Render => WinRender,
             Win::Session => WinSession,
             Win::Multiplayer => WinMultiplayer,
+            Win::Chat => WinChat,
         }
     }
 }
 
-pub const WIN_COUNT: usize = 11;
+pub const WIN_COUNT: usize = 12;
 
 /// Where the panels are. A panel is either a floating window or a tab of the dock (the panel
 /// along the bottom of the arrangement). `open` is for floating ones; the dock shows its `tab`
@@ -230,7 +233,7 @@ impl Windows {
     /// older layouts (docked names only) float the panels they leave out, except the ones that
     /// came after them (`NEWER`).
     pub fn set_docked(&mut self, names: &[String]) {
-        const NEWER: [Win; 2] = [Win::Session, Win::Multiplayer];
+        const NEWER: [Win; 3] = [Win::Session, Win::Multiplayer, Win::Chat];
         let old = !names.iter().any(|n| n.starts_with('-'));
         for w in Win::ALL {
             let name = format!("{w:?}");
@@ -729,6 +732,8 @@ pub struct DawState {
     pub clip_sel: Vec<u64>,
     /// Where the pointer is over the arrangement (beat, track), for pasting there.
     pub arrange_hover: Option<(f64, Option<u64>)>,
+    /// The arrangement scrolls so that this beat is in view.
+    pub show_beat: Option<f64>,
     /// The last paste: (where it was asked for, its track, where the next one goes).
     pub last_paste: Option<(f64, Option<u64>, f64)>,
     /// A Ctrl+drag box in the arrangement: (start, now, add to the selection).
@@ -1023,6 +1028,7 @@ impl DawState {
             clip_clipboard: Vec::new(),
             clip_sel: Vec::new(),
             arrange_hover: None,
+            show_beat: None,
             last_paste: None,
             clip_box: None,
             pattern_filter: String::new(),
@@ -2308,6 +2314,10 @@ impl DawState {
     // ------------------------------------------------------------------ plugins
 
     pub fn load_plugin(&mut self, r: &PluginRef) -> Result<PluginSlot, String> {
+        // (another of what is in the song already changes nothing for who doesn't have it)
+        if let Some(why) = self.collab.as_ref().and_then(|c| c.common().refuses(r)).filter(|_| !crate::collab::common::plugins_of(&self.project).iter().any(|x| x.format == r.format && x.sub_id == r.sub_id && x.name == r.name)) {
+            return Err(format!("{why} (in Multiplayer you can turn off “Only plugins everyone has”)"));
+        }
         let sr = self.sr();
         let mut p = plugins::load(r, sr).map_err(|e| format!("{e:#}"))?;
         // (project files check `plugins::is_trusted` before getting here)

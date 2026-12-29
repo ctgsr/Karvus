@@ -95,12 +95,120 @@ pub fn plain(n: &str) -> String {
     n.trim_matches(['.', ' ']).to_string()
 }
 
+/// `name`, or with a number if that is taken: `kick (2).wav`.
+pub fn unique(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let (stem, end) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (name, String::new()),
+    };
+    let mut n = 1;
+    loop {
+        let t = if n == 1 { name.to_string() } else { format!("{stem} ({n}){end}") };
+        if !taken(&t) {
+            return t;
+        }
+        n += 1;
+    }
+}
+
+/// A name for a file or folder that every system takes, made of what someone wrote.
+pub fn safe_stem(label: &str, or: &str) -> String {
+    let mut s = String::new();
+    for c in plain(label).chars() {
+        // (names have up to 255 bytes, and this one gets a number and an ending)
+        if s.len() + c.len_utf8() > 180 {
+            break;
+        }
+        s.push(c);
+    }
+    let s = s.trim_matches(['.', ' ']);
+    if s.is_empty() {
+        return or.into();
+    }
+    // Windows keeps some names for devices, with any ending
+    let first = s.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    let port = |p: &str| first.strip_prefix(p).is_some_and(|n| n.chars().count() == 1);
+    if matches!(first.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN" | "CONOUT") || port("COM") || port("LPT") { format!("_{s}") } else { s.into() }
+}
+
+/// In a session's folder: which file has which name.
+const INDEX: &str = "files.json";
+
+/// The files of a session's folder: names there by names in the session.
+pub fn index(dir: &Path) -> HashMap<String, String> {
+    let p = dir.join(INDEX);
+    if !std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && m.len() < 64 << 20) {
+        return HashMap::new();
+    }
+    let l: HashMap<String, String> = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    l.into_iter().filter(|(f, n)| is_name(f) && Path::new(n).file_name().is_some_and(|x| x == n.as_str())).collect()
+}
+
+/// What the files that come in are called in the session's folder.
+#[derive(Default)]
+struct Naming {
+    dir: PathBuf,
+    names: HashMap<String, String>,
+    /// The other way round.
+    files: HashMap<String, String>,
+    /// In small letters: some disks don't tell `Kick.wav` from `kick.wav`.
+    taken: HashSet<String>,
+    /// What each file was called where it came from.
+    labels: HashMap<String, String>,
+    /// Labels the others don't know yet.
+    new: Vec<(String, String)>,
+    dirty: bool,
+}
+
+impl Naming {
+    fn label(&mut self, file: &str, label: &str, tell: bool) {
+        if label.trim().is_empty() || !is_name(file) || self.labels.contains_key(file) || self.labels.len() >= super::proto::MAX_NAMES {
+            return;
+        }
+        self.labels.insert(file.into(), label.into());
+        if tell {
+            self.new.push((file.into(), label.into()));
+        }
+    }
+
+    fn set(&mut self, file: &str, name: String) {
+        self.taken.insert(name.to_lowercase());
+        self.files.insert(name.clone(), file.into());
+        self.names.insert(file.into(), name);
+    }
+
+    /// The name of `file` (`HASH.ext`) in the folder: once given, it stays.
+    fn of(&mut self, file: &str) -> String {
+        if let Some(n) = self.names.get(file) {
+            return n.clone();
+        }
+        let ext = file.rsplit('.').next().unwrap_or("");
+        let label = self.labels.get(file).map_or("", |l| l);
+        let label = match label.rsplit_once('.') {
+            Some((s, e)) if is_shareable(Path::new(&format!("x.{e}"))) => s,
+            _ => label,
+        };
+        let name = unique(&format!("{}.{ext}", safe_stem(label, "Shared")), |n| self.taken.contains(&n.to_lowercase()) || is_name(n) || std::fs::symlink_metadata(self.dir.join(n)).is_ok());
+        self.set(file, name.clone());
+        self.dirty = true;
+        name
+    }
+
+    fn save(&mut self) {
+        if std::mem::take(&mut self.dirty) {
+            let p = self.dir.join(INDEX);
+            let tmp = p.with_extension("new");
+            let _ = serde_json::to_vec(&self.names).map_err(std::io::Error::other).and_then(|b| std::fs::write(&tmp, b)).and_then(|()| std::fs::rename(&tmp, &p));
+        }
+    }
+}
+
 pub fn hash_hex(h: impl AsRef<[u8]>) -> String {
     h.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Look at a whole file: its name in a shared song, and whether it is what it says.
-fn name_file(p: &Path, max: u64) -> Result<String> {
+pub(super) fn name_file(p: &Path, max: u64) -> Result<String> {
     let ext = ending(p).ok_or_else(|| anyhow!("not a kind of file that can be shared"))?;
     let m = crate::platform::stat(p)?;
     if !m.is_file() || m.len() > max {
@@ -146,6 +254,7 @@ struct Known {
 
 pub struct Store {
     pub dir: PathBuf,
+    naming: Arc<parking_lot::Mutex<Naming>>,
     /// Biggest file to share.
     pub max_file: u64,
     /// Names of the sounds in the song, by buffer (None: being worked out). The weak reference
@@ -175,6 +284,9 @@ impl Store {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         }
         let dir = crate::platform::canonicalize(&dir)?;
+        let mut naming = Naming { dir: dir.clone(), ..Default::default() };
+        index(&dir).into_iter().for_each(|(f, n)| naming.set(&f, n));
+        let naming = Arc::new(parking_lot::Mutex::new(naming));
         let (jobs, todo) = std::sync::mpsc::channel::<Job>();
         let (tx, done) = std::sync::mpsc::channel();
         let todo = Arc::new(parking_lot::Mutex::new(todo));
@@ -187,23 +299,29 @@ impl Store {
                 }
             })?;
         }
-        Ok(Self { dir, max_file: 2 << 30, sounds: HashMap::new(), files: HashMap::new(), have: HashMap::new(), silent: HashMap::new(), read: HashMap::new(), fresh: Vec::new(), reading: HashSet::new(), bad: HashMap::new(), jobs, done })
+        Ok(Self { dir, naming, max_file: 2 << 30, sounds: HashMap::new(), files: HashMap::new(), have: HashMap::new(), silent: HashMap::new(), read: HashMap::new(), fresh: Vec::new(), reading: HashSet::new(), bad: HashMap::new(), jobs, done })
     }
 
-    /// The name of a sound of the song. None: not known yet, ask again.
-    pub fn sound(&mut self, b: &Arc<AudioBuf>) -> Option<String> {
+    /// The name of a sound of the song. None: not known yet, ask again. `label`: what it is
+    /// called in the song.
+    pub fn sound(&mut self, b: &Arc<AudioBuf>, label: &str) -> Option<String> {
         let key = Arc::as_ptr(b) as usize;
         if let Some((_, n)) = self.sounds.get(&key) {
             return n.clone();
         }
         self.sounds.insert(key, (Arc::downgrade(b), None));
-        let (b, dir) = (b.clone(), self.dir.clone());
+        let (b, dir, naming, label) = (b.clone(), self.dir.clone(), self.naming.clone(), label.to_string());
         let _ = self.jobs.send(Box::new(move || {
             let go = || -> Result<(String, PathBuf)> {
-                let tmp = dir.join(format!("{key:x}.part.wav"));
+                let tmp = dir.join("tmp").join(format!("{key:x}.wav"));
+                std::fs::create_dir_all(dir.join("tmp"))?;
                 crate::audio::save_wav(&tmp, &b, WavFormat::Float32, &SampleMeta::default())?;
                 let name = name_file(&tmp, u64::MAX)?;
-                let to = dir.join(&name);
+                let to = {
+                    let mut n = naming.lock();
+                    n.label(&name, &label, true);
+                    dir.join(n.of(&name))
+                };
                 std::fs::rename(&tmp, &to)?;
                 Ok((name, to))
             };
@@ -219,8 +337,8 @@ impl Store {
         }
         let file = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let gone = || Some(PathBuf::from(format!("{GONE}{}", plain(file))));
-        if p.parent() == Some(&self.dir) && is_name(file) {
-            return Some(as_path(file));
+        if let Some(n) = self.of_mine(p) {
+            return Some(as_path(&n));
         }
         let Some(st) = stamp(p) else { return gone() };
         match self.files.get(p) {
@@ -243,7 +361,7 @@ impl Store {
     /// The path a shared one stands for here (a file that isn't there yet will be).
     pub fn local(&self, p: &Path) -> PathBuf {
         match name_of(p) {
-            Some(n) => self.have.get(n).cloned().unwrap_or_else(|| self.dir.join(n)),
+            Some(n) => self.place(n),
             None => self.dir.join("gone").join(plain(p.to_str().and_then(|s| s.strip_prefix(GONE)).unwrap_or(""))),
         }
     }
@@ -252,18 +370,59 @@ impl Store {
         self.have.get(name).filter(|p| stamp(p).is_some()).cloned()
     }
 
-    /// Add what is here to the files others may ask for.
-    pub fn offer(&self, to: &mut HashMap<String, PathBuf>) {
-        if to.len() != self.have.len() {
-            to.extend(self.have.iter().map(|(n, p)| (n.clone(), p.clone())));
+    /// Where a file is, or will be once it has come.
+    pub fn place(&self, name: &str) -> PathBuf {
+        self.have.get(name).cloned().unwrap_or_else(|| self.dir.join(self.naming.lock().of(name)))
+    }
+
+    /// The session's name for a file in its folder.
+    fn of_mine(&self, p: &Path) -> Option<String> {
+        let n = p.file_name()?.to_str().filter(|_| p.parent() == Some(&self.dir))?;
+        self.naming.lock().files.get(n).cloned().or_else(|| is_name(n).then(|| n.into()))
+    }
+
+    /// Someone says what a file is called.
+    pub fn label(&self, file: &str, label: &str) {
+        self.naming.lock().label(file, label, false);
+    }
+
+    /// What I know files are called, and the others don't yet.
+    pub fn new_labels(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.naming.lock().new)
+    }
+
+    /// What a file here is called in the session, if that is known already.
+    pub fn known(&self, p: &Path) -> Option<String> {
+        if p.parent() == Some(&self.dir) {
+            return self.of_mine(p);
+        }
+        match self.files.get(p)?.r.as_ref()? {
+            Ok(n) => Some(n.clone()),
+            Err(_) => None,
         }
     }
 
-    /// A file has arrived in the session's folder (checked, under its name).
+    /// Add what is here to the files others may ask for.
+    pub fn offer(&self, to: &mut HashMap<String, PathBuf>) {
+        for (n, p) in &self.have {
+            if !to.contains_key(n) {
+                to.insert(n.clone(), p.clone());
+            }
+        }
+    }
+
+    /// A file has arrived in the session's folder (checked, under its name there). It gets one
+    /// that can be read.
     pub fn arrived(&mut self, name: &str) {
         if is_name(name) {
             self.bad.remove(name);
-            self.have.insert(name.into(), self.dir.join(name));
+            let from = self.dir.join(name);
+            let to = self.dir.join(self.naming.lock().of(name));
+            if stamp(&from).is_some() && std::fs::rename(&from, &to).is_err() && std::fs::copy(&from, &to).is_err() {
+                self.bad.insert(name.into(), "it can't be put into the session's folder".into());
+                return;
+            }
+            self.have.insert(name.into(), to);
         }
     }
 
@@ -317,6 +476,7 @@ impl Store {
                 },
                 Done::File { path, stamp, r } => {
                     if let Ok(n) = &r {
+                        self.naming.lock().label(n, &path.file_stem().unwrap_or_default().to_string_lossy(), true);
                         self.have.entry(n.clone()).or_insert_with(|| path.clone());
                     }
                     if let Err(e) = &r {
@@ -341,6 +501,7 @@ impl Store {
                 }
             }
         }
+        self.naming.lock().save();
         if self.sounds.len() > 4096 {
             self.sounds.retain(|_, (w, _)| w.strong_count() > 0);
         }
@@ -369,6 +530,34 @@ mod tests {
         }
         assert!(is_shared_path(Path::new("gone:kick 2.wav")));
         assert_eq!(plain("..\\..//a:b.wav"), "ab.wav");
+    }
+
+    #[test]
+    fn files_get_names_one_can_read() {
+        let dir = crate::daw::file::shared::tests::scratch("blob_names");
+        let mut s = Store::new(dir.join("s")).unwrap();
+        let file = |c: char| format!("{}.wav", c.to_string().repeat(64));
+        let labels = [('a', "Kick.wav"), ('b', "kick"), ('c', "../../etc/kick"), ('d', "con"), ('e', ""), ('f', "é\u{4e00}"), ('1', "lpt1.x"), ('2', &"\u{4e00}".repeat(80))];
+        for (c, l) in labels {
+            s.label(&file(c), l);
+            // (its place is known before it comes)
+            let to = s.place(&file(c));
+            assert_eq!(s.share(&to), Some(as_path(&file(c))));
+            std::fs::write(s.dir.join(file(c)), [c as u8]).unwrap();
+            s.arrived(&file(c));
+            assert_eq!((s.file(&file(c)), std::fs::read(&to).unwrap()), (Some(to), vec![c as u8]));
+        }
+        s.poll();
+        let name = |s: &Store, c| s.place(&file(c)).file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(['a', 'b', 'c', 'd', 'e', 'f', '1'].map(|c| name(&s, c)), ["Kick.wav", "kick (2).wav", "etckick.wav", "_con.wav", "Shared.wav", "é\u{4e00}.wav", "_lpt1.x.wav"]);
+        assert!(name(&s, '2').len() < 255);
+        // no file is left under its hash, and the names are known later
+        assert!(std::fs::read_dir(&s.dir).unwrap().flatten().all(|e| !is_name(e.file_name().to_str().unwrap())));
+        assert_eq!(index(&s.dir)[&file('b')], "kick (2).wav");
+        assert_eq!(name(&Store::new(dir.join("s")).unwrap(), 'b'), "kick (2).wav");
+        std::fs::write(s.dir.join(INDEX), format!("{{\"{}\": \"../x.wav\"}}", file('a'))).unwrap();
+        assert!(index(&s.dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

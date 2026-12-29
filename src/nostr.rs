@@ -8,6 +8,7 @@
 //! sent.
 
 pub mod crypt;
+pub mod profile;
 pub mod relay;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -174,6 +175,13 @@ impl Event {
 
 /// scrypt cost (2^16: about a tenth of a second, 64 MiB).
 pub const LOG_N: u8 = 16;
+/// For a key without a password: there is nothing to be guessed, so no work to make that slow.
+const LOG_N_OPEN: u8 = 1;
+
+/// Encrypt a key to be kept here. The password may be anything, or empty: none.
+pub fn lock_key(keys: &Keys, password: &str) -> Result<String> {
+    encrypt_key(keys, password, if password.is_empty() { LOG_N_OPEN } else { LOG_N })
+}
 
 fn nip49_key(password: &str, salt: &[u8], log_n: u8) -> Result<[u8; 32]> {
     use unicode_normalization::UnicodeNormalization;
@@ -225,7 +233,8 @@ pub fn key_path() -> PathBuf {
     crate::settings::config_dir().join("nostr-key")
 }
 
-/// `~/.config/karvus/nostr-keys/`: one `ncryptsec1…` file per account (never the plain key).
+/// `~/.config/karvus/nostr-keys/`: one `ncryptsec1…` file per account. One without a password
+/// is as good as the plain key to whoever can read it: the files are private to the user.
 pub fn keys_dir() -> PathBuf {
     crate::settings::config_dir().join("nostr-keys")
 }
@@ -290,7 +299,7 @@ pub fn migrate(n: &mut crate::settings::NostrSettings) -> bool {
             if save_key(&id, &enc).is_ok() {
                 let _ = std::fs::remove_file(key_path());
                 let name = if n.accounts.is_empty() { "Main".to_string() } else { format!("Account {}", n.accounts.len() + 1) };
-                n.accounts.push(crate::settings::NostrAccount { id: id.clone(), name, npub: std::mem::take(&mut n.npub) });
+                n.accounts.push(crate::settings::NostrAccount { id: id.clone(), name, npub: std::mem::take(&mut n.npub), open: false });
                 if n.current.is_empty() {
                     n.current = id;
                 }
@@ -370,7 +379,7 @@ pub struct Blob {
 pub fn upload_auth(keys: &Keys, sha256: &str, now: u64) -> Result<String> {
     use base64::Engine;
     let tags = vec![vec!["t".into(), "upload".into()], vec!["x".into(), sha256.into()], vec!["expiration".into(), (now + 600).to_string()]];
-    let ev = keys.sign(24242, tags, "Upload a render".into(), now)?;
+    let ev = keys.sign(24242, tags, "Upload a file".into(), now)?;
     Ok(format!("Nostr {}", base64::engine::general_purpose::STANDARD.encode(ev.json())))
 }
 

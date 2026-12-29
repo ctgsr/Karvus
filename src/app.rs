@@ -275,6 +275,9 @@ impl App {
             m.apply(&s.midi);
         }
         self.daw.video_cache.set_preview(s.video_preview.height, s.video_preview.fps);
+        if let Some(c) = &mut self.daw.collab {
+            c.settings(&s, crate::nostr::profile::face(&s.nostr.current).unwrap_or_default());
+        }
     }
 
     /// Open the audio devices again with the current Settings, for the DAW and the editor.
@@ -1537,7 +1540,10 @@ impl eframe::App for App {
         if let Some(dir) = std::env::var_os("KARVUS_MULTIPLAYER") {
             crate::collab::check::host(&mut self.daw, std::path::Path::new(&dir));
         }
+        // (what is installed has to be known before a song from others is opened)
+        self.browser.db.entries();
         self.daw.collab_tick(pointer_down);
+        crate::ui::plugins::set_common(ctx, self.daw.collab.as_ref().filter(|c| c.people.len() > 1).map(|c| c.common()));
         if self.daw.collab.is_some() {
             // (messages wake it sooner)
             ctx.request_repaint_after(std::time::Duration::from_millis(250));

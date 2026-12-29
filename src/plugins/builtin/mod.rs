@@ -223,6 +223,10 @@ impl Shared {
     pub fn inner(&self) -> Vec<super::SharedPlugin> {
         self.graph.as_ref().map(|g| g.lock().effects().map(|f| f.plugin.clone()).collect()).unwrap_or_default()
     }
+    /// What they are.
+    pub fn inner_refs(&self) -> Vec<super::PluginRef> {
+        self.graph.as_ref().map(|g| g.lock().effects().map(|f| f.r.clone()).collect()).unwrap_or_default()
+    }
     /// Drop what the audio thread gave back (UI thread, now and then).
     pub fn collect(&self) {
         let old = self.mail.try_lock().filter(|m| !m.new).and_then(|mut m| m.thing.take());

@@ -60,11 +60,16 @@ fn auth(ws: &mut Ws, relay: &str, challenge: &str, keys: &Keys) -> Result<()> {
 
 /// Hand an event to a relay. With `keys`: signing in if it asks for that.
 pub fn publish(relay: &str, ev: &Event, keys: Option<&Keys>) -> Result<()> {
+    publish_all(relay, std::slice::from_ref(ev), keys)
+}
+
+/// Several, over one connection. Err: what went wrong with the first that it didn't take.
+pub fn publish_all(relay: &str, evs: &[Event], keys: Option<&Keys>) -> Result<()> {
     let mut ws = connect(relay, Duration::from_secs(1))?;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut go = || -> Result<()> {
+    let mut signed_in = false;
+    let mut go = |ev: &Event| -> Result<Option<String>> {
+        let deadline = Instant::now() + Duration::from_secs(15);
         send(&mut ws, &json!(["EVENT", ev]))?;
-        let mut signed_in = false;
         loop {
             if Instant::now() > deadline {
                 bail!("no answer");
@@ -77,11 +82,57 @@ pub fn publish(relay: &str, ev: &Event, keys: Option<&Keys>) -> Result<()> {
             } else if v[0] == "OK" && v[1] == ev.id.as_str() {
                 let why = v[3].as_str().unwrap_or("");
                 match v[2] == true {
-                    true => return Ok(()),
+                    true => return Ok(None),
                     // (its question comes along with the refusal)
                     false if why.starts_with("auth-required") && keys.is_some() => {}
-                    false => bail!("refused it: {why}"),
+                    false => return Ok(Some(format!("refused it: {why}"))),
                 }
+            }
+        }
+    };
+    let mut bad = None;
+    for ev in evs {
+        match go(ev) {
+            Ok(r) => bad = bad.or(r),
+            Err(e) => {
+                bad = bad.or(Some(e.to_string()));
+                break;
+            }
+        }
+    }
+    let _ = ws.close(None);
+    bad.map_or(Ok(()), |e| Err(anyhow!("{relay}: {e}")))
+}
+
+/// The newest event of a kind by `author` that a relay has.
+pub fn newest(relay: &str, author: &str, kind: u16, keys: &Keys) -> Result<Option<Event>> {
+    let mut ws = connect(relay, Duration::from_secs(1))?;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let ask = json!(["REQ", "karvus", { "kinds": [kind], "authors": [author], "limit": 1 }]);
+    let mut go = || -> Result<Option<Event>> {
+        send(&mut ws, &ask)?;
+        let (mut signed_in, mut best) = (false, None::<Event>);
+        loop {
+            if Instant::now() > deadline {
+                bail!("no answer");
+            }
+            let Some(mut v) = read(&mut ws)? else { continue };
+            match v[0].as_str() {
+                Some("AUTH") if !signed_in => {
+                    signed_in = true;
+                    auth(&mut ws, relay, v[1].as_str().unwrap_or(""), keys)?;
+                    send(&mut ws, &ask)?;
+                }
+                Some("EVENT") if v[1] == "karvus" => {
+                    let Ok(ev) = serde_json::from_value::<Event>(v[2].take()) else { continue };
+                    // (a relay may say anything: only what they signed counts)
+                    if ev.pubkey == author && ev.kind == kind && best.as_ref().is_none_or(|b| b.created_at < ev.created_at) && ev.verify().is_ok() {
+                        best = Some(ev);
+                    }
+                }
+                Some("EOSE") if v[1] == "karvus" => return Ok(best),
+                Some("CLOSED") if v[1] == "karvus" && !v[2].as_str().unwrap_or("").starts_with("auth-required") => bail!("refused to look: {}", v[2].as_str().unwrap_or("")),
+                _ => {}
             }
         }
     };
@@ -249,6 +300,14 @@ pub(crate) mod tests {
                                     kept.lock().push(e);
                                     out(&mut ws, json!(["OK", id, true, ""]))?;
                                 }
+                            }
+                            "REQ" if v[2]["authors"].is_array() && who.is_some() => {
+                                let by = v[2]["authors"][0].as_str()?;
+                                let all: Vec<Event> = kept.lock().iter().filter(|e| e.pubkey == by && v[2]["kinds"][0] == e.kind).cloned().collect();
+                                for e in all {
+                                    out(&mut ws, json!(["EVENT", "karvus", e]))?;
+                                }
+                                out(&mut ws, json!(["EOSE", "karvus"]))?;
                             }
                             "REQ" => {
                                 asked = who.is_some();

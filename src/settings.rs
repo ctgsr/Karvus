@@ -216,11 +216,22 @@ pub struct MultiplayerSettings {
     pub max_file_mb: u32,
     pub room_gb: u32,
     pub ask_mb: u32,
+    /// Files others share go into the project's bin.
+    pub to_bin: bool,
+    /// The others see where one's pointer is over the arrangement.
+    pub pointer: bool,
+    /// Only plugins that everyone in the session has can be added.
+    pub common_plugins: bool,
+    /// Plugins that may read settings made by others (what the user said yes to).
+    pub plugins: Vec<String>,
+    /// Invitations that are no good any more, or were turned down (`live::invite_id`), and
+    /// until when to remember that.
+    pub over: Vec<(String, u64)>,
 }
 
 impl Default for MultiplayerSettings {
     fn default() -> Self {
-        Self { name: String::new(), relay: String::new(), contacts: Vec::new(), max_file_mb: 2048, room_gb: 10, ask_mb: 200 }
+        Self { name: String::new(), relay: String::new(), contacts: Vec::new(), max_file_mb: 2048, room_gb: 10, ask_mb: 200, to_bin: true, pointer: true, common_plugins: true, plugins: Vec::new(), over: Vec::new() }
     }
 }
 
@@ -239,6 +250,8 @@ pub struct NostrAccount {
     /// The user's own label.
     pub name: String,
     pub npub: String,
+    /// Its key is kept without a password.
+    pub open: bool,
 }
 
 /// Plugin folders per format, set in Settings.
@@ -405,6 +418,8 @@ impl Settings {
         m.max_file_mb = m.max_file_mb.clamp(1, 16384);
         m.room_gb = m.room_gb.clamp(1, 500);
         m.contacts.truncate(1000);
+        m.plugins.truncate(2000);
+        m.over.truncate(5000);
         if self.uvr_dir.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
             self.uvr_dir = None;
         }

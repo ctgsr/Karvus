@@ -36,6 +36,10 @@ pub mod stems;
 pub mod transcribe;
 pub mod chains;
 pub mod chorus;
+pub mod chat;
+pub mod faces;
+pub mod profile;
+pub mod who;
 pub mod video;
 
 use crate::ui::HintExt as _;
@@ -138,6 +142,8 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     stems::window(app, ui);
     chorus::window(app, ui);
     share::window(app, ui);
+    multiplayer::toasts(app, ui);
+    who::window(app, ui);
     cleanup_window(app, ui);
     save_layout(app);
 }
@@ -171,6 +177,7 @@ pub fn panel_body(app: &mut App, ui: &mut Ui, w: Win) {
         Win::Render => "panel Render",
         Win::Session => "panel Session",
         Win::Multiplayer => "panel Multiplayer",
+        Win::Chat => "panel Chat",
     });
     match w {
         Win::Instrument => instrument::view(app, ui),
@@ -186,7 +193,15 @@ pub fn panel_body(app: &mut App, ui: &mut Ui, w: Win) {
         Win::Render => render::view(app, ui),
         Win::Session => session::view(app, ui),
         Win::Multiplayer => multiplayer::view(app, ui),
+        Win::Chat => chat::view(app, ui),
     }
+}
+
+/// Files from outside that were dropped on `rect`, unless something lies over it there.
+pub fn dropped_on(ui: &Ui, rect: egui::Rect) -> Vec<std::path::PathBuf> {
+    let (files, p) = ui.input(|i| (i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>(), i.pointer.latest_pos()));
+    let here = !files.is_empty() && p.is_some_and(|p| rect.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id()));
+    if here { files } else { Vec::new() }
 }
 
 /// Where a window first appears, inside `area` (the screen).
@@ -202,6 +217,7 @@ fn default_rect(w: Win, area: egui::Rect) -> egui::Rect {
         Win::Preview => egui::Rect::from_min_size(egui::pos2(r - 480.0, t), egui::vec2(480.0, 300.0)),
         Win::Session => bottom(360.0),
         Win::Multiplayer => egui::Rect::from_min_size(egui::pos2((r - 360.0).max(l), t), egui::vec2(350.0, (b - t).clamp(240.0, 620.0))),
+        Win::Chat => egui::Rect::from_min_size(egui::pos2((r - 320.0).max(l), (b - 420.0).max(t)), egui::vec2(310.0, 410.0)),
     }
 }
 
@@ -270,6 +286,10 @@ pub fn windows(app: &mut App, ui: &mut Ui) {
 fn window_buttons(app: &mut App, ui: &mut Ui) {
     for w in Win::ALL.into_iter().filter(|w| *w != Win::Render) {
         let open = app.daw.is_open(w);
+        // (nobody to talk to)
+        if w == Win::Chat && !open && app.daw.collab.is_none() {
+            continue;
+        }
         let docked = app.daw.windows.is_docked(w);
         let dockable = crate::daw::Windows::dockable(w);
         let tip = if dockable {
@@ -278,7 +298,11 @@ fn window_buttons(app: &mut App, ui: &mut Ui) {
             format!("Show / hide the {} window ({})", w.title().to_lowercase(), crate::ui::shortcuts::label(w.cmd()))
         };
         // (someone wrote, or is at the door)
-        let news = app.daw.collab.as_ref().filter(|_| w == Win::Multiplayer && !open).map_or(0, |c| c.unread + c.knocks.len());
+        let news = app.daw.collab.as_ref().filter(|_| !open).map_or(0, |c| match w {
+            Win::Multiplayer => c.knocks.len(),
+            Win::Chat => c.unread,
+            _ => 0,
+        });
         let title = if news > 0 { RichText::new(format!("{} ({news})", w.title())).color(pal::accent()).strong() } else { RichText::new(w.title()) };
         let r = ui.add(egui::Button::new(title).selected(open)).hint(tip);
         if r.clicked() {
@@ -592,7 +616,7 @@ fn snapshot_menu(app: &mut App, ui: &mut Ui) {
         ui.label(RichText::new("A snapshot is a copy of the project as it is now, kept in a folder next to it.").small().color(pal::text_dim()));
         ui.horizontal(|ui| {
             if d.snapshot_name.is_empty() {
-                d.snapshot_name = chrono_like_now();
+                d.snapshot_name = crate::daw::edit::now_label();
             }
             ui.add(egui::TextEdit::singleline(&mut d.snapshot_name).desired_width(160.0));
             if ui.button("Save snapshot").clicked() {
@@ -619,24 +643,6 @@ fn snapshot_menu(app: &mut App, ui: &mut Ui) {
     if let Some(p) = open {
         replace_project(app, Pending::Open(p));
     }
-}
-
-/// "2026-12-14 18.05" for default snapshot names.
-fn chrono_like_now() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-    let days = secs.div_euclid(86400);
-    let (h, m) = (secs.rem_euclid(86400) / 3600, secs.rem_euclid(3600) / 60);
-    // days since 1970-01-01 to a civil date (Howard Hinnant's algorithm)
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + (month <= 2) as i64;
-    format!("{year}-{month:02}-{day:02} {h:02}.{m:02} UTC")
 }
 
 /// Copy the selected clips, and say so.

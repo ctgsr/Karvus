@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 
 const DAY: u64 = 24 * 3600;
 
+/// The folder of the project's bin that what others share goes to.
+pub const SHARED: &str = "Shared";
+
 /// Someone who was invited and wants to come in.
 pub struct Knock {
     conn: u64,
@@ -65,6 +68,16 @@ pub struct Config {
     pub max_file: u64,
     pub room: u64,
     pub ask_above: u64,
+    /// My picture (base64), if I have one.
+    pub face: String,
+    /// Only plugins that everyone has can be added.
+    pub common_plugins: bool,
+    /// Plugins that may read settings from the others (`Memory::allowed`).
+    pub plugins: HashSet<String>,
+    /// What others share goes into the project's bin, too.
+    pub to_bin: bool,
+    /// The others see where my pointer is.
+    pub pointer: bool,
     pub wake: super::net::Wake,
 }
 
@@ -75,9 +88,14 @@ impl Config {
             name: if m.name.trim().is_empty() { account.into() } else { m.name.clone() },
             relays: if m.relay.trim().is_empty() { Relays::Usual } else { Relays::Own(m.relay.trim().into()) },
             nostr: s.nostr.relays.clone(),
+            common_plugins: m.common_plugins,
             max_file: (m.max_file_mb as u64) << 20,
             room: (m.room_gb as u64) << 30,
             ask_above: (m.ask_mb as u64) << 20,
+            face: nostr::profile::face(&s.nostr.current).unwrap_or_default(),
+            plugins: m.plugins.iter().cloned().collect(),
+            to_bin: m.to_bin,
+            pointer: m.pointer,
             wake,
         }
     }
@@ -93,7 +111,7 @@ impl Config {
 pub struct Live {
     pub title: String,
     keys: Arc<Keys>,
-    cfg: Config,
+    pub cfg: Config,
     net: Net,
     pub store: blobs::Store,
     pub shelf: Arc<Shelf>,
@@ -108,6 +126,10 @@ pub struct Live {
     conns: HashMap<u64, u32>,
     pub knocks: Vec<Knock>,
     pub guestlist: Vec<Guestlist>,
+    /// The invitation I came with (`invite_id`).
+    pub invited: Option<String>,
+    /// Says that the session's folder is in use.
+    _held: Option<std::fs::File>,
     /// Invitations that wait until this computer knows how it can be reached.
     to_send: Vec<usize>,
     /// My key for messages over Nostr (host).
@@ -117,6 +139,27 @@ pub struct Live {
 
     pub people: Vec<Person>,
     pub here: HashMap<u32, Here>,
+    /// When that came.
+    pub here_when: HashMap<u32, Instant>,
+    /// Pictures (small JPEGs or PNGs, checked).
+    pub faces: HashMap<u32, Arc<Vec<u8>>>,
+    /// The plugins the others have.
+    pub has: HashMap<u32, HashSet<u64>>,
+    /// The list of mine that was sent (it is worked out on a thread).
+    told: Option<Arc<Vec<crate::plugins::db::Entry>>>,
+    listing: Option<Receiver<Vec<u64>>>,
+    /// The arrangement goes along with this person...
+    pub follow: Option<u32>,
+    /// ... and so does what plays.
+    pub along: bool,
+    /// What the followed one was seen doing last: playing, and where.
+    followed: Option<(bool, f64)>,
+    /// When I last wrote something in the chat's field.
+    pub typing: Option<Instant>,
+    /// Where my pointer is over the arrangement (set each frame).
+    pub pointer: Option<(f64, u64, f32)>,
+    /// News to be shown for a moment.
+    pub news: Vec<(Instant, Line)>,
     pub chat: Vec<Line>,
     /// Messages since the chat was last in view.
     pub unread: usize,
@@ -140,6 +183,15 @@ pub struct Live {
     /// Files being looked at to go into the bin.
     sharing: Vec<PathBuf>,
     pub coming: HashMap<String, Coming>,
+    paces: HashMap<String, Pace>,
+    /// Files that were put into the project's bin (taken out there, they stay out).
+    binned: HashSet<String>,
+    /// What is added to the project's bin is shared, except these (None: it isn't).
+    adds: Option<HashSet<u64>>,
+    /// Settings of plugins may go in now: the song is put in again.
+    again: bool,
+    /// When people without a connection were last told where the others are.
+    posted: HashMap<u64, Instant>,
     needed: (Option<Arc<Node>>, HashSet<String>),
     pub state: String,
     /// The user has had enough: the next turn ends it.
@@ -153,12 +205,23 @@ pub struct Live {
     cost: Duration,
     commit_due: bool,
     /// The project was changed to the song, but couldn't be looked at since.
-    settle: bool,
+    /// This is what it was changed to.
+    settle: Option<Arc<Node>>,
+    /// That took longer than the turn it was done in.
+    late: bool,
     last_here: Here,
     here_at: Instant,
     compared: Instant,
     fetch_at: Instant,
     trouble: u32,
+}
+
+/// Where a file in transit is, with how fast it comes.
+struct Pace {
+    at: Instant,
+    done: u64,
+    /// Bytes a second, evened out.
+    rate: f64,
 }
 
 /// What became of a session after a turn.
@@ -167,16 +230,15 @@ enum After {
     Over(String),
 }
 
-pub fn sessions_dir() -> PathBuf {
-    crate::daw::file::data_dir().join("multiplayer")
-}
-
 impl Live {
     fn new(title: String, keys: Arc<Keys>, cfg: Config, start: impl FnOnce(Arc<Mutex<Door>>, Arc<Shelf>, &Config) -> Result<Net>, dir: PathBuf) -> Result<Live> {
         let mut store = blobs::Store::new(dir)?;
         store.max_file = cfg.max_file;
+        let mut mem = Memory::default();
+        mem.allowed.clone_from(&cfg.plugins);
         let dir = store.dir.clone();
         let shelf = Arc::new(Shelf::new(dir.clone(), cfg.max_file, cfg.room, cfg.ask_above));
+        let held = super::kept::hold(&dir);
         let door = Arc::new(Mutex::new(Door::default()));
         let net = start(door.clone(), shelf.clone(), &cfg)?;
         let now = Instant::now();
@@ -188,19 +250,32 @@ impl Live {
             store,
             shelf,
             dir,
-            mem: Memory::default(),
+            mem,
             sync: None,
             host: None,
             door,
             conns: HashMap::new(),
             knocks: Vec::new(),
             guestlist: Vec::new(),
+            invited: None,
+            _held: held,
             to_send: Vec::new(),
             post: String::new(),
             addr: None,
             sent: channel(),
             people: Vec::new(),
             here: HashMap::new(),
+            here_when: HashMap::new(),
+            faces: HashMap::new(),
+            has: HashMap::new(),
+            told: None,
+            listing: None,
+            follow: None,
+            along: false,
+            followed: None,
+            typing: None,
+            pointer: None,
+            news: Vec::new(),
             chat: Vec::new(),
             unread: 0,
             bin: Vec::new(),
@@ -216,6 +291,11 @@ impl Live {
             asks: HashMap::new(),
             sharing: Vec::new(),
             coming: HashMap::new(),
+            paces: HashMap::new(),
+            binned: HashSet::new(),
+            adds: None,
+            again: false,
+            posted: HashMap::new(),
             needed: (None, HashSet::new()),
             state: String::new(),
             up: false,
@@ -225,7 +305,8 @@ impl Live {
             looked: now,
             cost: Duration::ZERO,
             commit_due: false,
-            settle: false,
+            settle: None,
+            late: false,
             last_here: Here::default(),
             here_at: now,
             compared: now,
@@ -248,8 +329,9 @@ impl Live {
     /// Knock at someone's door. The project becomes theirs once they say yes.
     pub fn join(invite: Invite, keys: Arc<Keys>, cfg: Config, dir: PathBuf) -> Result<Live> {
         let title = clean_name(&invite.title);
-        let k = keys.clone();
+        let (k, id) = (keys.clone(), invite_id(&invite.secret));
         let mut l = Self::new(title, keys, cfg, |_, shelf, c| Net::join(invite, k, c.name.clone(), shelf, c.relays.clone(), c.wake.clone()), dir)?;
+        l.invited = Some(id);
         l.state = "Connecting…".into();
         Ok(l)
     }
@@ -287,14 +369,32 @@ impl Live {
         if npub == self.keys.pubkey_hex() {
             bail!("That's you");
         }
-        if self.guestlist.len() >= 100 {
-            bail!("Too many invitations");
-        }
         self.guestlist.retain(|g| g.npub != npub);
         // (the numbers in `to_send` are places in the list: all of them go out again)
         self.guestlist.push(Guestlist { npub, role, sent: None, code: String::new() });
         self.to_send = self.guestlist.iter().enumerate().filter(|(_, g)| g.sent.is_none()).map(|(i, _)| i).collect();
         Ok(())
+    }
+
+    /// Tell people that their invitations are no good any more (`only`: one of them), so that
+    /// nobody is offered a session that is over. Ends with a word for each relay.
+    fn take_back(&self, only: Option<&str>) -> (usize, Receiver<()>) {
+        let (tx, rx) = channel();
+        let evs: Vec<nostr::Event> = self.door.lock().invited.iter().filter(|(n, _)| only.is_none_or(|o| o == n.as_str())).filter_map(|(npub, l)| {
+            let text = serde_json::to_string(&Over { over: l.iter().map(|i| i.secret.clone()).collect() }).ok()?;
+            crypt::wrap(&self.keys, npub, OVER, text, l.iter().map(|i| i.until).max()?).ok()
+        }).collect();
+        let relays: Vec<String> = if evs.is_empty() { Vec::new() } else { self.cfg.nostr.iter().take(10).cloned().collect() };
+        let evs = Arc::new(evs);
+        let n = relays.len();
+        for r in relays {
+            let (evs, keys, tx) = (evs.clone(), self.keys.clone(), tx.clone());
+            std::thread::spawn(move || {
+                let _ = relay::publish_all(&r, &evs, Some(&keys));
+                let _ = tx.send(());
+            });
+        }
+        (n, rx)
     }
 
     fn send_invites(&mut self) {
@@ -385,6 +485,7 @@ impl Live {
         self.conns.retain(|_, w| *w != who);
         self.guestlist.retain(|g| g.npub != npub);
         self.to_send = self.guestlist.iter().enumerate().filter(|(_, g)| g.sent.is_none()).map(|(i, _)| i).collect();
+        self.take_back(Some(&npub));
         self.net.ban(&npub);
     }
 
@@ -412,8 +513,57 @@ impl Live {
         Ok(())
     }
 
-    pub fn busy_sharing(&self) -> bool {
-        !self.sharing.is_empty()
+    /// Files being looked at before they are shared.
+    pub fn busy_sharing(&self) -> usize {
+        self.sharing.len()
+    }
+
+    /// Several files at once. Err: what went wrong with those that can't be.
+    pub fn share(&mut self, files: &[PathBuf]) -> Result<()> {
+        let bad: Vec<String> = files.iter().filter_map(|p| self.share_file(p).err()).map(|e| format!("{e:#}")).collect();
+        match bad.as_slice() {
+            [] => Ok(()),
+            [one] => bail!("{one}"),
+            [one, ..] => bail!("{one} ({} files like that)", bad.len()),
+        }
+    }
+
+    /// Is this file in the shared bin (by where it is here)?
+    pub fn is_shared(&self, p: &Path) -> bool {
+        self.store.known(p).is_some_and(|n| self.bin.iter().any(|b| b.file == n))
+    }
+
+    /// Share what the user adds to the project's bin from now on.
+    pub fn share_adds(&mut self, d: &DawState, on: bool) {
+        self.adds = on.then(|| d.project.bin.iter().map(|b| b.id).collect());
+    }
+
+    pub fn shares_adds(&self) -> bool {
+        self.adds.is_some()
+    }
+
+    /// Bytes a second a file comes in with.
+    pub fn pace(&self, file: &str) -> Option<f64> {
+        self.paces.get(file).map(|p| p.rate).filter(|r| *r > 0.0)
+    }
+
+    /// Plugins that wait for a yes before settings from the others go in.
+    pub fn plugins_asked(&self) -> Vec<&str> {
+        self.mem.asks.values().map(|n| n.as_str()).collect()
+    }
+
+    /// That yes. What to remember of it.
+    pub fn allow_plugins(&mut self) -> Vec<String> {
+        self.again = true;
+        self.mem.allow()
+    }
+
+    pub fn can_follow(&self, who: u32) -> bool {
+        who != self.me() && self.person(who).is_some()
+    }
+
+    pub fn follow(&mut self, who: Option<u32>, along: bool) {
+        (self.follow, self.along, self.followed) = (who, along, None);
     }
 
     /// Take a file out of the bin: mine, or as the host.
@@ -475,26 +625,10 @@ impl Live {
         self.coming.remove(file);
     }
 
-    /// A file of the session under a name one can read, to be put on a track.
-    pub fn named(&self, file: &str, label: &str) -> Option<PathBuf> {
-        let from = self.store.file(file)?;
-        let ext = file.rsplit('.').next()?;
-        let stem = Path::new(label).file_stem()?.to_string_lossy().into_owned();
-        // (the end keeps two different files apart, and names Windows reserves harmless)
-        let to = self.dir.join("named").join(format!("{} {}.{ext}", blobs::plain(&stem), &file[..6]));
-        if crate::platform::stat(&to).is_err() {
-            std::fs::create_dir_all(to.parent()?).ok()?;
-            if from.parent() != Some(&self.dir) || std::fs::hard_link(&from, &to).is_err() {
-                std::fs::copy(&from, &to).ok()?;
-            }
-        }
-        Some(to)
-    }
-
     // ---- to and from the others ----
 
     /// Something for the host, who may be right here.
-    fn tell(&mut self, m: ToHost) {
+    pub(super) fn tell(&mut self, m: ToHost) {
         let now = nostr::now();
         let Some(h) = &mut self.host else {
             self.net.send(&[0], &m);
@@ -509,11 +643,15 @@ impl Live {
             ToHost::Say(t) => {
                 h.say(0, &t, now);
             }
-            ToHost::Here(here) => h.out.push((To::But(0), ToGuest::Here { who: 0, here })),
-            ToHost::Bin(f) => {
-                h.add_file(0, f);
+            ToHost::Here(here) => {
+                h.here = here.clone();
+                h.out.push((To::But(0), ToGuest::Here { who: 0, here }));
             }
+            ToHost::Bin(f) => h.add_files(0, f),
+            ToHost::Face(f) => h.set_face(0, f),
+            ToHost::Plugins(l) => h.set_plugins(0, l),
             ToHost::Unbin(f) => h.remove_file(0, &f),
+            ToHost::Names(l) => h.add_names(0, l),
             ToHost::Rendered(r) => h.add_rendered(0, r),
             ToHost::Folders(l) => h.set_folders(0, l),
             ToHost::Again | ToHost::Hello { .. } => {}
@@ -528,11 +666,21 @@ impl Live {
                 _ => return Ok(()),
             };
             for (to, m) in out {
-                let conns: Vec<u64> = self.conns.iter().filter(|(_, w)| match to {
+                let mut conns: Vec<u64> = self.conns.iter().filter(|(_, w)| match to {
                     To::All => true,
                     To::But(x) => **w != x,
                     To::One(x) => **w == x,
                 }).map(|(c, _)| *c).collect();
+                if matches!((&to, &m), (To::But(_), ToGuest::Here { .. })) {
+                    // (a pointer isn't worth many letters)
+                    conns.retain(|c| self.net.way(*c) != Some(Way::Nostr) || {
+                        let ok = self.posted.get(c).is_none_or(|t| t.elapsed().as_millis() > 1500);
+                        if ok {
+                            self.posted.insert(*c, Instant::now());
+                        }
+                        ok
+                    });
+                }
                 if !conns.is_empty() {
                     self.net.send(&conns, &m);
                 }
@@ -549,11 +697,13 @@ impl Live {
         match m {
             ToGuest::Wait => {}
             ToGuest::No(why) => bail!("{}", clean_text(&why, 200)),
-            ToGuest::Welcome { you, range, title, seq, song, chat, max_file: _ } => {
+            ToGuest::Welcome { you, range, title, seq, song, chat, max_file: _, last } => {
                 shared::check(&song, None).context("The host's song can't be opened here")?;
                 self.net.set_me(you);
                 self.title = clean_name(&title);
                 self.chat = chat.into_iter().take(KEEP_CHAT).map(clean_line).collect();
+                self.last_here = Here::default();
+                self.here_at = Instant::now() - Duration::from_secs(5);
                 self.state.clear();
                 self.trouble = 0;
                 enter_range(d, range);
@@ -561,6 +711,7 @@ impl Live {
                     // back again: what I did meanwhile goes out now
                     Some(s) => {
                         s.me = you;
+                        s.seen(last);
                         s.restart(seq, song);
                         for m in s.unsent() {
                             self.net.send(&[0], &m);
@@ -571,14 +722,17 @@ impl Live {
                         d.project.name.clone_from(&self.title);
                         d.clear_history();
                         d.selected_track = d.project.tracks.first().map(|t| t.id);
-                        self.sync = Some(Sync::new(you, Role::Editor, seq, song, None));
-                        self.settle = true;
+                        let mut s = Sync::new(you, Role::Editor, seq, song.clone(), None);
+                        s.seen(last);
+                        self.sync = Some(s);
+                        (self.settle, self.again) = (Some(song), true);
                         d.status = Some(format!("You're in “{}”", self.title));
                     }
                 }
                 if !self.mine.is_empty() {
                     self.tell_folders();
                 }
+                self.show_face();
             }
             ToGuest::Edits { seq, by, n, ops } => {
                 let Some(s) = &mut self.sync else { return Ok(()) };
@@ -610,7 +764,7 @@ impl Live {
                 }
             }
             ToGuest::People(l) => {
-                let l: Vec<Person> = l.into_iter().take(MAX_PEOPLE).map(|p| Person { name: clean_name(&p.name), ..p }).collect();
+                let l: Vec<Person> = l.into_iter().map(|p| Person { name: clean_name(&p.name), ..p }).collect();
                 let me = self.me();
                 if !self.people.is_empty() {
                     for p in l.iter().filter(|p| p.id != me && !self.people.iter().any(|q| q.npub == p.npub)) {
@@ -627,27 +781,58 @@ impl Live {
                     }
                 }
                 self.here.retain(|w, _| l.iter().any(|p| p.id == *w));
+                self.follow = self.follow.filter(|w| l.iter().any(|p| p.id == *w));
                 self.listings.retain(|s, _| l.iter().any(|p| p.id == s.0));
                 self.people = l;
             }
             ToGuest::Here { who, here } => {
                 if self.people.iter().any(|p| p.id == who) {
                     self.here.insert(who, here.clean());
+                    self.here_when.insert(who, Instant::now());
                 }
             }
             ToGuest::Chat(l) => {
+                let l = clean_line(l);
+                let again = self.chat.last().is_some_and(|x| x.n == l.n);
                 if l.who != self.me() {
-                    self.unread += 1;
+                    if l.what == What::Said {
+                        self.unread += 1;
+                    }
+                    self.news.retain(|(_, x)| x.n != l.n);
+                    self.news.push((Instant::now(), l.clone()));
+                    if self.news.len() > 4 {
+                        self.news.remove(0);
+                    }
                 }
-                self.chat.push(clean_line(l));
+                if again {
+                    self.chat.pop();
+                }
+                self.chat.push(l);
                 if self.chat.len() > KEEP_CHAT {
                     self.chat.remove(0);
                 }
             }
-            ToGuest::Bin(l) => self.bin = l.into_iter().filter(|b| blobs::is_name(&b.file)).take(MAX_BIN).map(|b| BinFile { name: clean_text(&b.name, 80), ..b }).collect(),
+            ToGuest::Bin(l) => {
+                self.bin = l.into_iter().filter(|b| blobs::is_name(&b.file)).take(MAX_BIN).map(|b| BinFile { name: clean_text(&b.name, 80), ..b }).collect();
+                self.bin.iter().for_each(|b| self.store.label(&b.file, &b.name));
+            }
+            ToGuest::Names(l) => l.iter().take(MAX_NAMES).for_each(|(f, n)| self.store.label(f, &clean_text(n, 80))),
+            ToGuest::Plugins { who, list } => {
+                if who < 1 << 20 && (self.has.len() < 10_000 || self.has.contains_key(&who)) {
+                    self.has.insert(who, list.into_iter().take(super::common::MAX_PLUGINS).collect());
+                }
+            }
+            ToGuest::Face { who, face: f } => match face(&f) {
+                Some(b) if who < 1 << 20 && (self.faces.len() < 10_000 || self.faces.contains_key(&who)) => {
+                    self.faces.insert(who, Arc::new(b));
+                }
+                _ => {
+                    self.faces.remove(&who);
+                }
+            },
             ToGuest::Rendered(l) => self.rendered = l.into_iter().filter(|r| blobs::is_name(&r.file)).take(200).collect(),
             ToGuest::Folders(l) => {
-                self.folders = l.into_iter().take(200).map(|f| Folder { name: clean_name(&f.name), ..f }).collect();
+                self.folders = l.into_iter().take(20_000).map(|f| Folder { name: clean_name(&f.name), ..f }).collect();
                 self.listings.retain(|s, _| self.folders.iter().any(|f| f.who == s.0 && f.id == s.1));
             }
         }
@@ -704,6 +889,13 @@ impl Live {
                 }
             }
             Ev::Progress { file, done, size } => {
+                let p = self.paces.entry(file.clone()).or_insert(Pace { at: Instant::now(), done, rate: 0.0 });
+                let t = p.at.elapsed().as_secs_f64();
+                if t > 0.4 {
+                    let r = done.saturating_sub(p.done) as f64 / t;
+                    *p = Pace { at: Instant::now(), done, rate: if p.rate > 0.0 { p.rate * 0.6 + r * 0.4 } else { r } };
+                }
+                // (a file out of someone's folder isn't in the list, but its pace is of interest)
                 if let Some(c) = self.coming.get_mut(&file) {
                     *c = Coming::Part { done, size };
                 }
@@ -711,7 +903,7 @@ impl Live {
             Ev::Big { file, size } => {
                 self.coming.insert(file, Coming::Big(size));
             }
-            Ev::File { file, r } => match r {
+            Ev::File { file, r } => match { self.paces.remove(&file); r } {
                 Ok(()) => {
                     self.coming.remove(&file);
                     self.arrived(d, &file);
@@ -727,10 +919,16 @@ impl Live {
             }
             Ev::Fetched { id, r } => {
                 let r = r.map(|(file, _)| {
+                    if let Some(n) = self.asks.get(&id).and_then(|a| a.2.last()) {
+                        self.store.label(&file, n);
+                    }
                     self.arrived(d, &file);
                     file
                 });
                 if let Some(a) = self.asks.remove(&id) {
+                    if let (Ok(file), Some(name), true) = (&r, a.2.last(), self.cfg.to_bin) {
+                        self.into_bin(d, file, name);
+                    }
                     self.fetched.insert(a, r);
                 }
             }
@@ -740,8 +938,11 @@ impl Live {
 
     fn arrived(&mut self, d: &mut DawState, file: &str) {
         self.store.arrived(file);
+        if let Some(p) = self.store.file(file) {
+            self.shelf.files.lock().insert(file.into(), p);
+        }
         // (what looked for it before found nothing)
-        d.video_cache.forget(&self.dir.join(file));
+        d.video_cache.forget(&self.store.place(file));
         d.invalidate_video();
     }
 
@@ -757,10 +958,17 @@ impl Live {
             self.needed = (Some(shown.clone()), shared::files(shown));
         }
         let renders = self.rendered.iter().filter(|r| self.lacking.contains(&r.track)).map(|r| &r.file);
-        let missing: Vec<String> = self.needed.1.iter().chain(self.bin.iter().map(|b| &b.file)).chain(renders).filter(|f| self.store.file(f).is_none()).cloned().collect();
-        self.coming.retain(|f, _| missing.contains(f));
+        let mut missing: Vec<String> = self.needed.1.iter().chain(self.bin.iter().map(|b| &b.file)).chain(renders).filter(|f| self.store.file(f).is_none()).cloned().collect();
+        // (small ones first: most of them are here in no time)
+        let sizes: HashMap<&String, u64> = self.bin.iter().map(|b| (&b.file, b.size)).collect();
+        missing.sort_by_key(|f| sizes.get(f).copied().unwrap_or(0));
+        missing.dedup();
+        let wanted: HashSet<&String> = missing.iter().collect();
+        self.coming.retain(|f, _| wanted.contains(f));
         self.store.offer(&mut self.shelf.files.lock());
         let from: Vec<u64> = if self.is_host() { self.conns.keys().copied().collect() } else { vec![0] };
+        // whoever shared it surely has it
+        let of: HashMap<String, u32> = if self.is_host() { self.bin.iter().map(|b| (b.file.clone(), b.who)).collect() } else { HashMap::new() };
         if from.is_empty() || !self.up {
             return;
         }
@@ -771,9 +979,11 @@ impl Live {
                 Some(Coming::Later(t, _)) => *t <= Instant::now(),
                 _ => false,
             };
-            if go && busy < 4 {
+            if go && busy < 6 {
                 busy += 1;
-                self.net.get(&f, from.clone());
+                let mut from = from.clone();
+                from.sort_by_key(|c| self.conns.get(c) != of.get(&f));
+                self.net.get(&f, from);
                 self.coming.insert(f, Coming::Asked);
             }
         }
@@ -815,7 +1025,8 @@ impl Live {
             }
         }
         for (track, b) in std::mem::take(&mut self.sounds_out) {
-            match self.store.sound(&b) {
+            let label = d.project.track(track).map_or(String::new(), |t| t.name.clone());
+            match self.store.sound(&b, &label) {
                 Some(file) => {
                     let who = self.me();
                     self.tell(ToHost::Rendered(Rendered { track, file, who }));
@@ -849,7 +1060,103 @@ impl Live {
         }
     }
 
+    /// Who has which plugins, without me.
+    pub fn common(&self) -> super::common::Common {
+        let me = self.me();
+        super::common::Common { people: self.people.iter().filter(|p| p.id != me).map(|p| (p.id, (p.name.clone(), self.has.get(&p.id).cloned()))).collect(), strict: self.cfg.common_plugins }
+    }
+
+    /// Tell the others what is installed here, once that is known and whenever it changes.
+    fn tell_plugins(&mut self) {
+        if self.sync.is_none() || !crate::plugins::db::is_ready() {
+            return;
+        }
+        if let Some(rx) = &self.listing {
+            match rx.try_recv() {
+                Ok(l) => {
+                    self.listing = None;
+                    self.tell(ToHost::Plugins(l));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.listing = None,
+                _ => {}
+            }
+            return;
+        }
+        let known = crate::plugins::db::known();
+        if self.told.as_ref().is_some_and(|t| Arc::ptr_eq(t, &known)) {
+            return;
+        }
+        self.told = Some(known.clone());
+        let ((tx, rx), wake) = (channel(), self.cfg.wake.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(super::common::numbers_of(&known));
+            wake();
+        });
+        self.listing = Some(rx);
+    }
+
+    fn show_face(&mut self) {
+        // (the host may have forgotten these, too)
+        self.told = None;
+        if !self.cfg.face.is_empty() {
+            let f = self.cfg.face.clone();
+            self.tell(ToHost::Face(f));
+        }
+    }
+
+    /// Take over what the settings say now, as far as a running session can.
+    pub fn settings(&mut self, s: &crate::settings::Settings, face: String) {
+        self.cfg.to_bin = s.multiplayer.to_bin;
+        self.cfg.pointer = s.multiplayer.pointer;
+        self.cfg.common_plugins = s.multiplayer.common_plugins;
+        if self.cfg.face != face {
+            self.cfg.face.clone_from(&face);
+            if self.sync.is_some() {
+                self.tell(ToHost::Face(face));
+            }
+        }
+    }
+
+    /// Put what the others shared into the project's own bin, under names one can read.
+    fn fill_bin(&mut self, d: &mut DawState) {
+        if !self.cfg.to_bin {
+            return;
+        }
+        let me = self.me();
+        let new: Vec<(String, String)> = self.bin.iter().filter(|b| b.who != me && !self.binned.contains(&b.file)).map(|b| (b.file.clone(), b.name.clone())).collect();
+        for (file, name) in new {
+            if self.store.file(&file).is_some() {
+                self.into_bin(d, &file, &name);
+            }
+        }
+    }
+
+    fn into_bin(&mut self, d: &mut DawState, file: &str, name: &str) {
+        let Some(path) = self.store.file(file) else { return };
+        self.binned.insert(file.into());
+        if crate::ui::daw::bin::is_media(&path) && !d.project.bin.iter().any(|b| b.path == path) {
+            let id = d.project.new_id();
+            d.project.bin.push(crate::daw::project::BinItem { id, name: name.into(), path, folder: SHARED.into() });
+        }
+    }
+
+    /// The user adds something to the project's bin: everyone gets it, if that is on.
+    fn send_adds(&mut self, d: &DawState) {
+        let Some(seen) = &mut self.adds else { return };
+        let mut new = Vec::new();
+        for b in &d.project.bin {
+            if seen.insert(b.id) && b.folder != SHARED && blobs::is_shareable(&b.path) {
+                new.push(b.path.clone());
+            }
+        }
+        if !new.is_empty() && !self.viewer() {
+            let _ = self.share(&new);
+        }
+    }
+
     fn share_files(&mut self, d: &mut DawState) {
+        let who = self.me();
+        let mut ready = Vec::new();
         for p in std::mem::take(&mut self.sharing) {
             match self.store.share(&p) {
                 None => self.sharing.push(p),
@@ -857,8 +1164,11 @@ impl Live {
                     Some(file) => {
                         let size = crate::platform::stat(&p).map(|m| m.len()).unwrap_or(0);
                         let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                        let who = self.me();
-                        self.tell(ToHost::Bin(BinFile { file, name, size, who }));
+                        if self.bin.iter().any(|b| b.file == file) {
+                            d.status = Some(format!("{name} is in the session already"));
+                        } else {
+                            ready.push(BinFile { file, name, size, who });
+                        }
                     }
                     None => {
                         let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -868,6 +1178,44 @@ impl Live {
                 },
             }
         }
+        if ready.len() + self.bin.len() > MAX_BIN {
+            d.status = Some(format!("A session holds {MAX_BIN} files: the rest wasn't shared"));
+        }
+        // (once they are on offer, so that whoever asks right away gets them)
+        if !ready.is_empty() {
+            self.store.offer(&mut self.shelf.files.lock());
+        }
+        for l in ready.chunks(MAX_BATCH) {
+            self.tell(ToHost::Bin(l.to_vec()));
+        }
+    }
+
+    /// Keep the arrangement, and what plays, where the followed person is.
+    fn go_along(&mut self, d: &mut DawState) {
+        let Some(h) = self.follow.and_then(|w| self.here.get(&w)).cloned() else { return };
+        let was = self.followed.replace((h.playing, h.beat));
+        if was != self.followed {
+            d.show_beat = Some(h.beat);
+        }
+        if !self.along || d.recording.is_some() {
+            return;
+        }
+        let playing = d.engine.shared.is_playing();
+        match (h.playing, was.map(|w| w.0)) {
+            // they started, or jumped to another place
+            (true, p) if p != Some(true) || (playing && was != self.followed && (d.position_beats() - h.beat).abs() > 2.0) => {
+                d.seek_beat(h.beat);
+                if !playing {
+                    d.play();
+                }
+            }
+            (false, Some(true)) if playing => {
+                d.stop();
+                d.seek_beat(h.beat);
+            }
+            (false, _) if !playing && was != self.followed => d.seek_beat(h.beat),
+            _ => {}
+        }
     }
 
     // ---- the song ----
@@ -876,18 +1224,26 @@ impl Live {
     fn look_at(&mut self, d: &mut DawState, dragging: bool) -> Result<bool> {
         let t = Instant::now();
         let Some(raw) = shared::describe(d, &mut self.store, &mut self.mem, !dragging)? else { return Ok(false) };
+        self.tell_names();
         self.looked = Instant::now();
         self.cost = t.elapsed();
         let Some(s) = &mut self.sync else { return Ok(false) };
-        if self.settle {
-            self.settle = false;
-            s.caught_up(raw);
+        if let Some(song) = self.settle.take() {
+            s.caught_up(song, raw);
             return Ok(true);
         }
         if let Some(m) = s.local(raw) {
             self.send_edit(d, m);
         }
         Ok(true)
+    }
+
+    /// What new files are called goes ahead of the edit they are in.
+    fn tell_names(&mut self) {
+        let l = self.store.new_labels();
+        if !self.viewer() {
+            l.chunks(MAX_BATCH).for_each(|l| self.tell(ToHost::Names(l.to_vec())));
+        }
     }
 
     fn send_edit(&mut self, d: &mut DawState, m: ToHost) {
@@ -907,19 +1263,24 @@ impl Live {
     /// Make the project what the song says now.
     fn catch_up(&mut self, d: &mut DawState) -> Result<()> {
         let Some(s) = &self.sync else { return Ok(()) };
-        if !s.behind() {
+        if !s.behind() && !self.again {
             return Ok(());
         }
         let (new, old) = (s.shown().clone(), s.adopted().clone());
-        shared::adopt(d, &mut self.store, &mut self.mem, &new, Some(&old))?;
-        self.settle = true;
-        self.look_at(d, true)?;
+        // (all of it again, for plugins that may have their settings now)
+        shared::adopt(d, &mut self.store, &mut self.mem, &new, Some(&old).filter(|_| !self.again))?;
+        self.settle = Some(new);
+        // (while that can't be looked at yet, a change of mine can't be told from it: then it
+        // is put in once more, so that this project never differs from the song unnoticed)
+        let seen = self.look_at(d, true)?;
+        self.again = !seen && !self.late;
+        self.late = !seen;
         Ok(())
     }
 
     /// A gesture is done.
     fn commit(&mut self, d: &mut DawState) -> Result<()> {
-        if self.looked.elapsed().as_millis() < 40 || self.settle || !self.look_at(d, false)? {
+        if self.looked.elapsed().as_millis() < 40 || self.settle.is_some() || !self.look_at(d, false)? {
             self.commit_due = true;
             return Ok(());
         }
@@ -931,7 +1292,7 @@ impl Live {
     }
 
     fn undo(&mut self, d: &mut DawState, redo: bool) -> Result<()> {
-        if self.settle || !self.look_at(d, false)? {
+        if self.settle.is_some() || !self.look_at(d, false)? {
             d.status = Some("Files are still being looked at: try again in a moment".into());
             return Ok(());
         }
@@ -957,6 +1318,8 @@ impl Live {
         self.sync = Some(Sync::new(0, Role::Editor, 0, song.clone(), Some(song)));
         self.state.clear();
         d.clear_history();
+        self.tell_names();
+        self.show_face();
         Ok(())
     }
 
@@ -972,15 +1335,16 @@ impl Live {
         }
         self.share_files(d);
         self.renders(d);
+        self.tell_plugins();
         self.send_invites();
         self.get_files();
         if shared::waiting(&d.project, &self.store) > 0 {
             shared::place_sounds(d, &mut self.store);
         }
         if self.sync.is_some() {
-            let rest = if dragging { Duration::from_millis(100) } else { Duration::from_millis(if self.commit_due || self.settle { 40 } else { 250 }) };
-            let behind = !dragging && self.sync.as_ref().is_some_and(|s| s.behind());
-            if (behind && !self.settle) || self.looked.elapsed() > rest.max(self.cost * 15) {
+            let rest = if dragging { Duration::from_millis(100) } else { Duration::from_millis(if self.commit_due || self.settle.is_some() { 40 } else { 250 }) };
+            let behind = !dragging && (self.again || self.sync.as_ref().is_some_and(|s| s.behind()));
+            if (behind && self.settle.is_none()) || self.looked.elapsed() > rest.max(self.cost * 15) {
                 let seen = self.look_at(d, dragging)?;
                 if seen && self.commit_due && !dragging {
                     self.commit_due = false;
@@ -990,10 +1354,13 @@ impl Live {
                 }
                 self.deliver(d)?;
                 // (never in the middle of someone's drag)
-                if seen && !dragging && !self.settle {
+                if seen && !dragging && self.settle.is_none() {
                     self.catch_up(d)?;
                 }
             }
+            self.fill_bin(d);
+            self.send_adds(d);
+            self.go_along(d);
             self.presence(d);
         }
         if self.compared.elapsed().as_secs() >= 5 {
@@ -1010,13 +1377,16 @@ impl Live {
     }
 
     fn presence(&mut self, d: &DawState) {
-        if self.here_at.elapsed().as_millis() < 200 {
+        let slow = !self.is_host() && self.net.way(0) == Some(Way::Nostr);
+        // (all of it goes to everyone: the more there are, the less often)
+        let rest = 100 * (self.people.len() / 8).max(1) as u128;
+        if self.here_at.elapsed().as_millis() < if slow { rest.max(1500) } else { rest } {
             return;
         }
         let playing = d.engine.shared.is_playing();
         let mut clips: Vec<u64> = d.selected_clips();
         clips.truncate(64);
-        let h = Here { beat: (d.position_beats() * 16.0).round() / 16.0, playing, track: d.selected_track, clips };
+        let h = Here { beat: (d.position_beats() * 16.0).round() / 16.0, playing, track: d.selected_track, clips, at: self.pointer.filter(|_| self.cfg.pointer && !slow).map(|(b, t, y)| ((b * 16.0).round() / 16.0, t, (y * 20.0).round() / 20.0)), typing: self.typing.is_some_and(|t| t.elapsed().as_secs() < 4) };
         if h != self.last_here {
             self.here_at = Instant::now();
             self.last_here = h.clone();
@@ -1033,7 +1403,9 @@ fn enter_range(d: &mut DawState, range: u64) {
     d.project.automation.next_id = first;
 }
 
-fn clean_line(l: Line) -> Line {
+fn clean_line(mut l: Line) -> Line {
+    l.files.retain(|f| blobs::is_name(f));
+    l.files.truncate(MAX_BATCH);
     Line { name: clean_name(&l.name), text: clean_text(&l.text, MAX_CHAT), ..l }
 }
 
@@ -1069,10 +1441,26 @@ pub fn open_invite(keys: &Keys, ev: &nostr::Event) -> Result<(String, Invite)> {
     Ok((from, i))
 }
 
-/// A new folder for a session's files.
-pub fn new_dir() -> Result<PathBuf> {
-    let name = blobs::hash_hex(nostr::random::<8>()?);
-    Ok(sessions_dir().join(name))
+/// The kind of the message that takes invitations back (inside a wrap).
+const OVER: u16 = 24245;
+
+/// What takes invitations back: their secrets.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Over {
+    over: Vec<String>,
+}
+
+/// Names an invitation without saying its secret.
+pub fn invite_id(secret: &str) -> String {
+    use sha2::{Digest, Sha256};
+    blobs::hash_hex(&Sha256::digest(format!("karvus invitation {secret}"))[..16])
+}
+
+/// The invitations (by `invite_id`) that a message takes back.
+pub fn open_over(keys: &Keys, ev: &nostr::Event) -> Result<Vec<String>> {
+    let (_, _, text) = crypt::unwrap(keys, ev, OVER)?;
+    // (whoever knows the secret of an invitation is who sent it, or who got it)
+    Ok(serde_json::from_str::<Over>(&text)?.over.iter().take(1000).map(|s| invite_id(s)).collect())
 }
 
 impl DawState {
@@ -1097,6 +1485,9 @@ impl DawState {
         };
         self.collab = Some(c);
         if let After::Over(why) = r {
+            if let Some(id) = self.collab.as_ref().and_then(|c| c.invited.clone()).filter(|_| [ENDED, REMOVED].contains(&why.as_str())) {
+                self.multi.ended.push(id);
+            }
             self.leave_session("");
             self.status = Some(format!("The session has ended: {why}. The song stays here as it was."));
         }
@@ -1120,8 +1511,14 @@ impl DawState {
             let _ = c.deliver(self);
         }
         let lost = c.waiting(self);
-        let why = if why.is_empty() && c.is_host() { "The host ended the session" } else { why };
+        if let Some(id) = c.invited.clone().filter(|_| c.sync.is_none() && !c.up) {
+            self.multi.silent.insert(id);
+        }
+        c.take_back(None);
+        let shelf = c.shelf.clone();
+        let why = if why.is_empty() && c.is_host() { ENDED } else { why };
         c.net.end(why, false);
+        shelf.clear_parts();
         ids::enter(None);
         self.clear_history();
         self.status = Some(match lost {
@@ -1133,8 +1530,14 @@ impl DawState {
     /// Karvus closes: tell the others.
     pub fn quit_session(&mut self) {
         if let Some(c) = self.collab.take() {
-            let why = if c.is_host() { "The host ended the session" } else { "" };
+            let why = if c.is_host() { ENDED } else { "" };
+            let t = Instant::now();
+            let (n, told) = c.take_back(None);
             c.net.end(why, true);
+            // (a moment for the relays to hear it)
+            for _ in 0..n {
+                let _ = told.recv_timeout(Duration::from_secs(3).saturating_sub(t.elapsed()));
+            }
         }
     }
 
@@ -1160,7 +1563,7 @@ pub(crate) mod tests {
     use crate::nostr::relay::tests::local_relay;
 
     pub fn config(name: &str, relay: &str) -> Config {
-        Config { name: name.into(), relays: Relays::None, nostr: vec![relay.into()], max_file: 1 << 24, room: 1 << 26, ask_above: 1 << 23, wake: Arc::new(|| {}) }
+        Config { name: name.into(), relays: Relays::None, nostr: vec![relay.into()], max_file: 1 << 24, room: 1 << 26, ask_above: 1 << 23, face: String::new(), common_plugins: true, plugins: HashSet::new(), to_bin: true, pointer: true, wake: Arc::new(|| {}) }
     }
 
     /// Run all of them until `f` is true.
@@ -1199,7 +1602,7 @@ pub(crate) mod tests {
         rich(&mut p, dir);
         let mut h = p.d;
         let hk = Arc::new(Keys::generate().unwrap());
-        h.collab = Some(Box::new(Live::host(&h, hk, config("Host", &relay), dir.join("host")).unwrap()));
+        h.collab = Some(Box::new(Live::host(&h, hk, config("Host", &relay), dir.join("host/s")).unwrap()));
         until(&mut [&mut h], "hosting", |a| a[0].in_session());
         let mut out: Vec<DawState> = Vec::new();
         for (i, role) in guests.iter().enumerate() {
@@ -1220,7 +1623,7 @@ pub(crate) mod tests {
             assert_eq!(from, h.collab.as_ref().unwrap().keys.pubkey_hex());
             let mut g = DawState::new();
             g.new_project();
-            g.collab = Some(Box::new(Live::join(inv, k.clone(), config(&format!("G{}", i + 1), &relay), dir.join(format!("g{i}"))).unwrap()));
+            g.collab = Some(Box::new(Live::join(inv, k.clone(), config(&format!("G{}", i + 1), &relay), dir.join(format!("g{i}/s"))).unwrap()));
             until(&mut [&mut h, &mut g], "a knock", |a| !a[0].collab.as_ref().unwrap().knocks.is_empty());
             assert!(!g.in_session(), "not before the host says yes");
             h.collab.as_mut().unwrap().answer(&k.pubkey_hex(), true).unwrap();
@@ -1230,11 +1633,16 @@ pub(crate) mod tests {
         (h, out)
     }
 
+    /// What people said (the chat holds more than that).
+    pub fn said(d: &DawState) -> Vec<String> {
+        d.collab.as_ref().unwrap().chat.iter().filter(|l| l.what == What::Said).map(|l| format!("{}: {}", l.name, l.text)).collect()
+    }
+
     fn same(a: &[&mut DawState]) -> bool {
         let s = song(a[0]);
         a.iter().all(|d| {
             let c = d.collab.as_ref().unwrap();
-            !c.settle && !c.sync.as_ref().unwrap().behind() && song(d) == s
+            c.settle.is_none() && !c.again && !c.sync.as_ref().unwrap().behind() && song(d) == s
         })
     }
 
@@ -1249,7 +1657,7 @@ pub(crate) mod tests {
         all[0].project.tracks[0].volume = 0.31;
         all[1].project.tracks[1].name = "By post".into();
         all[1].collab.as_mut().unwrap().say("slow but sure");
-        until(&mut all, "edits", |x| same(x) && x.iter().all(|d| d.project.tracks[0].volume == 0.31 && d.project.tracks[1].name == "By post" && d.collab.as_ref().unwrap().chat.len() == 1));
+        until(&mut all, "edits", |x| same(x) && x.iter().all(|d| d.project.tracks[0].volume == 0.31 && d.project.tracks[1].name == "By post" && said(d).len() == 1));
         assert!(all[1].collab.as_ref().unwrap().waiting(all[1]) > 0, "sounds wait for a connection");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1282,6 +1690,33 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Settings for a plugin that is installed here wait for a yes, and go in after it.
+    #[test]
+    fn a_yes_to_a_plugin() {
+        use crate::plugins::{missing::Missing, Format, PluginRef};
+        let dir = scratch("live_yes");
+        let r = PluginRef { format: Format::Vst3, path: "/x/Secret.vst3".into(), sub_id: Some("ABCD".into()), name: "Secret".into() };
+        shared::tests::HERE.set(vec![r.clone()]);
+        let (mut h, mut g) = session(&dir, &[Role::Editor]);
+        let mut a = g.remove(0);
+        let mut p = Missing::new(r.clone(), false);
+        p.state = Some(b"from the host".to_vec());
+        let id = h.project.new_id();
+        h.project.tracks[0].fx.push(crate::daw::project::PluginSlot { id, plugin: crate::plugins::share(Box::new(p)), r, name: "Secret".into(), enabled: true, mix: 1.0, builtin: None, sidechain: None });
+        let mut all = [&mut h, &mut a];
+        let name = |d: &DawState| d.project.tracks[0].fx.last().unwrap().name.clone();
+        until(&mut all, "the question", |x| same(x) && name(x[1]) == "Secret (not loaded)");
+        assert_eq!(all[1].collab.as_ref().unwrap().plugins_asked(), ["Secret"]);
+        assert!(all[0].collab.as_ref().unwrap().plugins_asked().is_empty(), "their own");
+        assert_eq!(all[1].collab.as_mut().unwrap().allow_plugins(), ["VST3:ABCD"]);
+        // (it was tried: there is no such file)
+        until(&mut all, "the plugin", |x| same(x) && name(x[1]) == "Secret (not installed)");
+        assert!(all[1].collab.as_ref().unwrap().plugins_asked().is_empty());
+        assert_eq!(name(all[0]), "Secret");
+        shared::tests::HERE.take();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn working_on_one_song() {
         let dir = scratch("live");
@@ -1290,7 +1725,7 @@ pub(crate) mod tests {
         let mut all = [&mut h, &mut a, &mut b];
         until(&mut all, "every sound", |x| x.iter().all(|d| d.collab.as_ref().unwrap().waiting(d) == 0) && same(x));
         assert_eq!(all[1].project.tracks[0].clips[0].played_notes().len(), 3);
-        // the file came along, under its hash
+        // the file came along
         let ClipData::Audio(c) = &all[2].project.tracks[1].clips[0].data else { panic!() };
         assert!(c.video.as_ref().unwrap().starts_with(dir.join("g1")) && c.buf.len() > 1000);
         until(&mut all, "the picture", |x| x[2].collab.as_ref().unwrap().coming.is_empty());
@@ -1325,12 +1760,49 @@ pub(crate) mod tests {
         assert!(all[2].collab.as_mut().unwrap().share_file(&kick).is_err(), "viewers don't");
         until(&mut all, "chat and bin", |x| x.iter().all(|d| {
             let c = d.collab.as_ref().unwrap();
-            c.chat.len() == 1 && c.chat[0].name == "G2" && c.bin.len() == 1 && c.store.file(&c.bin[0].file).is_some()
+            said(d) == ["G2: the drop needs more kick"] && c.bin.len() == 1 && c.store.file(&c.bin[0].file).is_some()
         }));
         let c = all[2].collab.as_ref().unwrap();
-        let named = c.named(&c.bin[0].file, "../kick.wav").unwrap();
-        assert!(named.starts_with(dir.join("g1/named")) && named.file_name().unwrap().to_str().unwrap().starts_with("kick "), "{named:?}");
+        assert_eq!(c.store.file(&c.bin[0].file).unwrap(), dir.join("g1/s/kick.wav"));
+        // everything that came has a name, the song's own files as well
+        let there: Vec<String> = std::fs::read_dir(dir.join("g1/s")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert!(!there.iter().any(|n| blobs::is_name(n) || n.starts_with("Shared")), "{there:?}");
         assert_eq!((all[0].collab.as_ref().unwrap().unread, c.unread), (1, 0));
+
+        // it is in the project bins of the others, once, and taken out it stays out
+        let theirs = |d: &DawState| d.project.bin.iter().filter(|b| b.folder == SHARED).count();
+        until(&mut all, "the project bins", |x| theirs(x[0]) == 1 && theirs(x[2]) == 1);
+        assert_eq!((theirs(all[1]), all[0].project.bin.last().unwrap().name.as_str()), (0, "kick.wav"));
+        all[0].project.bin.retain(|b| b.folder != SHARED);
+        let t = Instant::now();
+        until(&mut all, "a while", |_| t.elapsed().as_millis() > 300);
+        assert_eq!(theirs(all[0]), 0);
+        // what is added to a project bin is shared, once that is on
+        let snare = dir.join("snare.wav");
+        crate::audio::save_wav(&snare, &crate::daw::file::shared::tests::tone(200.0, 9000), crate::audio::WavFormat::Pcm16, &Default::default()).unwrap();
+        let mut c = all[1].collab.take().unwrap();
+        c.share_adds(all[1], true);
+        all[1].collab = Some(c);
+        let id = all[1].project.new_id();
+        all[1].project.bin.push(crate::daw::project::BinItem { id, name: "snare.wav".into(), path: snare.clone(), folder: String::new() });
+        until(&mut all, "an addition", |x| x[2].project.bin.iter().any(|b| b.name == "snare.wav" && b.path.exists()));
+        assert!(all[1].collab.as_ref().unwrap().is_shared(&snare));
+
+        // plugins that someone doesn't have aren't added, unless that is wanted
+        all[2].collab.as_mut().unwrap().tell(ToHost::Plugins(Vec::new()));
+        all[1].collab.as_mut().unwrap().tell(ToHost::Plugins(vec![1, 2]));
+        until(&mut all, "lists of plugins", |x| [(0, 2), (1, 1), (2, 1)].iter().all(|(i, n)| x[*i].collab.as_ref().unwrap().has.len() == *n));
+        let r = crate::plugins::PluginRef { format: crate::plugins::Format::Clap, path: "/nowhere/x.clap".into(), sub_id: Some("x".into()), name: "X".into() };
+        let why = all[0].load_plugin(&r).err().unwrap();
+        assert!(why.starts_with("G1 and G2 don't have it"), "{why}");
+        all[0].collab.as_mut().unwrap().cfg.common_plugins = false;
+        assert!(!all[0].load_plugin(&r).err().unwrap().contains("have it"));
+
+        // the viewer follows the guest: to their place, and when they play
+        let who = all[1].collab.as_ref().unwrap().me();
+        all[2].collab.as_mut().unwrap().follow(Some(who), true);
+        all[1].seek_beat(9.0);
+        until(&mut all, "following", |x| (x[2].position_beats() - 9.0).abs() < 0.1);
 
         // put out: they keep the song, and it can be saved and changed alone
         all[0].collab.as_mut().unwrap().remove(1);
@@ -1413,6 +1885,48 @@ pub(crate) mod tests {
         assert!(a.collab.as_ref().unwrap().trouble == 0, "never drifted apart");
         let names = |d: &DawState| d.project.tracks.iter().map(|t| (t.id, t.name.clone(), t.volume.to_bits())).collect::<Vec<_>>();
         assert_eq!(names(&h), names(&a));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Relays keep invitations for a day: what comes after the end of a session says that they
+    /// are over, to those they were for.
+    #[test]
+    fn invitations_are_taken_back() {
+        let dir = scratch("live_over");
+        let relay = local_relay();
+        let [host, mika, kim] = [(); 3].map(|()| Arc::new(Keys::generate().unwrap()));
+        let mut h = DawState::new();
+        h.collab = Some(Box::new(Live::host(&h, host, config("Host", &relay), dir.join("s")).unwrap()));
+        until(&mut [&mut h], "hosting", |a| a[0].in_session());
+        let c = h.collab.as_mut().unwrap();
+        c.invite(&mika.npub(), Role::Editor).unwrap();
+        c.invite(&kim.npub(), Role::Editor).unwrap();
+        c.started -= Duration::from_secs(60);
+        // what someone's relays have for them: invitations, and which are over
+        let read = |k: &Arc<Keys>, over: usize| {
+            let (inbox, t) = (relay::Inbox::start(k.clone(), std::slice::from_ref(&relay)), Instant::now());
+            let (mut open, mut gone) = (Vec::new(), Vec::new());
+            while open.is_empty() || gone.len() < over {
+                assert!(t.elapsed().as_secs() < 20, "{} and {}", open.len(), gone.len());
+                let Ok(e) = inbox.rx.recv_timeout(Duration::from_millis(100)) else { continue };
+                match open_invite(k, &e) {
+                    Ok((_, i)) => open.push(invite_id(&i.secret)),
+                    Err(_) => gone.extend(open_over(k, &e).unwrap()),
+                }
+            }
+            (open, gone)
+        };
+        let t = Instant::now();
+        until(&mut [&mut h], "sending", |_| t.elapsed().as_millis() > 1500);
+        assert!(read(&mika, 0).1.is_empty());
+        // one is put off the list, then the session ends (nobody ever joined)
+        h.collab.as_ref().unwrap().take_back(Some(&mika.pubkey_hex())).1.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (open, gone) = read(&mika, 1);
+        assert_eq!(open, gone);
+        assert!(read(&kim, 0).1.is_empty());
+        h.quit_session();
+        let (open, gone) = read(&kim, 1);
+        assert_eq!(open, gone);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

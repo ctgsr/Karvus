@@ -427,6 +427,7 @@ fn add_menu(ui: &mut Ui, sh: &Shared, g: &mut Graph, v: &mut View, c: &mut Chang
     });
     ui.add(egui::TextEdit::singleline(&mut v.search).hint_text("search effects…").desired_width(f32::INFINITY));
     let all = crate::plugins::db::known();
+    let common = crate::ui::plugins::common(ui.ctx());
     let mut list: Vec<(i32, &PluginRef)> = all.iter().filter(|e| e.instrument != Some(true) && e.r.sub_id.as_deref() != Some(graph::ID)).filter_map(|e| Some((crate::plugins::db::score(e, &v.search)?, &e.r))).collect();
     list.sort_by_key(|x| -x.0);
     egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
@@ -434,7 +435,10 @@ fn add_menu(ui: &mut Ui, sh: &Shared, g: &mut Graph, v: &mut View, c: &mut Chang
         for (_, r) in list.into_iter().take(300) {
             let own = r.format == crate::plugins::Format::Builtin;
             let text = if own { r.name.clone() } else { format!("{}  ({})", r.name, r.format.label()) };
-            if ui.selectable_label(false, text).clicked() {
+            let lack = common.as_ref().map(|c| (c.strict, crate::collab::common::why(&c.lacking(r)))).filter(|l| !l.1.is_empty());
+            let row = ui.add_enabled(!lack.as_ref().is_some_and(|l| l.0), egui::Button::selectable(false, text));
+            let row = if let Some((_, why)) = &lack { row.on_disabled_hover_text(why).hint(why) } else { row };
+            if row.clicked() {
                 // (picked by the user from what was found on this computer)
                 let fx = graph::load_fx(r, sh.sample_rate() as f64);
                 if fx.is_ok() {

@@ -68,6 +68,14 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             d.view_beat = (pos_beats - 2.0).max(0.0);
         }
     }
+    // to a place someone pointed out, or where the person one follows is
+    if let Some(b) = d.show_beat.take() {
+        let px = x_of(b);
+        if px > full.right() - 40.0 || px < lane_x0 {
+            d.view_beat = (b - 2.0).max(0.0);
+            ui.ctx().request_repaint();
+        }
+    }
 
     let painter = ui.painter_at(full);
     painter.rect_filled(full, 0.0, pal::bg_deep());
@@ -108,6 +116,12 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     for (i, (_, r)) in rows.iter().enumerate() {
         let fill = if i % 2 == 0 { pal::lane_a() } else { pal::lane_b() };
         lane_painter.rect_filled(*r, 0.0, fill.gamma_multiply(veil));
+    }
+    if veil < 1.0 {
+        // (lanes bring their own ground)
+        for r in auto_rows.iter().filter(|r| r.lane.is_none()) {
+            lane_painter.rect_filled(r.rect, 0.0, pal::bg_deep().gamma_multiply(veil));
+        }
     }
     let (first, last) = (view_beat, beat_of(full.right()));
     let versions = d.project.versions();
@@ -302,6 +316,9 @@ pub fn view(app: &mut App, ui: &mut Ui) {
 
     // where Ctrl+V pastes
     d.arrange_hover = resp.hover_pos().map(|p| (beat_of(p.x).max(0.0), row_at(p.y)));
+    if let Some(c) = &mut d.collab {
+        c.pointer = resp.hover_pos().and_then(|p| rows.iter().find(|(_, r)| r.y_range().contains(p.y)).map(|(id, r)| (beat_of(p.x).max(0.0), *id, (p.y - r.top()) / r.height())));
+    }
     if resp.drag_started_by(egui::PointerButton::Primary) || resp.clicked() || resp.double_clicked() || resp.secondary_clicked() {
         // a drag only starts after the pointer moved a few pixels: hit-test where it was pressed
         let p0 = if resp.drag_started() { ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) } else { resp.interact_pointer_pos() };
@@ -833,7 +850,8 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let os_files: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
     if !os_files.is_empty() {
         let p = ui.input(|i| i.pointer.hover_pos()).unwrap_or(lanes.center());
-        if full.contains(p) {
+        // (not under a window that lies over it)
+        if full.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id()) {
             for f in os_files {
                 dropped.push((f, p));
             }
@@ -1059,7 +1077,23 @@ pub fn view(app: &mut App, ui: &mut Ui) {
 
     // where the others are
     for o in &others {
-        let x = x_of(o.here.beat);
+        // their pointer
+        if let Some((b, t, y)) = o.here.at {
+            if let Some((_, r)) = rows.iter().find(|(id, _)| *id == t) {
+                let p = pos2(x_of(b), r.top() + r.height() * y);
+                if lanes.contains(p) {
+                    lane_painter.add(egui::Shape::convex_polygon(vec![p, p + vec2(4.0, 12.0), p + vec2(10.0, 9.0)], o.color, Stroke::new(lw(1.0), pal::bg_deep())));
+                    let g = lane_painter.layout_no_wrap(o.name.clone(), fid(9.0), crate::ui::color::polarity_text(o.color));
+                    let tag = Rect::from_min_size(p + vec2(9.0, 11.0), g.size() + vec2(6.0, 2.0));
+                    lane_painter.rect_filled(tag, cr(3.0), o.color);
+                    lane_painter.galley(tag.min + vec2(3.0, 1.0), g, Color32::PLACEHOLDER);
+                }
+            }
+        }
+        let x = x_of(o.beat);
+        if o.here.playing {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        }
         if x >= lane_x0 && x <= full.right() {
             painter.line_segment([pos2(x, full.top()), pos2(x, full.bottom())], Stroke::new(lw(1.0), o.color.gamma_multiply(if o.here.playing { 0.9 } else { 0.5 })));
             let g = painter.layout_no_wrap(o.name.clone(), fid(9.0), crate::ui::color::polarity_text(o.color));
@@ -1097,7 +1131,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     // clicks before the arrangement below them)
     if !auto_rows.is_empty() {
         let below = Rect::from_min_max(pos2(full.left(), lanes.top()), full.max);
-        let view = super::automation::LaneView { view_beat, px_per_beat: ppb, snap: app.daw.snap, own_wheel: false };
+        let view = super::automation::LaneView { view_beat, px_per_beat: ppb, snap: app.daw.snap, own_wheel: false, veil };
         automation_rows(&mut app.daw, ui, &auto_rows, below, lane_x0, view);
     }
 }
@@ -2019,7 +2053,7 @@ mod tests {
         crate::ui::daw::automation::add_lane(&mut d, Target::TrackVolume(tid));
         let lid = d.project.automation.lanes[0].id;
         let rows = [AutoRow { track: tid, lane: Some(lid), depth: 0, rect: Rect::from_min_size(pos2(HEADER_W, 40.0), vec2(600.0, AUTO_H)) }];
-        let view = crate::ui::daw::automation::LaneView { view_beat: 0.0, px_per_beat: 20.0, snap: 1.0, own_wheel: false };
+        let view = crate::ui::daw::automation::LaneView { view_beat: 0.0, px_per_beat: 20.0, snap: 1.0, own_wheel: false, veil: 1.0 };
         let ctx = egui::Context::default();
         let mut arrangement_clicked = false;
         let mut t = 0.0;

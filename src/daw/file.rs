@@ -724,9 +724,31 @@ pub fn save(d: &DawState, path: &Path) -> Result<()> {
             }
         }
     }
-    let f = build(d, &mut Writer::new(Some(dir), false))?;
+    let mut f = build(d, &mut Writer::new(Some(dir.clone()), false))?;
+    // files that came in a multiplayer session go along, so that the session's can be cleared
+    let all = crate::collab::kept::sessions_dir();
+    each_file(&mut f, &mut |p, _| {
+        if let Place::Path(p) = p {
+            if let Some(to) = crate::collab::kept::bring_along(&all, p, &dir) {
+                *p = to;
+            }
+        }
+    });
     std::fs::write(path, serde_json::to_string_pretty(&f)?)?;
     Ok(())
+}
+
+/// The files the open project plays or shows, by path.
+pub fn used_files(d: &DawState) -> std::collections::HashSet<PathBuf> {
+    let mut out = std::collections::HashSet::new();
+    if let Ok(mut f) = build(d, &mut Writer::new(None, true)) {
+        each_file(&mut f, &mut |p, _| {
+            if let Place::Path(p) = p {
+                out.insert(p.clone());
+            }
+        });
+    }
+    out
 }
 
 /// A hash of everything `save` would write (samples by identity, plugin states by
@@ -902,7 +924,17 @@ pub fn load_with(d: &mut DawState, path: &Path, found: &Found) -> Result<Vec<Str
 
 fn parse(path: &Path) -> Result<ProjectFile> {
     let text = std::fs::read_to_string(path)?;
-    serde_json::from_str(&text).map_err(|e| anyhow!("not a Karvus project: {e}"))
+    let mut f = serde_json::from_str(&text).map_err(|e| anyhow!("not a Karvus project: {e}"))?;
+    // (the song may have been moved, with its folder)
+    let dir = files_dir(path);
+    each_file(&mut f, &mut |p, _| {
+        if let Place::Path(p) = p {
+            if let Some(here) = crate::collab::kept::beside(p).map(|rest| dir.join(rest)).filter(|h| crate::platform::is_project_file(h)) {
+                *p = here;
+            }
+        }
+    });
+    Ok(f)
 }
 
 /// Add the tracks of the project at `path` (a track template) after the current project's
@@ -1382,6 +1414,39 @@ mod tests {
     use super::*;
 
     /// Names of files in `NAME_files/` from a project can't reach outside that folder.
+    /// What came in a session is copied beside the saved song, so the session can be cleared.
+    #[test]
+    fn a_saved_song_keeps_shared_files() {
+        let from = crate::collab::kept::new_dir("a saved song").unwrap();
+        let out = shared::tests::scratch("save_shared");
+        std::fs::write(from.join("clip (2).mp4"), b"film").unwrap();
+        let mut d = DawState::new();
+        let id = d.project.new_id();
+        d.project.bin.push(crate::daw::project::BinItem { id, name: "clip.mp4".into(), path: from.join("clip (2).mp4"), folder: String::new() });
+        assert!(used_files(&d).contains(&from.join("clip (2).mp4")));
+        let song = out.join("song.karvus");
+        for _ in 0..2 {
+            save(&d, &song).unwrap();
+        }
+        std::fs::remove_dir_all(&from).unwrap();
+        let mut d = DawState::new();
+        load(&mut d, &song).unwrap();
+        let p = &d.project.bin[0].path;
+        assert!(p.starts_with(out.join("song_files")) && std::fs::read(p).unwrap() == b"film", "{p:?}");
+        // still there once the song is somewhere else, and not something to clean up
+        let new = out.join("moved");
+        std::fs::create_dir_all(&new).unwrap();
+        for n in ["song.karvus", "song_files"] {
+            std::fs::rename(out.join(n), new.join(n)).unwrap();
+        }
+        let song = new.join("song.karvus");
+        assert!(missing(&song).unwrap().is_empty());
+        assert!(!crate::daw::cleanup::scan(Some(&song)).iter().any(|i| i.path.starts_with(&new)));
+        load(&mut d, &song).unwrap();
+        assert!(d.project.bin[0].path.starts_with(&new));
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
     #[test]
     fn project_files_stay_in_their_folder() {
         let dir = Path::new("proj_files");

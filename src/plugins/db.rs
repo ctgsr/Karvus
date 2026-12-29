@@ -27,6 +27,13 @@ fn own() -> Vec<Entry> {
     super::builtin::all().map(|d| Entry { r: super::builtin::plugin_ref(&d), vendor: "Karvus".into(), category: format!("built-in {}", d.category), instrument: Some(d.instrument) }).collect()
 }
 
+static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Is `known` all there is? (Not before the first scan is through.)
+pub fn is_ready() -> bool {
+    READY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Every plugin found, Karvus's own first (only those before the first scan).
 pub fn known() -> std::sync::Arc<Vec<Entry>> {
     KNOWN.lock().clone()
@@ -223,6 +230,7 @@ impl PluginDb {
             *KNOWN.lock() = std::sync::Arc::new(all.clone());
             self.entries = all;
         }
+        READY.store(!s.running && s.generation > 0, std::sync::atomic::Ordering::Relaxed);
         &self.entries
     }
 

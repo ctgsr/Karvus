@@ -54,7 +54,7 @@ pub fn scan(project: Option<&Path>) -> Vec<Item> {
             strings(&v, &mut used);
             let dir = super::file::files_dir(p);
             if let Ok(rd) = std::fs::read_dir(&dir) {
-                let mut v: Vec<_> = rd.flatten().map(|e| e.path()).filter(|f| f.file_name().is_some_and(|n| !used.contains(&*n.to_string_lossy()))).collect();
+                let mut v: Vec<_> = rd.flatten().map(|e| e.path()).filter(|f| f.file_name().is_some_and(|n| !used.contains(&*n.to_string_lossy())) && !(f.ends_with(crate::collab::kept::BESIDE) && used.iter().any(|u| crate::collab::kept::beside(Path::new(u)).is_some()))).collect();
                 v.sort();
                 for f in v {
                     let label = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

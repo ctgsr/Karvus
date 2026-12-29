@@ -21,12 +21,13 @@ pub enum Tab {
     Models,
     Editor,
     Shortcuts,
+    Nostr,
     Sharing,
     Tutorials,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 11] = [Tab::General, Tab::Appearance, Tab::Audio, Tab::Midi, Tab::Plugins, Tab::Video, Tab::Models, Tab::Editor, Tab::Shortcuts, Tab::Sharing, Tab::Tutorials];
+    pub const ALL: [Tab; 12] = [Tab::General, Tab::Appearance, Tab::Audio, Tab::Midi, Tab::Plugins, Tab::Video, Tab::Models, Tab::Editor, Tab::Shortcuts, Tab::Nostr, Tab::Sharing, Tab::Tutorials];
     pub fn name(self) -> &'static str {
         match self {
             Tab::General => "General",
@@ -38,6 +39,7 @@ impl Tab {
             Tab::Models => "Models",
             Tab::Editor => "Sample editor",
             Tab::Shortcuts => "Shortcuts",
+            Tab::Nostr => "Nostr",
             Tab::Sharing => "Sharing",
             Tab::Tutorials => "Tutorials",
         }
@@ -53,7 +55,8 @@ impl Tab {
             Tab::Models => "Downloads for Convert to MIDI and Separate stems",
             Tab::Editor => "Exporting and listening in the sample editor",
             Tab::Shortcuts => "Change any key",
-            Tab::Sharing => "Posting renders on Nostr, multiplayer, and assistants that work on your project",
+            Tab::Nostr => "Your accounts and profile, and where posts go",
+            Tab::Sharing => "Multiplayer, and assistants that work on your project",
             Tab::Tutorials => "Short guides to every part of Karvus",
         }
     }
@@ -165,6 +168,7 @@ fn page(app: &mut App, ui: &mut Ui) {
                 card(ui, |ui| crate::ui::shortcuts::editor(ui, &mut app.prefs));
                 editor_mouse(ui);
             }
+            Tab::Nostr => nostr(app, ui),
             Tab::Sharing => sharing(app, ui),
             Tab::Tutorials => super::tutorial::list(app, ui),
         }
@@ -303,7 +307,7 @@ fn transcription(app: &mut App, ui: &mut Ui) {
                 }
                 if ui.button("Open folder").clicked() {
                     let _ = std::fs::create_dir_all(&cur);
-                    let _ = std::process::Command::new("xdg-open").arg(&cur).spawn();
+                    let _ = crate::platform::show_in_file_manager(&cur);
                 }
             });
         });
@@ -638,12 +642,21 @@ fn video(app: &mut App, ui: &mut Ui) {
     });
 }
 
-fn sharing(app: &mut App, ui: &mut Ui) {
-    section(ui, "Nostr sharing");
-    card(ui, |ui| crate::ui::daw::share::settings_section(app, ui));
+fn nostr(app: &mut App, ui: &mut Ui) {
+    use crate::ui::daw::{profile, share};
+    section(ui, "Accounts");
+    card(ui, |ui| share::settings_accounts(app, ui));
+    section(ui, "Profile");
+    card(ui, |ui| profile::section(app, ui));
+    section(ui, "Servers and relays");
+    card(ui, |ui| share::destinations_body(app, ui));
+    section(ui, "Posting renders");
+    card(ui, |ui| share::settings_posts(app, ui));
+}
 
+fn sharing(app: &mut App, ui: &mut Ui) {
     section(ui, "Multiplayer");
-    card(ui, |ui| crate::ui::daw::multiplayer::settings(&mut app.prefs, ui));
+    card(ui, |ui| crate::ui::daw::multiplayer::settings(&mut app.daw, &mut app.prefs, ui));
 
     section(ui, "Assistants (MCP)");
     card(ui, |ui| {

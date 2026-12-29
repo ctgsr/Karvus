@@ -255,7 +255,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     ui.label(RichText::new(format!("Saved {}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())).color(pal::good())).hint(p.display().to_string());
                     if ui.small_button("Open folder").clicked() {
                         if let Some(dir) = if p.is_dir() { Some(p.as_path()) } else { p.parent() } {
-                            let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+                            let _ = crate::platform::show_in_file_manager(dir);
                         }
                     }
                     if !p.is_dir() && ui.small_button("Share on Nostr…").hint("Upload this render and post it on Nostr").clicked() {

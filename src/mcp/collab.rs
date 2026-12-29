@@ -21,8 +21,8 @@ pub fn session(c: &mut Ctx, _: &Value) -> Result<Value> {
         "sounds_on_the_way": l.waiting(c.daw),
         "people": people,
         "waiting_at_the_door": l.knocks.iter().map(|k| &k.name).collect::<Vec<_>>(),
-        "bin": l.bin.iter().map(|b| json!({ "name": b.name, "bytes": b.size, "from": b.who, "file": l.store.file(&b.file).and_then(|_| l.named(&b.file, &b.name)) })).collect::<Vec<_>>(),
+        "bin": l.bin.iter().map(|b| json!({ "name": b.name, "bytes": b.size, "from": b.who, "file": l.store.file(&b.file) })).collect::<Vec<_>>(),
         "folders": l.folders.iter().map(|f| json!({ "name": f.name, "from": f.who })).collect::<Vec<_>>(),
-        "chat": l.chat.iter().map(|m| json!({ "from": m.name, "text": m.text, "time": m.at })).collect::<Vec<_>>(),
+        "chat": l.chat.iter().map(|m| json!({ "from": m.name, "what": format!("{:?}", m.what).to_lowercase(), "files": m.files.iter().filter_map(|f| l.bin.iter().find(|b| b.file == *f)).map(|b| &b.name).collect::<Vec<_>>(), "text": m.text, "time": m.at })).collect::<Vec<_>>(),
     }))
 }

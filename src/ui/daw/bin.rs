@@ -65,6 +65,8 @@ enum Act {
     ToSampler(PathBuf),
     Find(PathBuf),
     Preview(PathBuf),
+    /// With the people in the multiplayer session.
+    Share(Vec<PathBuf>),
 }
 
 pub fn view(app: &mut App, ui: &mut Ui) {
@@ -85,7 +87,9 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             app.daw.status = Some(format!("{n} file{} gathered into the bin", if n == 1 { "" } else { "s" }));
         }
     });
+    super::multiplayer::in_the_bin(&mut app.daw, ui);
     ui.add(egui::TextEdit::singleline(&mut app.daw.inspector.bin_filter).hint_text("filter…").desired_width(f32::INFINITY));
+    let can_share = super::multiplayer::can_share(&app.daw);
     let d = &app.daw;
     let f = d.inspector.bin_filter.to_lowercase();
     let mut folders: Vec<String> = d.project.bin.iter().map(|b| b.folder.clone()).collect();
@@ -93,6 +97,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     folders.dedup();
     let items: Vec<BinItem> = d.project.bin.clone();
     let has_sampler = d.selected_track.and_then(|t| d.project.track(t)).is_some_and(|t| t.instruments.iter().any(|s| s.sampler().is_some()));
+    let mut share: Option<Vec<PathBuf>> = None;
     let rect = egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -106,13 +111,18 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 }
                 let mut body = |ui: &mut Ui| {
                     for b in shown.iter() {
-                        item(ui, b, &folders, has_sampler, &mut act);
+                        item(ui, b, &folders, has_sampler, can_share, &mut act);
                     }
                 };
                 if folder.is_empty() {
                     body(ui);
                 } else {
-                    egui::CollapsingHeader::new(RichText::new(folder).color(pal::warn())).id_salt(("bin_folder", folder)).default_open(true).show(ui, |ui| body(ui));
+                    egui::CollapsingHeader::new(RichText::new(folder).color(pal::warn())).id_salt(("bin_folder", folder)).default_open(true).show(ui, |ui| body(ui)).header_response.context_menu(|ui| {
+                        if can_share && ui.button("Share all of it with the session").clicked() {
+                            share = Some(shown.iter().map(|b| b.path.clone()).collect());
+                            ui.close();
+                        }
+                    });
                 }
             }
             ui.allocate_space(egui::vec2(ui.available_width(), 40.0));
@@ -126,6 +136,13 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             add(app, &[p], "");
         }
     }
+    // (and from outside)
+    let os = super::dropped_on(ui, rect);
+    if !os.is_empty() {
+        let n = add(app, &os, "");
+        app.daw.status = Some(format!("{n} file{} added to the bin", if n == 1 { "" } else { "s" }));
+    }
+    let act = share.map(Act::Share).or(act);
     let d = &mut app.daw;
     match act {
         Some(Act::Remove(id)) => {
@@ -165,12 +182,13 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 Err(e) => d.status = Some(format!("Could not open {}: {e}", p.display())),
             }
         }
+        Some(Act::Share(p)) => super::multiplayer::share(d, &p, ui.ctx()),
         Some(Act::Find(p)) => crate::ui::finder::open_file(app, p),
         None => {}
     }
 }
 
-fn item(ui: &mut Ui, b: &BinItem, folders: &[String], has_sampler: bool, act: &mut Option<Act>) {
+fn item(ui: &mut Ui, b: &BinItem, folders: &[String], has_sampler: bool, can_share: bool, act: &mut Option<Act>) {
     let video = crate::video::is_video(&b.path) || crate::video::is_image(&b.path);
     let missing = !crate::platform::is_project_file(&b.path);
     let col = if missing { pal::warn() } else if video { pal::target() } else { pal::wave() };
@@ -211,6 +229,10 @@ fn item(ui: &mut Ui, b: &BinItem, folders: &[String], has_sampler: bool, act: &m
                 *act = Some(Act::Find(b.path.clone()));
                 ui.close();
             }
+        }
+        if can_share && !missing && ui.button("Share with the session").hint("Everyone in the multiplayer session gets a copy").clicked() {
+            *act = Some(Act::Share(vec![b.path.clone()]));
+            ui.close();
         }
         ui.menu_button("Move to folder", |ui| {
             for f in folders {

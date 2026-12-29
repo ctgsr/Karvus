@@ -433,7 +433,7 @@ fn lanes(d: &mut DawState, ui: &mut Ui) {
         let (rect, _) = ui.allocate_exact_size(vec2(w, LANE_H), Sense::hover());
         let header = Rect::from_min_size(rect.min, vec2(HEADER_W, rect.height()));
         let env = Rect::from_min_max(pos2(rect.left() + HEADER_W + 4.0, rect.top()), rect.max);
-        let view = LaneView { view_beat: d.auto_ui.view_beat, px_per_beat: d.auto_ui.px_per_beat, snap: d.auto_ui.snap, own_wheel: true };
+        let view = LaneView { view_beat: d.auto_ui.view_beat, px_per_beat: d.auto_ui.px_per_beat, snap: d.auto_ui.snap, own_wheel: true, veil: 1.0 };
         if lane(d, ui, id, header, env, view) {
             remove = Some(id);
         }
@@ -454,6 +454,8 @@ pub struct LaneView {
     pub snap: f64,
     /// The lane zooms / scrolls the window's view with the wheel (the arrangement does its own).
     pub own_wheel: bool,
+    /// How much of the lane's ground covers the picture behind it (`backdrop::draw`).
+    pub veil: f32,
 }
 
 /// Height of the clips' header strip.
@@ -734,7 +736,7 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, header: Rect, env: Rect, vie
     }
     // draw
     let p = ui.painter_at(env);
-    p.rect_filled(env, cr(4.0), pal::graph());
+    p.rect_filled(env, cr(4.0), pal::graph().gamma_multiply(view.veil));
     let tempo = d.project.tempo();
     let first = vb.floor() as i64;
     let last = beat_of(env.right()).ceil() as i64;
@@ -1385,7 +1387,7 @@ mod tests {
         let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(700.0, LANE_H));
         let header = Rect::from_min_size(r.min, vec2(HEADER_W, r.height()));
         let env = Rect::from_min_max(pos2(r.left() + HEADER_W + 4.0, r.top()), r.max);
-        let view = LaneView { view_beat: d.auto_ui.view_beat, px_per_beat: d.auto_ui.px_per_beat, snap: d.auto_ui.snap, own_wheel: true };
+        let view = LaneView { view_beat: d.auto_ui.view_beat, px_per_beat: d.auto_ui.px_per_beat, snap: d.auto_ui.snap, own_wheel: true, veil: 1.0 };
         let _ = ctx.run_ui(input, |ui| {
             lane(d, ui, id, header, env, view);
         });

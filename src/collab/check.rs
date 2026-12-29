@@ -14,13 +14,13 @@ use std::time::{Duration, Instant};
 const NAME: &str = "Renamed by the guest";
 
 fn config(name: &str) -> Config {
-    Config { name: name.into(), relays: Relays::None, nostr: Vec::new(), max_file: 1 << 30, room: 1 << 32, ask_above: 1 << 28, wake: Arc::new(|| {}) }
+    Config { common_plugins: true, name: name.into(), relays: Relays::None, nostr: Vec::new(), max_file: 1 << 30, room: 1 << 32, ask_above: 1 << 28, face: String::new(), plugins: Default::default(), to_bin: true, pointer: true, wake: Arc::new(|| {}) }
 }
 
 /// Host the project, ask in whoever left their key in `dir`, and open the door.
 pub fn host(d: &mut DawState, dir: &Path) {
     if d.collab.is_none() {
-        let l = Keys::generate().and_then(|k| Live::host(d, Arc::new(k), config("Host"), dir.join("host")));
+        let l = Keys::generate().and_then(|k| Live::host(d, Arc::new(k), config("Host"), dir.join("host/s")));
         match l {
             Ok(l) => d.collab = Some(Box::new(l)),
             Err(e) => eprintln!("can't host: {e:#}"),
@@ -97,7 +97,7 @@ pub fn run(args: &[String]) -> Result<()> {
         !code.is_empty()
     })?;
     let inv = live::open_invite(&keys, &live::read_code(&code)?)?.1;
-    d.collab = Some(Box::new(Live::join(inv, keys, config("Mika"), dir.join("guest"))?));
+    d.collab = Some(Box::new(Live::join(inv, keys, config("Mika"), dir.join("guest/s"))?));
     wait(&mut d, "let in", |d| d.in_session())?;
     wait(&mut d, "every sound", |d| d.collab.as_ref().is_some_and(|c| c.waiting(d) == 0))?;
     println!("the song has {} tracks and {} clips", d.project.tracks.len(), d.project.tracks.iter().map(|t| t.clips.len()).sum::<usize>());
@@ -118,7 +118,18 @@ pub fn run(args: &[String]) -> Result<()> {
     d.selected_clip = d.project.tracks.iter().flat_map(|t| &t.clips).nth(1).map(|c| c.id);
     if std::env::var_os("KARVUS_STAY").is_some() {
         println!("staying until stopped");
+        d.seek_beat(9.0);
+        if let Some(c) = &mut d.collab {
+            c.say("the drop at @3.2 needs more kick");
+            // (someone without any plugins but Karvus's own)
+            c.tell(super::proto::ToHost::Plugins(Vec::new()));
+            c.typing = Some(Instant::now());
+        }
         loop {
+            let at = d.selected_track.map(|t| (6.0, t, 0.4));
+            if let Some(c) = &mut d.collab {
+                c.pointer = at;
+            }
             d.collab_tick(false);
             std::thread::sleep(Duration::from_millis(5));
             ensure!(d.collab.is_some(), "{:?}", d.status);

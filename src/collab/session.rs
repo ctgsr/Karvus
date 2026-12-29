@@ -50,6 +50,14 @@ pub struct Guest {
     chat: Limit,
     moves: Limit,
     other: Limit,
+    /// The last of their edits that was looked at.
+    last: u64,
+}
+
+/// Someone who was here before: they keep their number, so their files and colour stay theirs.
+struct Past {
+    id: u32,
+    last: u64,
 }
 
 /// To whom an answer goes.
@@ -66,8 +74,18 @@ pub struct Host {
     pub seq: u64,
     pub me: Person,
     pub guests: BTreeMap<u32, Guest>,
+    /// Where the host is.
+    pub here: Here,
     pub chat: VecDeque<Line>,
+    lines: u64,
+    /// Pictures of people (base64, checked).
+    faces: BTreeMap<u32, String>,
+    /// The plugins each has.
+    plugins: BTreeMap<u32, Vec<u64>>,
+    past: BTreeMap<String, Past>,
     pub bin: Vec<BinFile>,
+    /// What files are called, for those who get them.
+    names: BTreeMap<String, String>,
     pub folders: Vec<Folder>,
     pub rendered: Vec<Rendered>,
     pub max_file: u64,
@@ -88,7 +106,7 @@ impl Host {
         if size > MAX_SONG {
             bail!("the song is too large to share");
         }
-        Ok(Self { title, song, seq: 0, me, guests: BTreeMap::new(), chat: VecDeque::new(), bin: Vec::new(), folders: Vec::new(), rendered: Vec::new(), max_file, check, next_person: 1, next_range: first_range + 1, size, out: Vec::new(), hashed: 0 })
+        Ok(Self { title, song, seq: 0, me, guests: BTreeMap::new(), here: Here::default(), chat: VecDeque::new(), lines: 0, faces: BTreeMap::new(), plugins: BTreeMap::new(), past: BTreeMap::new(), bin: Vec::new(), names: BTreeMap::new(), folders: Vec::new(), rendered: Vec::new(), max_file, check, next_person: 1, next_range: first_range + 1, size, out: Vec::new(), hashed: 0 })
     }
 
     pub fn people(&self) -> Vec<Person> {
@@ -101,27 +119,54 @@ impl Host {
 
     /// Someone the host has said yes to. Returns their number.
     pub fn join(&mut self, name: &str, npub: &str, role: Role) -> Result<u32> {
-        if self.guests.len() + 1 >= MAX_PEOPLE {
-            bail!("the session is full");
-        }
-        let id = self.next_person;
-        self.next_person += 1;
+        let (id, last) = match self.past.get(npub) {
+            Some(p) if !self.guests.contains_key(&p.id) => (p.id, p.last),
+            _ => {
+                self.next_person += 1;
+                (self.next_person - 1, 0)
+            }
+        };
+        self.past.insert(npub.into(), Past { id, last });
         let person = Person { id, name: clean_name(name), npub: npub.into(), role };
-        self.guests.insert(id, Guest { person, here: Here::default(), edits: Limit::new(200.0, 40.0), chat: Limit::new(10.0, 0.5), moves: Limit::new(60.0, 30.0), other: Limit::new(100.0, 5.0) });
+        self.guests.insert(id, Guest { person, here: Here::default(), edits: Limit::new(200.0, 40.0), chat: Limit::new(10.0, 0.5), moves: Limit::new(60.0, 30.0), other: Limit::new(100.0, 5.0), last });
         let range = self.next_range;
         self.next_range += 1;
-        self.out.push((To::One(id), ToGuest::Welcome { you: id, range, title: self.title.clone(), seq: self.seq, song: self.song.clone(), chat: self.chat.iter().cloned().collect(), max_file: self.max_file }));
+        // (first, as the song's files get their places here when it is opened)
+        let names: Vec<_> = self.names.iter().map(|(f, n)| (f.clone(), n.clone())).collect();
+        self.out.push((To::One(id), ToGuest::Names(names)));
+        self.out.push((To::One(id), ToGuest::Welcome { you: id, range, title: self.title.clone(), seq: self.seq, song: self.song.clone(), chat: self.chat.iter().cloned().collect(), max_file: self.max_file, last }));
         self.out.push((To::One(id), ToGuest::Bin(self.bin.clone())));
         self.out.push((To::One(id), ToGuest::Folders(self.folders.clone())));
         self.out.push((To::One(id), ToGuest::Rendered(self.rendered.clone())));
         self.out.push((To::All, ToGuest::People(self.people())));
+        // where everyone is, and what they look like
+        self.out.push((To::One(id), ToGuest::Here { who: 0, here: self.here.clone() }));
+        for (w, g) in self.guests.iter().filter(|(w, _)| **w != id) {
+            self.out.push((To::One(id), ToGuest::Here { who: *w, here: g.here.clone() }));
+        }
+        let there: Vec<u32> = self.people().iter().map(|p| p.id).collect();
+        for (w, f) in self.faces.iter().filter(|(w, _)| there.contains(w)) {
+            self.out.push((To::One(id), ToGuest::Face { who: *w, face: f.clone() }));
+        }
+        for (w, l) in &self.plugins {
+            self.out.push((To::One(id), ToGuest::Plugins { who: *w, list: l.clone() }));
+        }
+        self.note(id, What::Came, Vec::new());
         Ok(id)
     }
 
     /// Someone is gone, by themselves or put out (then with what they shared).
     pub fn leave(&mut self, who: u32) {
-        if self.guests.remove(&who).is_some() {
+        // (while their name is still known)
+        if self.guests.contains_key(&who) {
+            self.note(who, What::Went, Vec::new());
+        }
+        if let Some(g) = self.guests.remove(&who) {
+            if let Some(p) = self.past.get_mut(&g.person.npub) {
+                p.last = g.last;
+            }
             self.folders.retain(|f| f.who != who);
+            self.plugins.remove(&who);
             self.out.push((To::All, ToGuest::People(self.people())));
             self.out.push((To::All, ToGuest::Folders(self.folders.clone())));
         }
@@ -138,6 +183,9 @@ impl Host {
     pub fn edit(&mut self, by: u32, n: u64, ops: Vec<Op>) -> Result<()> {
         if ops.len() > MAX_OPS {
             bail!("too much at once");
+        }
+        if !ops.iter().all(tree::fits) {
+            bail!("it goes too deep");
         }
         let mut new = self.song.clone();
         let done: Vec<Op> = ops.into_iter().filter(|o| tree::apply(&mut new, o).is_some()).collect();
@@ -163,22 +211,87 @@ impl Host {
         if text.is_empty() {
             return false;
         }
-        let l = Line { who, name: self.name(who), at: now, text };
-        self.chat.push_back(l.clone());
-        if self.chat.len() > KEEP_CHAT {
-            self.chat.pop_front();
-        }
-        self.out.push((To::All, ToGuest::Chat(l)));
+        self.line(Line { n: 0, what: What::Said, files: Vec::new(), who, name: self.name(who), at: now, text });
         true
     }
 
-    pub fn add_file(&mut self, who: u32, f: BinFile) -> bool {
-        if !super::blobs::is_name(&f.file) || f.size > self.max_file || self.bin.len() >= MAX_BIN || self.bin.iter().any(|b| b.file == f.file) {
-            return false;
+    fn line(&mut self, mut l: Line) {
+        if l.n == 0 {
+            self.lines += 1;
+            l.n = self.lines;
+            self.chat.push_back(l.clone());
+            if self.chat.len() > KEEP_CHAT {
+                self.chat.pop_front();
+            }
+        } else if let Some(x) = self.chat.back_mut() {
+            *x = l.clone();
         }
-        self.bin.push(BinFile { name: clean_text(&super::blobs::plain(&f.name), 80), who, ..f });
-        self.out.push((To::All, ToGuest::Bin(self.bin.clone())));
-        true
+        self.out.push((To::All, ToGuest::Chat(l)));
+    }
+
+    /// Something that happened, into the chat. What belongs to the last line goes there, so a
+    /// hundred files, or a connection that comes and goes, don't push the words out.
+    fn note(&mut self, who: u32, what: What, mut files: Vec<String>) {
+        let now = crate::nostr::now();
+        let mut n = 0;
+        if let Some(b) = self.chat.back().filter(|b| b.who == who && b.what != What::Said && now.saturating_sub(b.at) < 120) {
+            let both = [b.what, what];
+            if both == [What::Files; 2] && b.files.len() + files.len() <= MAX_BATCH {
+                files.splice(0..0, b.files.iter().cloned());
+                n = b.n;
+            } else if !both.contains(&What::Files) {
+                n = b.n;
+            }
+        }
+        self.line(Line { n, what, files, who, name: self.name(who), at: now, text: String::new() });
+    }
+
+    pub fn set_face(&mut self, who: u32, f: String) {
+        let f = if face(&f).is_some() { f } else { String::new() };
+        if self.faces.get(&who).map_or("", |f| f) == f {
+            return;
+        }
+        self.faces.insert(who, f.clone());
+        self.out.push((To::All, ToGuest::Face { who, face: f }));
+    }
+
+    pub fn set_plugins(&mut self, who: u32, mut list: Vec<u64>) {
+        list.truncate(super::common::MAX_PLUGINS);
+        self.out.push((To::But(who), ToGuest::Plugins { who, list: list.clone() }));
+        self.plugins.insert(who, list);
+    }
+
+    pub fn add_files(&mut self, who: u32, list: Vec<BinFile>) {
+        let mut new = Vec::new();
+        for f in list.into_iter().take(MAX_BATCH) {
+            if !super::blobs::is_name(&f.file) || f.size > self.max_file || self.bin.len() >= MAX_BIN || self.bin.iter().any(|b| b.file == f.file) {
+                continue;
+            }
+            new.push(f.file.clone());
+            // (two different files of one name can be told apart)
+            let name = clean_text(&super::blobs::plain(&f.name), 80);
+            let name = super::blobs::unique(&name, |n| self.bin.iter().any(|b| b.name.to_lowercase() == n.to_lowercase()));
+            self.bin.push(BinFile { name, who, ..f });
+        }
+        if !new.is_empty() {
+            self.out.push((To::All, ToGuest::Bin(self.bin.clone())));
+            self.note(who, What::Files, new);
+        }
+    }
+
+    /// The first name of each file counts.
+    pub fn add_names(&mut self, who: u32, list: Vec<(String, String)>) {
+        let mut new = Vec::new();
+        for (f, n) in list.into_iter().take(MAX_BATCH) {
+            let n = clean_text(&super::blobs::plain(&n), 80);
+            if super::blobs::is_name(&f) && !n.is_empty() && self.names.len() < MAX_NAMES && !self.names.contains_key(&f) {
+                self.names.insert(f.clone(), n.clone());
+                new.push((f, n));
+            }
+        }
+        if !new.is_empty() {
+            self.out.push((To::But(who), ToGuest::Names(new)));
+        }
     }
 
     /// Take a file off the bin: whoever put it there, or the host.
@@ -217,6 +330,11 @@ impl Host {
                 if !g.edits.take() {
                     bail!("too many edits");
                 }
+                // (sent again after a dropout, though it did arrive)
+                if n <= g.last {
+                    return Ok(());
+                }
+                g.last = n;
                 let r = if g.person.role == Role::Viewer { Err(anyhow::anyhow!("you are here as a viewer")) } else { self.edit(who, n, ops) };
                 if let Err(e) = r {
                     self.out.push((To::One(who), ToGuest::Refused { n, why: format!("{e:#}").chars().take(200).collect() }));
@@ -245,10 +363,30 @@ impl Host {
                     bail!("too many files at once");
                 }
                 if g.person.role == Role::Editor {
-                    self.add_file(who, f);
+                    self.add_files(who, f);
                 }
             }
             ToHost::Unbin(f) => self.remove_file(who, &f),
+            ToHost::Names(l) => {
+                if !g.other.take() {
+                    bail!("too many names at once");
+                }
+                if g.person.role == Role::Editor {
+                    self.add_names(who, l);
+                }
+            }
+            ToHost::Plugins(l) => {
+                if !g.other.take() {
+                    bail!("too many lists of plugins");
+                }
+                self.set_plugins(who, l);
+            }
+            ToHost::Face(f) => {
+                if !g.other.take() {
+                    bail!("too many pictures");
+                }
+                self.set_face(who, f);
+            }
             ToHost::Rendered(r) => {
                 if !g.other.take() {
                     bail!("too many files at once");
@@ -318,10 +456,11 @@ impl Sync {
         !tree::same(&self.adopted, &self.shown)
     }
 
-    /// The project was made what `shown` says, and looks like `raw` now.
-    pub fn caught_up(&mut self, raw: Node) {
-        self.adopted = self.shown.clone();
-        self.base = Some(tree::align(&self.shown, Arc::new(raw)));
+    /// The project was made what `song` says (what `shown` was then: more may have come in
+    /// since), and looks like `raw` now.
+    pub fn caught_up(&mut self, song: Arc<Node>, raw: Node) {
+        self.base = Some(tree::align(&song, Arc::new(raw)));
+        self.adopted = song;
     }
 
     /// The project looks like `raw`: what I changed since the last time, to be sent.
@@ -412,6 +551,9 @@ impl Sync {
         if seq != self.seq + 1 {
             bail!("an edit is missing");
         }
+        if !ops.iter().all(tree::fits) {
+            bail!("it goes too deep");
+        }
         self.seq = seq;
         for o in ops {
             tree::apply(&mut self.confirmed, o);
@@ -433,6 +575,12 @@ impl Sync {
         self.seq = seq;
         self.confirmed = song;
         self.replay();
+    }
+
+    /// The host has looked at my edits up to number `last`: they needn't be sent again.
+    pub fn seen(&mut self, last: u64) {
+        self.pending.retain(|p| p.0 > last);
+        self.n = self.n.max(last);
     }
 
     pub fn unsent(&self) -> Vec<ToHost> {
@@ -478,8 +626,9 @@ mod tests {
         }
         fn adopt(&mut self) {
             if self.s.behind() {
-                self.doc = self.s.shown().to_json();
-                self.s.caught_up(Node::from_json(self.doc.clone()));
+                let song = self.s.shown().clone();
+                self.doc = song.to_json();
+                self.s.caught_up(song, Node::from_json(self.doc.clone()));
             }
         }
         fn hear(&mut self) {
@@ -494,7 +643,7 @@ mod tests {
 
     fn join(h: &mut Host, role: Role) -> P {
         let id = h.join("x", "npub", role).unwrap();
-        let ToGuest::Welcome { you, range, seq, song, .. } = h.out.iter().find(|(to, _)| *to == To::One(id)).unwrap().1.clone() else { panic!() };
+        let ToGuest::Welcome { you, range, seq, song, .. } = h.out.iter().find(|(to, m)| *to == To::One(id) && matches!(m, ToGuest::Welcome { .. })).unwrap().1.clone() else { panic!() };
         let doc = song.to_json();
         h.out.clear();
         P { s: Sync::new(you, role, seq, song.clone(), Some(song)), doc, next: range << 40, inbox: VecDeque::new(), up: VecDeque::new() }
@@ -606,7 +755,7 @@ mod tests {
         // nor files, folders or renders
         let file = format!("{}.wav", "a".repeat(64));
         for who in [1, 2] {
-            h.hear(who, ToHost::Bin(BinFile { file: file.clone(), name: "x.wav".into(), size: 1, who }), 0).unwrap();
+            h.hear(who, ToHost::Bin(vec![BinFile { file: file.clone(), name: "x.wav".into(), size: 1, who }]), 0).unwrap();
             h.hear(who, ToHost::Folders(vec![Folder { who, id: 1, name: "x".into() }]), 0).unwrap();
             h.hear(who, ToHost::Rendered(Rendered { track: 1, file: file.clone(), who }), 0).unwrap();
             assert_eq!([h.bin.len(), h.folders.len(), h.rendered.len()], [who as usize - 1; 3]);
@@ -634,15 +783,24 @@ mod tests {
         let e = (0..2000).find_map(|n| h.hear(1, ToHost::Edit { n, ops: vec![] }, 0).err());
         assert!(e.is_some());
         assert!(h.hear(9, ToHost::Again, 0).is_err(), "someone who isn't there");
-        for _ in 0..MAX_PEOPLE - 2 {
-            h.join("b", "n", Role::Editor).unwrap();
+        // as many people as like to come
+        for i in 0..150 {
+            h.join("b", &format!("n{i}"), Role::Editor).unwrap();
         }
-        assert!(h.join("c", "n", Role::Editor).is_err());
+        assert_eq!(h.people().len(), 152);
         for i in 0..KEEP_CHAT * 2 {
             h.say(0, &format!("{i}"), 0);
         }
         assert_eq!(h.chat.len(), KEEP_CHAT);
-        assert!(!h.add_file(1, BinFile { file: "../x.wav".into(), name: "x".into(), size: 1, who: 0 }));
+        h.add_files(1, vec![BinFile { file: "../x.wav".into(), name: "x".into(), size: 1, who: 0 }]);
+        assert!(h.bin.is_empty());
+        // different files of one name
+        let file = |c: &str| format!("{}.wav", c.repeat(64));
+        h.add_files(1, ["a", "b", "c"].map(|c| BinFile { file: file(c), name: if c == "b" { "Kick.wav" } else { "kick.wav" }.into(), size: 1, who: 0 }).to_vec());
+        assert_eq!(h.bin.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["kick.wav", "Kick (2).wav", "kick (3).wav"]);
+        h.out.clear();
+        h.add_names(1, vec![(file("a"), "../snare".into()), (file("a"), "again".into()), ("../x.wav".into(), "x".into())]);
+        assert!(matches!(&h.out[..], [(To::But(1), ToGuest::Names(l))] if *l == [(file("a"), "snare".to_string())]), "{:?}", h.out);
     }
 
     #[test]
@@ -650,10 +808,69 @@ mod tests {
         let mut h = host(json!({}), any);
         h.join("Mika\u{202E}\n", "n", Role::Viewer).unwrap();
         h.hear(1, ToHost::Say(format!("  a\u{202E}b\u{0}\u{1b}[31mc\nd{}", "x".repeat(5000))), 7).unwrap();
-        let l = &h.chat[0];
+        let l = h.chat.iter().find(|l| l.what == What::Said).unwrap();
         assert_eq!((l.who, l.name.as_str(), l.at, l.text.chars().count()), (1, "Mika", 7, MAX_CHAT));
         assert!(l.text.starts_with("ab[31mc\nd"));
         assert!(!h.say(1, " \n\u{200B} ", 0), "nothing to say");
+    }
+
+    /// Many files are one line, and so is a connection that comes and goes.
+    #[test]
+    fn what_happens_is_in_the_chat() {
+        let mut h = host(json!({}), any);
+        let f = |i: usize| BinFile { file: format!("{i:064x}.wav"), name: "../k.wav".into(), size: 1, who: 9 };
+        h.set_face(0, "nonsense".into());
+        let id = h.join("key", "Mika", Role::Editor).unwrap();
+        h.hear(id, ToHost::Bin((0..200).map(f).collect()), 0).unwrap();
+        h.hear(id, ToHost::Bin((150..260).map(f).collect()), 0).unwrap();
+        let l: Vec<_> = h.chat.iter().map(|l| (l.what, l.files.len())).collect();
+        assert_eq!(l, [(What::Came, 0), (What::Files, 260)]);
+        assert!(h.bin.len() == 260 && h.bin.iter().all(|b| b.who == id && !b.name.contains('/')));
+        // back again: the same number, so the files are still theirs
+        for _ in 0..5 {
+            h.leave(id);
+            assert_eq!(h.join("key", "Mika", Role::Editor).unwrap(), id);
+        }
+        assert_eq!(h.chat.len(), 3);
+        assert_ne!(h.join("other", "Kim", Role::Editor).unwrap(), id);
+        h.hear(id, ToHost::Unbin(f(3).file), 0).unwrap();
+        assert_eq!(h.bin.len(), 259);
+    }
+
+    /// What comes in while the project is being made what the song says isn't forgotten.
+    #[test]
+    fn changes_while_catching_up() {
+        let mut h = host(json!({"x": 1}), any);
+        let mut s = Sync::new(1, Role::Editor, 0, h.song.clone(), Some(h.song.clone()));
+        let put = |v: i32| vec![Op::Put { p: vec![tree::Key::Field("x".into())], v: t(json!(v)), at: None }];
+        h.edit(0, 1, put(2)).unwrap();
+        s.restart(h.seq, h.song.clone());
+        let taken = s.shown().clone();
+        h.edit(0, 2, put(3)).unwrap();
+        s.restart(h.seq, h.song.clone());
+        s.caught_up(taken, (*t(json!({"x": 2}))).clone());
+        assert!(s.behind(), "3 is still to be put in");
+        assert!(s.local((*t(json!({"x": 2}))).clone()).is_none(), "and is no edit of mine");
+        let taken = s.shown().clone();
+        s.caught_up(taken, (*t(json!({"x": 3}))).clone());
+        assert!(!s.behind());
+    }
+
+    /// An edit whose answer was lost is sent again, and counted once.
+    #[test]
+    fn edits_count_once() {
+        let mut h = host(json!({"x": 1}), any);
+        let id = h.join("key", "Mika", Role::Editor).unwrap();
+        let e = |n, v: i32| ToHost::Edit { n, ops: vec![Op::Put { p: vec![tree::Key::Field("x".into())], v: t(json!(v)), at: None }] };
+        h.hear(id, e(1, 2), 0).unwrap();
+        h.edit(0, 1, vec![Op::Put { p: vec![tree::Key::Field("x".into())], v: t(json!(3)), at: None }]).unwrap();
+        h.leave(id);
+        h.join("key", "Mika", Role::Editor).unwrap();
+        assert!(h.out.iter().any(|(_, m)| matches!(m, ToGuest::Welcome { last: 1, .. })));
+        h.hear(id, e(1, 2), 0).unwrap();
+        assert_eq!(h.song.to_json()["x"], 3);
+        h.hear(id, e(2, 4), 0).unwrap();
+        assert_eq!(h.song.to_json()["x"], 4);
     }
 
     #[test]

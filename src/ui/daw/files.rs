@@ -159,6 +159,8 @@ enum Act {
     NewSamplerTrack(PathBuf),
     ToEditor(PathBuf),
     ToBin(PathBuf),
+    /// With the people in the multiplayer session.
+    Share(PathBuf),
     Find(PathBuf),
     Reveal(PathBuf),
     CopyPath(PathBuf),
@@ -267,6 +269,7 @@ pub fn selected_sampler(d: &crate::daw::DawState) -> Option<(u64, u64, usize)> {
 pub fn view(app: &mut App, ui: &mut Ui) {
     let selected = selected_sampler(&app.daw);
     let track = app.daw.selected_track.and_then(|t| app.daw.project.track(t)).map(|t| t.name.clone());
+    let can_share = super::multiplayer::can_share(&app.daw);
     let inst = app.daw.selected_track.and_then(|t| app.daw.project.track(t)).filter(|t| t.kind == crate::daw::project::TrackKind::Instrument).map(|t| (t.id, t.name.clone()));
     let samplers = sampler_spots(&app.daw);
     let audio_tracks: Vec<(u64, String)> = app.daw.project.tracks.iter().filter(|t| t.kind == crate::daw::project::TrackKind::Audio).map(|t| (t.id, t.name.clone())).collect();
@@ -482,6 +485,9 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     } else if ui.button("Add to places").hint("Keep it in the Places menu").clicked() {
                         chosen = Some(Act::Place(path.clone(), true));
                     }
+                    if can_share && ui.button("Share with the session…").hint("The others can look into it and get sounds, videos and pictures out of it").clicked() {
+                        chosen = Some(Act::Share(path.clone()));
+                    }
                 } else if is_project(path) {
                     if ui.button("Open project").clicked() {
                         chosen = Some(Act::OpenProject(path.clone()));
@@ -536,6 +542,9 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     }
                     if ui.button("Add to the project bin").clicked() {
                         chosen = Some(Act::ToBin(path.clone()));
+                    }
+                    if can_share && ui.button("Share with the session").hint("Everyone in the multiplayer session gets a copy").clicked() {
+                        chosen = Some(Act::Share(path.clone()));
                     }
                     if !picture && ui.button("Find sounds in this file…").hint("Look through it for drums, notes and noises to sample").clicked() {
                         chosen = Some(Act::Find(path.clone()));
@@ -704,6 +713,7 @@ fn run(app: &mut App, ui: &mut Ui, a: Act) {
                 app.daw.status = Some("Added to the project bin".into());
             }
         }
+        Act::Share(p) => super::multiplayer::share(&mut app.daw, &[p], ui.ctx()),
         Act::Find(p) => crate::ui::finder::open_file(app, p),
         Act::Reveal(p) => {
             if let Err(e) = crate::platform::show_in_file_manager(&p) {

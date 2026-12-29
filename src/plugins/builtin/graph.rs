@@ -568,6 +568,13 @@ pub struct GraphFile {
     names: Vec<String>,
 }
 
+impl GraphFile {
+    /// Its effects, as the loader reads them.
+    pub fn effects_mut(&mut self) -> impl Iterator<Item = &mut ChainFx> {
+        self.nodes.iter_mut().filter_map(|n| n.fx.as_mut())
+    }
+}
+
 impl Graph {
     pub fn save(&self) -> GraphFile {
         let nodes = self

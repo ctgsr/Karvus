@@ -265,6 +265,8 @@ fn page(app: &mut App, ui: &mut Ui) {
     app.daw.project.video.film.enter(None);
     super::daw::windows(app, ui);
     super::daw::share::window(app, ui);
+    super::daw::multiplayer::toasts(app, ui);
+    super::daw::who::window(app, ui);
     super::daw::cleanup_window(app, ui);
     // files dropped from outside go in at the playhead (or where they fall on the timeline)
     let files: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
