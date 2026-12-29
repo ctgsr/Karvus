@@ -1,0 +1,1126 @@
+//! The project as a shared song (`collab::tree`) and back. It is what a project file holds,
+//! with ids in place of positions, each pattern's notes once, sounds and videos by their
+//! content, plugins by what they are, and nothing that is only about this computer: no paths,
+//! no loop, no recording or render settings.
+
+use super::*;
+use crate::collab::blobs::{self, Store};
+use crate::collab::tree::{self, Node};
+use crate::plugins::builtin::{self, graph, sfplayer};
+use crate::plugins::missing::Missing as NotHere;
+use anyhow::bail;
+use base64::Engine as _;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
+use std::time::{Duration, Instant};
+
+/// Largest state of a plugin that is shared.
+const MAX_STATE: usize = 8 << 20;
+const MAX_TRACKS: usize = 4096;
+const MAX_ROWS: usize = 1000;
+/// Fields that stay on this computer, with what stands in for them.
+const OWN: [(&str, fn() -> Value); 5] = [("loop_on", || false.into()), ("loop_start", || 0.0.into()), ("loop_end", || 0.0.into()), ("metronome", || false.into()), ("render", || json!({}))];
+const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+/// A plugin's settings.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Dev {
+    /// Karvus's own devices: parameters by name, their data (hex), a SoundFont, a graph.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    params: BTreeMap<String, f32>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    data: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    font: Option<(PathBuf, u16, u16)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    graph: Option<Value>,
+    /// Others: their state (base64), or the parameters of one without.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<Arc<str>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    values: Vec<f64>,
+}
+
+/// What sounds and plugins are called in the shared song, while it is written.
+pub struct Names {
+    pub sounds: HashMap<usize, String>,
+    devs: HashMap<u64, Dev>,
+}
+
+impl Names {
+    pub(super) fn plugin(&self, s: &PluginSlot, sidechain: Option<usize>) -> PluginFile {
+        PluginFile { id: Some(s.id), dev: self.devs.get(&s.id).cloned(), format: s.r.format.label().into(), path: PathBuf::new(), sub_id: s.r.sub_id.clone(), name: s.r.name.clone(), enabled: s.enabled, mix: s.mix, state_file: None, params: Vec::new(), sidechain }
+    }
+}
+
+/// What is remembered from one look at the project to the next.
+#[derive(Default)]
+pub struct Memory {
+    /// The notes of each pattern, in the project's order, with their ids in the shared song.
+    notes: HashMap<u64, Vec<(u64, Value)>>,
+    /// Settings of the plugins, by slot.
+    devs: HashMap<u64, Dev>,
+    /// When the plugins that aren't Karvus's own were last asked for theirs.
+    asked: Option<Instant>,
+    seen: HashMap<u64, Seen>,
+    /// Plugins whose settings are too large to share.
+    pub too_large: HashSet<String>,
+}
+
+/// What a plugin that isn't Karvus's own was like the last time.
+#[derive(Default)]
+struct Seen {
+    params: u64,
+    state: u64,
+    open: bool,
+    at: Option<Instant>,
+}
+
+fn hash_of(x: impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    x.hash(&mut h);
+    h.finish()
+}
+
+impl Seen {
+    /// Is it worth asking for its settings? That holds up the sound, so only when a parameter
+    /// has moved, its window was just closed, or now and then while that is open.
+    fn changed(&mut self, s: &PluginSlot, moved: &HashSet<(u64, u32)>) -> bool {
+        // (it is busy playing: the next time)
+        let Some(mut p) = s.plugin.try_lock() else { return false };
+        let n = p.param_count().min(1024);
+        let v: Vec<u64> = (0..n).filter(|i| !moved.contains(&(s.id, *i as u32))).filter_map(|i| p.param_info(i).map(|x| x.value.to_bits())).collect();
+        let (h, open) = (hash_of(v), p.editor_open());
+        let go = h != self.params || (self.open && !open) || (open && self.at.is_none_or(|t| t.elapsed().as_secs() >= 10));
+        (self.params, self.open) = (h, open);
+        if go {
+            self.at = Some(Instant::now());
+        }
+        go
+    }
+
+    fn is_new(&mut self, d: &Dev) -> bool {
+        let h = hash_of((&d.state, d.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>()));
+        std::mem::replace(&mut self.state, h) != h
+    }
+}
+
+/// Parameters that automation or a modulator moves: (plugin, parameter).
+fn moved_by_lanes(a: &super::super::automation::Automation) -> HashSet<(u64, u32)> {
+    let lanes = a.lanes.iter().filter(|l| l.enabled).map(|l| l.target);
+    let lfos = a.lfos.iter().filter(|l| l.enabled).flat_map(|l| l.routes.iter().map(|r| r.target));
+    let param = |t| match t {
+        super::super::automation::Target::Param { plugin, index, .. } => Some((plugin, index)),
+        _ => None,
+    };
+    lanes.chain(lfos).filter_map(param).collect()
+}
+
+/// The highest id in use.
+pub fn top_id(p: &Project) -> u64 {
+    let fixed = p.next_id.max(p.video.next_id).max(p.automation.next_id);
+    p.video.film.ids().chain([fixed]).max().unwrap_or(0)
+}
+
+fn all_clips(p: &Project) -> impl Iterator<Item = &Clip> {
+    p.tracks.iter().flat_map(|t| t.clips.iter().chain(t.slots.iter().flatten().map(|s| &s.clip)))
+}
+
+fn slots(p: &Project) -> impl Iterator<Item = &PluginSlot> {
+    let own = p.tracks.iter().flat_map(|t| {
+        let i = t.instruments.iter().filter_map(|i| match &i.kind {
+            InstKind::Plugin(s) => Some(s),
+            _ => None,
+        });
+        i.chain(&t.fx)
+    });
+    own.chain(all_clips(p).flat_map(|c| &c.fx)).chain(&p.master_fx)
+}
+
+/// The project as a tree, its lists in plain order (`tree::align` it to the last one). `ask`:
+/// also look at the settings of plugins that aren't Karvus's own, now and then. None: files are
+/// still being looked at, try again.
+pub fn describe(d: &mut DawState, store: &mut Store, mem: &mut Memory, ask: bool) -> Result<Option<Node>> {
+    d.sync_patterns();
+    let Project { tracks, next_id, .. } = &mut d.project;
+    for c in tracks.iter_mut().flat_map(|t| t.clips.iter_mut().chain(t.slots.iter_mut().flatten().map(|s| &mut s.clip))).filter(|c| c.is_midi() && c.pattern == 0) {
+        *next_id += 1;
+        c.pattern = *next_id;
+    }
+    let p = &d.project;
+    let mut waiting = false;
+    let mut names = Names { sounds: HashMap::new(), devs: HashMap::new() };
+    let mut sound = |b: &Arc<AudioBuf>| match store.sound(b) {
+        Some(n) => {
+            names.sounds.insert(Arc::as_ptr(b) as usize, n);
+        }
+        None => waiting = true,
+    };
+    for c in all_clips(p) {
+        if let ClipData::Audio(a) = &c.data {
+            sound(&a.buf);
+        }
+    }
+    for s in p.tracks.iter().flat_map(|t| &t.instruments).filter_map(|i| i.sampler()) {
+        (0..=s.subs.len()).filter_map(|i| s.unit(i)?.sample.as_ref()).for_each(&mut sound);
+    }
+    let ask = ask && mem.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
+    if ask {
+        mem.asked = Some(Instant::now());
+    }
+    let moved = moved_by_lanes(&p.automation);
+    for s in slots(p) {
+        let had = mem.devs.get(&s.id);
+        let dev = match (&s.builtin, had) {
+            (Some(sh), _) => match own_dev(sh, store, had.filter(|_| !ask)) {
+                Some(mut d) => {
+                    // where automation has put a knob is nobody's edit
+                    for (_, p) in sh.desc.params.iter().enumerate().filter(|(i, _)| moved.contains(&(s.id, *i as u32))) {
+                        if let Some(v) = had.and_then(|h| h.params.get(p.name)) {
+                            d.params.insert(p.name.into(), *v);
+                        }
+                    }
+                    d
+                }
+                None => {
+                    waiting = true;
+                    continue;
+                }
+            },
+            (None, Some(d)) if !ask || !mem.seen.entry(s.id).or_default().changed(s, &moved) => d.clone(),
+            _ => {
+                let d = other_dev(s, &mut mem.too_large);
+                // (some write the same settings differently each time)
+                match (had, mem.seen.entry(s.id).or_default().is_new(&d)) {
+                    (Some(h), false) => h.clone(),
+                    _ => d,
+                }
+            }
+        };
+        names.devs.insert(s.id, dev);
+    }
+    if waiting {
+        return Ok(None);
+    }
+    mem.devs.clone_from(&names.devs);
+    let mut w = Writer::new(None, false);
+    w.share = Some(names);
+    let mut f = build(d, &mut w)?;
+    f.bin.clear();
+    f.midi_map.clear();
+    for t in &mut f.tracks {
+        (t.folded, t.show_auto) = (false, false);
+    }
+    each_file(&mut f, &mut |p, _| {
+        if let Place::Path(p) = p {
+            match store.share(p) {
+                Some(n) => *p = n,
+                None => waiting = true,
+            }
+        }
+    });
+    if waiting {
+        return Ok(None);
+    }
+    let mut v = serde_json::to_value(&f)?;
+    let top = v.as_object_mut().context("a project")?;
+    OWN.iter().for_each(|(k, _)| {
+        top.remove(*k);
+    });
+    for k in ["video", "automation"] {
+        top.get_mut(k).and_then(Value::as_object_mut).map(|o| o.remove("next_id"));
+    }
+    top.insert("markers".into(), d.project.markers.iter().map(|m| json!({ "id": m.id, "beat": m.beat, "name": m.name })).collect());
+    for t in top.get_mut("tracks").and_then(Value::as_array_mut).into_iter().flatten() {
+        numbered(t.get_mut("slots"));
+        for i in t.get_mut("instruments").and_then(Value::as_array_mut).into_iter().flatten() {
+            numbered(i.pointer_mut("/inst/Sampler/subs"));
+        }
+        // (a pattern's name is with its notes)
+        let own = t.get_mut("clips").and_then(Value::as_array_mut).into_iter().flatten();
+        own.filter(|c| c.pointer("/kind/Midi").is_some()).for_each(|c| c["name"] = "".into());
+        let own = t.get_mut("slots").and_then(Value::as_object_mut).into_iter().flat_map(|o| o.values_mut()).filter_map(|s| s.get_mut("clip"));
+        own.filter(|c| c.pointer("/kind/Midi").is_some()).for_each(|c| c["name"] = "".into());
+    }
+    // each pattern once
+    let mut pats = BTreeMap::new();
+    let mut notes = HashMap::new();
+    let mut fresh = d.project.next_id;
+    for c in all_clips(&d.project) {
+        let ClipData::Midi(n) = &c.data else { continue };
+        if pats.contains_key(&c.pattern) {
+            continue;
+        }
+        let new: Vec<Value> = n.iter().map(|n| serde_json::to_value(n).unwrap_or_default()).collect();
+        let ids = tree::match_ids(mem.notes.get(&c.pattern).map_or(&[], |v| v), &new, &far, &mut || {
+            fresh += 1;
+            fresh
+        });
+        let list: Vec<Value> = ids.iter().zip(&new).map(|(id, n)| {
+            let mut n = n.clone();
+            n["id"] = (*id).into();
+            n
+        }).collect();
+        pats.insert(c.pattern, json!({ "id": c.pattern, "name": c.name, "notes": list, "extra": c.extra.as_deref() }));
+        notes.insert(c.pattern, ids.into_iter().zip(new).collect());
+    }
+    d.project.next_id = fresh;
+    mem.notes = notes;
+    top.insert("patterns".into(), pats.into_values().collect());
+    Ok(Some(Node::from_json(v)))
+}
+
+/// How different two notes are.
+fn far(a: &Value, b: &Value) -> f64 {
+    let d = |k: &str| (a[k].as_f64().unwrap_or(0.0) - b[k].as_f64().unwrap_or(0.0)).abs();
+    d("start") * 4.0 + d("key") + d("len") + d("vel") / 127.0
+}
+
+/// A list as fields by place: things without ids that are still apart from each other.
+fn numbered(v: Option<&mut Value>) {
+    if let Some(v) = v {
+        if let Value::Array(a) = v {
+            *v = Value::Object(a.drain(..).enumerate().filter(|(_, x)| !x.is_null()).map(|(i, x)| (i.to_string(), x)).collect());
+        }
+    }
+}
+
+fn listed(v: Option<&mut Value>) -> Result<()> {
+    if let Some(v) = v {
+        if let Value::Object(o) = v {
+            let mut a = Vec::new();
+            for (k, x) in std::mem::take(o) {
+                let i: usize = k.parse().ok().filter(|i: &usize| *i < MAX_ROWS && i.to_string() == k).context("a bad place")?;
+                if a.len() <= i {
+                    a.resize(i + 1, Value::Null);
+                }
+                a[i] = x;
+            }
+            *v = Value::Array(a);
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------- plugins
+
+/// `had`: what it was, if others' plugins in a graph needn't be asked again now.
+fn own_dev(sh: &builtin::Shared, store: &mut Store, had: Option<&Dev>) -> Option<Dev> {
+    let params = sh.desc.params.iter().zip(sh.values()).map(|(p, v)| (p.name.to_string(), v)).collect();
+    let mut dev = Dev { params, ..Default::default() };
+    let data = sh.data();
+    if sh.desc.id == sfplayer::ID {
+        if let Some(c) = sfplayer::Choice::of(&data) {
+            dev.font = Some((store.share(&c.path)?, c.bank, c.number));
+        }
+    } else {
+        dev.data = builtin::to_hex(&data);
+    }
+    let g = sh.graph();
+    if let Some(h) = had.filter(|h| h.graph.is_some() && g.as_ref().is_some_and(|g| g.effects().any(|e| e.builtin.is_none()))) {
+        dev.graph.clone_from(&h.graph);
+        return Some(dev);
+    }
+    dev.graph = g.and_then(|g| serde_json::to_value(g.save()).ok()).map(|mut g| {
+        for r in inner(&mut g) {
+            r["path"] = "".into();
+        }
+        g
+    });
+    Some(dev)
+}
+
+/// The plugins a graph names.
+fn inner(g: &mut Value) -> impl Iterator<Item = &mut Value> {
+    g.get_mut("nodes").and_then(Value::as_array_mut).into_iter().flatten().filter_map(|n| n.pointer_mut("/fx/plugin")).filter(|r| r.is_object())
+}
+
+fn other_dev(s: &PluginSlot, too_large: &mut HashSet<String>) -> Dev {
+    let mut p = s.plugin.lock();
+    match p.save_state() {
+        Some(x) if x.len() <= MAX_STATE => Dev { state: Some(B64.encode(x).into()), ..Default::default() },
+        Some(_) => {
+            too_large.insert(s.name.clone());
+            Dev::default()
+        }
+        None => Dev { values: (0..p.param_count()).filter_map(|i| p.param_info(i).map(|x| x.value)).collect(), ..Default::default() },
+    }
+}
+
+/// The plugin as it is installed here. Never by a path from someone else.
+fn installed(format: Format, sub_id: Option<&str>, name: &str) -> Option<PluginRef> {
+    if format == Format::Builtin {
+        return builtin::find(sub_id?).map(|d| builtin::plugin_ref(&d));
+    }
+    let known = crate::plugins::db::known();
+    let mut of = known.iter().map(|e| &e.r).filter(|r| r.format == format);
+    let by_id = sub_id.and_then(|id| of.clone().find(|r| r.sub_id.as_deref() == Some(id)));
+    by_id.or_else(|| of.find(|r| r.name.eq_ignore_ascii_case(name))).filter(|r| crate::plugins::is_trusted(r)).cloned()
+}
+
+fn set_dev(s: &PluginSlot, dev: &Dev, was: Option<&Dev>, store: &Store, sr: f64) {
+    let Some(sh) = &s.builtin else {
+        let mut p = s.plugin.lock();
+        let done = dev.state.as_ref().and_then(|x| B64.decode(x.as_bytes()).ok()).is_some_and(|x| x.len() <= MAX_STATE && p.load_state(&x));
+        if !done {
+            dev.values.iter().enumerate().take(4096).for_each(|(i, v)| p.set_param(i, *v));
+        }
+        return;
+    };
+    for (i, p) in sh.desc.params.iter().enumerate() {
+        let same = |v: &f32| was.is_some_and(|w| w.params.get(p.name) == Some(v));
+        if let Some(v) = dev.params.get(p.name).filter(|v| **v != sh.get(i) && v.is_finite() && !same(v)) {
+            sh.set(i, *v);
+        }
+    }
+    if sh.desc.id != sfplayer::ID && was.is_none_or(|w| w.data != dev.data) {
+        if let Some(x) = builtin::from_hex(&dev.data).filter(|x| *x != *sh.data()) {
+            let now: Vec<(&str, f32)> = sh.desc.params.iter().zip(sh.values()).map(|(p, v)| (p.name, v)).collect();
+            if let Some(st) = builtin::state_with_data(&builtin::state_of(sh.desc.id, &now), &x) {
+                s.plugin.lock().load_state(&st);
+            }
+        }
+    }
+    if let Some((path, bank, number)) = dev.font.as_ref().filter(|_| was.is_none_or(|w| w.font != dev.font)) {
+        sh.set_data(sfplayer::Choice { path: store.local(path), bank: *bank, number: *number }.data());
+    }
+    if let Some(g) = dev.graph.as_ref().filter(|_| was.is_none_or(|w| w.graph != dev.graph)) {
+        let mut g = g.clone();
+        for r in inner(&mut g) {
+            if let Some(here) = serde_json::from_value::<PluginRef>(r.clone()).ok().and_then(|r| installed(r.format, r.sub_id.as_deref(), &r.name)) {
+                *r = serde_json::to_value(here).unwrap_or_default();
+            }
+        }
+        if let Ok(f) = serde_json::from_value::<graph::GraphFile>(g) {
+            let _ = sh.set_graph(graph::Graph::load_over(f, sr, sh.graph().as_ref()));
+        }
+    }
+}
+
+// ------------------------------------------------------------------- reading
+
+struct Pattern {
+    name: String,
+    notes: Vec<(u64, Note)>,
+    extra: Option<super::super::pattern::Extras>,
+}
+
+/// What changed from one shared song to another.
+struct Parsed {
+    /// The song's own settings changed (else the ones here are made up).
+    song: bool,
+    /// With only the tracks that changed.
+    file: ProjectFile,
+    /// Every track, in order.
+    order: Vec<u64>,
+    /// Those that changed, or that a changed track uses.
+    patterns: HashMap<u64, Pattern>,
+}
+
+fn parse(new: &Arc<Node>, old: Option<&Arc<Node>>) -> Result<Parsed> {
+    let Node::Map(top) = new.as_ref() else { bail!("not a song") };
+    let was = |k: &str| old.and_then(|o| o.field(k));
+    let song = top.iter().any(|(k, n)| k != "tracks" && k != "patterns" && !was(k).is_some_and(|o| tree::same(o, n))) || old.is_none();
+    let mut v = serde_json::Map::new();
+    if song {
+        v.extend(top.iter().filter(|(k, _)| *k != "tracks" && *k != "patterns").map(|(k, n)| (k.clone(), n.to_json())));
+    } else {
+        for (k, x) in [("karvus_project", json!(1)), ("bpm", json!(120.0)), ("beats_per_bar", json!(4)), ("master_volume", json!(1.0)), ("master_fx", json!([]))] {
+            v.insert(k.into(), x);
+        }
+    }
+    OWN.iter().for_each(|(k, x)| {
+        v.insert(k.to_string(), x());
+    });
+    let markers: Vec<u64> = match v.get("markers") {
+        Some(Value::Array(a)) => a.iter().filter_map(|m| m["id"].as_u64()).collect(),
+        _ => Vec::new(),
+    };
+    let list = new.list("tracks").context("no tracks")?;
+    if list.len() > MAX_TRACKS {
+        bail!("too many tracks");
+    }
+    let had = old.and_then(|o| o.list("tracks"));
+    let mut order = Vec::new();
+    let mut tracks = Vec::new();
+    for (id, i) in tree::in_order(list) {
+        order.push(id);
+        if had.and_then(|h| h.get(&id)).is_some_and(|o| tree::same(&o.node, &i.node)) {
+            continue;
+        }
+        let mut t = i.node.to_json();
+        t["id"] = id.into();
+        listed(t.get_mut("slots"))?;
+        for i in t.get_mut("instruments").and_then(Value::as_array_mut).into_iter().flatten() {
+            listed(i.pointer_mut("/inst/Sampler/subs"))?;
+        }
+        tracks.push(t);
+    }
+    v.insert("tracks".into(), Value::Array(tracks));
+    let mut file: ProjectFile = serde_json::from_value(Value::Object(v))?;
+    file.markers.iter_mut().zip(markers).for_each(|(m, id)| m.id = id);
+    for t in &file.tracks {
+        let ids = t.instruments.iter().map(|s| s.id).chain(t.sends.iter().map(|s| s.id)).chain(clips_of(t).map(|c| c.id));
+        let ids = ids.chain(plugins_of(t).map(|p| p.id));
+        if ids.chain([t.id]).any(|i| i.is_none()) || t.instrument.is_some() || t.frozen.is_some() || t.video.legacy_source.is_some() {
+            bail!("a track that isn't whole");
+        }
+    }
+    if file.master_fx.iter().any(|p| p.id.is_none()) {
+        bail!("an effect without an id");
+    }
+    // nothing may name a file but by its content
+    let mut bad = false;
+    each_file(&mut file, &mut |p, _| match p {
+        Place::Path(p) => bad |= !blobs::is_shared_path(p),
+        Place::Audio(n) => bad |= !blobs::is_name(n) || !n.ends_with(".wav"),
+        Place::Plugin(p) => {
+            bad |= !p.path.as_os_str().is_empty() || p.state_file.is_some() || p.dev.as_ref().is_some_and(|d| d.font.as_ref().is_some_and(|f| !blobs::is_shared_path(&f.0)));
+            // its data is a path: only `font` may say which file
+            bad |= p.sub_id.as_deref() == Some(sfplayer::ID) && p.dev.as_ref().is_some_and(|d| !d.data.is_empty());
+            if let Some(mut g) = p.dev.as_ref().and_then(|d| d.graph.clone()) {
+                // (a SoundFont player is no effect: its state would name a file)
+                bad |= inner(&mut g).any(|r| r["path"] != "" || r["sub_id"] == sfplayer::ID);
+            }
+        }
+    });
+    if bad || !file.bin.is_empty() || !file.midi_map.is_empty() {
+        bail!("it names files on a computer");
+    }
+    let used: HashSet<u64> = file.tracks.iter().flat_map(clips_of).filter(|c| matches!(c.kind, ClipKind::Midi { .. })).map(|c| c.pattern).collect();
+    let pats = new.list("patterns").context("no patterns")?;
+    let had = old.and_then(|o| o.list("patterns"));
+    let mut patterns = HashMap::new();
+    for (id, i) in pats {
+        if !used.contains(id) && had.and_then(|h| h.get(id)).is_some_and(|o| tree::same(&o.node, &i.node)) {
+            continue;
+        }
+        let n = &i.node;
+        let mut notes = Vec::new();
+        for (id, i) in tree::in_order(n.list("notes").context("a pattern without notes")?) {
+            let x: Note = serde_json::from_value(i.node.to_json())?;
+            notes.push((id, Note { key: x.key.min(127), ..x }));
+        }
+        let name = n.field("name").and_then(|n| n.to_json().as_str().map(String::from)).unwrap_or_default();
+        let extra = match n.field("extra") {
+            Some(e) => serde_json::from_value(e.to_json())?,
+            None => None,
+        };
+        patterns.insert(*id, Pattern { name, notes, extra });
+    }
+    Ok(Parsed { song, file, order, patterns })
+}
+
+fn clips_of(t: &TrackFile) -> impl Iterator<Item = &ClipFile> {
+    t.clips.iter().chain(t.slots.iter().flatten().map(|s| &s.clip))
+}
+
+fn plugins_of(t: &TrackFile) -> impl Iterator<Item = &PluginFile> {
+    let inst = t.instruments.iter().filter_map(|s| match &s.inst {
+        InstrumentFile::Plugin(p) => Some(p),
+        _ => None,
+    });
+    inst.chain(&t.fx).chain(clips_of(t).flat_map(|c| &c.fx))
+}
+
+/// Can `new` be opened by everyone? (Only what differs from `old`, which could, is looked at.)
+pub fn check(new: &Arc<Node>, old: Option<&Arc<Node>>) -> Result<()> {
+    parse(new, old).map(|_| ())
+}
+
+/// Every file the song needs.
+pub fn files(n: &Node) -> HashSet<String> {
+    fn go(n: &Node, out: &mut HashSet<String>) {
+        match n {
+            Node::Leaf(v) => leaf(v, out),
+            Node::Map(m) => m.values().for_each(|n| go(n, out)),
+            Node::List(l) => l.values().for_each(|i| go(&i.node, out)),
+        }
+    }
+    fn leaf(v: &Value, out: &mut HashSet<String>) {
+        match v {
+            Value::String(s) if s.len() > 64 && s.len() < 4096 => {
+                // (a text's font is named inside the text)
+                for w in s.split(['"', ':', '\\']).filter(|w| blobs::is_name(w)) {
+                    out.insert(w.into());
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|v| leaf(v, out)),
+            Value::Object(o) => o.values().for_each(|v| leaf(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = HashSet::new();
+    go(n, &mut out);
+    out
+}
+
+/// Make the project what the shared song `new` says. `old`: what it was made from last (None: a
+/// project to be replaced). What didn't change stays as it is: plugins play on, renders are
+/// kept, and so are selections and everything else that isn't shared.
+pub fn adopt(d: &mut DawState, store: &mut Store, mem: &mut Memory, new: &Arc<Node>, old: Option<&Arc<Node>>) -> Result<()> {
+    let Parsed { song, mut file, order, patterns } = parse(new, old)?;
+    each_file(&mut file, &mut |p, _| {
+        if let Place::Path(p) = p {
+            *p = store.local(p);
+        }
+    });
+    let sr = d.engine.sample_rate();
+    let mut p = d.project.clone();
+    let mut had: HashMap<u64, Track> = p.tracks.drain(..).map(|t| (t.id, t)).collect();
+    // (the same plugin can turn up in another place)
+    let mut plugins: HashMap<u64, PluginSlot> = slots(&d.project).map(|s| (s.id, s.clone())).collect();
+    let mut cx = Cx { d, store, mem, plugins: &mut plugins, sr };
+    let mut changed: HashMap<u64, TrackFile> = std::mem::take(&mut file.tracks).into_iter().filter_map(|t| Some((t.id?, t))).collect();
+    let mut parents = Vec::new();
+    for id in order {
+        let was = had.remove(&id);
+        let t = match changed.remove(&id) {
+            Some(tf) => {
+                parents.push((id, tf.parent.map(|x| x as u64)));
+                Some(cx.track(id, &tf, was))
+            }
+            None => was,
+        };
+        p.tracks.extend(t);
+    }
+    if song {
+        p.bpm = file.bpm.clamp(1.0, 2000.0);
+        p.beats_per_bar = file.beats_per_bar.clamp(1, 64);
+        p.master_volume = file.master_volume;
+        p.master_fx = file.master_fx.iter().map(|f| cx.plugin(f, false)).collect();
+        fill_song(&mut p, &file);
+        let (inside, next) = (p.video.film.inside, p.video.next_id);
+        p.video = file.video;
+        p.video.film.sanitize();
+        p.video.next_id = next;
+        p.video.film.enter(inside);
+        let (out, next) = (p.automation.out.clone(), p.automation.next_id);
+        p.automation = file.automation;
+        p.automation.tidy_clips();
+        (p.automation.out, p.automation.next_id) = (out, next);
+    }
+    for (id, _) in &parents {
+        p.set_parent(*id, None);
+    }
+    for (id, g) in parents {
+        if g.is_some() {
+            p.set_parent(id, g);
+        }
+    }
+    // nothing points at what is gone
+    let tracks: HashSet<u64> = p.tracks.iter().map(|t| t.id).collect();
+    let rack: HashSet<u64> = p.tracks.iter().flat_map(|t| &t.instruments).map(|s| s.id).chain(slots(&p).map(|s| s.id)).collect();
+    let track = |i: u64| tracks.contains(&i).then_some(i);
+    let plugin = |_: Option<u64>, i: u64| rack.contains(&i).then_some(i);
+    p.automation.map(&track, &plugin);
+    let inside = p.video.film.inside;
+    p.video.film.enter(None);
+    p.video.map_tracks(track);
+    p.video.film.enter(inside);
+    p.behind.map_tracks(track);
+    let groups: HashSet<u64> = p.tracks.iter().filter(|t| t.kind == TrackKind::Group).map(|t| t.id).collect();
+    for t in &mut p.tracks {
+        t.sends.retain(|s| groups.contains(&s.to));
+        t.slots.iter_mut().flatten().for_each(|s| s.auto.retain(|a| a.target.map(&track, &plugin).is_some()));
+        for c in t.clips.iter_mut().chain(t.slots.iter_mut().flatten().map(|s| &mut s.clip)).filter(|c| c.is_midi()) {
+            let Some(pt) = patterns.get(&c.pattern) else { continue };
+            // selected notes stay selected
+            let ids = mem_ids(cx.mem, c);
+            let ClipData::Midi(now) = &mut c.data else { continue };
+            let sel: HashSet<u64> = now.iter().zip(ids).filter(|(n, _)| n.selected).map(|(_, i)| i).collect();
+            *now = pt.notes.iter().map(|(id, n)| Note { selected: sel.contains(id), ..n.clone() }).collect();
+            c.name.clone_from(&pt.name);
+            c.extra = pt.extra.clone().and_then(super::super::pattern::Extras::clean);
+        }
+    }
+    for (id, pt) in patterns {
+        mem.notes.insert(id, pt.notes.into_iter().map(|(i, n)| (i, serde_json::to_value(n).unwrap_or_default())).collect());
+    }
+    d.put_project(p);
+    d.fit_slots();
+    d.sync_copies();
+    d.invalidate_video();
+    d.snap_dirty = true;
+    Ok(())
+}
+
+fn mem_ids(mem: &Memory, c: &Clip) -> Vec<u64> {
+    let ids: Vec<u64> = mem.notes.get(&c.pattern).into_iter().flatten().map(|n| n.0).collect();
+    match &c.data {
+        ClipData::Midi(n) if n.len() == ids.len() => ids,
+        _ => Vec::new(),
+    }
+}
+
+struct Cx<'a> {
+    d: &'a mut DawState,
+    store: &'a mut Store,
+    mem: &'a mut Memory,
+    plugins: &'a mut HashMap<u64, PluginSlot>,
+    sr: u32,
+}
+
+impl Cx<'_> {
+    fn plugin(&mut self, f: &PluginFile, instrument: bool) -> PluginSlot {
+        let id = f.id.unwrap_or(0);
+        let format = parse_format(&f.format);
+        let sr = self.sr as f64;
+        let dev = f.dev.clone().unwrap_or_default();
+        let had = self.plugins.get(&id).filter(|s| s.r.format == format && s.r.sub_id == f.sub_id && s.r.name == f.name).cloned();
+        let same = had.is_some();
+        let mut s = had.unwrap_or_else(|| {
+            let r = PluginRef { format, path: PathBuf::new(), sub_id: f.sub_id.clone(), name: f.name.clone() };
+            let here = installed(format, f.sub_id.as_deref(), &f.name).and_then(|here| self.d.load_plugin(&here).ok());
+            match here {
+                // (by the name it has in the song, so it is the same everywhere)
+                Some(s) => PluginSlot { id, r: PluginRef { path: s.r.path.clone(), ..r }, ..s },
+                None => PluginSlot { id, name: format!("{}{}", r.name, crate::plugins::missing::SUFFIX), plugin: crate::plugins::share(Box::new(NotHere::new(r.clone(), instrument))), r, enabled: true, mix: 1.0, builtin: None, sidechain: None },
+            }
+        });
+        let was = self.mem.devs.get(&id).filter(|_| same);
+        if was != Some(&dev) {
+            set_dev(&s, &dev, was, self.store, sr);
+            if s.builtin.is_none() {
+                // what it says after that isn't an edit
+                let seen = self.mem.seen.entry(id).or_default();
+                seen.changed(&s, &HashSet::new());
+                seen.is_new(&other_dev(&s, &mut HashSet::new()));
+            }
+        }
+        self.mem.devs.insert(id, dev);
+        s.enabled = f.enabled;
+        s.mix = f.mix;
+        s.sidechain = f.sidechain.map(|i| i as u64);
+        self.plugins.insert(id, s.clone());
+        s
+    }
+
+    fn sampler(&mut self, was: Option<Sampler>, sample: &Option<String>, name: &str, settings: &SamplerSettings) -> Sampler {
+        let mut s = was.unwrap_or_default();
+        let buf = sample.as_ref().map(|n| self.store.audio(n, None));
+        let same = match (&buf, &s.sample) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || (self.store.waits_for(a).is_some() && self.store.sound(b).as_ref() == sample.as_ref()),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            (s.sample, s.sample_path, s.rt, s.building, s.detected_hz) = (buf, None, None, None, None);
+        }
+        s.sample_name = name.into();
+        s.settings = settings.clone();
+        s.settings.sync_interp();
+        s
+    }
+
+    fn clip(&mut self, cf: &ClipFile, was: Option<Clip>) -> Clip {
+        let fx = cf.fx.iter().map(|f| self.plugin(f, false)).collect();
+        let had = was.map(|c| c.data);
+        let data = match &cf.kind {
+            // (notes come from the pattern)
+            ClipKind::Midi { .. } => had.filter(|d| matches!(d, ClipData::Midi(_))).unwrap_or_default(),
+            ClipKind::Audio { file, .. } => {
+                let had = match had {
+                    Some(ClipData::Audio(a)) => Some(a),
+                    _ => None,
+                };
+                let keep = had.as_ref().filter(|a| self.store.sound(&a.buf).as_ref() == Some(file) && self.store.waits_for(&a.buf).is_none());
+                let buf = keep.map_or_else(|| self.store.audio(file, Some(self.sr)), |a| a.buf.clone());
+                match audio_data(&cf.kind, buf) {
+                    ClipData::Audio(a) => ClipData::Audio(AudioClip { path: had.and_then(|a| a.path), ..a }),
+                    d => d,
+                }
+            }
+        };
+        clip_of(cf, cf.id.unwrap_or(0), cf.pattern, data, fx)
+    }
+
+    fn track(&mut self, id: u64, tf: &TrackFile, was: Option<Track>) -> Track {
+        let mut t = was.filter(|t| t.kind == tf.kind).unwrap_or_else(|| {
+            let mut q = Project { next_id: id - 1, ..Default::default() };
+            q.add_track(tf.kind, &tf.name);
+            let mut t = q.tracks.remove(0);
+            t.instruments.clear();
+            t.id = id;
+            t
+        });
+        t.name.clone_from(&tf.name);
+        fill_track(&mut t, tf);
+        let mut had: HashMap<u64, InstSlot> = t.instruments.drain(..).map(|s| (s.id, s)).collect();
+        for sf in &tf.instruments {
+            let id = sf.id.unwrap_or(0);
+            let was = had.remove(&id);
+            let kind = match &sf.inst {
+                InstrumentFile::None => continue,
+                InstrumentFile::Plugin(f) => InstKind::Plugin(self.plugin(f, true)),
+                InstrumentFile::Sampler { sample, name, settings, subs, .. } => {
+                    let was = was.and_then(|s| match s.kind {
+                        InstKind::Sampler(s) => Some(*s),
+                        _ => None,
+                    });
+                    let mut s = self.sampler(was, sample, name, settings);
+                    let mut old = std::mem::take(&mut s.subs).into_iter();
+                    for u in subs.iter().take(super::super::sampler::MAX_SUBS) {
+                        let was = old.next().map(|x| x.s);
+                        s.subs.push(SubSampler { s: self.sampler(was, &u.sample, &u.name, &u.settings), video: u.video.clone() });
+                    }
+                    s.sel_sub = s.sel_sub.min(s.subs.len());
+                    InstKind::Sampler(Box::new(s))
+                }
+            };
+            let mut s = InstSlot::new(id, kind);
+            fill_slot(&mut s, sf);
+            s.video.clone_from(&sf.video);
+            t.instruments.push(s);
+        }
+        if !t.instruments.iter().any(|s| Some(s.id) == t.sel_inst) {
+            t.sel_inst = t.instruments.first().map(|s| s.id);
+        }
+        t.fx = tf.fx.iter().map(|f| self.plugin(f, false)).collect();
+        t.sends = tf.sends.iter().map(|s| TrackSend { id: s.id.unwrap_or(0), to: s.to as u64, amount: s.amount.clamp(0.0, 4.0), pre: s.pre, enabled: s.enabled }).collect();
+        let mut had: HashMap<u64, Clip> = t.clips.drain(..).chain(t.slots.drain(..).flatten().map(|s| s.clip)).map(|c| (c.id, c)).collect();
+        for cf in &tf.clips {
+            let was = cf.id.and_then(|i| had.remove(&i));
+            t.clips.push(self.clip(cf, was));
+        }
+        for sf in &tf.slots {
+            let s = sf.as_ref().map(|sf| super::super::session::SlotClip { clip: self.clip(&sf.clip, sf.clip.id.and_then(|i| had.remove(&i))), s: sf.settings.clone(), auto: sf.auto.clone() });
+            t.slots.push(s);
+        }
+        t
+    }
+}
+
+/// Put sounds that have arrived in the place of their silence.
+pub fn place_sounds(d: &mut DawState, store: &mut Store) {
+    let mut any = false;
+    let mut put = |b: &mut Arc<AudioBuf>| {
+        let Some((name, rate)) = store.waits_for(b) else { return false };
+        let new = store.audio(&name, rate);
+        let here = store.waits_for(&new).is_none();
+        if here {
+            *b = new;
+        }
+        any |= here;
+        here
+    };
+    for t in &mut d.project.tracks {
+        for c in t.clips.iter_mut().chain(t.slots.iter_mut().flatten().map(|s| &mut s.clip)) {
+            if let ClipData::Audio(a) = &mut c.data {
+                put(&mut a.buf);
+            }
+        }
+        for s in t.instruments.iter_mut().filter_map(|i| i.sampler_mut()) {
+            for i in 0..=s.subs.len() {
+                let Some(u) = s.unit_mut(i) else { continue };
+                if u.sample.as_mut().is_some_and(&mut put) {
+                    (u.rt, u.building, u.detected_hz) = (None, None, None);
+                }
+            }
+        }
+    }
+    store.placed();
+    d.snap_dirty |= any;
+}
+
+/// Sounds of the song that aren't here yet.
+pub fn waiting(p: &Project, store: &Store) -> usize {
+    let clips = all_clips(p).filter_map(|c| match &c.data {
+        ClipData::Audio(a) => Some(&a.buf),
+        _ => None,
+    });
+    let samples = p.tracks.iter().flat_map(|t| &t.instruments).filter_map(|i| i.sampler()).flat_map(|s| (0..=s.subs.len()).filter_map(|i| s.unit(i)?.sample.as_ref()));
+    clips.chain(samples).filter(|b| store.waits_for(b).is_some()).count()
+}
+
+/// The plugins of a track that aren't installed here.
+pub fn not_here(t: &Track) -> Vec<&str> {
+    let slots = t.instruments.iter().filter_map(|i| match &i.kind {
+        InstKind::Plugin(p) => Some(p),
+        _ => None,
+    });
+    slots.chain(&t.fx).filter_map(|s| s.name.strip_suffix(crate::plugins::missing::SUFFIX)).collect()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::daw::automation::{Lane, Target};
+    use crate::video::film::Op as FilmOp;
+
+    pub struct Peer {
+        pub d: DawState,
+        pub store: Store,
+        pub mem: Memory,
+    }
+
+    impl Peer {
+        pub fn new(dir: &Path, name: &str) -> Peer {
+            Peer { d: DawState::new(), store: Store::new(dir.join(name)).unwrap(), mem: Memory::default() }
+        }
+        pub fn look(&mut self) -> Arc<Node> {
+            for _ in 0..2000 {
+                self.store.poll();
+                if let Some(n) = describe(&mut self.d, &mut self.store, &mut self.mem, true).unwrap() {
+                    return Arc::new(n);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("{:?}", self.store.bad);
+        }
+        pub fn take(&mut self, new: &Arc<Node>, old: Option<&Arc<Node>>) {
+            adopt(&mut self.d, &mut self.store, &mut self.mem, new, old).unwrap();
+        }
+        /// Get the files of `from` and put them in place.
+        pub fn fetch(&mut self, from: &Peer, n: &Node) {
+            for f in files(n) {
+                if self.store.file(&f).is_none() {
+                    std::fs::copy(from.store.file(&f).unwrap(), self.store.dir.join(&f)).unwrap();
+                    self.store.arrived(&f);
+                }
+            }
+            for _ in 0..2000 {
+                place_sounds(&mut self.d, &mut self.store);
+                if waiting(&self.d.project, &self.store) == 0 {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                self.store.poll();
+            }
+            panic!("{:?}", self.store.bad);
+        }
+    }
+
+    pub fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("karvus_{name}_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    pub fn tone(hz: f32, sr: u32) -> Arc<AudioBuf> {
+        Arc::new(AudioBuf::from_channels(vec![(0..sr / 2).map(|i| (i as f32 * hz * std::f32::consts::TAU / sr as f32).sin() * 0.4).collect()], sr))
+    }
+
+    /// A song with some of everything.
+    pub fn rich(p: &mut Peer, dir: &Path) {
+        let d = &mut p.d;
+        let sr = d.engine.sample_rate();
+        let s = d.project.tracks[0].id;
+        d.load_sample_into(s, None, tone(220.0, 44100), "lead", None, None);
+        d.project.tracks[0].instruments[0].sampler_mut().unwrap().subs.push(SubSampler { s: Sampler { sample: Some(tone(330.0, 32000)), sample_name: "sub".into(), ..Default::default() }, video: None });
+        let g = d.project.add_track(TrackKind::Group, "Bus");
+        d.project.set_parent(s, Some(g));
+        let id = d.project.new_id();
+        d.project.tracks[1].sends.push(TrackSend { id, to: g, amount: 0.5, pre: true, enabled: true });
+        let note = |start: f64, key: u8| Note { start, len: 0.5, key, vel: 100, ..Default::default() };
+        let (c1, c2, c3, pat) = (d.project.new_id(), d.project.new_id(), d.project.new_id(), d.project.new_id());
+        for (i, id) in [c1, c2].into_iter().enumerate() {
+            d.project.tracks[0].clips.push(Clip { id, name: "riff".into(), start: i as f64 * 4.0, len: 4.0, data: ClipData::Midi(vec![note(0.0, 60), Note { tune: 13.7, ..note(1.0, 64) }, note(2.0, 67)]), pattern: pat, ..Default::default() });
+        }
+        let png = dir.join("holiday photo.png");
+        let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+        b.extend([7; 64]);
+        std::fs::write(&png, b).unwrap();
+        d.project.tracks[1].clips.push(Clip { id: c3, name: "vox".into(), start: 1.0, len: 0.5, data: ClipData::Audio(AudioClip { buf: tone(440.0, sr), offset: 1001, gain: 0.9, path: None, video: Some(png.clone()), video_at: Default::default(), moves: Default::default(), fade_in: Default::default(), fade_out: Fade { len: 0.1, curve: 0.3 } }), ..Default::default() });
+        for desc in [&builtin::comp::DESC, &graph::DESC] {
+            d.add_fx(Some(s), &builtin::plugin_ref(&desc));
+        }
+        d.add_fx(None, &builtin::plugin_ref(&&builtin::limiter::DESC));
+        let fx = &d.project.tracks[0].fx;
+        fx[0].builtin.as_ref().unwrap().set(0, -20.0);
+        fx[1].builtin.as_ref().unwrap().set_graph(graph::start(1, sr as f64).unwrap()).unwrap();
+        let key = fx[0].id;
+        let v = d.project.tracks[1].id;
+        d.project.tracks[0].fx[0].sidechain = Some(v);
+        for t in [Target::TrackVolume(s), Target::Param { track: Some(s), plugin: key, index: 0 }] {
+            let id = d.project.automation.new_id();
+            d.project.automation.lanes.push(Lane { id, target: t, enabled: true, clips: Vec::new(), points: vec![crate::daw::automation::Point { beat: 1.0, value: 0.3, curve: 0.0, ease: Default::default() }] });
+        }
+        d.add_marker(8.0);
+        d.project.tracks[0].video.add_fx(crate::video::fx::VideoFx::new(crate::video::fx::VideoFxType::Transform));
+        let id = d.project.video.new_id();
+        d.project.video.scenes.push(crate::video::model::Scene::auto(id, "S", &[s]));
+        d.film_edit(&[FilmOp::Add { path: Some(png), text: None, color: None, song: false, notes: None, space: None, adjust: false, comp: None, track: None, start: 0.0, len: Some(2.0), src_in: 0.0, insert: false, set: None }]).unwrap();
+        d.fit_slots();
+        let slot = Clip { id: d.project.new_id(), pattern: d.project.new_id(), len: 4.0, data: ClipData::Midi(vec![note(0.0, 50)]), name: "loop".into(), ..Default::default() };
+        d.project.tracks[0].slots[2] = Some(super::super::super::session::SlotClip { clip: slot, s: Default::default(), auto: Vec::new() });
+    }
+
+    fn same(want: &Arc<Node>, p: &mut Peer) {
+        assert_eq!(tree::diff(want, &tree::align(want, p.look())), []);
+    }
+
+    #[test]
+    fn a_song_and_back() {
+        let dir = scratch("share");
+        let (mut a, mut b) = (Peer::new(&dir, "a"), Peer::new(&dir, "b"));
+        rich(&mut a, &dir);
+        let song = a.look();
+        check(&song, None).unwrap();
+        // nothing about the disk
+        let text = serde_json::to_string(&song).unwrap();
+        for no in [dir.to_str().unwrap(), "/home", "builtin\""] {
+            assert!(!text.contains(no), "{no} in {text}");
+        }
+        assert!(files(&song).len() >= 4, "{:?}", files(&song));
+        b.take(&song, None);
+        assert!(waiting(&b.d.project, &b.store) == 3);
+        // it can be described before the sounds are there, and is the same after
+        same(&song, &mut b);
+        b.fetch(&a, &song);
+        same(&song, &mut b);
+        // read from its wire form, too
+        let wire: Node = serde_json::from_str(&text).unwrap();
+        assert_eq!(tree::hash(&wire), tree::hash(&song));
+        let p = &b.d.project;
+        assert_eq!((p.tracks[0].clips.len(), p.tracks[1].clips.len(), p.markers.len(), p.video.scenes.len()), (2, 1, 1, 1));
+        assert_eq!(p.tracks[0].clips[1].played_notes()[1].tune, 13.7);
+        assert_eq!(p.tracks[0].fx[1].builtin.as_ref().unwrap().graph().unwrap().effects().count(), 3);
+        // and it can be saved and opened as a file
+        let f = dir.join("b.karvus");
+        save(&b.d, &f).unwrap();
+        assert_eq!(load(&mut b.d, &f).unwrap(), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_change_leaves_the_rest_alone() {
+        let dir = scratch("change");
+        let (mut a, mut b) = (Peer::new(&dir, "a"), Peer::new(&dir, "b"));
+        rich(&mut a, &dir);
+        let one = a.look();
+        b.take(&one, None);
+        b.fetch(&a, &one);
+        b.look();
+        b.d.update(false);
+        let had = |b: &Peer| (Arc::as_ptr(&b.d.project.tracks[0].fx[0].plugin) as *const () as usize, b.d.project.tracks[0].instruments[0].sampler().unwrap().rt.as_ref().map(|r| Arc::as_ptr(r) as usize));
+        let before = had(&b);
+        assert!(before.1.is_some());
+        b.d.selected_clip = Some(b.d.project.tracks[0].clips[0].id);
+        if let ClipData::Midi(n) = &mut b.d.project.tracks[0].clips[0].data {
+            n[2].selected = true;
+        }
+        b.look();
+        // a note moves, a knob inside a graph and one outside turn
+        let t = &mut a.d.project.tracks[0];
+        for c in &mut t.clips {
+            if let ClipData::Midi(n) = &mut c.data {
+                n[0].start = 0.25;
+                n.remove(1);
+            }
+        }
+        t.fx[0].builtin.as_ref().unwrap().set(1, 8.0);
+        // (that one has a lane: where it stands is nobody's edit)
+        t.fx[0].builtin.as_ref().unwrap().set(0, -33.0);
+        let inside = t.fx[1].builtin.as_ref().unwrap().graph().unwrap();
+        inside.effects().next().unwrap().builtin.as_ref().unwrap().set(0, 5.0);
+        let two = tree::align(&one, a.look());
+        let ops = tree::diff(&one, &two);
+        assert!(ops.len() <= 4, "{ops:?}");
+        b.take(&two, Some(&one));
+        same(&two, &mut b);
+        assert_eq!(before, had(&b), "the plugin and the renders stay");
+        let knobs = b.d.project.tracks[0].fx[0].builtin.as_ref().unwrap();
+        assert_eq!(knobs.get(1), 8.0);
+        assert!(knobs.get(0) != -33.0);
+        let n = b.d.project.tracks[0].clips[0].played_notes();
+        assert_eq!(n.iter().map(|n| (n.start, n.selected)).collect::<Vec<_>>(), [(0.25, false), (2.0, true)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A plugin only one of them has keeps its place and settings.
+    #[test]
+    fn missing_plugins_are_kept() {
+        let dir = scratch("missing");
+        let (mut a, mut b) = (Peer::new(&dir, "a"), Peer::new(&dir, "b"));
+        let r = PluginRef { format: Format::Vst3, path: "/usr/lib/vst3/Secret.vst3".into(), sub_id: Some("ABCD".into()), name: "Secret Synth".into() };
+        let mut p = NotHere::new(r.clone(), false);
+        crate::plugins::Plugin::load_state(&mut p, b"my patch");
+        let id = a.d.project.new_id();
+        a.d.project.tracks[0].fx.push(PluginSlot { id, plugin: crate::plugins::share(Box::new(p)), r, name: "Secret Synth".into(), enabled: true, mix: 0.5, builtin: None, sidechain: None });
+        let one = a.look();
+        assert!(!serde_json::to_string(&one).unwrap().contains("/usr"));
+        b.take(&one, None);
+        assert!(b.d.project.tracks[0].fx[0].name.contains("not installed"));
+        b.d.project.tracks[0].volume = 0.2;
+        let two = tree::align(&one, b.look());
+        assert_eq!(tree::diff(&one, &two).len(), 1);
+        a.take(&two, Some(&one));
+        let f = &a.d.project.tracks[0].fx[0];
+        assert_eq!((f.r.path.to_str(), f.mix, f.plugin.lock().save_state().as_deref()), (Some("/usr/lib/vst3/Secret.vst3"), 0.5, Some(&b"my patch"[..])));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn songs_cant_name_files() {
+        let dir = scratch("evil");
+        let mut a = Peer::new(&dir, "a");
+        rich(&mut a, &dir);
+        let good = a.look();
+        let set = |at: &str, v: Value| {
+            let mut j = good.to_json();
+            *j.pointer_mut(at).unwrap_or_else(|| panic!("{at}")) = v;
+            check(&Arc::new(Node::from_json(j)), Some(&good))
+        };
+        check(&good, Some(&good)).unwrap();
+        for (at, v) in [
+            ("/tracks/1/clips/0/kind/Audio/video", json!("/etc/passwd")),
+            ("/tracks/1/clips/0/kind/Audio/video", json!("blob:../../x.png")),
+            ("/tracks/1/clips/0/kind/Audio/file", json!("../../secret.wav")),
+            ("/tracks/0/fx/0/path", json!("/tmp/evil.so")),
+            ("/tracks/0/fx/1/dev/graph/nodes/2/fx/plugin/path", json!("/tmp/evil.so")),
+            ("/tracks/0/instruments", json!([{"id": 5}])),
+            ("/tracks/0/volume", json!("loud")),
+            ("/tracks", json!(3)),
+            ("/bpm", json!(null)),
+        ] {
+            assert!(set(at, v.clone()).is_err(), "{at} {v}");
+        }
+        // a SoundFont player's data is the path of its file
+        let mine = std::env::temp_dir().join("mine.sf2");
+        let data = builtin::to_hex(&sfplayer::Choice { path: mine, bank: 0, number: 0 }.data());
+        let mut j = good.to_json();
+        j["tracks"][0]["fx"][0]["sub_id"] = json!(sfplayer::ID);
+        assert!(check(&Arc::new(Node::from_json(j.clone())), Some(&good)).is_ok());
+        j["tracks"][0]["fx"][0]["dev"]["data"] = json!(data);
+        assert!(check(&Arc::new(Node::from_json(j)), Some(&good)).is_err());
+        assert!(set("/tracks/0/fx/1/dev/graph/nodes/2/fx/plugin/sub_id", json!(sfplayer::ID)).is_err());
+        let s = a.d.load_plugin(&installed(Format::Builtin, Some(sfplayer::ID), "").unwrap()).unwrap();
+        set_dev(&s, &Dev { data, ..Default::default() }, None, &a.store, 48000.0);
+        assert!(sfplayer::Choice::of(&s.builtin.as_ref().unwrap().data()).is_none());
+        let text = |font: &str| crate::video::text::text_source(&crate::video::text::TextSpec { font: Some(font.into()), ..Default::default() });
+        assert!(set("/tracks/1/clips/0/kind/Audio/video", json!(text("/etc/passwd"))).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `KARVUS_SHARE_PROJECT=FILE`: a real project there and back.
+    #[test]
+    #[ignore]
+    fn a_real_project() {
+        let f = std::env::var("KARVUS_SHARE_PROJECT").unwrap();
+        let dir = scratch("real");
+        let (mut a, mut b) = (Peer::new(&dir, "a"), Peer::new(&dir, "b"));
+        println!("{:?}", load(&mut a.d, Path::new(&f)).unwrap());
+        let one = a.look();
+        println!("not shared: {:?}", a.store.bad);
+        let time = |what: &str, f: &mut dyn FnMut()| {
+            let t = Instant::now();
+            f();
+            println!("{what}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        };
+        println!("{} KB, {} files", serde_json::to_vec(&one).unwrap().len() / 1024, files(&one).len());
+        time("describe", &mut || drop(a.look()));
+        time("check", &mut || check(&one, None).unwrap());
+        time("open", &mut || b.take(&one, None));
+        let two = tree::align(&one, b.look());
+        assert_eq!(tree::diff(&one, &two), []);
+        a.d.project.tracks[0].volume = 0.123;
+        let three = tree::align(&one, a.look());
+        assert_eq!(tree::diff(&one, &three).len(), 1);
+        time("a fader", &mut || b.take(&three, Some(&one)));
+        b.fetch(&a, &one);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

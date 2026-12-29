@@ -245,6 +245,7 @@ fn spacer_row(ui: &mut Ui) {
 
 fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Action>, select: &mut Option<u64>, lay: &Layout, open: &mut (bool, bool)) {
     use super::strip::{balance, chips, db_text, fader, peak_box, vmeter_peak, Chip, ChipKind};
+    use crate::daw::automation::Target;
     use crate::daw::engine::{MON_DIM, MON_MONO, MON_MUTE};
     let selected = track.is_some() && app.daw.selected_track == track;
     let index = track.and_then(|id| app.daw.project.tracks.iter().position(|t| t.id == id));
@@ -523,39 +524,58 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
             // ---- balance, fader, meter, readouts
             let mut changed = false;
             let fh = lay.fader_h;
-            let vol: &mut f32 = match track.and_then(|id| d.project.track_mut(id)) {
-                Some(t) => {
-                    changed |= balance(ui, &mut t.pan).changed();
-                    &mut t.volume
+            // (under automation they show what the lane does, and a hand on them wins)
+            let lanes: Vec<Target> = track.map_or(vec![Target::MasterVolume], |id| vec![Target::TrackVolume(id), Target::TrackPan(id)]);
+            let auto_vol = d.automated_vol(lanes[0]);
+            match track {
+                Some(id) => {
+                    let mut pan = d.automated_pan(lanes[1]).or(d.project.track(id).map(|t| t.pan)).unwrap_or(0.0);
+                    if balance(ui, &mut pan).changed() {
+                        if let Some(t) = d.project.track_mut(id) {
+                            t.pan = pan;
+                        }
+                        d.take_over(lanes[1]);
+                    }
                 }
                 None => {
                     // the master has no balance: keep its fader level with the others
                     ui.allocate_exact_size(vec2(ui.available_width(), 26.0), egui::Sense::hover());
-                    &mut d.project.master_volume
                 }
-            };
+            }
+            let mut v = auto_vol.unwrap_or(track.and_then(|id| d.project.track(id)).map_or(d.project.master_volume, |t| t.volume));
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                changed |= fader(ui, vol, fh, col).changed();
+                if fader(ui, &mut v, fh, col).changed() {
+                    match track.and_then(|id| d.project.track_mut(id)) {
+                        Some(t) => t.volume = v,
+                        None => d.project.master_volume = v,
+                    }
+                    d.take_over(lanes[0]);
+                }
                 vmeter_peak(ui, meter_v, pk.peak, fh);
             });
-            let v = *vol;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 let w = (ui.available_width() - 3.0) / 2.0;
                 let (rect, _) = ui.allocate_exact_size(vec2(w, 16.0), egui::Sense::hover());
                 ui.painter().rect_filled(rect, cr(4.0), pal::bg_deep());
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, db_text(v), fmono(9.5), pal::text());
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, db_text(v), fmono(9.5), if auto_vol.is_some() { pal::accent() } else { pal::text() });
                 reset_peak = peak_box(ui, pk.hold, w);
             });
             // ---- state chips
+            let auto_on = d.lanes_on(&lanes);
+            let auto_chip = auto_on.map(|on| Chip("A", on, ChipKind::Accent, "Volume and pan automation. On: the lanes move the fader and the balance. Moving one by hand turns its lane off; click to turn them on or off"));
+            let mut toggle_auto = false;
             if let Some(t) = track.and_then(|id| d.project.track_mut(id)) {
                 ui.vertical_centered(|ui| {
                     let mut list = vec![Chip("M", t.mute, ChipKind::Mute, "Mute"), Chip("S", t.solo, ChipKind::Solo, "Solo"), Chip("Ø", t.invert, ChipKind::Ghost, "Flip the polarity"), Chip("V", t.video_only, ChipKind::Accent, "Video only: no sound, only its video")];
                     if t.kind != crate::daw::project::TrackKind::Group {
                         list.push(Chip("R", t.armed, ChipKind::Record, "Arm for recording"));
                     }
+                    let own = list.len();
+                    list.extend(auto_chip);
                     match chips(ui, &list) {
+                        Some(i) if i == own => toggle_auto = true,
                         Some(0) => t.mute = !t.mute,
                         Some(1) => t.solo = !t.solo,
                         Some(2) => t.invert = !t.invert,
@@ -570,8 +590,14 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                 let txt = if lat > 0 { format!("PDC {:.1} ms", lat as f64 * 1000.0 / d.sr()) } else { String::new() };
                 ui.horizontal(|ui| {
                     ui.set_height(18.0);
+                    if let Some(c) = auto_chip {
+                        toggle_auto = chips(ui, &[c]).is_some();
+                    }
                     ui.label(RichText::new(txt).small().color(pal::text_dim())).hint("Plugin delay compensation: the plugins' look-ahead, lined up across tracks");
                 });
+            }
+            if toggle_auto {
+                d.set_lanes_on(&lanes, auto_on != Some(true));
             }
             if changed || dirty {
                 d.snap_dirty = true;

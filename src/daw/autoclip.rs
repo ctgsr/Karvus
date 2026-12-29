@@ -245,8 +245,7 @@ impl Automation {
         for l in &mut self.lanes {
             l.clips.retain(|c| ids.contains(&c.pattern) && ok(c.start) && ok(c.len) && ok(c.offset) && c.len > 0.0);
         }
-        let top = self.lanes.iter().flat_map(|l| std::iter::once(l.id).chain(l.clips.iter().map(|c| c.id))).chain(ids).max().unwrap_or(0);
-        self.next_id = self.next_id.max(top);
+        self.next_id = crate::collab::ids::raise(self.next_id, self.lanes.iter().flat_map(|l| std::iter::once(l.id).chain(l.clips.iter().map(|c| c.id))).chain(ids));
     }
 }
 

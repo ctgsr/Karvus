@@ -183,6 +183,42 @@ pub struct TrackVideo {
     pub arp_rate: f64,
     /// How chords (notes starting together) show.
     pub chords: Chords,
+    /// What the notes do to how see-through the picture is.
+    pub opacity: NoteOpacity,
+}
+
+/// Opacity from the notes: how hard they are played (mapped as OtomadHelper does it, from a
+/// range of velocities to a range of opacities), and the sampler's volume envelope.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NoteOpacity {
+    pub velocity: bool,
+    pub vel_low: f32,
+    pub vel_high: f32,
+    /// Opacity at `vel_low` and at `vel_high`.
+    pub low: f32,
+    pub high: f32,
+    pub envelope: bool,
+}
+
+impl Default for NoteOpacity {
+    fn default() -> Self {
+        Self { velocity: false, vel_low: 0.0, vel_high: 127.0, low: 0.0, high: 1.0, envelope: false }
+    }
+}
+
+impl NoteOpacity {
+    /// The opacity of a note played this hard.
+    pub fn of(&self, vel: u8) -> f32 {
+        if !self.velocity {
+            return 1.0;
+        }
+        let (v, span) = (vel as f32, self.vel_high - self.vel_low);
+        // (no range: all or nothing at that velocity)
+        let k = if span.abs() < 1e-3 { (v >= self.vel_high) as u8 as f32 } else { ((v - self.vel_low) / span).clamp(0.0, 1.0) };
+        let o = self.low + (self.high - self.low) * k;
+        if o.is_finite() { o.clamp(0.0, 1.0) } else { 1.0 }
+    }
 }
 
 /// How a track's chords show in a cell (as OtomadHelper does it: the chord's top note shows
@@ -278,7 +314,7 @@ impl Arp {
 impl TrackVideo {
     /// Add an effect at the end of the chain, with a fresh id. Returns the id.
     pub fn add_fx(&mut self, mut fx: super::fx::VideoFx) -> u64 {
-        fx.id = self.fx.iter().map(|f| f.id).max().unwrap_or(0) + 1;
+        fx.id = crate::collab::ids::after(self.fx.iter().map(|f| f.id).max().unwrap_or(0));
         let id = fx.id;
         self.fx.push(fx);
         id
@@ -300,7 +336,7 @@ impl TrackVideo {
 
 impl Default for TrackVideo {
     fn default() -> Self {
-        Self { legacy_source: None, enabled: true, sync_sampler: true, offset: 0.0, speed: Speed::Auto, flip: FlipMode::AlternateH, end: NoteEnd::Smart, fit: Fit::Cover, fx: Vec::new(), arp: Arp::Off, arp_rate: 0.25, chords: Chords::default() }
+        Self { legacy_source: None, enabled: true, sync_sampler: true, offset: 0.0, speed: Speed::Auto, flip: FlipMode::AlternateH, end: NoteEnd::Smart, fit: Fit::Cover, fx: Vec::new(), arp: Arp::Off, arp_rate: 0.25, chords: Chords::default(), opacity: NoteOpacity::default() }
     }
 }
 

@@ -12,6 +12,7 @@
 mod graph;
 mod pitch;
 mod song;
+mod collab;
 mod stems;
 pub mod tools;
 

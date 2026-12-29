@@ -262,6 +262,18 @@ pub static LESSONS: &[Lesson] = &[
         ],
     },
     Lesson {
+        id: "multiplayer",
+        topic: Topic::Panel(Win::Multiplayer),
+        name: "Multiplayer",
+        about: "Work on one song with others, live",
+        steps: &[
+            panel(Win::Multiplayer, "Host or join", "Unlock a Nostr account, then host the song that is open and invite others by their npub. Invitations to you show here too. Everything between you is encrypted."),
+            panel(Win::Multiplayer, "Who may do what", "You let each person in yourself. Editors change the song, viewers watch and listen. In the arrangement you see what each of them has selected, and Undo only takes back your own changes."),
+            panel(Win::Multiplayer, "Share files", "The session bin sends everyone a copy. A shared folder lets them look for themselves, read-only, until the session ends. Nothing else on your computer can be seen."),
+            panel(Win::Multiplayer, "Talk", "The chat is only for the people in the session, and is gone when it ends. The song stays with everyone."),
+        ],
+    },
+    Lesson {
         id: "render",
         topic: Topic::Panel(Win::Render),
         name: "Render",

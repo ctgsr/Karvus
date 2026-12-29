@@ -1085,7 +1085,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     fn ev(start: f64, end: f64, index: u32) -> Event {
-        Event { start, end, index, steps: [0, 0], key: 60, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 1.0, flip: (false, false), voice: 1, mods: None, fx: None }
+        Event { start, end, index, steps: [0, 0], key: 60, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 1.0, flip: (false, false), voice: 1, mods: None, fx: None, shade: Default::default() }
     }
 
     fn layer(track: u64, fx: Vec<VideoFx>) -> Layer {

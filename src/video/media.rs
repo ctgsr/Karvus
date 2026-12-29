@@ -856,6 +856,17 @@ impl VideoCache {
         });
     }
 
+    /// Look at a file again: it wasn't there before.
+    pub fn forget(&self, path: &Path) {
+        self.map.lock().retain(|k, s| {
+            let gone = k.0 == path || k.0.to_str().and_then(|p| p.strip_prefix("stream:")).is_some_and(|p| Path::new(p) == path);
+            if gone {
+                s.stop();
+            }
+            !gone
+        });
+    }
+
     /// Forget sources whose file isn't in `keep` (stops their decoding).
     pub fn retain_paths(&self, keep: &[PathBuf]) {
         self.map.lock().retain(|k, s| {

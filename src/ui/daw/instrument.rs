@@ -103,7 +103,11 @@ fn rack(app: &mut App, ui: &mut Ui, tid: u64) {
 /// The layer cards. Clicking a card selects it; its own controls (on/off, sliders, move,
 /// remove) get their clicks first because the card's click area is registered below them.
 fn rack_cards(d: &mut crate::daw::DawState, conv: OctaveConvention, ui: &mut Ui, tid: u64, col: Color32, actions: &mut Vec<RackAction>) {
+    use crate::daw::automation::Target;
     let mts_error = d.mts_error.clone();
+    // what lanes do to the layers' volumes and pans, and those moved by hand
+    let auto: Vec<_> = d.project.track(tid).map(|t| t.instruments.iter().map(|s| (d.automated_vol(Target::SlotVolume(tid, s.id)), d.automated_pan(Target::SlotPan(tid, s.id)))).collect()).unwrap_or_default();
+    let mut by_hand = Vec::new();
     let Some(t) = d.project.track_mut(tid) else { return };
     let sel = t.sel_inst;
     let n = t.instruments.len();
@@ -131,13 +135,18 @@ fn rack_cards(d: &mut crate::daw::DawState, conv: OctaveConvention, ui: &mut Ui,
                 ui.horizontal(|ui| {
                     ui.spacing_mut().slider_width = 70.0;
                     ui.label(RichText::new("Vol").small().color(pal::text_dim()));
-                    if ui.add(egui::Slider::new(&mut slot.volume, 0.0..=2.0).show_value(false)).changed() {
-                        actions.push(RackAction::Changed);
+                    let (vol, pan) = auto.get(i).copied().unwrap_or_default();
+                    let mut v = vol.unwrap_or(slot.volume);
+                    if ui.add(egui::Slider::new(&mut v, 0.0..=2.0).clamping(egui::SliderClamping::Edits).show_value(false)).changed() {
+                        slot.volume = v;
+                        by_hand.push(Target::SlotVolume(tid, slot.id));
                     }
                     ui.label(RichText::new("Pan").small().color(pal::text_dim()));
                     ui.spacing_mut().slider_width = 50.0;
-                    if ui.add(egui::Slider::new(&mut slot.pan, -1.0..=1.0).show_value(false)).changed() {
-                        actions.push(RackAction::Changed);
+                    let mut v = pan.unwrap_or(slot.pan);
+                    if ui.add(egui::Slider::new(&mut v, -1.0..=1.0).show_value(false)).changed() {
+                        slot.pan = v;
+                        by_hand.push(Target::SlotPan(tid, slot.id));
                     }
                 });
                 ui.horizontal(|ui| {
@@ -250,6 +259,9 @@ fn rack_cards(d: &mut crate::daw::DawState, conv: OctaveConvention, ui: &mut Ui,
             actions.push(RackAction::Select(slot.id));
         }
         ui.add_space(4.0);
+    }
+    for target in by_hand {
+        d.take_over(target);
     }
 }
 
@@ -445,6 +457,29 @@ mod tests {
         let p = find(&labels, "Remove", 0);
         click(&ctx, &mut d, tid, &mut t, p);
         assert!(d.project.track(tid).unwrap().instruments.is_empty(), "remove last");
+    }
+
+    /// A layer's volume slider under automation: dragging it turns the lane off and is kept.
+    #[test]
+    fn a_layers_volume_wins_over_its_lane() {
+        let mut d = crate::daw::DawState::new();
+        let tid = d.project.tracks.iter().find(|t| t.kind == TrackKind::Instrument).unwrap().id;
+        let target = crate::daw::automation::Target::SlotVolume(tid, d.project.track(tid).unwrap().instruments[0].id);
+        super::super::automation::add_lane(&mut d, target);
+        let ctx = egui::Context::default();
+        let labels = frame(&ctx, &mut d, tid, 0.0, vec![]);
+        assert_eq!(d.lanes_on(&[target]), Some(true), "drawing it changes nothing");
+        let from = labels.iter().find(|l| l.0 == "Vol").unwrap().1 + vec2(45.0, 0.0);
+        let to = from + vec2(20.0, 0.0);
+        let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        for (i, e) in [Event::PointerMoved(from), press(from, true), Event::PointerMoved(to), press(to, false)].into_iter().enumerate() {
+            frame(&ctx, &mut d, tid, 0.1 + i as f64 / 60.0, vec![e]);
+        }
+        let v = d.project.track(tid).unwrap().instruments[0].volume;
+        assert_eq!(d.lanes_on(&[target]), Some(false));
+        assert!((v - 1.0).abs() > 0.05, "{v}");
+        frame(&ctx, &mut d, tid, 0.5, vec![]);
+        assert_eq!(d.project.track(tid).unwrap().instruments[0].volume, v);
     }
 
     /// A long video or sample name is cut short instead of widening the card over the sampler.

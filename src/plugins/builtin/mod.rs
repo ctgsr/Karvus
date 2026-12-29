@@ -423,11 +423,11 @@ pub fn saved_data(state: &[u8]) -> Option<Vec<u8>> {
     from_hex(&serde_json::from_slice::<State>(state).ok()?.data)
 }
 
-fn to_hex(d: &[u8]) -> String {
+pub fn to_hex(d: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn from_hex(s: &str) -> Option<Vec<u8>> {
+pub fn from_hex(s: &str) -> Option<Vec<u8>> {
     if s.len() % 2 != 0 {
         return None;
     }

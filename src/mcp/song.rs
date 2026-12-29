@@ -88,6 +88,9 @@ pub fn set_project(c: &mut Ctx, a: &Value) -> Result<Value> {
     p.master_volume = vol.map_or(p.master_volume, |v| v as f32);
     p.key_scale = ks;
     p.metronome = flag(a, "metronome").unwrap_or(p.metronome);
+    if vol.is_some() {
+        c.daw.take_over(Target::MasterVolume);
+    }
     Ok(json!("changed"))
 }
 
@@ -382,6 +385,11 @@ pub fn set_instrument(c: &mut Ctx, a: &Value) -> Result<Value> {
     if let Some(to) = place {
         let s = rack.remove(i);
         rack.insert((to as usize).min(rack.len()), s);
+    }
+    for (set, target) in [(vol.is_some(), Target::SlotVolume(t, id)), (pan.is_some(), Target::SlotPan(t, id))] {
+        if set {
+            c.daw.take_over(target);
+        }
     }
     Ok(json!("changed"))
 }

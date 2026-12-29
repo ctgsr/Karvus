@@ -13,6 +13,7 @@ pub mod graph;
 pub mod inspector;
 pub mod instrument;
 pub mod mixer;
+pub mod multiplayer;
 pub mod patterns;
 pub mod pianoroll;
 pub mod cclane;
@@ -169,6 +170,7 @@ pub fn panel_body(app: &mut App, ui: &mut Ui, w: Win) {
         Win::Preview => "panel Preview",
         Win::Render => "panel Render",
         Win::Session => "panel Session",
+        Win::Multiplayer => "panel Multiplayer",
     });
     match w {
         Win::Instrument => instrument::view(app, ui),
@@ -183,6 +185,7 @@ pub fn panel_body(app: &mut App, ui: &mut Ui, w: Win) {
         }
         Win::Render => render::view(app, ui),
         Win::Session => session::view(app, ui),
+        Win::Multiplayer => multiplayer::view(app, ui),
     }
 }
 
@@ -198,6 +201,7 @@ fn default_rect(w: Win, area: egui::Rect) -> egui::Rect {
         Win::Render => egui::Rect::from_min_size(egui::pos2(((l + r) / 2.0 - 220.0).max(l), t + 20.0), egui::vec2(440.0, 520.0)),
         Win::Preview => egui::Rect::from_min_size(egui::pos2(r - 480.0, t), egui::vec2(480.0, 300.0)),
         Win::Session => bottom(360.0),
+        Win::Multiplayer => egui::Rect::from_min_size(egui::pos2((r - 360.0).max(l), t), egui::vec2(350.0, (b - t).clamp(240.0, 620.0))),
     }
 }
 
@@ -273,7 +277,10 @@ fn window_buttons(app: &mut App, ui: &mut Ui) {
         } else {
             format!("Show / hide the {} window ({})", w.title().to_lowercase(), crate::ui::shortcuts::label(w.cmd()))
         };
-        let r = ui.add(egui::Button::new(w.title()).selected(open)).hint(tip);
+        // (someone wrote, or is at the door)
+        let news = app.daw.collab.as_ref().filter(|_| w == Win::Multiplayer && !open).map_or(0, |c| c.unread + c.knocks.len());
+        let title = if news > 0 { RichText::new(format!("{} ({news})", w.title())).color(pal::accent()).strong() } else { RichText::new(w.title()) };
+        let r = ui.add(egui::Button::new(title).selected(open)).hint(tip);
         if r.clicked() {
             app.daw.toggle(w);
         }
@@ -423,10 +430,10 @@ pub fn menus(app: &mut App, ui: &mut Ui) {
         }
     });
     ui.menu_button("Edit", |ui| {
-        if ui.add_enabled(!app.daw.undo.is_empty(), egui::Button::new(crate::ui::shortcuts::with_key("Undo", crate::ui::shortcuts::Cmd::Undo))).clicked() {
+        if ui.add_enabled(app.daw.can_undo(), egui::Button::new(crate::ui::shortcuts::with_key("Undo", crate::ui::shortcuts::Cmd::Undo))).clicked() {
             app.daw.undo();
         }
-        if ui.add_enabled(!app.daw.redo.is_empty(), egui::Button::new(crate::ui::shortcuts::with_key("Redo", crate::ui::shortcuts::Cmd::Redo))).clicked() {
+        if ui.add_enabled(app.daw.can_redo(), egui::Button::new(crate::ui::shortcuts::with_key("Redo", crate::ui::shortcuts::Cmd::Redo))).clicked() {
             app.daw.redo();
         }
         ui.separator();
@@ -944,8 +951,11 @@ pub fn transport(app: &mut App, ui: &mut Ui) {
         }
         ui.separator();
         ui.label("Master");
-        if ui.add(egui::Slider::new(&mut d.project.master_volume, 0.0..=1.5).show_value(false)).changed() {
-            d.snap_dirty = true;
+        let master = crate::daw::automation::Target::MasterVolume;
+        let mut v = d.automated_vol(master).unwrap_or(d.project.master_volume);
+        if ui.add(egui::Slider::new(&mut v, 0.0..=2.0).clamping(egui::SliderClamping::Edits).show_value(false)).changed() {
+            d.project.master_volume = v;
+            d.take_over(master);
         }
         meter(ui, d.master_meter, 70.0);
         if let Some(job) = &d.export {
@@ -1163,6 +1173,7 @@ fn run_pending(app: &mut App, p: Pending) {
         }
         Pending::Open(path) => open_project_path(app, &path),
         Pending::OpenDialog => open_project_dialog(app),
+        Pending::Join => multiplayer::join(app),
     }
 }
 
@@ -1248,6 +1259,7 @@ pub fn confirm_dialog(app: &mut App, ui: &mut Ui) {
         let what = match &p {
             Pending::Quit => "before closing",
             Pending::New => "before starting a new project",
+            Pending::Join => "before joining the session",
             _ => "before opening another project",
         };
         let name = if app.daw.project.path.is_some() { format!("“{}”", app.daw.project.name) } else { "this project".into() };
@@ -1255,6 +1267,9 @@ pub fn confirm_dialog(app: &mut App, ui: &mut Ui) {
             ui.label(RichText::new(format!("Save the changes to {name} {what}?")).strong());
         } else {
             ui.label(RichText::new(format!("Save the sample editor's sample {what}?")).strong());
+        }
+        if app.daw.collab.is_some() {
+            ui.label(if app.daw.collab.as_ref().is_some_and(|c| c.is_host()) { "This ends the multiplayer session for everyone." } else { "This also leaves the multiplayer session." });
         }
         if project && sample {
             ui.label("The sample in the sample editor has unsaved changes too.");

@@ -101,6 +101,7 @@ karvus --separate FILE OUTDIR [MODEL] [cpu]          # split into stems (WAVs) w
 karvus --separate-models                              # the separation models found, and where they are looked for
 karvus --uvr-models [WORDS]                           # the models Ultimate Vocal Remover offers; `--uvr-models get NAME` downloads one
 karvus --transcribe FILE [melody|small|medium|large] [OUT.mid]   # audio to MIDI, printing the notes per instrument
+karvus --multiplayer-test host DIR [PROJECT]     # with `join DIR` in another terminal: a session on this computer
 karvus --nostr-test                              # sign / verify Nostr posts and the encrypted key (no network)
 karvus --video-bench PROJECT [PLACES] [FRAMES] [WIDTH] [OUTDIR]  # how fast a project's video draws, and where the time goes
 karvus --mcp [PROJECT.karvus]                    # MCP server on stdin / stdout for assistants (see below)

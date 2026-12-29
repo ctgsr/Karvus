@@ -6,6 +6,7 @@ use crate::ui::HintExt as _;
 use super::strip::{balance, chips, db_text, fader, peak_box, vmeter_peak, Chip, ChipKind};
 use super::track_color;
 use crate::app::App;
+use crate::daw::automation::Target;
 use crate::daw::project::{ClipData, TrackKind, TrackSend};
 use crate::ui::fxpanel;
 use crate::ui::theme::*;
@@ -126,19 +127,37 @@ fn track(app: &mut App, ui: &mut Ui, tid: u64) {
     }
 
     heading("FADER").show(ui, |ui| {
-        let Some(t) = d.project.track_mut(tid) else { return };
+        let lanes = [Target::TrackVolume(tid), Target::TrackPan(tid)];
+        let (auto_vol, auto_pan) = (d.automated_vol(lanes[0]), d.automated_pan(lanes[1]));
+        let Some((mut vol, mut pan)) = d.project.track(tid).map(|t| (auto_vol.unwrap_or(t.volume), auto_pan.unwrap_or(t.pan))) else { return };
         ui.scope(|ui| {
             ui.set_max_width(150.0);
-            dirty |= balance(ui, &mut t.pan).changed();
+            if balance(ui, &mut pan).changed() {
+                if let Some(t) = d.project.track_mut(tid) {
+                    t.pan = pan;
+                }
+                d.take_over(lanes[1]);
+            }
         });
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
-            dirty |= fader(ui, &mut t.volume, 150.0, col).changed();
+            if fader(ui, &mut vol, 150.0, col).changed() {
+                if let Some(t) = d.project.track_mut(tid) {
+                    t.volume = vol;
+                }
+                d.take_over(lanes[0]);
+            }
             vmeter_peak(ui, meter_v, peak.peak, 150.0);
             ui.vertical(|ui| {
-                ui.label(RichText::new(format!("{} dB", db_text(t.volume))).monospace());
+                ui.label(RichText::new(format!("{} dB", db_text(vol))).monospace().color(if auto_vol.is_some() { pal::accent() } else { pal::text() }));
                 ui.add_space(4.0);
                 reset_peak = peak_box(ui, peak.hold, 54.0);
+                if let Some(on) = d.lanes_on(&lanes) {
+                    ui.add_space(4.0);
+                    if chips(ui, &[Chip("Auto", on, ChipKind::Accent, "Volume and pan automation. On: the lanes move the fader and the balance. Moving one by hand turns its lane off; click to turn them on or off")]).is_some() {
+                        d.set_lanes_on(&lanes, !on);
+                    }
+                }
             });
         });
     });

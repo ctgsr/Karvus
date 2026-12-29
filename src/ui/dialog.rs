@@ -80,6 +80,12 @@ pub fn pick_files(d: rfd::AsyncFileDialog) -> Pending<Option<Vec<PathBuf>>> {
     Pending { fut: Box::pin(async move { f.await.map(|v| v.iter().map(|h| h.path().to_path_buf()).collect()) }) }
 }
 
+/// Pick a folder (`None`: cancelled).
+pub fn pick_folder(d: rfd::AsyncFileDialog) -> Pending<Option<PathBuf>> {
+    let f = d.pick_folder();
+    Pending { fut: Box::pin(async move { f.await.map(|h| h.path().to_path_buf()) }) }
+}
+
 /// Poll a dialog kept in `slot`; clears the slot and returns the answer when it closes.
 pub fn take<T>(slot: &mut Option<Pending<T>>, ctx: &egui::Context) -> Option<T> {
     let v = slot.as_mut()?.poll(ctx)?;

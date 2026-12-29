@@ -4,6 +4,7 @@ mod asio_host;
 mod audio;
 mod audio_dev;
 mod chain;
+mod collab;
 mod daw;
 mod desktop;
 mod dsp;
@@ -180,6 +181,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             println!("{:.2} Hz -> {:.2} Hz ({:+.2} st), wrote {}", src, a.target_hz.unwrap_or(0.0), a.shift_semitones(), out);
             Ok(())
         }
+        "--multiplayer-test" => collab::check::run(&args),
         "--nostr-test" => nostr::self_test(),
         "--mcp" => mcp::run_stdio(args.get(1).map(PathBuf::from)),
         "--midi-inputs" => {

@@ -97,6 +97,7 @@ commands! {
     WinVideo, "win_video", "Video", Daw, ["F11"];
     WinPreview, "win_preview", "Preview", Daw, ["F12"];
     WinSession, "win_session", "Session (clip launcher)", Daw, ["F3"];
+    WinMultiplayer, "win_multiplayer", "Multiplayer", Daw, ["Shift+F3"];
     FilmSelect, "film_select", "Select tool", Film, ["V"];
     FilmRippleTool, "film_ripple", "Ripple tool", Film, ["B"];
     FilmRoll, "film_roll", "Roll tool", Film, ["N"];

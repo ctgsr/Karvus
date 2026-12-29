@@ -8,6 +8,7 @@ pub mod db;
 pub mod jsfx;
 pub mod ladspa;
 pub mod lv2;
+pub mod missing;
 pub mod mts;
 pub mod copies;
 pub mod rawmidi;

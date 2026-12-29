@@ -475,6 +475,38 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
                 ui.add(egui::DragValue::new(&mut v.chords.window_ms).range(0.0..=200.0).speed(0.5).suffix(" ms")).hint("Notes starting within this time of each other make one chord");
             });
             ui.end_row();
+            if kind == TrackKind::Instrument {
+                ui.label(dim("Opacity")).hint("How see-through the picture is, from the notes. The Opacity effect sets it by hand");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut v.opacity.velocity, "Velocity").hint("Softer notes are more see-through");
+                    ui.checkbox(&mut v.opacity.envelope, "Envelope").hint("The picture fades with the sampler's volume envelope: attack, hold, decay, sustain, and the release after the note. (Other instruments have no envelope Karvus knows of)");
+                });
+                ui.end_row();
+                if v.opacity.velocity {
+                    let o = &mut v.opacity;
+                    fn vel(x: &mut f32) -> egui::DragValue<'_> {
+                        egui::DragValue::new(x).range(0.0..=127.0).speed(0.5).max_decimals(0)
+                    }
+                    // (shown as per cent)
+                    let pct = |ui: &mut Ui, x: &mut f32, help: &str| {
+                        let mut p = *x * 100.0;
+                        if ui.add(egui::DragValue::new(&mut p).range(0.0..=100.0).speed(0.5).max_decimals(0).suffix("%")).hint(help).changed() {
+                            *x = p / 100.0;
+                        }
+                    };
+                    ui.label(dim("Velocity"));
+                    ui.horizontal(|ui| {
+                        ui.add(vel(&mut o.vel_low)).hint("Notes this soft or softer…");
+                        ui.label("–");
+                        ui.add(vel(&mut o.vel_high)).hint("Notes this hard or harder…");
+                        ui.label(dim("to"));
+                        pct(ui, &mut o.low, "…show this much. Higher than the other one: soft notes show more");
+                        ui.label("–");
+                        pct(ui, &mut o.high, "…show this much");
+                    });
+                    ui.end_row();
+                }
+            }
             ui.label(dim("Fit"));
             enum_combo(ui, "vid_fit", &mut v.fit, &Fit::ALL, Fit::label);
             ui.end_row();

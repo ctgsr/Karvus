@@ -228,7 +228,7 @@ impl<'a> Placement<'a> {
 fn still_layer() -> &'static Layer {
     static L: std::sync::OnceLock<Layer> = std::sync::OnceLock::new();
     L.get_or_init(|| {
-        let ev = Event { start: -1e9, end: 1e9, index: 0, steps: [0, 0], key: 60, vel: 127, source: 0, src_start: 0.0, rate: 0.0, src_lo: 0.0, src_hi: 0.0, flip: (false, false), voice: 1, mods: None, fx: None };
+        let ev = Event { start: -1e9, end: 1e9, index: 0, steps: [0, 0], key: 60, vel: 127, source: 0, src_start: 0.0, rate: 0.0, src_lo: 0.0, src_hi: 0.0, flip: (false, false), voice: 1, mods: None, fx: None, shade: Default::default() };
         Layer { track: 0, fit: Fit::Stretch, end: super::model::NoteEnd::Hide, fx: vec![], sources: vec![], events: Arc::new(vec![ev]), voices: Arc::new(vec![vec![0]]), hold_gap: 0.0 }
     })
 }
@@ -568,6 +568,10 @@ fn rhythm_step(fx: &VideoFx, ev: &Event, n: u32) -> u32 {
 }
 
 pub(super) fn prepare(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared> {
+    // the note's velocity and envelope: here, once, however many pictures it takes to draw it
+    let shade = p.layer.filter(|_| p.chain.is_none()).and_then(|l| l.active_voice(t - p.delay, p.voice)).map_or(1.0, |(e, _)| e.opacity(t - p.delay));
+    let shaded = (shade < 1.0).then(|| Placement { alpha: p.alpha * shade, ..p.clone() });
+    let p = shaded.as_ref().unwrap_or(p);
     let pr = match stacked(p, t - p.delay, k, frames) {
         Some(q) => prepare_one(&q?, t, k, frames)?,
         None => prepare_one(p, t, k, frames)?,
@@ -2576,7 +2580,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn ev(start: f64, end: f64, key: u8) -> Event {
-        Event { start, end, index: 0, steps: [0, 0], key, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 1.0, flip: (false, false), voice: 1, mods: None, fx: None }
+        Event { start, end, index: 0, steps: [0, 0], key, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 1.0, flip: (false, false), voice: 1, mods: None, fx: None, shade: Default::default() }
     }
 
     /// A layer showing the file `name` (a solid colour in the tests) during `events`.
@@ -2651,6 +2655,34 @@ mod tests {
         render(&snap(sc, layers), 1.0, &mut out, &colours());
         assert!(near(px(&out, 67, 10), [255, 0, 0]));
         assert!(near(px(&out, 5, 115), [255, 255, 255]), "fill");
+    }
+
+    /// A soft note is mixed with what is under it, once, also when an effect needs its whole
+    /// picture first, and a trail shows the envelope as it was.
+    #[test]
+    fn shaded_notes_let_the_background_through() {
+        use crate::video::snap::{NoteEnv, Shade};
+        let mut e = ev(0.0, 10.0, 60);
+        e.shade = Shade { level: 0.5, env: None };
+        let lib = VideoFx::new(VideoFxType::every().find(|k| matches!(k, VideoFxType::Lib(_)) && k.name() == "Invert").unwrap());
+        let mut slot = Slot::new(1, 0, 0, 1, 1);
+        let draw = |e: &Event, fx: Vec<VideoFx>, slot: Slot, t: f64| {
+            let mut l = layer(1, "red", vec![e.clone()], NoteEnd::Hide);
+            l.fx = fx;
+            let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![slot] }, bg: [0; 3], layers: vec![] };
+            let mut out = Image::new(40, 40);
+            render(&snap(sc, vec![l]), t, &mut out, &colours());
+            px(&out, 20, 20)
+        };
+        assert!(near(draw(&e, vec![], slot, 1.0), [128, 0, 0]));
+        let twice = vec![lib.clone(), lib];
+        assert!(near(draw(&e, twice, slot, 1.0), [128, 0, 0]), "through whole pictures");
+        // an attack of four seconds, seen a second late
+        e.shade = Shade { level: 1.0, env: Some(NoteEnv { attack: 4.0, hold: 0.0, decay: 0.0, sustain: 1.0, release: Some(1.0), from: 0.0 }) };
+        assert!(near(draw(&e, vec![], slot, 2.0), [128, 0, 0]));
+        slot.delay = 2.0;
+        assert!(near(draw(&e, vec![], slot, 3.0), [128, 0, 0]));
+        assert!(near(draw(&e, vec![], Slot::new(1, 0, 0, 1, 1), 10.5), [128, 0, 0]), "the release");
     }
 
     /// Voice cells split a chord; a trail cell shows the track late.

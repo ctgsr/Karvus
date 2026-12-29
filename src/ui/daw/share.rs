@@ -66,8 +66,13 @@ impl ShareUi {
     }
 
     /// The unlocked key of the account posts go out from.
-    fn keys(&self, prefs: &crate::settings::NostrSettings) -> Option<Arc<Keys>> {
+    pub(crate) fn keys(&self, prefs: &crate::settings::NostrSettings) -> Option<Arc<Keys>> {
         self.unlocked.get(&prefs.current).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unlock_for_test(&mut self, id: &str, k: Arc<Keys>) {
+        self.unlocked.insert(id.into(), k);
     }
 
     fn wipe_secrets(&mut self) {
@@ -282,7 +287,7 @@ fn account_label(s: &ShareUi, a: &crate::settings::NostrAccount) -> String {
 
 /// Returns true when the settings changed.
 /// `always_manage`: the manager shows without its Manage… switch (Settings).
-fn account_body(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui: &mut Ui, always_manage: bool) -> bool {
+pub(super) fn account_body(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui: &mut Ui, always_manage: bool) -> bool {
     let mut save = false;
     if let Some(e) = &s.error {
         ui.label(RichText::new(e).small().color(pal::warn()));
@@ -296,7 +301,7 @@ fn account_body(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui:
     }
 
     // the account posts go out from
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(dim_label("Post as"));
         let cur = prefs.accounts.iter().find(|a| a.id == prefs.current).map(|a| account_label(s, a)).unwrap_or_default();
         egui::ComboBox::from_id_salt("nostr_account").selected_text(cur).width(220.0).show_ui(ui, |ui| {
@@ -318,7 +323,7 @@ fn account_body(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui:
 
     let id = prefs.current.clone();
     if let Some(k) = s.unlocked.get(&id).cloned() {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(short(&k.npub())).monospace()).hint(k.npub());
             if ui.small_button("Copy").hint("Copy the public key (npub)").clicked() {
                 ui.ctx().copy_text(k.npub());
@@ -333,7 +338,7 @@ fn account_body(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui:
         });
         if s.show_secret {
             ui.label(RichText::new("Anyone with this key can post as you. Keep it private.").small().color(pal::warn()));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 crate::ui::widgets::label_leaving(ui, 56.0, egui::Label::new(RichText::new(k.nsec()).monospace().small()));
                 if ui.small_button("Copy").clicked() {
                     ui.ctx().copy_text(k.nsec());
@@ -343,7 +348,7 @@ fn account_body(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui:
     } else if let Some(enc) = nostr::saved_key(&id) {
         let npub = prefs.accounts.iter().find(|a| a.id == id).map(|a| a.npub.clone()).unwrap_or_default();
         let mut go = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if !npub.is_empty() {
                 ui.label(RichText::new(short(&npub)).monospace()).hint(&npub);
             }
@@ -532,7 +537,7 @@ fn add_account(s: &mut ShareUi, prefs: &mut crate::settings::NostrSettings, ui: 
     save
 }
 
-fn short(npub: &str) -> String {
+pub(super) fn short(npub: &str) -> String {
     if npub.len() > 24 { format!("{}…{}", &npub[..14], &npub[npub.len() - 8..]) } else { npub.to_string() }
 }
 

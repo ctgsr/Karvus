@@ -34,7 +34,7 @@ rustfft = "6.4.1"
 # WORLD vocoder (M. Morise, modified BSD), compiled from its vendored C++ sources
 rsworld-sys = "0.1.0"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
 # UVR tells its models apart by MD5 (not for security)
 md-5 = "0.10"
@@ -48,6 +48,8 @@ k256 = { version = "0.14.0", default-features = false, features = ["schnorr", "s
 bech32 = "0.12.0"
 scrypt = { version = "0.12.0", default-features = false }
 chacha20poly1305 = "0.11.0"
+chacha20 = "0.10"
+hmac = "0.13"
 unicode-normalization = "0.1.26"
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "__rustls-tls"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
@@ -55,6 +57,9 @@ webpki-roots = "1.0.12"
 midir = "0.11.2"
 base64 = "0.23.1"
 getrandom = "0.4"
+# multiplayer: encrypted connections between people (only in collab/net.rs)
+iroh = { version = "1.7", default-features = false, features = ["tls-aws-lc-rs", "portmapper"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs", "io-util", "macros"] }
 # GPU video compositor (the same wgpu eframe draws with)
 wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }

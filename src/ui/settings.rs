@@ -53,7 +53,7 @@ impl Tab {
             Tab::Models => "Downloads for Convert to MIDI and Separate stems",
             Tab::Editor => "Exporting and listening in the sample editor",
             Tab::Shortcuts => "Change any key",
-            Tab::Sharing => "Posting renders on Nostr, and assistants that work on your project",
+            Tab::Sharing => "Posting renders on Nostr, multiplayer, and assistants that work on your project",
             Tab::Tutorials => "Short guides to every part of Karvus",
         }
     }
@@ -641,6 +641,9 @@ fn video(app: &mut App, ui: &mut Ui) {
 fn sharing(app: &mut App, ui: &mut Ui) {
     section(ui, "Nostr sharing");
     card(ui, |ui| crate::ui::daw::share::settings_section(app, ui));
+
+    section(ui, "Multiplayer");
+    card(ui, |ui| crate::ui::daw::multiplayer::settings(&mut app.prefs, ui));
 
     section(ui, "Assistants (MCP)");
     card(ui, |ui| {

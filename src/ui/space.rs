@@ -185,7 +185,7 @@ pub fn put(d: &mut DawState, clip: u64, s: Space) {
     if let Some(c) = v.film.clip_mut(clip) {
         c.kind = FilmKind::Space(Box::new(s));
     }
-    v.next_id = v.next_id.max(v.film.max_id() + 1);
+    v.next_id = crate::collab::ids::raise(v.next_id, v.film.ids());
     d.invalidate_video();
 }
 
@@ -764,7 +764,7 @@ fn under(s: &Space, id: u64) -> Vec<usize> {
 }
 
 fn new_id(s: &Space, d: &DawState) -> u64 {
-    s.nodes.iter().map(|n| n.id + 1).max().unwrap_or(1).max(d.project.video.next_id).max(d.project.video.film.max_id() + 1)
+    crate::collab::ids::raise(d.project.video.next_id.max(1), s.nodes.iter().map(|n| n.id).chain(d.project.video.film.ids()))
 }
 
 // ---------------------------------------------------------------- values

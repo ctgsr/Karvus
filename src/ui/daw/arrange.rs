@@ -142,6 +142,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
 
     // ---------------------------------------------------------------- clips
     let sel_clip = d.selected_clip;
+    let others = super::multiplayer::others(d);
     let theme = current();
     // rounded less than half a clip's height, so small rows keep their shape
     let round = |r: Rect| theme.style.clip_corner.min(r.height() * 0.5);
@@ -187,6 +188,10 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             let scrim = surf(rc.scrim).gamma_multiply(fade);
             lane_painter.rect_filled(head, egui::CornerRadius { nw: round(r) as u8, ne: round(r) as u8, sw: 0, se: 0 }, scrim);
             lane_painter.rect_stroke(r, round(r), if selected { Stroke::new(lw(1.0), pal::clip_selected()) } else { Stroke::new(lw(1.0), rc.border.gamma_multiply(fade)) }, egui::StrokeKind::Inside);
+            // selected by someone else in the session
+            for (i, o) in others.iter().filter(|o| o.here.clips.contains(&c.id)).enumerate() {
+                lane_painter.rect_stroke(r.shrink(1.0 + 2.0 * i as f32), round(r), Stroke::new(lw(2.0), o.color), egui::StrokeKind::Inside);
+            }
             let name_ink = crate::ui::color::polarity_text(surf(rc.scrim)).gamma_multiply(if c.muted { 0.6 } else { 1.0 });
             let mut text_x = r.left().max(lanes.left()) + 4.0;
             let label_clip = head.shrink2(vec2(2.0, 0.0)).intersect(lane_painter.clip_rect());
@@ -1052,6 +1057,17 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         scene_lane(d, ui, scene_rect, view_beat, ppb);
     }
 
+    // where the others are
+    for o in &others {
+        let x = x_of(o.here.beat);
+        if x >= lane_x0 && x <= full.right() {
+            painter.line_segment([pos2(x, full.top()), pos2(x, full.bottom())], Stroke::new(lw(1.0), o.color.gamma_multiply(if o.here.playing { 0.9 } else { 0.5 })));
+            let g = painter.layout_no_wrap(o.name.clone(), fid(9.0), crate::ui::color::polarity_text(o.color));
+            let tag = Rect::from_min_size(pos2(x, full.top()), g.size() + vec2(6.0, 2.0));
+            painter.rect_filled(tag, cr(2.0), o.color);
+            painter.galley(tag.min + vec2(3.0, 1.0), g, Color32::PLACEHOLDER);
+        }
+    }
     // playhead
     let px = x_of(pos_beats);
     if px >= lane_x0 {
@@ -1595,6 +1611,7 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
     let mut ungroup: Option<u64> = None;
     let mut automate: Option<crate::daw::automation::Target> = None;
     let mut learn: Option<crate::daw::automation::Target> = None;
+    let mut by_hand: Option<u64> = None;
     let mut filter = std::mem::take(&mut d.auto_ui.filter);
     // frozen tracks: (frozen, out of date); and a freeze / unfreeze picked in a menu
     let sr = d.engine.sample_rate();
@@ -1604,8 +1621,11 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
     let bouncing = d.bounce.as_ref().map(|j| (j.track, pc(&j.progress)));
     let busy = freezing.is_some() || bouncing.is_some();
     let mut freeze_act: Option<(u64, bool)> = None;
+    let in_session = d.collab.as_ref().is_some_and(|c| c.sync.is_some() && !c.viewer());
+    let mut send_sound: Option<u64> = None;
     let mut bounce_act: Option<u64> = None;
     let mut bounce_opts = d.bounce_opts;
+    let others = super::multiplayer::others(d);
     for (id, row) in rows {
         let r = Rect::from_min_max(pos2(headers.left(), row.top()), pos2(headers.right(), row.bottom()));
         if r.bottom() < headers.top() || r.top() > headers.bottom() {
@@ -1616,6 +1636,7 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
         let n_lanes = d.project.automation.lanes.iter().filter(|l| l.target.track() == Some(*id)).count();
         // groups it can't go into: itself and the ones inside it
         let own: Vec<u64> = groups.iter().map(|g| g.0).filter(|g| d.project.contains(*id, *g)).collect();
+        let auto_vol = d.automated_vol(crate::daw::automation::Target::TrackVolume(*id));
         let Some(t) = d.project.tracks.iter_mut().find(|t| t.id == *id) else { continue };
         let selected = d.selected_track == Some(*id);
         let col = track_color(t.color);
@@ -1623,6 +1644,10 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
         let r = Rect::from_min_max(pos2(r.left() + indent, r.top()), r.max);
         p.rect_filled(r.shrink(1.0), cr(3.0), if selected { pal::header_selected() } else if t.kind == TrackKind::Group { pal::header_group() } else { pal::header() });
         p.rect_filled(Rect::from_min_size(r.min + vec2(1.0, 1.0), vec2(4.0, r.height() - 2.0)), cr(2.0), col);
+        // the others in the session who are on it
+        for (i, o) in others.iter().filter(|o| o.here.track == Some(*id)).enumerate() {
+            p.circle_filled(r.right_top() + vec2(-6.0 - 8.0 * i as f32, 6.0), 3.0, o.color);
+        }
         let resp = child.interact(r, child.scope_id().with(("track_hdr", *id)), Sense::click_and_drag());
         if resp.clicked() || resp.drag_started() {
             d.selected_track = Some(*id);
@@ -1697,8 +1722,12 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
                 t.show_auto = !t.show_auto;
             }
             ui.spacing_mut().slider_width = (52.0 - indent).max(24.0);
-            if ui.add(egui::Slider::new(&mut t.volume, 0.0..=1.5).show_value(false)).hint("Volume").changed() {
-                d.snap_dirty = true;
+            // (as far as the fader goes, and one set beyond that stays where it is)
+            let mut v = auto_vol.unwrap_or(t.volume);
+            let tip = if auto_vol.is_some() { "Volume, moved by its automation. Moving it by hand turns that off" } else { "Volume" };
+            if ui.add(egui::Slider::new(&mut v, 0.0..=2.0).clamping(egui::SliderClamping::Edits).show_value(false)).hint(tip).changed() {
+                t.volume = v;
+                by_hand = Some(*id);
             }
             let m = d.meters.get(id).copied().unwrap_or([0.0; 2]);
             super::meter(ui, m, 30.0);
@@ -1777,6 +1806,10 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
                     }
                 }
             }
+            if in_session && ui.button("Send its sound to the others").hint("For people in the session who don't have its plugins: they hear the track as it sounds here now. Send it again after changes").clicked() {
+                send_sound = Some(*id);
+                ui.close();
+            }
             ui.add_enabled_ui(!busy, |ui| {
                 ui.menu_button("Bounce to audio track", |ui| {
                     ui.label(RichText::new("Render this track onto a new audio track under it").small().color(pal::text_dim()));
@@ -1814,8 +1847,14 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
         let name = super::automation::target_label(&d.project, t);
         d.learn_midi(t, &name);
     }
+    if let Some(id) = by_hand {
+        d.take_over(crate::daw::automation::Target::TrackVolume(id));
+    }
     if let Some(id) = bounce_act {
         d.bounce_track(id, bounce_opts.0, bounce_opts.1);
+    }
+    if let Some(id) = send_sound {
+        d.send_track_sound(id);
     }
     match freeze_act {
         Some((id, true)) => d.freeze_track(id),

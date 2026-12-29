@@ -4,6 +4,7 @@ pub mod autoclip;
 pub mod automation;
 pub mod behind;
 pub mod bend;
+pub mod byhand;
 pub mod chords;
 pub mod chorus;
 pub mod chorusbuild;
@@ -66,10 +67,11 @@ pub enum Win {
     Preview,
     Render,
     Session,
+    Multiplayer,
 }
 
 impl Win {
-    pub const ALL: [Win; WIN_COUNT] = [Win::Instrument, Win::Devices, Win::PianoRoll, Win::Patterns, Win::Mixer, Win::Automation, Win::Video, Win::Preview, Win::Render, Win::Session];
+    pub const ALL: [Win; WIN_COUNT] = [Win::Instrument, Win::Devices, Win::PianoRoll, Win::Patterns, Win::Mixer, Win::Automation, Win::Video, Win::Preview, Win::Render, Win::Session, Win::Multiplayer];
     pub fn title(self) -> &'static str {
         match self {
             Win::Instrument => "Instrument",
@@ -82,6 +84,7 @@ impl Win {
             Win::Preview => "Preview",
             Win::Render => "Render",
             Win::Session => "Session",
+            Win::Multiplayer => "Multiplayer",
         }
     }
     /// Function key that shows / hides the window.
@@ -99,11 +102,12 @@ impl Win {
             Win::Preview => WinPreview,
             Win::Render => WinRender,
             Win::Session => WinSession,
+            Win::Multiplayer => WinMultiplayer,
         }
     }
 }
 
-pub const WIN_COUNT: usize = 10;
+pub const WIN_COUNT: usize = 11;
 
 /// Where the panels are. A panel is either a floating window or a tab of the dock (the panel
 /// along the bottom of the arrangement). `open` is for floating ones; the dock shows its `tab`
@@ -226,7 +230,7 @@ impl Windows {
     /// older layouts (docked names only) float the panels they leave out, except the ones that
     /// came after them (`NEWER`).
     pub fn set_docked(&mut self, names: &[String]) {
-        const NEWER: [Win; 1] = [Win::Session];
+        const NEWER: [Win; 2] = [Win::Session, Win::Multiplayer];
         let old = !names.iter().any(|n| n.starts_with('-'));
         for w in Win::ALL {
             let name = format!("{w:?}");
@@ -698,6 +702,8 @@ pub struct DawState {
     pub launcher: session::Launcher,
     /// Where the Session panel drew its slots (egui pass, then (rect, track, row)): the
     /// arrangement drops dragged clips there.
+    /// Several people work on this song (`crate::collab`).
+    pub collab: Option<Box<crate::collab::live::Live>>,
     pub session_slots: (u64, Vec<(egui::Rect, u64, usize)>),
     pub video: VideoUi,
     pub auto_ui: crate::ui::daw::automation::AutoUi,
@@ -710,6 +716,7 @@ pub struct DawState {
     /// The Chorus builder window.
     pub chorus: crate::ui::daw::chorus::ChorusUi,
     pub share: crate::ui::daw::share::ShareUi,
+    pub multi: crate::ui::daw::multiplayer::MultiUi,
     /// The Video mode's selection, tool and drag.
     pub film_ui: crate::ui::film::FilmUi,
     /// Pattern copied in the Patterns window.
@@ -1001,6 +1008,8 @@ impl DawState {
             bakes: Vec::new(),
             cleanup: None,
             launcher: Default::default(),
+            collab: None,
+            multi: Default::default(),
             session_slots: (0, Vec::new()),
             auto_ui: Default::default(),
             transcribe: Default::default(),
@@ -1065,6 +1074,7 @@ impl DawState {
     }
 
     pub fn new_project(&mut self) {
+        self.leave_session("");
         self.engine.shared.stop();
         self.engine.shared.seek(0);
         // drop plugins after the engine forgets them
@@ -1457,6 +1467,9 @@ impl DawState {
 
     /// Record an undo step if the project changed since the last checkpoint.
     pub fn checkpoint(&mut self) {
+        if self.in_session() {
+            return self.collab_commit();
+        }
         let cur = self.undo_state();
         let fp = self.edit_fp(&cur);
         match self.undo_base.take() {
@@ -1494,7 +1507,16 @@ impl DawState {
     }
 
     fn restore(&mut self, s: UndoState) {
-        let UndoState { project: mut p, builtin } = s;
+        let UndoState { project, builtin } = s;
+        self.put_project(project);
+        builtin.into_iter().for_each(|b| b.restore());
+        let st = self.undo_state();
+        let fp = self.edit_fp(&st);
+        self.undo_base = Some((st, fp));
+    }
+
+    /// Go on with another version of the same project: what both have plays on.
+    pub(crate) fn put_project(&mut self, mut p: Project) {
         // keep what isn't part of the edit history
         p.path = self.project.path.clone();
         p.name = self.project.name.clone();
@@ -1535,7 +1557,6 @@ impl DawState {
         for g in gone {
             self.bury(g);
         }
-        builtin.into_iter().for_each(|b| b.restore());
         // selections that point at things that no longer exist
         if self.selected_track.is_some_and(|t| self.project.track(t).is_none()) {
             self.selected_track = self.project.tracks.first().map(|t| t.id);
@@ -1548,12 +1569,12 @@ impl DawState {
             self.video.layer = None;
         }
         self.snap_dirty = true;
-        let st = self.undo_state();
-        let fp = self.edit_fp(&st);
-        self.undo_base = Some((st, fp));
     }
 
     pub fn undo(&mut self) {
+        if self.in_session() {
+            return self.collab_undo(false);
+        }
         self.checkpoint();
         if let Some(s) = self.undo.pop() {
             let cur = self.undo_state();
@@ -1563,6 +1584,9 @@ impl DawState {
     }
 
     pub fn redo(&mut self) {
+        if self.in_session() {
+            return self.collab_undo(true);
+        }
         self.checkpoint();
         if let Some(s) = self.redo.pop() {
             let cur = self.undo_state();
@@ -2976,7 +3000,7 @@ impl DawState {
 
     /// The render that freezes track `id` (after its inserts, from the song start to its
     /// end plus 2 s), and the key it is made from. Groups can't be frozen.
-    fn freeze_render(&self, id: u64) -> Result<(impl FnOnce(&dyn Fn(f32)) -> AudioBuf + Send + 'static, u64), String> {
+    pub(crate) fn freeze_render(&self, id: u64) -> Result<(impl FnOnce(&dyn Fn(f32)) -> AudioBuf + Send + 'static, u64), String> {
         let t = self.project.track(id).ok_or("no such track")?;
         if t.kind == TrackKind::Group {
             return Err("Group tracks can't be frozen".into());
@@ -3032,6 +3056,13 @@ impl DawState {
             }
             Err(e) => self.status = Some(e),
         }
+    }
+
+    /// In a session: send how track `id` sounds to those without its plugins.
+    pub fn send_track_sound(&mut self, id: u64) {
+        let Some(mut c) = self.collab.take() else { return };
+        self.status = Some(c.send_sound(self, id).err().unwrap_or_else(|| "Rendering the track for the others…".into()));
+        self.collab = Some(c);
     }
 
     /// Write the project as a .dawproject in the background.
@@ -3521,7 +3552,7 @@ impl DawState {
                 continue;
             }
             let target = m.target;
-            let Some(cur) = self.project.target_value(target) else { continue };
+            let Some(cur) = self.automated(target).or_else(|| self.project.target_value(target)) else { continue };
             let m = &mut self.project.midi_map[i];
             // moved another way since: pick it up again
             if m.last.is_some_and(|l| (l - cur).abs() > 1e-3) {
@@ -3534,7 +3565,10 @@ impl DawState {
             m.prev_in = Some(v);
             if m.picked {
                 m.last = Some(v);
-                changed |= self.project.set_target_base(target, v);
+                if self.project.set_target_base(target, v) {
+                    self.take_over(target);
+                    changed = true;
+                }
             } else {
                 m.last = None;
             }

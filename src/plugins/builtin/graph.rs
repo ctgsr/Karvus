@@ -599,6 +599,12 @@ impl Graph {
     /// Read a saved graph. Effects that aren't installed here (or that the file has no
     /// business naming) become plain through-ways.
     pub fn load(f: GraphFile, sr: f64) -> Graph {
+        Self::load_over(f, sr, None)
+    }
+
+    /// `load`, keeping the effects of `old` that are in the file too (they play on, with the
+    /// settings of the file).
+    pub fn load_over(f: GraphFile, sr: f64, old: Option<&Graph>) -> Graph {
         let mut g = Graph { nodes: Vec::new(), wires: Vec::new(), mods: Vec::new(), links: Vec::new(), names: Default::default(), next: 1 };
         let mut lost = Vec::new();
         for n in f.nodes.into_iter().take(MAX_NODES) {
@@ -616,6 +622,17 @@ impl Graph {
                 "left_right" => Kind::LeftRight,
                 "effect" => {
                     let Some(c) = &n.fx else { continue };
+                    let had = old.and_then(|g| g.node(n.id)).and_then(|o| match &o.kind {
+                        Kind::Fx(f) if (f.r.format, &f.r.sub_id, &f.r.path) == (c.plugin.format, &c.plugin.sub_id, &c.plugin.path) => Some(f),
+                        _ => None,
+                    });
+                    if let Some(f) = had {
+                        if ChainFx::from(&crate::daw::FxCopy::of_plugin(&f.r, &f.plugin)).state != c.state {
+                            c.copy().restore(&f.plugin);
+                        }
+                        g.nodes.push(Node { id: n.id, pos: n.pos, on: n.on, mix: n.mix, kind: Kind::Fx(f.clone()) });
+                        continue;
+                    }
                     let fx = if crate::plugins::is_trusted(&c.plugin) { load_fx(&c.plugin, sr) } else { Err("not an installed plugin".into()) };
                     match fx {
                         Ok(fx) => {

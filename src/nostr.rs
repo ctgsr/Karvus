@@ -7,6 +7,9 @@
 //! Publish. The secret key never leaves the process; only signed events and the file are
 //! sent.
 
+pub mod crypt;
+pub mod relay;
+
 use anyhow::{anyhow, bail, Context, Result};
 use k256::schnorr::{Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -32,7 +35,7 @@ pub const DEFAULT_SERVERS: [&str; 7] = [
     "https://blossom.oxtr.dev",
 ];
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
@@ -43,7 +46,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
 }
 
-fn random<const N: usize>() -> Result<[u8; N]> {
+pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut b = [0u8; N];
     getrandom::fill(&mut b).map_err(|e| anyhow!("no random numbers: {e}"))?;
     Ok(b)
@@ -104,6 +107,10 @@ impl Keys {
         bech32_encode("nsec", &self.sk.to_bytes())
     }
 
+    pub fn duplicate(&self) -> Keys {
+        Keys { sk: self.sk.clone() }
+    }
+
     pub fn sign(&self, kind: u16, tags: Vec<Vec<String>>, content: String, created_at: u64) -> Result<Event> {
         let pubkey = self.pubkey_hex();
         let id = Event::hash(&pubkey, created_at, kind, &tags, &content);
@@ -112,8 +119,12 @@ impl Keys {
     }
 }
 
+/// Hex public key -> `npub1…`.
+pub fn npub_of(hex: &str) -> String {
+    bech32_encode("npub", &unhex(hex).unwrap_or_default())
+}
+
 /// `npub1…` -> hex public key (checked).
-#[cfg(test)]
 pub fn npub_to_hex(npub: &str) -> Result<String> {
     let b = bech32_decode("npub", npub)?;
     VerifyingKey::from_slice(&b).map_err(|_| anyhow!("not a valid public key"))?;
@@ -411,39 +422,7 @@ fn tls() -> Result<Arc<rustls::ClientConfig>> {
 
 /// Send `ev` to a relay and wait for its `OK`.
 pub fn publish(relay: &str, ev: &Event) -> Result<()> {
-    use std::net::{TcpStream, ToSocketAddrs};
-    use tungstenite::{Message, client::IntoClientRequest};
-    check_relay(relay)?;
-    let req = relay.into_client_request().map_err(|e| anyhow!("{relay}: {e}"))?;
-    let u = req.uri();
-    let host = u.host().unwrap_or("").trim_matches(|c| c == '[' || c == ']').to_string();
-    let port = u.port_u16().unwrap_or(if u.scheme_str() == Some("wss") { 443 } else { 80 });
-    let addrs: Vec<_> = (host.as_str(), port).to_socket_addrs().with_context(|| format!("{relay}: can't find the server"))?.collect();
-    let stream = addrs.iter().find_map(|a| TcpStream::connect_timeout(a, Duration::from_secs(10)).ok()).ok_or_else(|| anyhow!("{relay}: can't connect"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(15)))?;
-    let (mut ws, _) = tungstenite::client_tls_with_config(req, stream, None, Some(tungstenite::Connector::Rustls(tls()?))).map_err(|e| anyhow!("{relay}: {e}"))?;
-    let msg = serde_json::to_string(&("EVENT", ev)).unwrap_or_default();
-    ws.send(Message::Text(msg.into())).map_err(|e| anyhow!("{relay}: {e}"))?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    let r = loop {
-        if std::time::Instant::now() > deadline {
-            break Err(anyhow!("{relay}: no answer"));
-        }
-        match ws.read() {
-            Ok(Message::Text(t)) => {
-                let v: serde_json::Value = serde_json::from_str(t.as_str()).unwrap_or_default();
-                if v[0] == "OK" && v[1] == ev.id.as_str() {
-                    break if v[2] == true { Ok(()) } else { Err(anyhow!("{relay} refused it: {}", v[3].as_str().unwrap_or(""))) };
-                }
-            }
-            Ok(Message::Close(_)) => break Err(anyhow!("{relay} closed the connection")),
-            Ok(_) => {}
-            Err(e) => break Err(anyhow!("{relay}: {e}")),
-        }
-    };
-    let _ = ws.close(None);
-    r
+    relay::publish(relay, ev, None)
 }
 
 // ---- the post ----

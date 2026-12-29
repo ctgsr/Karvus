@@ -425,7 +425,7 @@ fn add_effect(d: &mut DawState, clips: &[u64], f: &FxDrag) {
             continue;
         }
         let v = &mut d.project.video;
-        let mut next = v.next_id.max(v.film.max_id() + 1);
+        let mut next = crate::collab::ids::raise(v.next_id, v.film.ids());
         let Some(c) = v.film.clip_mut(*id).filter(|c| c.kind != FilmKind::Song) else { continue };
         let list = match f {
             FxDrag::One(k) => vec![VideoFx::new(*k)],
@@ -2450,7 +2450,7 @@ fn clip_effects(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
             x.since = 0.0;
         }
         x.fx = fx;
-        v.next_id = v.next_id.max(v.film.max_id() + 1);
+        v.next_id = crate::collab::ids::raise(v.next_id, v.film.ids());
         d.invalidate_video();
     }
     if let Some(c) = d.project.video.film.clip(c.id).cloned() {
@@ -2780,10 +2780,10 @@ pub fn menus(app: &mut App, ui: &mut Ui) {
     super::daw::project_menu(app, ui);
     let d = &mut app.daw;
     ui.menu_button("Edit", |ui| {
-        if ui.add_enabled(!d.undo.is_empty(), egui::Button::new(with_key("Undo", Cmd::Undo))).clicked() {
+        if ui.add_enabled(d.can_undo(), egui::Button::new(with_key("Undo", Cmd::Undo))).clicked() {
             d.undo();
         }
-        if ui.add_enabled(!d.redo.is_empty(), egui::Button::new(with_key("Redo", Cmd::Redo))).clicked() {
+        if ui.add_enabled(d.can_redo(), egui::Button::new(with_key("Redo", Cmd::Redo))).clicked() {
             d.redo();
         }
         ui.separator();

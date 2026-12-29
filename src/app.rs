@@ -22,6 +22,8 @@ pub enum Pending {
     New,
     Open(PathBuf),
     OpenDialog,
+    /// Join a session (`ui::daw::multiplayer`).
+    Join,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -903,7 +905,7 @@ impl App {
     /// Doing `p` would lose unsaved work: the DAW project, and for quitting also the sample
     /// editor's sample.
     pub fn needs_save(&self, p: &Pending) -> bool {
-        self.daw.unsaved() || (*p == Pending::Quit && self.dirty && !self.buf.is_empty())
+        self.daw.collab.is_some() || self.daw.unsaved() || (*p == Pending::Quit && self.dirty && !self.buf.is_empty())
     }
 
     pub fn save(&mut self, save_as: bool) {
@@ -1494,6 +1496,7 @@ impl eframe::App for App {
             }
         }
         if self.allow_close && ctx.input(|i| i.viewport().close_requested()) {
+            self.daw.quit_session();
             // closing on purpose: nothing to recover next time
             if let Some(a) = &mut self.daw.autosave {
                 a.remove();
@@ -1529,6 +1532,15 @@ impl eframe::App for App {
         {
             let _p = crate::prof::scope("autosave tick");
             self.daw.tick_autosave(!pointer_down);
+        }
+        // GUI checks: KARVUS_MULTIPLAYER=DIR hosts for `--multiplayer-test join DIR`
+        if let Some(dir) = std::env::var_os("KARVUS_MULTIPLAYER") {
+            crate::collab::check::host(&mut self.daw, std::path::Path::new(&dir));
+        }
+        self.daw.collab_tick(pointer_down);
+        if self.daw.collab.is_some() {
+            // (messages wake it sooner)
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         crate::ui::daw::chorus::tick(self, ctx);
         crate::ui::daw::audition::tick(self);

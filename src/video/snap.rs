@@ -37,6 +37,63 @@ pub struct Event {
     pub mods: Option<Arc<VoiceMods>>,
     /// The video effects of the clip this event comes from (after the track's).
     pub fx: Option<Arc<Vec<VideoFx>>>,
+    /// How see-through the note makes its picture.
+    pub shade: Shade,
+}
+
+/// Opacity from a note: its velocity's, and the sampler's envelope if the picture follows it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shade {
+    pub level: f32,
+    pub env: Option<NoteEnv>,
+}
+
+impl Default for Shade {
+    fn default() -> Self {
+        Self { level: 1.0, env: None }
+    }
+}
+
+/// A sampler's volume envelope, in seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoteEnv {
+    pub attack: f64,
+    pub hold: f64,
+    pub decay: f64,
+    pub sustain: f64,
+    /// From full level to silence; None: a note's end changes nothing (one-shot).
+    pub release: Option<f64>,
+    /// How far into it the note starts (legato).
+    pub from: f64,
+}
+
+impl NoteEnv {
+    fn of(s: &crate::daw::sampler::SamplerSettings) -> Self {
+        let secs = |ms: f64| if ms.is_finite() { ms.max(0.0) * 1e-3 } else { 0.0 };
+        // (the same notes as `SamplerVoices` lets go of)
+        let looping = s.loop_mode != crate::daw::sampler::LoopMode::Off;
+        let lets_go = !s.one_shot || (looping && !s.loop_exit) || s.scratch.active();
+        Self { attack: secs(s.attack_ms), hold: secs(s.hold_ms), decay: secs(s.decay_ms), sustain: s.sustain.clamp(0.0, 1.0), release: lets_go.then(|| secs(s.release_ms.max(1.0))), from: 0.0 }
+    }
+    /// The level `x` seconds after the key went down, still held.
+    fn held(&self, x: f64) -> f64 {
+        let past = x - self.attack - self.hold;
+        if x < self.attack {
+            (x / self.attack).max(0.0)
+        } else if past <= 0.0 || self.decay <= 0.0 {
+            // (without a decay the sampler stays at full level)
+            1.0
+        } else {
+            1.0 - (1.0 - self.sustain) * (past / self.decay).min(1.0)
+        }
+    }
+    /// The level `dt` seconds into a note `len` long.
+    pub fn at(&self, dt: f64, len: f64) -> f64 {
+        match self.release {
+            Some(r) if dt > len => (self.held(len + self.from) - (dt - len) / r.max(1e-3)).max(0.0),
+            _ => self.held(dt + self.from),
+        }
+    }
 }
 
 /// A sampler's per-voice shaping, as the video sees it.
@@ -55,6 +112,14 @@ pub struct VoiceMods {
 }
 
 impl Event {
+    /// How much of the picture the note shows at song time `t` (0..1).
+    pub fn opacity(&self, t: f64) -> f32 {
+        self.shade.level * self.shade.env.map_or(1.0, |e| e.at(t - self.start, self.end - self.start) as f32)
+    }
+    /// Whether the note's envelope still fades out at `t`, after its end.
+    fn fading(&self, t: f64) -> bool {
+        self.shade.env.is_some_and(|e| e.release.is_some() && e.at(t - self.start, self.end - self.start) > 0.0)
+    }
     /// File position at song time `t`: a scratch moves it back and forth.
     pub fn src_time(&self, t: f64) -> f64 {
         let dt = t - self.start;
@@ -136,9 +201,10 @@ impl Layer {
         match self.end {
             NoteEnd::Hold => Some((e, e.end)),
             NoteEnd::Play => Some((e, t)),
-            NoteEnd::Hide => None,
-            NoteEnd::Smart => short().then_some((e, e.end)),
-            NoteEnd::SmartPlay => short().then_some((e, t)),
+            // (a picture that follows the envelope stays for the release)
+            NoteEnd::Hide => e.fading(t).then_some((e, t)),
+            NoteEnd::Smart => (short() || e.fading(t)).then_some((e, e.end)),
+            NoteEnd::SmartPlay => (short() || e.fading(t)).then_some((e, t)),
         }
     }
 }
@@ -456,7 +522,7 @@ impl VideoSnap {
                                 for n in notes.iter().filter(|n| !n.slide && n.start < c.len && n.key >= slot.key_lo && n.key <= slot.key_hi && unit_of(n) == unit) {
                                     let start = tm.secs(c.start + n.start);
                                     let end = tm.secs(c.start + (n.start + n.len).min(c.len));
-                                    let mut e = Event { start, end, index: 0, steps: [0, 0], key: n.key, vel: n.vel, source: si, src_start: v.offset, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1, mods: None, fx: cfx.clone() };
+                                    let mut e = Event { start, end, index: 0, steps: [0, 0], key: n.key, vel: n.vel, source: si, src_start: v.offset, rate: 1.0, src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1, mods: None, fx: cfx.clone(), shade: Shade { level: v.opacity.of(n.vel), env: sm.filter(|_| v.opacity.envelope).map(|sm| NoteEnv::of(&sm.settings)) } };
                                     if follow {
                                         let semis = match sm {
                                             Some(sm) => n.key as f64 + slot.transpose as f64 + sm.settings.transpose as f64 + sm.settings.fine_cents / 100.0 - sm.settings.root,
@@ -508,7 +574,7 @@ impl VideoSnap {
                                         e.rate = 0.0;
                                         e.mods = None;
                                     }
-                                    if sm.is_some_and(|s| s.settings.mono && s.settings.legato && !s.settings.scratch.active()) && v.sync_sampler {
+                                    if sm.is_some_and(|s| s.settings.mono && s.settings.legato && !s.settings.scratch.active()) {
                                         legato.push((events.len(), if n.syl == 0 && n.syl_off <= 0.0 { end } else { -end }));
                                     }
                                     events.push(e);
@@ -521,7 +587,14 @@ impl VideoSnap {
                                 let ((p, p_end), (i, i_end)) = (w[0], w[1]);
                                 let at = events[i].start;
                                 if i_end > 0.0 && p_end.abs() > at + 1e-6 && at > events[p].start {
-                                    events[i].src_start = events[p].src_time(at);
+                                    if v.sync_sampler {
+                                        events[i].src_start = events[p].src_time(at);
+                                    }
+                                    // (its envelope goes on as well)
+                                    let into = events[p].shade.env.map_or(0.0, |e| e.from + at - events[p].start);
+                                    if let Some(e) = &mut events[i].shade.env {
+                                        e.from = into;
+                                    }
                                 }
                             }
                         }
@@ -556,7 +629,7 @@ impl VideoSnap {
                             list.push(fade);
                             fx = Some(Arc::new(list));
                         }
-                        events.push(Event { start: tm.secs(c.start), end: tm.secs(c.end()), index: 0, steps: [0, 0], key: 60, vel: 100, source: si, src_start: off, rate: a.video_at.rate(), src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1, mods, fx });
+                        events.push(Event { start: tm.secs(c.start), end: tm.secs(c.end()), index: 0, steps: [0, 0], key: 60, vel: 100, source: si, src_start: off, rate: a.video_at.rate(), src_lo: 0.0, src_hi: f64::MAX, flip: (false, false), voice: 1, mods, fx, shade: Shade::default() });
                     }
                 }
             }
@@ -776,7 +849,7 @@ mod tests {
 
     #[test]
     fn src_time_clamps_to_region() {
-        let e = Event { start: 1.0, end: 2.0, index: 0, steps: [0, 0], key: 60, vel: 100, source: 0, src_start: 3.0, rate: -2.0, src_lo: 2.0, src_hi: 3.0, flip: (false, false), voice: 1, mods: None, fx: None };
+        let e = Event { start: 1.0, end: 2.0, index: 0, steps: [0, 0], key: 60, vel: 100, source: 0, src_start: 3.0, rate: -2.0, src_lo: 2.0, src_hi: 3.0, flip: (false, false), voice: 1, mods: None, fx: None, shade: Shade::default() };
         assert_eq!(e.src_time(1.25), 2.5);
         assert_eq!(e.src_time(1.9), 2.0);
     }
@@ -819,7 +892,7 @@ mod tests {
     #[test]
     fn chords_flip_once() {
         use crate::video::model::{ChordShow, Chords, FlipMode};
-        let ev = |start: f64, key: u8, vel: u8| Event { start, end: start + 0.5, index: 0, steps: [0, 0], key, vel, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 9.0, flip: (false, false), voice: 1, mods: None, fx: None };
+        let ev = |start: f64, key: u8, vel: u8| Event { start, end: start + 0.5, index: 0, steps: [0, 0], key, vel, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 9.0, flip: (false, false), voice: 1, mods: None, fx: None, shade: Shade::default() };
         // three two-note chords, the second note 5 ms late
         let base: Vec<Event> = (0..3).flat_map(|c| [ev(c as f64, 60, 100), ev(c as f64 + 0.005, 67, 80)]).collect();
         let flip = |i: u32, _: &Event| FlipMode::AlternateH.flips(i, 60, 60.0, 0.0, 4.0);
@@ -850,7 +923,7 @@ mod tests {
     /// A held chord turns into steps that walk its notes; a lone note retriggers each step.
     #[test]
     fn arpeggio_steps() {
-        let ev = |start: f64, end: f64, key: u8| Event { start, end, index: 0, steps: [0, 0], key, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 9.0, flip: (false, false), voice: 1, mods: None, fx: None };
+        let ev = |start: f64, end: f64, key: u8| Event { start, end, index: 0, steps: [0, 0], key, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 9.0, flip: (false, false), voice: 1, mods: None, fx: None, shade: Shade::default() };
         let chord = vec![ev(0.0, 1.0, 60), ev(0.0, 1.0, 64), ev(0.0, 1.0, 67)];
         let up = arpeggiate(&chord, Arp::Up, 0.25);
         assert_eq!(up.iter().map(|e| (e.start, e.key)).collect::<Vec<_>>(), vec![(0.0, 60), (0.25, 64), (0.5, 67), (0.75, 60)]);
@@ -862,5 +935,50 @@ mod tests {
         let solo = arpeggiate(&[ev(0.1, 0.3, 60), ev(2.0, 2.5, 62)], Arp::Up, 0.25);
         assert_eq!(solo.iter().map(|e| (e.start, e.end)).collect::<Vec<_>>(), vec![(0.1, 0.25), (0.25, 0.3), (2.0, 2.25), (2.25, 2.5)]);
     }
+
+    /// Velocity and the sampler's envelope set how see-through a note's picture is, the
+    /// release after its end included; without them nothing changes.
+    #[test]
+    fn opacity_follows_velocity_and_envelope() {
+        use crate::daw::project::InstKind;
+        let mut p = Project { bpm: 60.0, ..Default::default() };
+        let t = p.add_track(TrackKind::Instrument, "A");
+        let tr = p.track_mut(t).unwrap();
+        let mut slot = crate::daw::project::InstSlot::new(1, InstKind::Sampler(Default::default()));
+        slot.video = Some("a.mp4".into());
+        let st = &mut slot.sampler_mut().unwrap().settings;
+        (st.attack_ms, st.hold_ms, st.decay_ms, st.sustain, st.release_ms) = (500.0, 250.0, 250.0, 0.5, 400.0);
+        tr.instruments = vec![slot];
+        let clip = |notes: Vec<Note>| Clip { id: 2, name: "a".into(), len: 16.0, data: ClipData::Midi(notes), ..Default::default() };
+        let note = |start: f64, vel: u8| Note { start, len: 2.0, key: 60, vel, ..Default::default() };
+        tr.clips.push(clip(vec![note(0.0, 127), note(8.0, 64)]));
+        let at = |p: &Project, t: f64| VideoSnap::build(p).layers[0].active(t).map(|(e, _)| (e.opacity(t) * 1000.0).round() / 1000.0);
+        let set = |p: &mut Project, o: NoteOpacity| p.track_mut(t).unwrap().video.opacity = o;
+        p.track_mut(t).unwrap().video.end = NoteEnd::Hide;
+        assert_eq!([0.1, 2.1, 9.0].map(|t| at(&p, t)), [Some(1.0), None, Some(1.0)], "off");
+        set(&mut p, NoteOpacity { envelope: true, ..Default::default() });
+        assert_eq!([0.25, 0.6, 0.875, 1.5, 2.1, 2.3].map(|t| at(&p, t)), [Some(0.5), Some(1.0), Some(0.75), Some(0.5), Some(0.25), None]);
+        set(&mut p, NoteOpacity { velocity: true, vel_low: 1.0, vel_high: 127.0, low: 0.2, high: 0.8, ..Default::default() });
+        assert_eq!([1.0, 9.0].map(|t| at(&p, t)), [Some(0.8), Some(0.5)]);
+        // both, turned round
+        set(&mut p, NoteOpacity { velocity: true, low: 1.0, high: 0.5, envelope: true, ..Default::default() });
+        assert_eq!(at(&p, 1.5), Some(0.25));
+        // a one-shot isn't let go of; a range of one velocity is all or nothing
+        p.track_mut(t).unwrap().instruments[0].sampler_mut().unwrap().settings.one_shot = true;
+        set(&mut p, NoteOpacity { velocity: true, vel_low: 100.0, vel_high: 100.0, envelope: true, ..Default::default() });
+        assert_eq!([1.5, 2.1, 9.0].map(|t| at(&p, t)), [Some(0.5), None, Some(0.0)]);
+        // legato carries the envelope on
+        let tr = p.track_mut(t).unwrap();
+        let st = &mut tr.instruments[0].sampler_mut().unwrap().settings;
+        (st.one_shot, st.mono, st.legato) = (false, true, true);
+        tr.clips[0] = clip(vec![note(0.0, 127), note(1.5, 127)]);
+        set(&mut p, NoteOpacity { envelope: true, ..Default::default() });
+        assert_eq!([1.6, 3.6].map(|t| at(&p, t)), [Some(0.5), Some(0.25)]);
+        // saved with the track, and older files have none of it
+        let v = p.track(t).unwrap().video.clone();
+        assert_eq!(serde_json::from_value::<TrackVideo>(serde_json::to_value(&v).unwrap()).unwrap(), v);
+        assert_eq!(serde_json::from_str::<TrackVideo>("{}").unwrap().opacity, NoteOpacity::default());
+    }
+
 }
 

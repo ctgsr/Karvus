@@ -63,6 +63,8 @@ pub struct Settings {
     /// Sharing renders on Nostr: relays, media servers, the public key and the last post's
     /// choices (the secret keys are kept apart, encrypted: `nostr::keys_dir`).
     pub nostr: NostrSettings,
+    /// Sessions with others (the Multiplayer window).
+    pub multiplayer: MultiplayerSettings,
     /// MIDI inputs (keyboards and controllers).
     pub midi: MidiSettings,
     /// Quality of the live video preview (renders always use the full size).
@@ -201,6 +203,34 @@ impl Default for NostrSettings {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MultiplayerSettings {
+    /// What the others see (empty: the account's name).
+    pub name: String,
+    /// Relay server for connections that can't be direct (empty: the public ones of iroh).
+    pub relay: String,
+    /// People by npub, with the names one gave them.
+    pub contacts: Vec<Contact>,
+    /// Largest file, room for all files of a session, and from what size on to ask.
+    pub max_file_mb: u32,
+    pub room_gb: u32,
+    pub ask_mb: u32,
+}
+
+impl Default for MultiplayerSettings {
+    fn default() -> Self {
+        Self { name: String::new(), relay: String::new(), contacts: Vec::new(), max_file_mb: 2048, room_gb: 10, ask_mb: 200 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Contact {
+    pub npub: String,
+    pub name: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct NostrAccount {
@@ -291,6 +321,7 @@ impl Default for Settings {
             plugin_paths: Default::default(),
             audio: Default::default(),
             nostr: Default::default(),
+            multiplayer: Default::default(),
             midi: Default::default(),
             video_preview: Default::default(),
             film_row: crate::ui::film::ROW_H,
@@ -370,6 +401,10 @@ impl Settings {
         }
         self.ui_scale = self.ui_scale.clamp(0.5, 2.5);
         self.autosave_secs = self.autosave_secs.clamp(10, 3600);
+        let m = &mut self.multiplayer;
+        m.max_file_mb = m.max_file_mb.clamp(1, 16384);
+        m.room_gb = m.room_gb.clamp(1, 500);
+        m.contacts.truncate(1000);
         if self.uvr_dir.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
             self.uvr_dir = None;
         }

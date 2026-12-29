@@ -144,7 +144,7 @@ impl DawState {
                 }
                 let mut look = |kind, v: f32| {
                     let mut fx = VideoFx::new(kind);
-                    fx.id = c.video_fx.iter().map(|f| f.id).max().unwrap_or(0) + 1;
+                    fx.id = crate::collab::ids::after(c.video_fx.iter().map(|f| f.id).max().unwrap_or(0));
                     fx.params[0] = v;
                     c.video_fx.push(fx);
                 };
