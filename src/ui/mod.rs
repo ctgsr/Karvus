@@ -1,6 +1,7 @@
 pub mod about;
 pub mod jsfx;
 pub mod color;
+pub mod crab;
 pub mod daw;
 pub mod dialog;
 pub mod drums;

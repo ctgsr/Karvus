@@ -253,6 +253,7 @@ pub struct App {
     pub guide: ui::tutorial::Guide,
     /// The About window (click KARVUS in the top-left corner).
     pub about_open: bool,
+    pub crab: ui::crab::CrabUi,
     /// The Theme window.
     pub themes: ui::themes::ThemesUi,
     /// A models folder picked in Settings, waiting for "move / use".
@@ -424,6 +425,7 @@ impl App {
             settings_tab: Default::default(),
             guide: ui::tutorial::Guide::new(),
             about_open: false,
+            crab: Default::default(),
             themes: Default::default(),
             models_change: None,
             models_moving: None,
@@ -447,6 +449,10 @@ impl App {
         app.apply_debug();
         // ... with "About", the About window
         app.about_open = std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("about")).unwrap_or(false);
+        if std::env::var("KARVUS_WINDOWS").is_ok_and(|w| w.split(',').any(|x| x.trim().eq_ignore_ascii_case("crab"))) {
+            app.crab.show();
+            app.crab.reckless = std::env::var("KARVUS_WINDOWS").is_ok_and(|w| w.to_lowercase().contains("unsafe"));
+        }
         // ... with "Plugins", the browser on its list of effects
         if std::env::var("KARVUS_WINDOWS").is_ok_and(|w| w.split(',').any(|x| x.trim().eq_ignore_ascii_case("plugins"))) {
             app.daw.browser_tab = crate::daw::BrowserTab::Plugins;

@@ -54,6 +54,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     super::settings::window(app, ui);
     super::themes::window(app, ui);
     super::about::window(app, ui);
+    super::crab::window(app, ui);
     super::jsfx::windows(ui.ctx());
     super::finder::window(app, ui);
     super::picker::window(app, ui);

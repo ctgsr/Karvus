@@ -50,6 +50,7 @@ fn icon(ctx: &egui::Context) -> Option<egui::TextureHandle> {
 pub fn window(app: &mut App, ui: &mut Ui) {
     let mut open = app.about_open;
     if !open {
+        app.crab.forget_clicks();
         return;
     }
     egui::Window::new("About Karvus")
@@ -67,7 +68,10 @@ pub fn window(app: &mut App, ui: &mut Ui) {
 fn body(app: &mut App, ui: &mut Ui) {
     ui.vertical_centered(|ui| {
         if let Some(tex) = icon(ui.ctx()) {
-            ui.add(egui::Image::new((tex.id(), vec2(96.0, 96.0))));
+            let logo = egui::Image::new((tex.id(), vec2(96.0, 96.0))).sense(egui::Sense::click());
+            if let Some(said) = ui.add(logo).clicked().then(|| app.crab.click()).flatten() {
+                app.status = said;
+            }
         }
         ui.label(RichText::new("KARVUS").size(ts(28.0)).strong().color(pal::accent()));
         ui.label("A DAW and sample editor for YTPMV work.");

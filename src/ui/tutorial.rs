@@ -570,6 +570,7 @@ fn facts(app: &App, ctx: &egui::Context, watch: Option<Watch>) -> Facts {
         || app.relink.is_some()
         || app.settings_open
         || app.about_open
+        || app.crab.open
         || app.themes.open;
     Facts { open, active, pressed, busy, count: watch.map_or(0, |w| count(app, w)), now: ctx.input(|i| i.time) }
 }
