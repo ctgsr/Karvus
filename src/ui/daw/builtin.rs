@@ -666,7 +666,7 @@ fn comp_graph(ui: &mut Ui, sh: &Shared) {
         let x = -60.0 + i as f32;
         at(x, x + comp::curve_db(x, thr, ratio, knee))
     }).collect();
-    p.add(egui::Shape::line(pts, Stroke::new(lw(2.0), pal::accent())));
+    backdrop::curve(&p, Glows::Curves, pts, Stroke::new(lw(2.0), pal::accent()));
     let tx = at(thr, -60.0).x;
     p.line_segment([pos2(tx, r.top()), pos2(tx, r.bottom())], Stroke::new(lw(1.0), pal::target().gamma_multiply(0.5)));
     let lvl = crate::dsp::rt::gain_to_db(sh.meter(comp::METER_IN)).max(-60.0);

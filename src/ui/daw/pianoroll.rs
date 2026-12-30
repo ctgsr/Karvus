@@ -457,6 +457,7 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
             painter.line_segment([pos2(grid.left(), r.bottom()), pos2(grid.right(), r.bottom())], Stroke::new(lw(1.0), pal::octave_line()));
         }
     }
+    backdrop::over(&painter, grid, backdrop::Place::PianoRoll);
     let axes = super::pitchlines::Axes { grid, view_beat: vb, ppb, top_key, key_h: kh, edo: ks.edo, fold };
     super::behind::draw(d, &painter, &axes, clip_start);
     let bpb = d.project.tempo().bar_len(clip_start);
@@ -519,11 +520,19 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
     super::rollview::trigger_marks(d, &painter, cid, &axes);
     let bass = if d.pr.colours == super::rollview::Colours::Interval { super::rollview::basses(&notes) } else { Vec::new() };
     let arts: Vec<String> = d.project.track(track_id).map(|t| t.arts.iter().map(|a| a.name.clone()).collect()).unwrap_or_default();
+    let mut last = pos2(f32::MIN, f32::MIN);
     for (i, n) in notes.iter().enumerate() {
         let r = note_rect(n);
         if !r.intersects(grid) {
             continue;
         }
+        // pulses closer than the eye can tell apart: a plain body (their edges would be all one
+        // sees), and not one on top of another
+        let tiny = n.len as f32 * ppb < 3.0 && !n.slide && !n.mute;
+        if tiny && !n.selected && r.top() == last.y && (r.left() - last.x).abs() < 0.5 {
+            continue;
+        }
+        last = if tiny { r.min } else { pos2(f32::MIN, f32::MIN) };
         let track_col = d.pr.colours.of(n, bass.get(i).copied(), &ks).unwrap_or(track_col);
         if n.mute {
             // (only its outline)
@@ -536,12 +545,19 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
         let fill = Color32::from_rgb((track_col.r() as f32 * k) as u8, (track_col.g() as f32 * k) as u8, (track_col.b() as f32 * k) as u8);
         let rr = r.shrink2(vec2(0.0, 0.5));
         let round = theme.style.note_corner.min(rr.height() * 0.5);
+        if n.selected {
+            backdrop::glow(&painter, Glows::Selected, rr, round, fill);
+        }
         if n.slide {
             // a slide note: a wedge pointing to where it glides, on a dim body
             painter.rect_filled(rr, round, Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), 70));
             painter.add(egui::Shape::convex_polygon(vec![rr.left_top(), rr.right_center(), rr.left_bottom()], fill, Stroke::NONE));
             let outline = if n.selected { Stroke::new(lw(1.5), pal::note_selected()) } else { Stroke::new(lw(1.0), fill) };
             painter.rect_stroke(rr, round, outline, egui::StrokeKind::Inside);
+            continue;
+        }
+        if tiny {
+            painter.rect_filled(rr, 0.0, if n.selected { pal::note_selected() } else { fill });
             continue;
         }
         // outlined notes: the colour around a see-through body, and in the name
@@ -598,7 +614,7 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
     let ph = d.position_beats() - clip_start;
     if ph >= 0.0 && ph <= clip_len {
         let x = x_of(ph);
-        painter.line_segment([pos2(x, grid.top()), pos2(x, grid.bottom())], Stroke::new(lw(1.5), pal::playhead()));
+        backdrop::playhead(&painter, x, grid.y_range(), Stroke::new(lw(1.5), pal::playhead()));
     }
 
     // ---------------------------------------------------------------- grid interaction
@@ -1482,6 +1498,16 @@ fn is_black_row(row: i32, edo: u8) -> bool {
 }
 
 /// Beats per second where the clip starts (for note tools set in ms).
+/// The song's tempo, and where the clip is in it (start, offset).
+fn clip_place(d: &DawState, cid: u64) -> (crate::daw::tempo::Tempo, (f64, f64)) {
+    (d.project.tempo(), d.project.clip(cid).map_or((0.0, 0.0), |(_, c)| (c.start, c.offset)))
+}
+
+fn no_room(left: usize) -> String {
+    let what = if left == 1 { "1 note stays as it is" } else { &format!("{left} notes stay as they are") };
+    format!("{what}: a clip has room for {} notes", crate::daw::noteshape::MAX_NOTES)
+}
+
 fn clip_bps(d: &DawState, cid: u64) -> f64 {
     let start = d.project.clip(cid).map(|(_, c)| c.start).unwrap_or(0.0);
     d.project.tempo().bpm(start) / 60.0
@@ -1506,6 +1532,9 @@ pub fn open_tool(d: &mut DawState, cid: u64, f: NoteFn) {
                 p[1] = if p[0] == 1.0 { 2.0 } else { 1.0 };
             }
         }
+        if f == NoteFn::Oscillator {
+            p[1] = d.project.retune.a4 as f32;
+        }
         p
     });
     // the LFO that is there, to go on with
@@ -1513,7 +1542,7 @@ pub fn open_tool(d: &mut DawState, cid: u64, f: NoteFn) {
     let params = has.map(|m| m.params).filter(|p| p.len() == params.len()).unwrap_or(params);
     let others: Vec<u64> = d.selected_clips().into_iter().filter(|&o| o != cid && d.project.clip(o).map(|(_, c)| c.is_midi()).unwrap_or(false)).collect();
     let also = !others.is_empty();
-    d.pr.tool = Some(crate::daw::NoteTool { f, params, clip: cid, original: notes, preview: true, shown: None, len, others, also });
+    d.pr.tool = Some(crate::daw::NoteTool { f, params, clip: cid, original: notes, preview: true, shown: None, left: 0, len, others, also });
 }
 
 /// Close the note tool: keep what it did (`keep`) or put the notes back.
@@ -1521,7 +1550,7 @@ fn close_tool(d: &mut DawState, keep: bool) {
     let Some(t) = d.pr.tool.take() else { return };
     d.pr.tool_params.insert(t.f.name(), t.params.clone());
     let grid = d.pr.snap;
-    let bps = clip_bps(d, t.clip);
+    let (tempo, place) = clip_place(d, t.clip);
     if !keep {
         if let Some(clip) = d.project.clip_mut(t.clip) {
             clip.data = ClipData::Midi(t.original);
@@ -1531,14 +1560,17 @@ fn close_tool(d: &mut DawState, keep: bool) {
         return;
     }
     let all = !t.original.iter().any(|n| n.selected);
-    let notes = crate::daw::notefn::apply(t.f, &t.params, &t.original, grid, bps, &d.project.key_scale);
+    let (notes, mut left) = crate::daw::notefn::apply_at(t.f, &t.params, &t.original, grid, &tempo, place, &d.project.key_scale);
     if let Some(clip) = d.project.clip_mut(t.clip) {
         clip.data = ClipData::Midi(notes);
         clip.len = crate::daw::notefn::new_len(t.f, &t.params, t.len, all).unwrap_or(t.len);
     }
     grow_clip(d, t.clip);
     if t.also && !t.others.is_empty() {
-        d.transform_clips(t.f, &t.params, t.clip, &t.others, grid);
+        left += d.transform_clips(t.f, &t.params, t.clip, &t.others, grid);
+    }
+    if left > 0 {
+        d.status = Some(no_room(left));
     }
     if t.f == NoteFn::Meter && t.params.get(4).copied().unwrap_or(0.0) > 0.5 {
         let (num, den) = crate::daw::notefn::sig(t.params[1]);
@@ -1685,6 +1717,9 @@ fn tool_panel(d: &mut DawState, ui: &mut Ui, cid: u64) {
             if t.f == NoteFn::Lfo && t.params.get(1) == Some(&7.0) {
                 wave_box(ui, &mut t.params[drawn..]);
             }
+            if t.left > 0 {
+                ui.label(RichText::new(no_room(t.left)).small().color(pal::warn()));
+            }
             ui.checkbox(&mut t.preview, "Preview").hint("Hear and see the result while you change the settings");
             if !t.others.is_empty() {
                 let what = if t.f.moves_time() { ", moving them to match" } else { "" };
@@ -1704,11 +1739,12 @@ fn tool_panel(d: &mut DawState, ui: &mut Ui, cid: u64) {
     }
     // live preview: recompute only when the settings change
     let state = (t.params.clone(), t.preview);
-    let bps = clip_bps(d, cid);
+    let (tempo, place) = clip_place(d, cid);
     let ks = d.project.key_scale;
     let Some(t) = &mut d.pr.tool else { return };
     if t.shown.as_ref() != Some(&state) {
-        let notes = if t.preview { crate::daw::notefn::apply(t.f, &t.params, &t.original, d.pr.snap, bps, &ks) } else { t.original.clone() };
+        let (notes, left) = if t.preview { crate::daw::notefn::apply_at(t.f, &t.params, &t.original, d.pr.snap, &tempo, place, &ks) } else { (t.original.clone(), 0) };
+        t.left = left;
         let all = !t.original.iter().any(|n| n.selected);
         let len = if t.preview { crate::daw::notefn::new_len(t.f, &t.params, t.len, all).unwrap_or(t.len) } else { t.len };
         t.shown = Some(state);

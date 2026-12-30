@@ -207,6 +207,7 @@ pub fn factory_samplers() -> Vec<SamplerPreset> {
         p("Voice: smooth singer", json!({ "pitch": { "algo": "VoiceWorld" }, "stretch": { "mode": "Note", "engine": { "algo": "VoiceWorld" } }, "vibrato": { "on": true, "depth_cents": 25.0, "rate_hz": 5.5, "delay_ms": 350.0 } })),
         p("Live voice: slides", json!({ "pitch": { "algo": "LiveGrains" }, "glide_mode": "Overlap", "glide_shape": "EvenTime", "glide_ms": 90.0 })),
         p("Live voice: robot choir", json!({ "pitch": { "algo": "LiveFilter" }, "unison": { "voices": 4, "detune_cents": 18.0, "width": 0.9 }, "warp": { "ring": 0.25, "ring_ratio": 2.0 } })),
+        p("Oscillator (the sample as a wave)", json!({ "osc": { "on": true }, "keytrack": false, "attack_ms": 2.0, "release_ms": 15.0 })),
         p("Bell (note FM)", json!({ "warp": { "fm": 3.0, "fm_ratio": 3.5, "fm_decay_ms": 700.0 }, "release_ms": 400.0 })),
         p("Power chords (note distortion)", json!({ "warp": { "drive": 0.65, "shape": "Clip" } })),
         p("Voice: whisper", json!({ "pitch": { "algo": "VoiceWorld", "breath": 3.0 } })),
@@ -385,6 +386,70 @@ pub fn save_fx_chain(name: &str, fx: &[FxCopy]) -> Result<()> {
 
 pub fn delete_fx_chain(name: &str) -> Result<()> {
     std::fs::remove_file(fx_chain_dir().join(file_name(name)?))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------- the Improve tab
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImprovePreset {
+    pub name: String,
+    pub settings: crate::improve::Settings,
+    #[serde(skip)]
+    pub user: bool,
+}
+
+pub fn factory_improvers() -> Vec<ImprovePreset> {
+    let p = |name: &str, amount: f32, own: &[(&str, f32)]| ImprovePreset { name: name.into(), settings: crate::improve::Settings { kind: None, amount, own: own.iter().map(|(k, v)| (k.to_string(), *v)).collect() }, user: false };
+    vec![
+        p("Clean and punchy", 70.0, &[]),
+        p("Only clean", 60.0, &[("tone", 0.0), ("shape", 0.0), ("punch", 0.0), ("warmth", 0.0), ("push_db", 0.0)]),
+        p("Hard hitting", 100.0, &[("punch", 1.0), ("punch_db", 8.0), ("warmth", 1.0), ("warmth_amount", 35.0), ("level", 1.0), ("push_db", 5.0)]),
+        p("Tight and short", 80.0, &[("shape", 1.0), ("shape_amount", 65.0), ("shape_length", 55.0), ("punch", 1.0), ("punch_db", 5.0)]),
+        p("Warm and thick", 70.0, &[("warmth", 1.0), ("warmth_amount", 55.0), ("level", 1.0), ("push_db", 4.0)]),
+        p("Noisy recording", 70.0, &[("denoise", 1.0), ("denoise_amount", 85.0), ("denoise_depth_db", 26.0)]),
+    ]
+}
+
+fn improve_dir() -> PathBuf {
+    dir().join("improve")
+}
+
+pub fn improvers() -> Vec<ImprovePreset> {
+    let mut v = factory_improvers();
+    let mut user: Vec<ImprovePreset> = std::fs::read_dir(improve_dir()).into_iter().flatten().flatten().filter_map(|e| std::fs::read_to_string(e.path()).ok()).filter_map(|t| serde_json::from_str::<ImprovePreset>(&t).ok()).map(|p| ImprovePreset { user: true, ..p }).collect();
+    user.sort_by_key(|p| p.name.to_lowercase());
+    v.extend(user);
+    v
+}
+
+/// The preset's settings; where the sound is cut stays, and so does a type chosen by hand when the
+/// preset has none.
+pub fn apply_improver(now: &crate::improve::Settings, p: &ImprovePreset) -> crate::improve::Settings {
+    use crate::improve::{OF_THE_SOUND, PARAMS};
+    let mut s = p.settings.clone();
+    s.sanitize();
+    s.kind = s.kind.or(now.kind);
+    for i in OF_THE_SOUND {
+        s.own.remove(PARAMS[i].0);
+        if let Some(v) = now.own.get(PARAMS[i].0) {
+            s.own.insert(PARAMS[i].0.to_string(), *v);
+        }
+    }
+    s
+}
+
+pub fn save_improver(name: &str, s: &crate::improve::Settings) -> Result<()> {
+    let file = improve_dir().join(file_name(name)?);
+    std::fs::create_dir_all(improve_dir())?;
+    let mut s = s.clone();
+    s.own.retain(|k, _| !crate::improve::OF_THE_SOUND.iter().any(|i| crate::improve::PARAMS[*i].0 == k));
+    std::fs::write(file, serde_json::to_string_pretty(&ImprovePreset { name: name.trim().into(), settings: s, user: true })?)?;
+    Ok(())
+}
+
+pub fn delete_improver(name: &str) -> Result<()> {
+    std::fs::remove_file(improve_dir().join(file_name(name)?))?;
     Ok(())
 }
 

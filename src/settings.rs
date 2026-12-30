@@ -11,6 +11,14 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Settings > Debug (`crate::log`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DebugSettings {
+    pub log_file: bool,
+    pub detailed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -19,6 +27,9 @@ pub struct Settings {
     pub palette: Palette,
     /// The rest of the theme: single colours, style, background picture.
     pub look: Look,
+    /// Where the parts of the window are.
+    pub layout: crate::ui::layouts::Layout,
+    pub debug: DebugSettings,
     /// Size of the whole interface (1 = normal).
     pub ui_scale: f32,
     /// How the window opens (Shift+F11 switches fullscreen while running).
@@ -312,6 +323,8 @@ impl Default for Settings {
             theme: crate::ui::theme::presets::ALL[0].name.into(),
             palette: Palette::default(),
             look: Look::default(),
+            layout: Default::default(),
+            debug: Default::default(),
             ui_scale: 1.0,
             window: WindowMode::default(),
             window_chosen: false,
@@ -406,6 +419,7 @@ impl Settings {
     }
     pub fn sanitize(&mut self) {
         self.look.sanitize();
+        self.layout.sanitize();
         if !self.window_chosen {
             self.window = WindowMode::default();
         }

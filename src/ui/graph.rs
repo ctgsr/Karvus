@@ -281,7 +281,7 @@ fn curves(d: &mut DawState, ui: &mut Ui, now: &FilmClip, g: &mut GraphUi, area: 
         }
         l.push(pos2(x(c.start + b.at), y(b.v)));
         l.push(pos2(x(c.start + b.at).max(own.right()), y(b.v)));
-        p.add(egui::Shape::line(l, Stroke::new(lw(1.8), color(n))));
+        backdrop::curve(&p, Glows::Curves, l, Stroke::new(lw(1.8), color(n)));
         for (i, k) in keys.iter().enumerate() {
             let m = pos2(x(c.start + k.at), y(k.v));
             if g.sel.is_some_and(|s| s.0 == *of && (s.1 - k.at).abs() <= KEY_EPS) {
@@ -300,7 +300,7 @@ fn curves(d: &mut DawState, ui: &mut Ui, now: &FilmClip, g: &mut GraphUi, area: 
             spots.push((m, *of, *k, None));
         }
     }
-    p.vline(x(d.position_beats()), area.y_range(), Stroke::new(lw(1.5), pal::playhead()));
+    backdrop::playhead(&p, x(d.position_beats()), area.y_range(), Stroke::new(lw(1.5), pal::playhead()));
 
     let near = |p: Pos2| spots.iter().filter(|s| s.0.distance(p) <= 9.0).min_by(|a, b| a.0.distance(p).total_cmp(&b.0.distance(p)));
     let locked = d.project.video.film.find(now.id).is_some_and(|(t, _)| d.project.video.film.tracks[t].locked);

@@ -8,12 +8,14 @@ use super::track_color;
 use crate::app::App;
 use crate::plugins::PluginRef;
 use crate::ui::theme::*;
+use crate::ui::widgets::Reorder;
 use egui::{vec2, RichText, Ui};
 
 enum Action {
     AddFx(Option<u64>, PluginRef),
     RemoveFx(Option<u64>, u64),
-    Move(Option<u64>, usize, i32),
+    /// Move an effect in its chain: (track, from, to).
+    Move(Option<u64>, usize, usize),
     Edit(Option<u64>, u64),
     Select(Option<u64>, u64),
     /// Copy one effect (or the whole chain with None).
@@ -74,11 +76,15 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let has_panel = app.daw.fx_sel.is_some();
     // in a narrow dock the effect panel gives up width so the master keeps its place
     let panel_w = PANEL_W.min(full.width() - MASTER_W - 30.0).max(240.0);
+    // (the master on the left: everything the other way round)
+    let left = app.prefs.layout.master == crate::ui::layouts::Side::Left;
+    let flip = |r: egui::Rect| if left { egui::Rect::from_x_y_ranges(full.left() + full.right() - r.right()..=full.left() + full.right() - r.left(), r.y_range()) } else { r };
     let strips_rect = if has_panel { egui::Rect::from_min_max(full.min, egui::pos2((full.right() - panel_w - 8.0).max(full.left()), full.bottom())) } else { full };
     ui.allocate_rect(full, egui::Sense::hover());
     // the master sits at the trailing edge; the tracks scroll beside it
     let master_rect = egui::Rect::from_min_max(egui::pos2((strips_rect.right() - MASTER_W - 12.0).max(strips_rect.left()), strips_rect.top()), strips_rect.max);
     let tracks_rect = egui::Rect::from_min_max(strips_rect.min, egui::pos2((master_rect.left() - 6.0).max(strips_rect.left()), strips_rect.bottom()));
+    let (master_rect, tracks_rect) = (flip(master_rect), flip(tracks_rect));
     let ids: Vec<u64> = app.daw.project.tree(true).into_iter().map(|(id, _)| id).collect();
     let p = &app.daw.project;
     let most_fx = ids.iter().filter_map(|id| p.track(*id)).map(|t| t.fx.len()).chain(std::iter::once(p.master_fx.len())).max().unwrap_or(0);
@@ -127,7 +133,8 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             }
         });
     });
-    ui.painter().line_segment([egui::pos2(master_rect.left() - 3.0, master_rect.top() + 4.0), egui::pos2(master_rect.left() - 3.0, master_rect.bottom() - 4.0)], egui::Stroke::new(lw(1.0), pal::bg_raised()));
+    let x = if left { master_rect.right() + 3.0 } else { master_rect.left() - 3.0 };
+    ui.painter().line_segment([egui::pos2(x, master_rect.top() + 4.0), egui::pos2(x, master_rect.bottom() - 4.0)], egui::Stroke::new(lw(1.0), pal::bg_raised()));
     let mut mui = ui.new_child(egui::UiBuilder::new().max_rect(master_rect).layout(egui::Layout::top_down(egui::Align::Min)));
     mui.set_clip_rect(master_rect);
     egui::ScrollArea::vertical().id_salt("mixer_master").auto_shrink([false, false]).show(&mut mui, |ui| {
@@ -137,8 +144,8 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         ui.data_mut(|d| d.insert_temp(fold_id, open_now));
     }
     if has_panel {
-        let pr = egui::Rect::from_min_max(egui::pos2((full.right() - panel_w).max(full.left()), full.top()), full.max);
-        ui.painter().rect_filled(pr, cr(6.0), pal::bg_raised());
+        let pr = flip(egui::Rect::from_min_max(egui::pos2((full.right() - panel_w).max(full.left()), full.top()), full.max));
+        ui.painter().rect_filled(pr, cr(6.0), pal::bg_raised().gamma_multiply(card_solid()));
         let mut pui = ui.new_child(egui::UiBuilder::new().max_rect(pr.shrink(8.0)).layout(egui::Layout::top_down(egui::Align::Min)));
         pui.set_clip_rect(pr);
         fx_panel(app, &mut pui, &mut action);
@@ -149,19 +156,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     match action {
         Some(Action::AddFx(t, r)) => app.daw.add_fx(t, &r),
         Some(Action::RemoveFx(t, id)) => app.daw.remove_fx(t, id),
-        Some(Action::Move(t, i, dir)) => {
-            let list = match t {
-                Some(id) => app.daw.project.track_mut(id).map(|t| &mut t.fx),
-                None => Some(&mut app.daw.project.master_fx),
-            };
-            if let Some(l) = list {
-                let j = i as i32 + dir;
-                if j >= 0 && (j as usize) < l.len() {
-                    l.swap(i, j as usize);
-                }
-            }
-            app.daw.snap_dirty = true;
-        }
+        Some(Action::Move(t, from, to)) => app.daw.move_fx(crate::daw::ChainAt::Track(t), from, to),
         Some(Action::Select(t, id)) => app.daw.fx_sel = Some((t, id)),
         Some(Action::AddSend(t, g)) => {
             app.daw.push_undo();
@@ -286,7 +281,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
     let card = pal::bg_raised();
     let fill = if selected { crate::ui::color::blend(card, pal::text(), 0.06) } else { card };
     let mut reset_peak = false;
-    egui::Frame::new().fill(fill).corner_radius(cr(6.0)).stroke(egui::Stroke::new(lw(1.0), if selected { pal::text().gamma_multiply(0.7) } else { crate::ui::color::blend(card, pal::text(), 0.05) })).inner_margin(egui::Margin { left: 5, right: 5, top: 0, bottom: 5 }).show(ui, |ui| {
+    egui::Frame::new().fill(fill.gamma_multiply(card_solid())).corner_radius(cr(6.0)).stroke(egui::Stroke::new(lw(1.0), if selected { pal::text().gamma_multiply(0.7) } else { crate::ui::color::blend(card, pal::text(), 0.05) })).inner_margin(egui::Margin { left: 5, right: 5, top: 0, bottom: 5 }).show(ui, |ui| {
         ui.set_width(if track.is_none() { MASTER_W } else { STRIP_W });
         ui.vertical(|ui| {
             // header: a colour bar and the name (dimmed when muted)
@@ -364,6 +359,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                 };
                 if let Some(list) = list {
                     let n = list.len();
+                    let mut order = Reorder::new(true);
                     for (i, slot) in list.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
@@ -377,8 +373,9 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                             let has_ed = crate::plugins::caps(&slot.plugin).has_editor;
                             let sel = fx_sel == Some((track, slot.id));
                             let name = RichText::new(&slot.name).size(ts(10.0)).color(if slot.enabled { pal::text() } else { pal::text_dim() });
-                            let r = ui.add_sized([ui.available_width(), ROW], egui::Button::new(name).selected(sel).truncate().corner_radius(cr(4.0)));
-                            let r = r.hint(format!("{}: click for its parameters, double-click for its window; right-click for more", slot.name));
+                            let r = ui.add_sized([ui.available_width(), ROW], egui::Button::new(name).selected(sel).truncate().corner_radius(cr(4.0)).sense(egui::Sense::click_and_drag()));
+                            order.item(&r);
+                            let r = r.hint(format!("{}: click for its parameters, double-click for its window, drag up or down to move it; right-click for more", slot.name));
                             if r.double_clicked() && has_ed {
                                 *action = Some(Action::Edit(track, slot.id));
                             } else if r.clicked() {
@@ -393,13 +390,8 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                                     *action = Some(Action::Edit(track, slot.id));
                                     ui.close();
                                 }
-                                if i > 0 && ui.button("Move up").clicked() {
-                                    *action = Some(Action::Move(track, i, -1));
-                                    ui.close();
-                                }
-                                if i + 1 < n && ui.button("Move down").clicked() {
-                                    *action = Some(Action::Move(track, i, 1));
-                                    ui.close();
+                                if let Some((from, to)) = super::chains::move_items(ui, i, n) {
+                                    *action = Some(Action::Move(track, from, to));
                                 }
                                 if ui.button("Copy").hint("Then Paste on any FX chain").clicked() {
                                     *action = Some(Action::Copy(track, Some(slot.id)));
@@ -413,6 +405,9 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                                 }
                             });
                         });
+                    }
+                    if let Some((from, to)) = order.finish(ui) {
+                        *action = Some(Action::Move(track, from, to));
                     }
                 }
                 // the empty slot, then padding to the longest chain

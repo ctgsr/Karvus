@@ -91,7 +91,7 @@ pub fn draw(p: &Painter, notes: &[Note], ax: &Axes, bps: f64, editing: bool) {
             })
             .collect();
         let col = if editing { pal::pitch_line() } else { pal::pitch_line().gamma_multiply(0.6) };
-        p.add(egui::Shape::line(line, Stroke::new(lw(if editing && n.selected { 2.5 } else { 1.5 }), col)));
+        backdrop::curve(p, Glows::Curves, line, Stroke::new(lw(if editing && n.selected { 2.5 } else { 1.5 }), col));
         if editing {
             for q in n.bend.iter().flat_map(|b| &b.points) {
                 let c = ax.at(n.start + q.t, n.pitch() + q.semis as f64);

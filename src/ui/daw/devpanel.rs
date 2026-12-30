@@ -236,7 +236,7 @@ fn env_graph(ui: &mut Ui, sh: &Shared, e: Env, w: f32) {
             p.line_segment([pos2(x, yy), pos2(x, y(0.0))], Stroke::new(lw(1.0), col.gamma_multiply(0.12)));
         }
     }
-    p.add(egui::Shape::line(pts.to_vec(), Stroke::new(lw(1.5), col)));
+    backdrop::curve(&p, Glows::Curves, pts.to_vec(), Stroke::new(lw(1.5), col));
     let handles = [pts[1], pts[2], pts[4]];
     let key = resp.id.with("env_drag");
     if resp.drag_started() {

@@ -9,6 +9,11 @@ use std::sync::Arc;
 
 pub struct PlayState {
     pub buf: Option<Arc<AudioBuf>>,
+    /// A second sound played along with it, to compare the two (`Player::play_pair`).
+    pub other: Option<Arc<AudioBuf>>,
+    /// How loud each of the two is, and is right now (it glides there).
+    pub gains: [f32; 2],
+    gains_now: [f32; 2],
     pub pos: f64,
     pub start: usize,
     pub end: usize,
@@ -29,7 +34,7 @@ pub struct PlayState {
 impl Default for PlayState {
     fn default() -> Self {
         Self {
-            buf: None, pos: 0.0, start: 0, end: 0, looping: false, playing: false, rate: 1.0, volume: 0.9,
+            buf: None, other: None, gains: [1.0, 0.0], gains_now: [1.0, 0.0], pos: 0.0, start: 0, end: 0, looping: false, playing: false, rate: 1.0, volume: 0.9,
             interp: Interp::Cubic, tone: None, tone_phase: 0.0, tone_volume: 0.15, meter: [0.0; 2],
         }
     }
@@ -58,9 +63,22 @@ impl Player {
         s.end = end;
         s.pos = s.start as f64;
         s.buf = Some(buf);
+        s.other = None;
+        (s.gains, s.gains_now) = ([1.0, 0.0], [1.0, 0.0]);
         s.rate = rate;
         s.looping = looping;
         s.playing = end > start;
+    }
+
+    /// Play two sounds of one length together, from `pos`, each at its gain (`PlayState::gains`
+    /// changes them while they play).
+    pub fn play_pair(&self, a: Arc<AudioBuf>, b: Arc<AudioBuf>, gains: [f32; 2], pos: f64, looping: bool) {
+        let len = a.len().min(b.len());
+        self.play(a, 0, len, 1.0, looping);
+        let mut s = self.state.lock();
+        s.other = Some(b);
+        s.pos = if pos < len as f64 { pos.max(0.0) } else { 0.0 };
+        (s.gains, s.gains_now) = (gains, gains);
     }
 
     pub fn stop(&self) {
@@ -78,6 +96,8 @@ fn callback(state: Arc<Mutex<PlayState>>, rate: u32) -> impl FnMut(&mut [f32], u
     move |data: &mut [f32], channels: usize| {
         let mut s = state.lock();
         let mut peak = [0.0f32; 2];
+        // 12 ms to get two thirds of the way to a new gain
+        let glide = 1.0 - (-1.0 / (0.012 * dev_sr)).exp() as f32;
         for frame in data.chunks_mut(channels) {
             let mut lr = [0.0f32; 2];
             if s.playing {
@@ -86,6 +106,15 @@ fn callback(state: Arc<Mutex<PlayState>>, rate: u32) -> impl FnMut(&mut [f32], u
                     for (c, out) in lr.iter_mut().enumerate() {
                         let ch = &buf.channels[c.min(buf.num_channels() - 1)];
                         *out = read(ch, s.pos, s.interp, step) * s.volume;
+                    }
+                    if let Some(b) = s.other.clone().filter(|b| b.num_channels() > 0) {
+                        for i in 0..2 {
+                            s.gains_now[i] += (s.gains[i] - s.gains_now[i]) * glide;
+                        }
+                        for (c, out) in lr.iter_mut().enumerate() {
+                            let v = read(&b.channels[c.min(b.num_channels() - 1)], s.pos, s.interp, step) * s.volume;
+                            *out = *out * s.gains_now[0] + v * s.gains_now[1];
+                        }
                     }
                     s.pos += step;
                     if s.pos >= s.end as f64 {
@@ -111,5 +140,26 @@ fn callback(state: Arc<Mutex<PlayState>>, rate: u32) -> impl FnMut(&mut [f32], u
         }
         s.meter[0] = s.meter[0].max(peak[0]);
         s.meter[1] = s.meter[1].max(peak[1]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two sounds at once, one fading into the other without a jump.
+    #[test]
+    fn a_pair_crossfades() {
+        let flat = |v: f32| Arc::new(AudioBuf::from_channels(vec![vec![v; 48000]], 48000));
+        let state = Arc::new(Mutex::new(PlayState { buf: Some(flat(0.5)), other: Some(flat(-0.5)), end: 48000, playing: true, volume: 1.0, ..Default::default() }));
+        let mut cb = callback(state.clone(), 48000);
+        let mut out = vec![0f32; 4800];
+        cb(&mut out, 2);
+        assert!((out[4000] - 0.5).abs() < 1e-3, "{}", out[4000]);
+        state.lock().gains = [0.0, 1.0];
+        let mut later = vec![0f32; 9600];
+        cb(&mut later, 2);
+        assert!((later[0] - 0.5).abs() < 0.01 && (later[9000] + 0.5).abs() < 0.01, "{} {}", later[0], later[9000]);
+        assert!(later.chunks(2).zip(later.chunks(2).skip(1)).all(|(a, b)| (a[0] - b[0]).abs() < 0.01));
     }
 }

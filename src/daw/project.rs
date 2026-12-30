@@ -109,6 +109,12 @@ fn is_zero_f32(x: &f32) -> bool {
 /// the clip start). Slides starting while the note plays glide it, one after another, from
 /// where it is to the slide's key over the slide's length; it stays there afterwards.
 pub fn slide_bend(notes: &[Note], note: &Note, t: f64) -> f64 {
+    slide_way(notes, note, t, |s| s.pitch() - note.pitch())
+}
+
+/// The same for anything a slide brings a note to: `to` says how far from the note's own value
+/// a slide's is.
+pub fn slide_way(notes: &[Note], note: &Note, t: f64, to: impl Fn(&Note) -> f64) -> f64 {
     let mut slides: Vec<&Note> = notes.iter().filter(|s| s.slide && s.start >= note.start && s.start < note.start + note.len).collect();
     slides.sort_by(|a, b| a.start.total_cmp(&b.start));
     // the ramp in progress: (start, end, from, to)
@@ -128,7 +134,7 @@ pub fn slide_bend(notes: &[Note], note: &Note, t: f64) -> f64 {
             break;
         }
         let from = at(ramp, s.start);
-        ramp = Some((s.start, s.start + s.len.max(1e-6), from, s.pitch() - note.pitch()));
+        ramp = Some((s.start, s.start + s.len.max(1e-6), from, to(s)));
     }
     at(ramp, t)
 }

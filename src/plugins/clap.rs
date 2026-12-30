@@ -169,7 +169,7 @@ unsafe extern "C" fn is_audio_thread(h: *const clap_host) -> bool {
 static HOST_LOG: clap_host_log = clap_host_log { log: Some(host_log) };
 unsafe extern "C" fn host_log(_h: *const clap_host, sev: i32, msg: *const c_char) {
     if sev >= 3 && !msg.is_null() {
-        eprintln!("[clap] {}", unsafe { CStr::from_ptr(msg) }.to_string_lossy());
+        crate::log::say!("clap", "{}", unsafe { CStr::from_ptr(msg) }.to_string_lossy());
     }
 }
 

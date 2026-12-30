@@ -59,6 +59,7 @@ pub enum Tab {
     Plugins,
     Drums,
     Sandbox,
+    Improve,
     Settings,
 }
 
@@ -226,6 +227,8 @@ pub struct App {
     pub drums: DrumUi,
     /// The Sandbox tab's stack.
     pub sandbox: crate::sandbox::Sandbox,
+    /// The Improve tab.
+    pub improve: crate::improve::studio::Studio,
     pub browser: PluginBrowser,
 
     pub convention: OctaveConvention,
@@ -234,6 +237,7 @@ pub struct App {
     pub keyboard_enabled: bool,
     pub held_keys: Vec<i32>,
     pub status: String,
+    pub debug: ui::debug::DebugUi,
     pub job: Option<Job>,
     /// The settings as edited in the Settings window (saved when they change).
     pub prefs: crate::settings::Settings,
@@ -262,8 +266,17 @@ pub struct App {
 
 impl App {
     /// Apply the current settings to the running app.
+    fn apply_debug(&mut self) {
+        let s = crate::settings::get().debug;
+        crate::log::set_detailed(s.detailed);
+        if let Err(e) = crate::log::to_file(s.log_file) {
+            self.status = format!("Couldn't write the log to a file: {e}");
+        }
+    }
+
     pub fn apply_settings(&mut self, ctx: &egui::Context) {
         let s = crate::settings::get();
+        self.apply_debug();
         ui::shortcuts::reload();
         ui::theme::set(ctx, &s.theme());
         if (ctx.zoom_factor() - s.ui_scale).abs() > 1e-4 {
@@ -373,6 +386,7 @@ impl App {
             chain: Vec::new(),
             next_slot_id: 1,
             sandbox: Default::default(),
+            improve: Default::default(),
             drums: DrumUi { sensitivity: 0.5, min_gap_ms: 60.0, onsets: Vec::new(), onsets_gen: u64::MAX, kit: Default::default(), ui: Default::default() },
             browser: PluginBrowser {
                 db: {
@@ -393,6 +407,7 @@ impl App {
             keyboard_octave: 0,
             keyboard_enabled: true,
             held_keys: Vec::new(),
+            debug: Default::default(),
             status: "Open a sample (Ctrl+O) or drop a file onto the window.".into(),
             job: None,
             prefs: prefs.clone(),
@@ -419,6 +434,7 @@ impl App {
         if let Some(t) = std::env::var("KARVUS_SETTINGS_TAB").ok().and_then(|n| ui::settings::Tab::ALL.into_iter().find(|t| t.name().eq_ignore_ascii_case(&n))) {
             app.settings_tab = t;
         }
+        app.apply_debug();
         // ... with "About", the About window
         app.about_open = std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("about")).unwrap_or(false);
         // ... with "Themes", the Theme window; KARVUS_THEME=NAME uses a built-in theme
@@ -426,6 +442,10 @@ impl App {
         if let Some(t) = std::env::var("KARVUS_THEME").ok().and_then(|n| ui::theme::presets::find(&n)) {
             app.prefs.set_theme(t.name, t.theme());
             ui::theme::set(&cc.egui_ctx, &app.prefs.theme());
+        }
+        // ... and KARVUS_THEME_PAGE=NAME opens it on that page
+        if let Ok(p) = std::env::var("KARVUS_THEME_PAGE") {
+            app.themes.open_page(&p);
         }
         // KARVUS_AUDITION=FILE shows a sound in the browser's preview panel (without playing it)
         if let Some(p) = std::env::var_os("KARVUS_AUDITION") {
@@ -464,6 +484,9 @@ impl App {
             }
             if w.split(',').any(|x| x.trim() == "sandbox") {
                 app.tab = Tab::Sandbox;
+            }
+            if w.split(',').any(|x| x.trim() == "improve") {
+                app.tab = Tab::Improve;
             }
         }
         if let Some(p) = std::env::var_os("KARVUS_KIT") {
@@ -618,6 +641,13 @@ impl App {
                     }
                     ui::daw::chorus::open(&mut app.daw.chorus);
                 }
+                // ... "Audikus": on the first clip, with the waveform KARVUS_AUDIKUS names
+                if std::env::var("KARVUS_WINDOWS").is_ok_and(|w| w.split(',').any(|x| x.trim().eq_ignore_ascii_case("audikus"))) {
+                    if let Some(id) = app.daw.project.tracks.iter().flat_map(|t| t.clips.iter()).next().map(|c| c.id) {
+                        ui::daw::audikus::open_clip(&mut app.daw, id);
+                    }
+                    ui::daw::audikus::show(&mut app.daw, &std::env::var("KARVUS_AUDIKUS").unwrap_or_default());
+                }
                 // ... and with the mixer open, the first effect's panel
                 if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("mixer")).unwrap_or(false) {
                     let d = &app.daw;
@@ -678,6 +708,9 @@ impl App {
         let msgs = m.poll();
         if msgs.is_empty() {
             return;
+        }
+        for x in &msgs {
+            crate::log::detail!("midi", "{x:?}");
         }
         for key in m.played() {
             for &t in &targets {
@@ -1060,6 +1093,29 @@ impl App {
             self.selection = Some((s, s + new_len));
         }
         self.status = format!("Applied: {label}");
+    }
+
+    /// Puts the Improve tab's result into the sample; the picture is cut with it.
+    pub fn apply_improved(&mut self) {
+        let Some((i, o)) = self.improve.input.as_ref().zip(self.improve.output.as_ref()) else { return };
+        let (generation, range) = i.key;
+        if generation != self.generation {
+            return;
+        }
+        let (buf, cut) = ((*o.buf).clone(), o.cut);
+        let (s, e) = range.unwrap_or((0, self.buf.len()));
+        self.edit_hint = Some(MapHint::Map(crate::improve::studio::picture(&self.video_map, (s, e), cut)));
+        let loops = self.meta.loop_points.filter(|_| range.is_none());
+        self.replace_range(range, buf, "Improve");
+        if let Some((a, b)) = loops {
+            self.meta.loop_points = (a >= cut.0 && b <= cut.1).then(|| (a - cut.0, b - cut.0));
+        }
+        self.improve.applied = Some(self.generation);
+        if range.is_none() {
+            self.zoom_to_fit_next = true;
+        }
+        self.tune.analysis = None;
+        self.analyze_tune();
     }
 
     pub fn delete_selection(&mut self) {
@@ -1549,6 +1605,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         crate::ui::daw::chorus::tick(self, ctx);
+        crate::ui::daw::audikus::tick(self, ctx);
         crate::ui::daw::audition::tick(self);
         let _u = crate::prof::scope("daw.update");
         if !pointer_down {
@@ -1619,7 +1676,10 @@ impl eframe::App for App {
             ui::daw::recover_dialog(self, ui);
             ui::daw::relink::dialog(self, ui);
             ui::tutorial::show(self, ui.ctx());
+            ui::debug::times(ui);
+            ui::theme::backdrop::finish(ui.ctx());
         }
+        ui::debug::watch_status(self);
         crate::prof::frame_end();
     }
 }

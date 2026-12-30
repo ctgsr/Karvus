@@ -3,6 +3,7 @@
 //! dropped by its title bar on the tab row goes back into the dock.
 
 use crate::ui::HintExt as _;
+use crate::ui::layouts::{self, Edge};
 use crate::ui::theme::*;
 use crate::app::App;
 use crate::daw::{Win, Windows};
@@ -35,18 +36,23 @@ pub fn bottom(app: &mut App, ui: &mut Ui) {
     if max {
         return;
     }
-    let full = ui.available_height();
-    let frame = egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::symmetric(6, 4));
-    if open {
-        egui::Panel::bottom("daw_dock")
-            .resizable(true)
-            .default_size((full * 0.5).clamp(220.0, 540.0))
-            .size_range(TAB_H + 80.0..=(full - 80.0).max(TAB_H + 120.0))
-            .frame(frame)
-            .show(ui, |ui| contents(app, ui));
-    } else {
-        egui::Panel::bottom("daw_dock_tabs").resizable(false).frame(frame).show(ui, |ui| tab_row(&mut app.daw.windows, ui));
+    let edge = app.daw.windows.edge;
+    let place = place(app);
+    if !open {
+        // (folded, it is a row of tabs: beside the arrangement that would be a column)
+        let edge = if edge == Edge::Top { Edge::Top } else { Edge::Bottom };
+        backdrop::panel(ui, layouts::edge("daw_dock_tabs", edge).resizable(false), backdrop::Place::Dock, pal::bg(), MARGIN, |ui| tab_row(&mut app.daw.windows, ui));
+        return;
     }
+    let panel = layouts::edge("daw_dock", edge).resizable(true);
+    let panel = if matches!(edge, Edge::Left | Edge::Right) {
+        let full = ui.available_width();
+        panel.default_size((full * 0.45).clamp(300.0, 1000.0)).size_range(300.0..=(full - 300.0).max(340.0))
+    } else {
+        let full = ui.available_height();
+        panel.default_size((full * 0.5).clamp(220.0, 540.0)).size_range(TAB_H + 80.0..=(full - 80.0).max(TAB_H + 120.0))
+    };
+    backdrop::panel(ui, panel, place, pal::bg(), MARGIN, |ui| contents(app, ui));
 }
 
 /// The dock in place of the arrangement (maximised). Returns false when it isn't maximised.
@@ -55,8 +61,16 @@ pub fn central(app: &mut App, ui: &mut Ui) -> bool {
     if !(w.dock_open && w.dock_max && !w.tabs().is_empty()) {
         return false;
     }
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::symmetric(6, 4))).show(ui, |ui| contents(app, ui));
+    let place = place(app);
+    backdrop::central(ui, place, pal::bg(), MARGIN, |ui| contents(app, ui));
     true
+}
+
+const MARGIN: egui::Margin = egui::Margin::symmetric(6, 4);
+
+/// What the theme calls the panel shown in the dock.
+fn place(app: &App) -> backdrop::Place {
+    if app.daw.windows.tab == Win::Mixer { backdrop::Place::Mixer } else { backdrop::Place::Dock }
 }
 
 fn contents(app: &mut App, ui: &mut Ui) {
@@ -118,7 +132,7 @@ pub fn tab_row(ws: &mut Windows, ui: &mut Ui) {
                     let on = open && *w == cur;
                     let text = RichText::new(w.title()).color(if on { crate::ui::color::polarity_text(pal::text()) } else { pal::text() });
                     let b = egui::Button::new(text).fill(if on { pal::text() } else { pal::bg_raised() }).min_size(vec2(0.0, TAB_H - 4.0)).sense(Sense::click_and_drag());
-                    let r = ui.add(b).hint(format!("{} ({}). Click: show / hide. Drag up: its own window", w.title(), crate::ui::shortcuts::label(w.cmd())));
+                    let r = ui.add(b).hint(format!("{} ({}). Click: show / hide. Drag it out of the dock: its own window", w.title(), crate::ui::shortcuts::label(w.cmd())));
                     if r.clicked() {
                         if on {
                             ws.dock_open = false;
@@ -132,7 +146,8 @@ pub fn tab_row(ws: &mut Windows, ui: &mut Ui) {
                     if r.drag_stopped() {
                         let pos = ui.input(|i| i.pointer.latest_pos());
                         let row_top = r.rect.top();
-                        if pos.is_some_and(|p| p.y < row_top - 30.0) {
+                        // (a dock elsewhere: anywhere well away from the tabs)
+                        if pos.is_some_and(|p| if ws.edge == Edge::Bottom { p.y < row_top - 30.0 } else { !rect.expand(40.0).contains(p) }) {
                             pop_out = Some((*w, pos));
                         }
                     }

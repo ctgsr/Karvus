@@ -107,6 +107,11 @@ pub fn param(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, d: &ParamD
 /// A small painted "reset to default" button (a turning arrow); dim when the value is the
 /// default already.
 pub fn reset_button(ui: &mut Ui, differs: bool) -> egui::Response {
+    reset_button_to(ui, differs, "Reset to the default")
+}
+
+/// The same with its own words.
+pub fn reset_button_to(ui: &mut Ui, differs: bool, hint: &str) -> egui::Response {
     use egui::{pos2, vec2, Sense, Stroke};
     let (rect, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
     let col = if resp.hovered() { pal::accent() } else if differs { pal::text_dim() } else { pal::text_dim().gamma_multiply(0.4) };
@@ -122,7 +127,7 @@ pub fn reset_button(ui: &mut Ui, differs: bool) -> egui::Response {
     // the arrowhead at the top end, pointing right
     let tip = pos2(c.x + 2.6, c.y - r);
     p.add(egui::Shape::convex_polygon(vec![tip, pos2(tip.x - 3.2, tip.y - 2.6), pos2(tip.x - 3.2, tip.y + 2.6)], col, Stroke::NONE));
-    resp.hint("Reset to the default")
+    resp.hint(hint)
 }
 
 /// A number out of a knob's text: the value, what its unit multiplies by (if it has one that

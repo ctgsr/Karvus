@@ -13,6 +13,8 @@ mod graph;
 mod pitch;
 mod song;
 mod collab;
+mod audikus;
+mod improve;
 mod stems;
 pub mod tools;
 
@@ -634,6 +636,8 @@ mod tests {
         // note tools: choices by label, half the length (the clip shrinks), errors for bad names
         let (err, v) = tool(&mut daw, &mut db, "transform_notes", json!({ "clips": [cid], "tool": "change scale", "params": { "To key": "A", "to scale": "Natural minor" } }));
         assert!(!err, "{v}");
+        let (err, _) = tool(&mut daw, &mut db, "transform_notes", json!({ "clips": [cid], "tool": "Oscillator", "params": { "octave": "high" } }));
+        assert!(err);
         let (err, v) = tool(&mut daw, &mut db, "transform_notes", json!({ "clips": [cid], "tool": "Stretch", "params": { "amount": 50 } }));
         assert!(!err && v["clips"][0]["length"] == 2.0, "{v}");
         let (_, v) = tool(&mut daw, &mut db, "get_notes", json!({ "clip": cid }));
@@ -700,6 +704,11 @@ mod tests {
         let name = chains[0]["name"].clone();
         ok(call("effect_chains", json!({ "track": "A", "load": name })));
         assert!(call("effect_chains", json!({ "track": "A", "load": "no such thing" })).0);
+        // an effect to the front of its chain and back
+        assert_eq!(ok(call("move_effect", json!({ "track": "A", "effect": amp, "position": 1 })))["chain"][0]["id"], amp);
+        assert_eq!(ok(call("move_effect", json!({ "track": "A", "effect": amp, "position": 2 })))["chain"][1]["id"], amp);
+        assert!(call("move_effect", json!({ "track": "A", "effect": amp, "position": 99 })).0);
+        assert!(call("move_effect", json!({ "effect": amp, "position": 1 })).0, "not in the master's chain");
         // vibrato and scratch on a clip
         ok(call("set_clip", json!({ "clip": clip, "vibrato": { "on": true, "depth_cents": 80.0 }, "scratch": { "on": true } })));
         assert!(call("set_clip", json!({ "clip": clip, "vibrato": { "deep": 1 } })).0);
@@ -928,6 +937,13 @@ mod tests {
             ("set_automation_clip", json!({ "target": { "kind": "track_pan", "track": "Lead" }, "start": 0, "pattern": 9999 })),
             ("separate_stems", json!({ "clip": 999_999 })),
             ("separation_models", json!({ "download": "everything" })),
+            ("improve_sample", json!({})),
+            ("improve_sample", json!({ "path": "/nowhere/at/all.wav" })),
+            ("audikus", json!({ "wave": "saw" })),
+            ("audikus", json!({ "clip": 999_999, "wave": "saw" })),
+            ("audikus", json!({ "clip": clip, "wave": "kazoo" })),
+            ("audikus", json!({ "clip": clip, "wave": "saw", "settings": { "wobble": 1 } })),
+            ("audikus", json!({ "clip": clip, "wave": "saw", "zones": [{ "wave": "sine", "lo": 200, "hi": 100 }] })),
             ("set_automation", json!({ "target": { "kind": "param", "device": a, "param": "nope" }, "points": [{ "beat": 0, "value": 0 }] })),
             ("set_modulator", json!({ "settings": { "wobble": 1 } })),
             ("render", json!({ "path": "a.wav", "from": 3, "to": 1 })),
@@ -1041,6 +1057,61 @@ mod tests {
 
     /// Find sounds through MCP: a scan of the finder's test film lists its kick, and a found
     /// sound goes into a new sub-sampler and onto an audio track.
+    /// A raw hit: what would be done, then done, matched, saved and put into the song.
+    #[test]
+    fn improve_a_sample() {
+        let dir = std::env::temp_dir().join(format!("karvus_mcp_improve_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (wav, out) = (dir.join("hit.wav"), dir.join("better.wav"));
+        let raw = crate::improve::tests::raw_hit();
+        crate::audio::save_wav(&wav, &raw, crate::audio::WavFormat::Float32, &Default::default()).unwrap();
+        let mut daw = crate::daw::DawState::new();
+        let mut db = crate::plugins::db::PluginDb::new();
+        let (err, v) = tool(&mut daw, &mut db, "improve_sample", json!({ "path": wav, "type": "snare", "values": { "punch_db": 6 } }));
+        assert!(!err && v["status"] == "done" && v["type"] == "Snare" && v["values"]["punch_db"] == 6.0, "{v}");
+        assert!(v["set_by_hand"] == json!(["punch_db"]) && v["steps"]["Rumble cut"]["why"].as_str().is_some_and(|w| w.contains("Hz")), "{v}");
+        assert!(v.get("track").is_none());
+        let (err, v) = tool(&mut daw, &mut db, "improve_sample", json!({ "path": wav, "preset": "hard hitting", "match": true, "save": out, "as": "sampler", "name": "Better" }));
+        assert!(!err && v["distance_after"].as_f64() < v["distance_before"].as_f64(), "{v}");
+        let (saved, _) = crate::audio::load_file(&out).unwrap();
+        assert!(saved.len() < raw.len());
+        let t = daw.project.track(v["track"].as_u64().unwrap()).unwrap();
+        let s = t.instruments[0].sampler().unwrap();
+        assert_eq!((s.sample_name.as_str(), s.sample.as_ref().unwrap().duration_secs() > 0.1), ("Better", true));
+        for bad in [json!({ "type": "gong" }), json!({ "values": { "wobble": 1 } }), json!({ "preset": "nope" }), json!({ "amount": "much" }), json!({ "as": "poem" })] {
+            let mut a = bad.clone();
+            a["path"] = json!(wav);
+            assert!(tool(&mut daw, &mut db, "improve_sample", a).0, "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Audikus on a clip: a new track under it, its notes, and files.
+    #[test]
+    fn audikus_rebuilds_a_clip() {
+        let dir = std::env::temp_dir().join(format!("karvus_mcp_audikus_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("tone.wav");
+        let x: Vec<f32> = (0..44100).map(|i| (i as f32 * 0.0627).sin() * 0.3).collect();
+        crate::audio::save_wav(&wav, &crate::audio::AudioBuf::from_channels(vec![x], 44100), crate::audio::WavFormat::Float32, &Default::default()).unwrap();
+        let mut daw = crate::daw::DawState::new();
+        let mut db = crate::plugins::db::PluginDb::new();
+        let out = dir.join("out.v2");
+        let (err, v) = tool(&mut daw, &mut db, "audikus", json!({ "path": wav, "wave": "saw", "preset": "balanced", "settings": { "stems": true, "bits": 24, "noise": 50 }, "midi": true, "save": out }));
+        assert!(!err && v["status"] == "done", "{v}");
+        assert_eq!((v["files"].as_array().unwrap().len(), v["midi"]["notes"].as_u64()), (3, Some(1)), "{v}");
+        assert!(dir.join("out.v2 (noise).wav").is_file());
+        let t = v["track"].as_u64().unwrap();
+        let clip = daw.project.track(t).unwrap().clips[0].id;
+        // the result again, out of the target itself, with half of it replaced
+        let (err, v) = tool(&mut daw, &mut db, "audikus", json!({ "clip": clip, "wave_path": wav, "mode": "loop", "from": 0.5, "zones": [{ "wave": "sine", "lo": 20, "hi": 200 }] }));
+        assert!(!err && v["spectral_match_percent"].as_f64().is_some_and(|m| m > 20.0), "{v}");
+        let parts = &daw.project.track(t).unwrap().clips;
+        assert_eq!(parts.iter().map(|c| c.muted).collect::<Vec<_>>(), [false, true]);
+        assert_eq!(daw.project.track(v["track"].as_u64().unwrap()).unwrap().clips[0].start, parts[1].start);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn find_and_use_sounds() {
         let (x, _) = crate::finder::tests::film();

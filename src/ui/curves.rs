@@ -212,7 +212,7 @@ pub fn edit<P: CurvePoint>(ui: &mut Ui, e: &Editor, pts: &mut Vec<P>, sel: &mut 
                 e.axes.pos(rect, x, f(x))
             })
             .collect();
-        p.add(egui::Shape::line(line, Stroke::new(lw(2.0), pal::accent())));
+        backdrop::curve(&p, Glows::Curves, line, Stroke::new(lw(2.0), pal::accent()));
     }
     for (i, q) in pts.iter().enumerate() {
         let (x, y) = q.xy();
@@ -230,7 +230,7 @@ pub fn edit<P: CurvePoint>(ui: &mut Ui, e: &Editor, pts: &mut Vec<P>, sel: &mut 
 pub fn plot(p: &Painter, r: Rect, a: &Axes, pts: &[(f64, f64)], color: Color32, width: f32) {
     let line: Vec<Pos2> = pts.iter().filter(|(x, _)| *x >= a.x0 && *x <= a.x1).map(|(x, y)| a.pos(r, *x, *y)).collect();
     if line.len() > 1 {
-        p.add(egui::Shape::line(line, Stroke::new(width, color)));
+        backdrop::curve(&p, Glows::Curves, line, Stroke::new(width, color));
     }
 }
 

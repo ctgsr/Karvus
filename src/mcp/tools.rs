@@ -196,7 +196,7 @@ pub fn all() -> &'static [Tool] {
         },
         Tool {
             name: "transform_notes",
-            description: "Run a piano-roll note tool on MIDI clips (all their notes), as one undo step. Tools: Quantize, Humanize, Strum, Flam, Arpeggiate, Chop, Velocity, Length, Reverse, Mirror, Meter (time signature: From / To like \"4/4\" and \"3/4\", Mode \"Drop / repeat a beat\" or \"Squeeze / stretch bars\", Beat: 0 = the last, \"Set the song's signature\"), Swing (Rate 1/8 1/16 1/32, From / To in %: 50 straight, 66 triplet shuffle; From 66 To 50 straightens), Stretch (Amount %: 200 half time, 50 double time), ChangeScale (From key, From scale, To key, To scale: e.g. C Major to A \"Natural minor\"), Lfo (waves on Pitch, Pressure, Slide or Pan: On, Shape Sine | Triangle | Saw up | Saw down | Square | Random | Pluck, Waves a beat, Speed at the end %, Depth %, Pitch range st, Depth at the start %, Depth at the end %, Middle %, Phase %, Seed; Shape Drawn takes Point 1 to Point 16, -100 to 100; running it again changes the LFO that is there), Join (Longest gap, Glide: notes that follow each other become one), Repeat (Times, Steps each time), Unison (Voices, Detune cents, Width %, Level %), Transform (Intervals %, Tilt st, Move steps, Lines %, Stay in the key), Timing (Shift ms, Longer ms, Speed up -1 to 1), Ramp (On, From %, To %, Curve, Over \"The phrase\" or \"Every note\", Pitch range), Polish (Pull to the note %, Wobble %, Faster than ms, Simplify cents), Bake (vibrato into points), Steps (A note for \"Every key passed\" or \"Every step\", Rate, Shortest ms, In the key), Voicing (Inversion, Drop, Open, Near the chord before), Glide (Beats, Curve, Longest gap: the voices of each chord slide to the next), Just (Ratios, Over \"The bass\" or \"The key\", Amount %). params maps a parameter name to a number, or to a choice's label; leave one out for its default. Meter and Stretch move the clips too.",
+            description: "Run a piano-roll note tool on MIDI clips (all their notes), as one undo step. Tools: Quantize, Humanize, Strum, Flam, Arpeggiate, Chop, Velocity, Length, Reverse, Mirror, Meter (time signature: From / To like \"4/4\" and \"3/4\", Mode \"Drop / repeat a beat\" or \"Squeeze / stretch bars\", Beat: 0 = the last, \"Set the song's signature\"), Swing (Rate 1/8 1/16 1/32, From / To in %: 50 straight, 66 triplet shuffle; From 66 To 50 straightens), Stretch (Amount %: 200 half time, 50 double time), ChangeScale (From key, From scale, To key, To scale: e.g. C Major to A \"Natural minor\"), Lfo (waves on Pitch, Pressure, Slide or Pan: On, Shape Sine | Triangle | Saw up | Saw down | Square | Random | Pluck, Waves a beat, Speed at the end %, Depth %, Pitch range st, Depth at the start %, Depth at the end %, Middle %, Phase %, Seed; Shape Drawn takes Point 1 to Point 16, -100 to 100; running it again changes the LFO that is there), Join (Longest gap, Glide: notes that follow each other become one), Repeat (Times, Steps each time), Unison (Voices, Detune cents, Width %, Level %), Transform (Intervals %, Tilt st, Move steps, Lines %, Stay in the key), Timing (Shift ms, Longer ms, Speed up -1 to 1), Ramp (On, From %, To %, Curve, Over \"The phrase\" or \"Every note\", Pitch range), Polish (Pull to the note %, Wobble %, Faster than ms, Simplify cents), Bake (vibrato into points), Steps (A note for \"Every key passed\" or \"Every step\", Rate, Shortest ms, In the key), Voicing (Inversion, Drop, Open, Near the chord before), Glide (Beats, Curve, Longest gap: the voices of each chord slide to the next), Oscillator (every note as pulses at its pitch, so that the repeats are heard as the tone: Octave -6 to 6, A4 Hz, Pulse length %; hundreds of notes a second, 50,000 a clip at most; set_sampler's osc does it without writing notes), Just (Ratios, Over \"The bass\" or \"The key\", Amount %). params maps a parameter name to a number, or to a choice's label; leave one out for its default. Meter and Stretch move the clips too.",
             schema: || obj(json!({ "clips": { "type": "array", "items": { "type": "integer" }, "description": "MIDI clip ids" }, "tool": { "type": "string" }, "params": { "type": "object" } }), &["clips", "tool"]),
             run: transform_notes,
             edits: true,
@@ -309,7 +309,7 @@ pub fn all() -> &'static [Tool] {
         },
         Tool {
             name: "set_sampler",
-            description: "Change a sampler's settings: settings is an object with the fields to change, as get_sampler shows them (nested objects merge), e.g. {\"flatten\": true, \"loop_mode\": \"PingPong\", \"loop_start\": 0.3, \"loop_end\": 0.8, \"release_ms\": 80}. sub: 0 = the main sample (default), 1.. = a sub-sampler, \"all\" = every one. preset: start from a sampler preset by name (a wrong name lists them); settings then change it. stretch: {mode: Off | Amount (amount times as long) | Beats (beats long, follows the tempo) | Note (as long as each note), engine: {algo, …}}: the pitch stays and the video follows. Stretch algos: Resample, Ola, Wsola, PhaseVocoder, PhaseLocked, PvTransient, PaulStretch, Granular, RubberBand, Psola, Cyclic (old hardware), HitsTone, MultiRes, Slices, VoiceWorld, VoiceGrains, VoiceSpeech (vowels stretch, consonants stay short). Pitch algos: Resample, StretchResample, Psola, Spectral, FrequencyShift, RubberBand, Harmonic, ZeroPadded, and for voices VoiceWorld, VoiceHarmonics, VoiceFilter, VoiceClear (consonants left alone), and LiveGrains or LiveFilter: played without rendering, slides, glide and vibrato change the pitch only. glide_mode: Off | Always | Sounding | Overlap, glide_shape: Smooth | EvenTime | EvenSpeed, glide_ms; mono with legato carries on through the sample. hold_ms; pitch_env (amount in semitones) and filter_env (octaves): {on, amount, attack_ms, decay_ms, sustain, release_ms}. unison {voices 1-8, detune_cents, width}, chance {pitch_cents, start_ms, volume_db, pan} (random per note), drive (0-1), warp (each note by itself, before a chord comes together: fm 0-12, fm_ratio times the note, fm_decay_ms, ring 0-1, ring_ratio, drive 0-1, shape: Warm | Clip | Fold | Crush), loop_fade (0-0.5 of the loop), loop_exit (letting go plays the end), fade_in / fade_out (shares of the region), channels: Stereo | Mono | Left | Right | Swap | Sides. Settings that change the rendered sound (flatten, pitch engine, region…) re-render in the background.",
+            description: "Change a sampler's settings: settings is an object with the fields to change, as get_sampler shows them (nested objects merge), e.g. {\"flatten\": true, \"loop_mode\": \"PingPong\", \"loop_start\": 0.3, \"loop_end\": 0.8, \"release_ms\": 80}. sub: 0 = the main sample (default), 1.. = a sub-sampler, \"all\" = every one. preset: start from a sampler preset by name (a wrong name lists them); settings then change it. stretch: {mode: Off | Amount (amount times as long) | Beats (beats long, follows the tempo) | Note (as long as each note), engine: {algo, …}}: the pitch stays and the video follows. Stretch algos: Resample, Ola, Wsola, PhaseVocoder, PhaseLocked, PvTransient, PaulStretch, Granular, RubberBand, Psola, Cyclic (old hardware), HitsTone, MultiRes, Slices, VoiceWorld, VoiceGrains, VoiceSpeech (vowels stretch, consonants stay short). Pitch algos: Resample, StretchResample, Psola, Spectral, FrequencyShift, RubberBand, Harmonic, ZeroPadded, and for voices VoiceWorld, VoiceHarmonics, VoiceFilter, VoiceClear (consonants left alone), and LiveGrains or LiveFilter: played without rendering, slides, glide and vibrato change the pitch only. glide_mode: Off | Always | Sounding | Overlap, glide_shape: Smooth | EvenTime | EvenSpeed, glide_ms; mono with legato carries on through the sample. hold_ms; pitch_env (amount in semitones) and filter_env (octaves): {on, amount, attack_ms, decay_ms, sustain, release_ms}. unison {voices 1-8, detune_cents, width}, chance {pitch_cents, start_ms, volume_db, pan} (random per note), drive (0-1), warp (each note by itself, before a chord comes together: fm 0-12, fm_ratio times the note, fm_decay_ms, ring 0-1, ring_ratio, drive 0-1, shape: Warm | Clip | Fold | Crush), osc {on, octave -6 to 6, length 0-1}: a held note starts the sample again once per wave of its pitch, so the repeats are the tone (keytrack false: the same sound on every key), loop_fade (0-0.5 of the loop), loop_exit (letting go plays the end), fade_in / fade_out (shares of the region), channels: Stereo | Mono | Left | Right | Swap | Sides. Settings that change the rendered sound (flatten, pitch engine, region…) re-render in the background.",
             schema: || obj(json!({ "track": track_arg(), "instrument": { "type": "integer" }, "sub": { "type": ["integer", "string"] }, "settings": { "type": "object" }, "preset": { "type": "string" } }), &["track"]),
             run: set_sampler,
             edits: true,
@@ -370,6 +370,7 @@ pub fn all() -> &'static [Tool] {
             run: effect_chains,
             edits: true,
         },
+        Tool { name: "move_effect", description: "Move an effect to another place in its chain (no track: the master; clip: that clip's). position: 1 is first in the chain.", schema: || obj(json!({ "track": track_arg(), "clip": { "type": "integer" }, "effect": { "type": "integer" }, "position": { "type": "integer", "minimum": 1 } }), &["effect", "position"]), run: move_effect, edits: true },
         Tool { name: "remove_effect", description: "Remove an effect from a track's chain (no track: the master; clip: that clip's).", schema: || obj(json!({ "track": track_arg(), "clip": { "type": "integer" }, "effect": { "type": "integer" } }), &["effect"]), run: remove_effect, edits: true },
         Tool {
             name: "get_params",
@@ -461,6 +462,36 @@ pub fn all() -> &'static [Tool] {
             description: "Split an audio clip into stems (vocals, instrumental, drums, bass…) on new tracks under it. It runs in the background: while it does this answers with its progress, so call again with the same clip until status is done. model: a name from separation_models, or duo (vocals + instrumental), vocals, six (bass, drums, other, vocals, guitar, piano); default the first installed. stems: keep only these. mute: mute the clip afterwards (default true). cancel: true stops it.",
             schema: || obj(json!({ "clip": { "type": "integer" }, "model": { "type": "string" }, "stems": { "type": "array", "items": { "type": "string" } }, "mute": { "type": "boolean" }, "cancel": { "type": "boolean" } }), &["clip"]),
             run: super::stems::separate_stems,
+            edits: true,
+        },
+        Tool {
+            name: "improve_sample",
+            description: "Improve a sound (the sample editor's Improve tab): the file at path (audio or video, up to 60 s) is measured, then trimmed, denoised, freed of rumble and harshness, and given the balance, envelope, punch, warmth and level that are usual for its type. Without save or as it only answers with what it measured and would do: every value, which are automatic, and why. type: auto (default), kick, snare, clap, hat, cymbal, perc, voice, noise. amount 0-100: how far the automatic values go (default 70). preset: a name from the Improve tab (Clean and punchy, Only clean, Hard hitting, Tight and short, Warm and thick, Noisy recording, or the user's). values: single values by id on top (a step's switch is 0 or 1; a wrong one is answered with the list). reference: a sound whose balance and envelope to go toward. match: true searches a few hundred variations for the one closest to the reference or the usual sound. save: a WAV path. as: sampler or clip puts it into the song, with track, sub, beat and name as in use_sound. It runs in the background: while it does this answers with its status, so call again with the same path until status is done. cancel: true stops it.",
+            schema: || obj(json!({ "path": { "type": "string" }, "type": { "type": "string" }, "amount": { "type": "number" }, "preset": { "type": "string" }, "values": { "type": "object" }, "reference": { "type": "string" }, "match": { "type": "boolean" }, "save": { "type": "string" }, "as": { "type": "string", "enum": ["sampler", "clip"] }, "track": track_arg(), "sub": { "type": ["integer", "string"] }, "beat": { "type": "number" }, "name": { "type": "string" }, "cancel": { "type": "boolean" } }), &["path"]),
+            run: super::improve::improve_sample,
+            edits: true,
+        },
+        Tool {
+            name: "audikus",
+            description: "Audikus: rebuild a clip (audio or MIDI), or a sound / MIDI file at path, out of another sound's waveform: every partial of the target is played on it instead of a sine. wave: sine, square, saw, triangle, pulse, morph (a wavetable, mode scan) or target (its own timbre); or a sound: wave_clip (a clip id), wave_track (its sampler's sample) or wave_path. mode: cycle (one period of it), scan (many, morphing), loop or oneshot (the whole sound, pitched like a sampler). preset: Balanced (default), Faithful, Max detail (slow), Crunchy YTPMV, Melody only, Stutter. settings: single controls by id on top of the preset, e.g. amode partials/melody, partials 0-300 (slider: 1 to 1000 partials), fft, noise %, snap, formant, multires, stereo, trans %, loopMs, grid off/1/1…1/32/1/8T/1/16T, retrig %, gate % (a wrong one is answered with the whole list). position 0-1: where in the waveform's sound it is taken; cycle_from loudest/sine/manual; root: its pitch in Hz (0: found). zones: other waveforms for pitch ranges. band: solo (or mute: true) a range. from / to: seconds into the target. follow_song: the grid keeps to the song's beats (default true). The result goes on a new track under the clip and the clip is muted (place, mute: default true); midi: true also writes the partials as notes; save: a WAV path. It runs in the background: while it does this answers with its progress, so call again with the same clip or path until status is done. cancel: true stops it.",
+            schema: || {
+                let wave = json!({ "wave": { "type": "string" }, "wave_clip": { "type": "integer" }, "wave_track": track_arg(), "wave_path": { "type": "string" }, "mode": { "type": "string", "enum": ["cycle", "scan", "loop", "oneshot"] } });
+                let mut zone = wave.clone();
+                (zone["lo"], zone["hi"]) = (json!({ "type": "number" }), json!({ "type": "number" }));
+                let mut p = json!({
+                    "clip": { "type": "integer" }, "path": { "type": "string" }, "preset": { "type": "string" }, "settings": { "type": "object" },
+                    "position": { "type": "number" }, "cycle_from": { "type": "string", "enum": ["loudest", "sine", "manual"] }, "root": { "type": "number" },
+                    "zones": { "type": "array", "items": obj(zone, &["lo", "hi"]) },
+                    "band": obj(json!({ "lo": { "type": "number" }, "hi": { "type": "number" }, "mute": { "type": "boolean" } }), &["lo", "hi"]),
+                    "from": { "type": "number" }, "to": { "type": "number" }, "follow_song": { "type": "boolean" }, "place": { "type": "boolean" }, "mute": { "type": "boolean" },
+                    "match_level": { "type": "boolean" }, "midi": { "type": "boolean" }, "save": { "type": "string" }, "cancel": { "type": "boolean" },
+                });
+                for (k, v) in wave.as_object().into_iter().flatten() {
+                    p[k.as_str()] = v.clone();
+                }
+                obj(p, &[])
+            },
+            run: super::audikus::audikus,
             edits: true,
         },
         Tool {
@@ -573,7 +604,11 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Value> {
     if ctx.headless && matches!(name, "render" | "video_frame" | "freeze_track" | "bounce_track") {
         ctx.daw.settle();
     }
+    crate::log::detail!("mcp", "{name}");
     let r = (tool.run)(ctx, args);
+    if let Err(e) = &r {
+        crate::log::detail!("mcp", "{name}: {e:#}");
+    }
     if tool.edits {
         ctx.daw.snap_dirty = true;
         ctx.daw.checkpoint();
@@ -916,6 +951,9 @@ fn transform_notes(c: &mut Ctx, a: &Value) -> Result<Value> {
         midi_notes_mut(c.daw, id)?;
     }
     let mut params = f.defaults();
+    if f == NoteFn::Oscillator {
+        params[1] = c.daw.project.retune.a4 as f32;
+    }
     if let Some(m) = a.get("params").and_then(|v| v.as_object()) {
         let norm = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
         for (k, v) in m {
@@ -931,7 +969,7 @@ fn transform_notes(c: &mut Ctx, a: &Value) -> Result<Value> {
         }
     }
     let grid = c.daw.pr.snap;
-    c.daw.transform_clips(f, &params, clips[0], &clips, grid);
+    let left = c.daw.transform_clips(f, &params, clips[0], &clips, grid);
     // linked copies follow
     c.daw.selected_clip = Some(clips[0]);
     c.daw.sync_patterns();
@@ -940,7 +978,11 @@ fn transform_notes(c: &mut Ctx, a: &Value) -> Result<Value> {
         c.daw.set_song_signature(num, den);
     }
     let out: Vec<Value> = clips.iter().filter_map(|&id| c.daw.project.clip(id)).map(|(_, cl)| json!({ "clip": cl.id, "start": cl.start, "length": cl.len, "notes": match &cl.data { ClipData::Midi(n) => n.len(), _ => 0 } })).collect();
-    Ok(json!({ "tool": f.name(), "clips": out }))
+    let mut v = json!({ "tool": f.name(), "clips": out });
+    if left > 0 {
+        v["left_as_they_were"] = json!(left);
+    }
+    Ok(v)
 }
 
 fn get_notes(c: &mut Ctx, a: &Value) -> Result<Value> {
@@ -1819,7 +1861,6 @@ fn find_sounds(c: &mut Ctx, a: &Value) -> Result<Value> {
 }
 
 fn use_sound(c: &mut Ctx, a: &Value) -> Result<Value> {
-    use crate::daw::VideoTarget;
     let path = existing_path(a, "path")?;
     let start = need_num(a, "start")?.max(0.0);
     let len = need_num(a, "length")?;
@@ -1834,11 +1875,20 @@ fn use_sound(c: &mut Ctx, a: &Value) -> Result<Value> {
     let video = crate::video::is_video(&path);
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let name = str_arg(a, "name").map(str::to_string).unwrap_or_else(|| format!("{stem} {}", crate::finder::clock(start)));
+    let root = num(a, "root").unwrap_or(60.0).clamp(0.0, 127.0);
+    let k = root.round();
+    place_sound(c, a, buf, &name, video.then_some((path, map)), Some((k as u8, ((root - k) * 100.0) as f32)))
+}
+
+/// A sound cut from a file as a clip or into a sampler (`as`, `track`, `sub`, `beat`), its picture cut to match.
+pub(super) fn place_sound(c: &mut Ctx, a: &Value, buf: crate::audio::AudioBuf, name: &str, video: Option<(PathBuf, crate::video::timemap::TimeMap)>, root: Option<(u8, f32)>) -> Result<Value> {
+    use crate::daw::VideoTarget;
+    let sr = buf.sample_rate;
     let buf = Arc::new(buf);
     if str_arg(a, "as") == Some("clip") {
         let track = opt_track(c.daw, a)?;
-        let cid = c.daw.add_audio_clip(track, num(a, "beat").unwrap_or(0.0).max(0.0), buf, &name, None);
-        if video {
+        let cid = c.daw.add_audio_clip(track, num(a, "beat").unwrap_or(0.0).max(0.0), buf, name, None);
+        if let Some((path, map)) = video {
             c.daw.set_edited_video(VideoTarget::Clip(cid), path, map, sr);
         }
         return Ok(json!({ "clip": cid }));
@@ -1850,14 +1900,11 @@ fn use_sound(c: &mut Ctx, a: &Value) -> Result<Value> {
     if c.daw.project.track(t).map(|t| t.kind) != Some(TrackKind::Instrument) {
         bail!("samples load into instrument tracks");
     }
-    let root = num(a, "root").unwrap_or(60.0).clamp(0.0, 127.0);
-    let k = root.round();
-    let root = Some((k as u8, ((root - k) * 100.0) as f32));
     let slot = first_sampler(c.daw, t);
     let sub = pick_sub(c.daw, t, slot, a)?;
-    let id = if sub == 0 { c.daw.load_sample_into(t, slot, buf, &name, None, root) } else { c.daw.load_sample_into_sub(t, slot.unwrap(), sub, buf, &name, None, root) }.ok_or_else(|| anyhow!("couldn't load the sample"))?;
+    let id = if sub == 0 { c.daw.load_sample_into(t, slot, buf, name, None, root) } else { c.daw.load_sample_into_sub(t, slot.unwrap(), sub, buf, name, None, root) }.ok_or_else(|| anyhow!("couldn't load the sample"))?;
     let target = if sub == 0 { VideoTarget::Slot(t, id) } else { VideoTarget::Sub(t, id, sub) };
-    if video {
+    if let Some((path, map)) = video {
         c.daw.set_edited_video(target, path, map, sr);
     } else {
         c.daw.set_target_video(target, None);
@@ -1953,6 +2000,21 @@ fn effect_chains(c: &mut Ctx, a: &Value) -> Result<Value> {
         return Ok(json!("deleted"));
     }
     Ok(all.iter().map(|x| json!({ "name": x.name, "own": x.user, "effects": x.fx.iter().map(|f| f.plugin.name.clone()).collect::<Vec<_>>() })).collect())
+}
+
+fn move_effect(c: &mut Ctx, a: &Value) -> Result<Value> {
+    let at = match a.get("clip").filter(|v| !v.is_null()) {
+        Some(_) => ChainAt::Clip(id_arg(a, "clip")?),
+        None => ChainAt::Track(opt_track(c.daw, a)?),
+    };
+    let id = id_arg(a, "effect")?;
+    let list = c.daw.fx_at(at).ok_or_else(|| anyhow!("no effect chain there"))?;
+    let from = list.iter().position(|s| s.id == id).ok_or_else(|| anyhow!("no effect {id} there"))?;
+    let n = list.len();
+    let to = a.get("position").and_then(|v| v.as_u64()).filter(|p| (1..=n as u64).contains(p)).ok_or_else(|| anyhow!("position goes from 1 to {n}"))?;
+    c.daw.move_fx(at, from, to as usize - 1);
+    let chain: Vec<Value> = c.daw.fx_at(at).into_iter().flatten().map(|s| json!({ "id": s.id, "name": s.name })).collect();
+    Ok(json!({ "chain": chain }))
 }
 
 fn remove_effect(c: &mut Ctx, a: &Value) -> Result<Value> {

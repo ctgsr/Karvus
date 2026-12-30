@@ -35,6 +35,7 @@ pub mod strip;
 pub mod stems;
 pub mod transcribe;
 pub mod chains;
+pub mod audikus;
 pub mod chorus;
 pub mod chat;
 pub mod faces;
@@ -43,6 +44,7 @@ pub mod who;
 pub mod video;
 
 use crate::ui::HintExt as _;
+use super::layouts;
 use super::theme::*;
 use crate::app::{App, Pending};
 use crate::daw::Win;
@@ -96,35 +98,38 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     shortcuts(app, ui);
     computer_keyboard(app, ui);
     let p = crate::prof::scope("transport + status");
-    egui::Panel::top("daw_transport").frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::symmetric(10, 6))).show(ui, |ui| transport(app, ui));
-    egui::Panel::bottom("daw_status").frame(egui::Frame::new().fill(pal::bg_deep()).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| status(app, ui));
+    let lay = app.prefs.layout.clone();
+    (app.daw.windows.order, app.daw.windows.edge) = (lay.tab_order(), lay.dock);
+    backdrop::panel(ui, layouts::edge("daw_transport", lay.transport), backdrop::Place::Top, pal::bg(), egui::Margin::symmetric(10, 6), |ui| transport(app, ui));
+    match layouts::strip("daw_status", lay.status) {
+        Some(p) => _ = backdrop::panel(ui, p, backdrop::Place::Status, pal::bg_deep(), egui::Margin::symmetric(10, 4), |ui| status(app, ui)),
+        None => dsp_load(app),
+    }
     drop(p);
-    if app.daw.inspector.open {
-        egui::Panel::left("daw_inspector")
-            .resizable(true)
-            .default_size(250.0)
-            .size_range(200.0..=420.0)
-            .frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::same(6)))
-            .show(ui, |ui| {
-                let _p = crate::prof::scope("inspector");
-                inspector::view(app, ui)
-            });
-    }
-    if app.daw.inspector.browser {
-        egui::Panel::right("daw_browser")
-            .resizable(true)
-            .default_size(240.0)
-            .size_range(160.0..=480.0)
-            .frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::same(6)))
-            .show(ui, |ui| {
-                let _p = crate::prof::scope("browser");
-                mark(ui.ctx(), Spot::Browser, ui.max_rect());
-                side_browser(app, ui)
-            });
-    }
-    {
+    let dock = |app: &mut App, ui: &mut Ui| {
         let _p = crate::prof::scope("dock");
         dock::bottom(app, ui);
+    };
+    if lay.wide_dock {
+        dock(app, ui);
+    }
+    if app.daw.inspector.open {
+        let p = layouts::side("daw_inspector", lay.inspector).resizable(true).default_size(250.0).size_range(200.0..=420.0);
+        backdrop::panel(ui, p, backdrop::Place::Inspector, pal::bg(), 6, |ui| {
+            let _p = crate::prof::scope("inspector");
+            inspector::view(app, ui)
+        });
+    }
+    if app.daw.inspector.browser {
+        let p = layouts::side("daw_browser", lay.browser).resizable(true).default_size(240.0).size_range(160.0..=480.0);
+        backdrop::panel(ui, p, backdrop::Place::Browser, pal::bg(), 6, |ui| {
+            let _p = crate::prof::scope("browser");
+            mark(ui.ctx(), Spot::Browser, ui.max_rect());
+            side_browser(app, ui)
+        });
+    }
+    if !lay.wide_dock {
+        dock(app, ui);
     }
     if !dock::central(app, ui) {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(pal::bg_deep())).show(ui, |ui| {
@@ -141,6 +146,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     voice::window(app, ui);
     stems::window(app, ui);
     chorus::window(app, ui);
+    audikus::window(app, ui);
     share::window(app, ui);
     multiplayer::toasts(app, ui);
     who::window(app, ui);
@@ -238,7 +244,7 @@ pub fn windows(app: &mut App, ui: &mut Ui) {
             continue;
         }
         let mut open = true;
-        let frame = egui::Frame::window(ui.style()).fill(pal::bg()).inner_margin(egui::Margin::same(6));
+        let frame = egui::Frame::window(ui.style()).fill(backdrop::window_ground()).inner_margin(egui::Margin::same(6));
         let id = egui::Id::NULL.with(("karvus_window", w as usize));
         let mut win = egui::Window::new(w.title()).id(id);
         if let Some(p) = ui.ctx().data_mut(|d| d.remove_temp::<egui::Pos2>(dock::float_at_id(w))) {
@@ -497,6 +503,10 @@ pub fn menus(app: &mut App, ui: &mut Ui) {
         ui.separator();
         if ui.button("Chorus builder…").hint("Type a sparta chorus pattern (11_11_111_…) and lay it out from the clips on number keys").clicked() {
             chorus::open(&mut app.daw.chorus);
+            ui.close();
+        }
+        if ui.button("Audikus…").hint("Rebuild the selected clip out of another sound's waveform: a song played by a voice, a kick or a square wave").clicked() {
+            audikus::open(&mut app.daw);
             ui.close();
         }
     });
@@ -834,146 +844,168 @@ fn computer_keyboard(app: &mut App, ui: &mut Ui) {
 }
 
 pub fn transport(app: &mut App, ui: &mut Ui) {
+    let lay = app.prefs.layout.clone();
     let d = &mut app.daw;
     ui.horizontal_wrapped(|ui| {
-        let playing = d.engine.shared.is_playing();
-        let big = |t: &str| egui::Button::new(RichText::new(t).size(ts(16.0))).min_size(egui::vec2(52.0, 34.0));
-        let r = ui.add(big(if playing { "Pause" } else { "Play" }).selected(playing)).hint(format!("Play / pause ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Play)));
-        mark(ui.ctx(), Spot::Play, r.rect);
-        if r.clicked() {
-            if playing {
-                d.finish_recording();
-                d.engine.shared.stop();
-            } else {
-                d.play();
-            }
-        }
-        if ui.add(big("Stop")).hint("Stop: back to where playback started; again: back to the start").clicked() {
-            d.stop();
-        }
-        let rec = d.recording.is_some();
-        let rb = egui::Button::new(RichText::new("Rec").size(ts(16.0)).color(if rec { crate::ui::color::polarity_text(pal::record()) } else { pal::record_text() })).fill(if rec { pal::record() } else { pal::bg_raised() }).min_size(egui::vec2(46.0, 34.0));
-        if ui.add(rb).hint(format!("Record the audio input onto the armed audio track (R in the inspector), else the selected audio track or a new one ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Record))).clicked() {
-            d.record();
-        }
-        // position
         let beats = d.position_beats();
         let tempo = d.project.tempo();
-        let (bar, bar_start) = tempo.bar_at(beats);
-        let unit = 4.0 / tempo.sig(beats).1 as f64;
-        let bar = bar + 1;
-        let beat = ((beats - bar_start) / unit + 1e-9).floor() as i64 + 1;
-        let tick = ((((beats - bar_start) / unit).fract()) * 96.0) as i64;
-        let secs = d.project.beats_to_secs(beats);
-        super::daw::strip::lcd(ui, "BAR . BEAT . TICK", &format!("{bar:>3}.{beat}.{tick:02}"), 128.0, pal::accent()).hint("The playhead");
-        super::daw::strip::lcd(ui, "TIME", &format!("{}:{:06.3}", (secs / 60.0) as i64, secs % 60.0), 104.0, pal::text());
-        let changes = !d.project.tempo_map.points.is_empty();
-        // the start tempo: drag up / down, or click and type
-        let edit_id = ui.scope_id().with("bpm_edit");
-        let te_id = edit_id.with("field");
-        let editing: Option<String> = ui.data(|m| m.get_temp(edit_id));
-        if let Some(mut text) = editing {
-            let shown = format!("{:.2}", d.project.bpm);
-            let field = egui::TextEdit::singleline(&mut text).id(te_id).font(fmono(17.0)).hint_text(shown).align(egui::Align2::RIGHT_CENTER);
-            let r = ui.add_sized(egui::vec2(84.0, 34.0), field).hint("Type the tempo, Enter to apply, Esc to cancel");
-            if r.lost_focus() {
-                let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                if let (false, Ok(v)) = (cancel, text.trim().replace(',', ".").parse::<f64>()) {
-                    if v.is_finite() {
-                        d.project.bpm = v.clamp(20.0, 999.0);
-                        d.snap_dirty = true;
+        for (nth, part) in lay.bar.shown(&layouts::BAR).into_iter().enumerate() {
+            if nth > 0 && matches!(part, "bar" | "loop" | "snap" | "master") {
+                ui.separator();
+            }
+            match part {
+                "play" => {
+                    let playing = d.engine.shared.is_playing();
+                    let big = |t: &str| egui::Button::new(RichText::new(t).size(ts(16.0))).min_size(egui::vec2(52.0, 34.0));
+                    let r = ui.add(big(if playing { "Pause" } else { "Play" }).selected(playing)).hint(format!("Play / pause ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Play)));
+                    mark(ui.ctx(), Spot::Play, r.rect);
+                    if r.clicked() {
+                        if playing {
+                            d.finish_recording();
+                            d.engine.shared.stop();
+                        } else {
+                            d.play();
+                        }
+                    }
+                    if ui.add(big("Stop")).hint("Stop: back to where playback started; again: back to the start").clicked() {
+                        d.stop();
+                    }
+                    let rec = d.recording.is_some();
+                    let rb = egui::Button::new(RichText::new("Rec").size(ts(16.0)).color(if rec { crate::ui::color::polarity_text(pal::record()) } else { pal::record_text() })).fill(if rec { pal::record() } else { pal::bg_raised() }).min_size(egui::vec2(46.0, 34.0));
+                    if ui.add(rb).hint(format!("Record the audio input onto the armed audio track (R in the inspector), else the selected audio track or a new one ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Record))).clicked() {
+                        d.record();
                     }
                 }
-                ui.data_mut(|m| m.remove::<String>(edit_id));
-            } else {
-                if !r.has_focus() {
-                    r.request_focus();
+                "position" => {
+                    let (bar, bar_start) = tempo.bar_at(beats);
+                    let unit = 4.0 / tempo.sig(beats).1 as f64;
+                    let bar = bar + 1;
+                    let beat = ((beats - bar_start) / unit + 1e-9).floor() as i64 + 1;
+                    let tick = ((((beats - bar_start) / unit).fract()) * 96.0) as i64;
+                    let secs = d.project.beats_to_secs(beats);
+                    super::daw::strip::lcd(ui, "BAR . BEAT . TICK", &format!("{bar:>3}.{beat}.{tick:02}"), 128.0, pal::accent()).hint("The playhead");
+                    super::daw::strip::lcd(ui, "TIME", &format!("{}:{:06.3}", (secs / 60.0) as i64, secs % 60.0), 104.0, pal::text());
                 }
-                ui.data_mut(|m| m.insert_temp(edit_id, text));
-            }
-        } else {
-            let r = super::daw::strip::lcd(ui, "BPM", &format!("{:.2}", if changes { tempo.bpm(beats) } else { d.project.bpm }), 84.0, pal::wave());
-            let r = r.interact(egui::Sense::click_and_drag());
-            if r.dragged() {
-                let fine = ui.input(|i| i.modifiers.shift);
-                d.project.bpm = (d.project.bpm - r.drag_delta().y as f64 * if fine { 0.01 } else { 0.2 }).clamp(20.0, 999.0);
-                if !fine {
-                    d.project.bpm = (d.project.bpm * 100.0).round() / 100.0;
+                "tempo" => {
+                    let changes = !d.project.tempo_map.points.is_empty();
+                    // the start tempo: drag up / down, or click and type
+                    let edit_id = ui.scope_id().with("bpm_edit");
+                    let te_id = edit_id.with("field");
+                    let editing: Option<String> = ui.data(|m| m.get_temp(edit_id));
+                    if let Some(mut text) = editing {
+                        let shown = format!("{:.2}", d.project.bpm);
+                        let field = egui::TextEdit::singleline(&mut text).id(te_id).font(fmono(17.0)).hint_text(shown).align(egui::Align2::RIGHT_CENTER);
+                        let r = ui.add_sized(egui::vec2(84.0, 34.0), field).hint("Type the tempo, Enter to apply, Esc to cancel");
+                        if r.lost_focus() {
+                            let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                            if let (false, Ok(v)) = (cancel, text.trim().replace(',', ".").parse::<f64>()) {
+                                if v.is_finite() {
+                                    d.project.bpm = v.clamp(20.0, 999.0);
+                                    d.snap_dirty = true;
+                                }
+                            }
+                            ui.data_mut(|m| m.remove::<String>(edit_id));
+                        } else {
+                            if !r.has_focus() {
+                                r.request_focus();
+                            }
+                            ui.data_mut(|m| m.insert_temp(edit_id, text));
+                        }
+                    } else {
+                        let r = super::daw::strip::lcd(ui, "BPM", &format!("{:.2}", if changes { tempo.bpm(beats) } else { d.project.bpm }), 84.0, pal::wave());
+                        let r = r.interact(egui::Sense::click_and_drag());
+                        if r.dragged() {
+                            let fine = ui.input(|i| i.modifiers.shift);
+                            d.project.bpm = (d.project.bpm - r.drag_delta().y as f64 * if fine { 0.01 } else { 0.2 }).clamp(20.0, 999.0);
+                            if !fine {
+                                d.project.bpm = (d.project.bpm * 100.0).round() / 100.0;
+                            }
+                            d.snap_dirty = true;
+                        }
+                        if r.clicked() {
+                            ui.data_mut(|m| m.insert_temp(edit_id, String::new()));
+                            ui.memory_mut(|m| m.request_focus(te_id));
+                        }
+                        r.hint(if changes { format!("Tempo at the playhead; {:.2} at the start (click to type the start tempo, drag up / down to change it, Shift: fine)", d.project.bpm) } else { "Click to type, drag up / down to change (Shift: fine)".into() });
+                    }
+                    let sig = tempo.sig(beats);
+                    super::daw::strip::lcd(ui, "SIG", &format!("{}/{}", sig.0, sig.1), 52.0, pal::text());
                 }
-                d.snap_dirty = true;
+                "bar" => {
+                    ui.label("Bar");
+                    // the signature at the start: a 6/8 start is kept in the tempo map
+                    let s0 = d.project.tempo_map.sigs.iter().position(|s| s.beat <= 1e-9);
+                    let (mut num, mut den) = match s0 {
+                        Some(i) => (d.project.tempo_map.sigs[i].num, d.project.tempo_map.sigs[i].den),
+                        None => (d.project.beats_per_bar, 4),
+                    };
+                    if super::daw::arrange::sig_editor(ui, &mut num, &mut den) {
+                        d.push_undo();
+                        if let Some(i) = s0 {
+                            d.project.tempo_map.sigs.remove(i);
+                        }
+                        d.project.beats_per_bar = ((num as f64 * 4.0 / den as f64).round() as u32).clamp(1, 32);
+                        if den != 4 {
+                            d.project.tempo_map.sigs.push(crate::daw::tempo::SigPoint { beat: 0.0, num, den });
+                            d.project.tempo_map.normalise();
+                        }
+                        d.snap_dirty = true;
+                    }
+                    if ui.add(egui::Button::new("Tempo map").selected(d.tempo_lane || !d.project.tempo_map.is_empty())).hint("Show the tempo lane: tempo changes, glides and time signatures over the song").clicked() {
+                        d.tempo_lane = !d.tempo_lane;
+                    }
+                }
+                "loop" => {
+                    if ui.add(egui::Button::new("Loop").selected(d.project.loop_on)).hint("Loop region (Ctrl+drag on the ruler to set it)").clicked() {
+                        d.project.loop_on = !d.project.loop_on;
+                        d.snap_dirty = true;
+                    }
+                    if ui.add(egui::Button::new("Metronome").selected(d.project.metronome)).clicked() {
+                        d.project.metronome = !d.project.metronome;
+                        d.snap_dirty = true;
+                    }
+                    ui.toggle_value(&mut d.follow, "Follow");
+                }
+                "snap" => {
+                    ui.label("Snap");
+                    snap_combo(ui, "arr_snap", &mut d.snap);
+                    ui.label("Zoom");
+                    // keep the playhead (if visible) or the left edge in place
+                    let anchor = ((d.position_beats() - d.view_beat) as f32 * d.px_per_beat).clamp(0.0, 600.0);
+                    if ui.small_button("-").hint("Zoom out (Ctrl+wheel over the timeline)").clicked() {
+                        arrange::zoom_time_at(&mut d.view_beat, &mut d.px_per_beat, 1.0 / 1.4, anchor, 2.0, 600.0);
+                    }
+                    if ui.small_button("+").hint("Zoom in (Ctrl+wheel over the timeline)").clicked() {
+                        arrange::zoom_time_at(&mut d.view_beat, &mut d.px_per_beat, 1.4, anchor, 2.0, 600.0);
+                    }
+                }
+                "master" => {
+                    ui.label("Master");
+                    let master = crate::daw::automation::Target::MasterVolume;
+                    let mut v = d.automated_vol(master).unwrap_or(d.project.master_volume);
+                    if ui.add(egui::Slider::new(&mut v, 0.0..=2.0).clamping(egui::SliderClamping::Edits).show_value(false)).changed() {
+                        d.project.master_volume = v;
+                        d.take_over(master);
+                    }
+                    meter(ui, d.master_meter, 70.0);
+                }
+                _ => {}
             }
-            if r.clicked() {
-                ui.data_mut(|m| m.insert_temp(edit_id, String::new()));
-                ui.memory_mut(|m| m.request_focus(te_id));
-            }
-            r.hint(if changes { format!("Tempo at the playhead; {:.2} at the start (click to type the start tempo, drag up / down to change it, Shift: fine)", d.project.bpm) } else { "Click to type, drag up / down to change (Shift: fine)".into() });
         }
-        let sig = tempo.sig(beats);
-        super::daw::strip::lcd(ui, "SIG", &format!("{}/{}", sig.0, sig.1), 52.0, pal::text());
-        ui.separator();
-        ui.label("Bar");
-        // the signature at the start: a 6/8 start is kept in the tempo map
-        let s0 = d.project.tempo_map.sigs.iter().position(|s| s.beat <= 1e-9);
-        let (mut num, mut den) = match s0 {
-            Some(i) => (d.project.tempo_map.sigs[i].num, d.project.tempo_map.sigs[i].den),
-            None => (d.project.beats_per_bar, 4),
-        };
-        if super::daw::arrange::sig_editor(ui, &mut num, &mut den) {
-            d.push_undo();
-            if let Some(i) = s0 {
-                d.project.tempo_map.sigs.remove(i);
-            }
-            d.project.beats_per_bar = ((num as f64 * 4.0 / den as f64).round() as u32).clamp(1, 32);
-            if den != 4 {
-                d.project.tempo_map.sigs.push(crate::daw::tempo::SigPoint { beat: 0.0, num, den });
-                d.project.tempo_map.normalise();
-            }
-            d.snap_dirty = true;
-        }
-        if ui.add(egui::Button::new("Tempo map").selected(d.tempo_lane || !d.project.tempo_map.is_empty())).hint("Show the tempo lane: tempo changes, glides and time signatures over the song").clicked() {
-            d.tempo_lane = !d.tempo_lane;
-        }
-        ui.separator();
-        if ui.add(egui::Button::new("Loop").selected(d.project.loop_on)).hint("Loop region (Ctrl+drag on the ruler to set it)").clicked() {
-            d.project.loop_on = !d.project.loop_on;
-            d.snap_dirty = true;
-        }
-        if ui.add(egui::Button::new("Metronome").selected(d.project.metronome)).clicked() {
-            d.project.metronome = !d.project.metronome;
-            d.snap_dirty = true;
-        }
-        ui.toggle_value(&mut d.follow, "Follow");
-        ui.separator();
-        ui.label("Snap");
-        snap_combo(ui, "arr_snap", &mut d.snap);
-        ui.label("Zoom");
-        // keep the playhead (if visible) or the left edge in place
-        let anchor = ((d.position_beats() - d.view_beat) as f32 * d.px_per_beat).clamp(0.0, 600.0);
-        if ui.small_button("-").hint("Zoom out (Ctrl+wheel over the timeline)").clicked() {
-            arrange::zoom_time_at(&mut d.view_beat, &mut d.px_per_beat, 1.0 / 1.4, anchor, 2.0, 600.0);
-        }
-        if ui.small_button("+").hint("Zoom in (Ctrl+wheel over the timeline)").clicked() {
-            arrange::zoom_time_at(&mut d.view_beat, &mut d.px_per_beat, 1.4, anchor, 2.0, 600.0);
-        }
-        ui.separator();
-        ui.label("Master");
-        let master = crate::daw::automation::Target::MasterVolume;
-        let mut v = d.automated_vol(master).unwrap_or(d.project.master_volume);
-        if ui.add(egui::Slider::new(&mut v, 0.0..=2.0).clamping(egui::SliderClamping::Edits).show_value(false)).changed() {
-            d.project.master_volume = v;
-            d.take_over(master);
-        }
-        meter(ui, d.master_meter, 70.0);
         if let Some(job) = &d.export {
             ui.separator();
             ui.spinner();
             ui.label(format!("Rendering {:.0}%", job.progress.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0));
         }
     });
+    // (the Video page has its Render button there)
+    if !lay.window_row && app.mode != crate::app::Mode::Video {
+        return;
+    }
     ui.horizontal_wrapped(|ui| {
         let d = &mut app.daw;
-        ui.toggle_value(&mut d.inspector.open, "Inspector").hint(format!("The selected track's and clip's settings, on the left ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Inspector)));
-        ui.toggle_value(&mut d.inspector.browser, "Browser").hint(format!("Files, the project bin and plugins, on the right ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Browser)));
+        ui.toggle_value(&mut d.inspector.open, "Inspector").hint(format!("The selected track's and clip's settings ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Inspector)));
+        ui.toggle_value(&mut d.inspector.browser, "Browser").hint(format!("Files, the project bin and plugins ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Browser)));
         if app.mode == crate::app::Mode::Video {
             let r = ui.toggle_value(&mut app.daw.is_open(Win::Render), "Render").hint(crate::ui::shortcuts::with_key("Render the project to a video or audio file", crate::ui::shortcuts::Cmd::WinRender));
             mark(ui.ctx(), Spot::RenderButton, r.rect);
@@ -1057,11 +1089,16 @@ pub fn meter(ui: &mut Ui, m: [f32; 2], w: f32) {
     }
 }
 
-pub fn status(app: &mut App, ui: &mut Ui) {
-    // DSP load: rises at once, falls slowly
+/// Take the engine's load: it rises at once and falls slowly.
+fn dsp_load(app: &mut App) {
     let load = app.daw.engine.shared.take_load();
     let d = &mut app.daw;
     d.dsp_load = if load > d.dsp_load { load } else { d.dsp_load * 0.97 + load * 0.03 };
+}
+
+pub fn status(app: &mut App, ui: &mut Ui) {
+    dsp_load(app);
+    let d = &mut app.daw;
     let msg = d.status.clone().unwrap_or_else(|| app.status.clone());
     ui.horizontal(|ui| {
         crate::ui::status_text(ui, &msg);

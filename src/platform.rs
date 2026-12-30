@@ -21,8 +21,17 @@ fn win_dir(var: &str) -> Option<PathBuf> {
     std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
+/// Where the tests keep settings, data and caches: never the user's own folders, whatever the
+/// environment says (saving a setting there writes a whole file of defaults over theirs).
+fn test_base(what: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("karvus-test-home-{}", std::process::id())).join(what)
+}
+
 /// Base folder for settings: `$XDG_CONFIG_HOME`, `~/.config`, or `%APPDATA%` on Windows.
 pub fn config_base() -> PathBuf {
+    if cfg!(test) {
+        return test_base("config");
+    }
     #[cfg(windows)]
     let sys = win_dir("APPDATA");
     #[cfg(not(windows))]
@@ -32,6 +41,9 @@ pub fn config_base() -> PathBuf {
 
 /// Base folder for data: `$XDG_DATA_HOME`, `~/.local/share`, or `%APPDATA%` on Windows.
 pub fn data_base() -> PathBuf {
+    if cfg!(test) {
+        return test_base("data");
+    }
     #[cfg(windows)]
     let sys = win_dir("APPDATA");
     #[cfg(not(windows))]
@@ -41,6 +53,9 @@ pub fn data_base() -> PathBuf {
 
 /// Base folder for caches: `$XDG_CACHE_HOME`, `~/.cache`, or `%LOCALAPPDATA%` on Windows.
 pub fn cache_base() -> PathBuf {
+    if cfg!(test) {
+        return test_base("cache");
+    }
     #[cfg(windows)]
     let sys = win_dir("LOCALAPPDATA");
     #[cfg(not(windows))]
@@ -198,7 +213,8 @@ pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
 /// link): `XDG_RUNTIME_DIR` when set, else `karvus/run` in the cache, made 0700 on Unix (on
 /// Windows the local app-data folder is the user's own). Never the shared temp folder.
 pub fn private_runtime_dir() -> std::io::Result<PathBuf> {
-    if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_absolute() && is_own_private_dir(d)) {
+    // (a test's live link must not take the place of an open Karvus's)
+    if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| !cfg!(test) && d.is_absolute() && is_own_private_dir(d)) {
         return Ok(d);
     }
     let d = cache_base().join("karvus").join("run");
@@ -390,7 +406,10 @@ mod tests {
     fn bases_are_absolute_and_lock_is_exclusive() {
         for p in [config_base(), data_base(), cache_base()] {
             assert!(p.is_absolute(), "{}", p.display());
+            // saving in a test must never reach the user's settings
+            assert!(p.starts_with(test_base("")), "{}", p.display());
         }
+        assert!(crate::settings::path().starts_with(test_base("")));
         let dir = std::env::temp_dir().join(format!("karvus_lock_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("x.lock");

@@ -44,6 +44,7 @@ pub enum Topic {
     Panel(Win),
     Finder,
     Chorus,
+    Audikus,
     Transcribe,
     Stems,
 }
@@ -76,6 +77,7 @@ pub enum Place {
     Editor,
     Finder,
     Chorus,
+    Audikus,
 }
 
 pub struct Step {
@@ -186,7 +188,7 @@ pub static LESSONS: &[Lesson] = &[
                 Watch::Sounds,
             ),
             panel(Win::Instrument, "The sampler", "Every key plays your sound at another pitch. If it sounds out of tune, check its root note; the pitch algorithm decides how it sounds far away from there."),
-            panel(Win::Instrument, "Knobs", "Drag a knob up or down. Right-click one to type a value or to automate it. Point at anything to read what it does in the bar at the bottom of the window."),
+            panel(Win::Instrument, "Knobs", "Drag a knob up or down. Right-click one to type a value or to automate it. Point at anything to read what it does in the status bar."),
         ],
     },
     Lesson {
@@ -206,7 +208,7 @@ pub static LESSONS: &[Lesson] = &[
         name: "Mixer",
         about: "How loud everything is, and where",
         steps: &[
-            panel(Win::Mixer, "One strip for each track", "The fader sets how loud a track is, the balance knob how far left or right. M mutes, S plays it alone. The master, with everything, is at the right."),
+            panel(Win::Mixer, "One strip for each track", "The fader sets how loud a track is, the balance knob how far left or right. M mutes, S plays it alone. The strip called Master has everything."),
             panel(Win::Mixer, "Keep it clean", "If the master's meter goes into the red, turn tracks down rather than the master."),
             panel(Win::Mixer, "Effects and sends", "Each strip lists its effects: click one for its settings. A send also passes the track on to a group track, for a reverb that several tracks share."),
         ],
@@ -320,6 +322,7 @@ pub static LESSONS: &[Lesson] = &[
         steps: &[
             todo("Open a sound", "Drop a sound or a video here, or press {open}.", Place::Editor, Spot::EditorWave, Watch::EditorSound),
             todo("Select a part", "Drag over the waveform to select. {play} plays it, {crop} keeps only that part, {undo} takes any change back.", Place::Editor, Spot::EditorWave, Watch::Selection),
+            step("Improve it", "The Improve tab cleans your sound and makes it hit harder by itself. Every value it picked can be changed, and nothing happens to the sound until Apply.", Place::Editor, Spot::EditorSide),
             step("Tune it", "The Tune tab finds the pitch of your sound and moves it to a clean note. Preview lets you hear it first, Apply does it.", Place::Editor, Spot::EditorSide),
             step("Back to the song", "The buttons here send the sound to the DAW as a sampler track or a clip, with its video.", Place::Editor, Spot::EditorSend),
         ],
@@ -344,6 +347,18 @@ pub static LESSONS: &[Lesson] = &[
             step("Number your clips", "Right-click a clip in the arrangement and choose Number key…, so the pattern can call it 1, 2, 3 and so on.", Place::Chorus, Spot::Window(Topic::Chorus)),
             step("Type a pattern", "Each number plays that clip for one step, _ is a rest. Listen loops it without changing your song. You can also click the blocks to change them.", Place::Chorus, Spot::Window(Topic::Chorus)),
             step("Put it in the song", "It is laid out from the playhead on. Random writes patterns for you when you're out of ideas.", Place::Chorus, Spot::Window(Topic::Chorus)),
+        ],
+    },
+    Lesson {
+        id: "audikus",
+        topic: Topic::Audikus,
+        name: "Audikus",
+        about: "Rebuild a song out of another sound",
+        steps: &[
+            step("One sound made of another", "Audikus takes the target apart into its tones and plays every one of them on a waveform you choose. The selected clip is the target; any other clip or file can be one too.", Place::Audikus, Spot::Window(Topic::Audikus)),
+            step("Pick a waveform", "A built-in shape, or a sound of yours: a voice, a kick, a sample from the song. Single cycle takes one period out of it, the sampler modes play all of it.", Place::Audikus, Spot::Window(Topic::Audikus)),
+            step("Listen and compare", "Every change renders by itself. Play it, and switch between A (the original) and B (the result). The presets are good places to start.", Place::Audikus, Spot::Window(Topic::Audikus)),
+            step("Put it in the song", "Place in song puts the result on a new track under the clip, with its picture, and mutes the original.", Place::Audikus, Spot::Window(Topic::Audikus)),
         ],
     },
     Lesson {
@@ -412,6 +427,7 @@ fn spot_rect(app: &App, ctx: &egui::Context, s: Spot) -> Option<Rect> {
         Spot::Window(t) if open(app).contains(&t) => area(Id::NULL.with(match t {
             Topic::Finder => "karvus_finder",
             Topic::Chorus => "karvus_chorus",
+            Topic::Audikus => "karvus_audikus",
             Topic::Transcribe => "karvus_transcribe",
             Topic::Stems => "karvus_stems",
             _ => return None,
@@ -430,7 +446,7 @@ fn open(app: &App) -> Vec<Topic> {
         v.push(Topic::Finder);
     }
     if app.mode == Mode::Daw {
-        for (on, t) in [(d.chorus.open, Topic::Chorus), (d.transcribe.source.is_some(), Topic::Transcribe), (d.stems.source.is_some(), Topic::Stems)] {
+        for (on, t) in [(d.audikus.open, Topic::Audikus), (d.chorus.open, Topic::Chorus), (d.transcribe.source.is_some(), Topic::Transcribe), (d.stems.source.is_some(), Topic::Stems)] {
             if on {
                 v.push(t);
             }
@@ -821,6 +837,12 @@ fn go(app: &mut App, p: Place) {
             app.mode = Mode::Daw;
             if !app.daw.chorus.open {
                 super::daw::chorus::open(&mut app.daw.chorus);
+            }
+        }
+        Place::Audikus => {
+            app.mode = Mode::Daw;
+            if !app.daw.audikus.open {
+                super::daw::audikus::open(&mut app.daw);
             }
         }
     }

@@ -62,6 +62,9 @@ pub struct MultiUi {
     /// Invitations whose host didn't answer.
     pub silent: HashSet<String>,
     kept: KeptUi,
+    /// The list of warnings is unfolded; the ones hidden in this session.
+    warnings_open: bool,
+    hidden: HashSet<(u64, String)>,
 }
 
 /// What sessions left on this computer, in the settings.
@@ -249,6 +252,7 @@ fn error(m: &mut MultiUi, ui: &mut Ui) {
 
 fn lobby(m: &mut MultiUi, d: &mut DawState, prefs: &mut Settings, ui: &mut Ui) -> Option<Act> {
     let mut act = None;
+    m.hidden.clear();
     egui::ScrollArea::vertical().id_salt("multi_lobby").auto_shrink([false, false]).show(ui, |ui| {
         ui.set_max_width(ui.available_width().min(ts(560.0)));
         note(ui, "Work on one song together, live. The host invites people by their Nostr account; the song, files and chat then go straight between your computers, encrypted. Invite only people you trust: they see your IP address, and keep what you share.");
@@ -470,8 +474,9 @@ fn session(m: &mut MultiUi, c: &mut Live, d: &mut DawState, prefs: &mut Settings
         note(ui, "You are here as a viewer: you can look, listen and talk. Changes you make go back.");
     }
     error(m, ui);
+    let mut warn = Vec::new();
     if c.people.iter().any(|p| p.id != c.me() && c.way(p.id) == Some(Way::Nostr)) {
-        note(ui, "Some of the connections go over Nostr: changes and chat work, files wait.");
+        warn.push(((0, "nostr".into()), "Some of the connections go over Nostr: changes and chat work, files wait.".into()));
     }
     let n = c.waiting(d);
     if n > 0 {
@@ -480,9 +485,12 @@ fn session(m: &mut MultiUi, c: &mut Live, d: &mut DawState, prefs: &mut Settings
     for t in &d.project.tracks {
         let l = shared::not_installed(t);
         if !l.is_empty() && t.frozen.is_none() {
-            note(ui, format!("{} isn't installed here, so “{}” plays without it. Someone who has it can right-click the track and send its sound.", l.join(", "), t.name));
+            let names = l.join(", ");
+            let text = format!("{names} isn't installed here, so “{}” plays without it. Someone who has it can right-click the track and send its sound.", t.name);
+            warn.push(((t.id, names), text));
         }
     }
+    warnings(m, warn, ui);
     plugins(m, c, prefs, ui, &mut act);
     ui.add_space(2.0);
     // side by side when there is room, else one of the two in all the room there is
@@ -525,6 +533,35 @@ fn session(m: &mut MultiUi, c: &mut Live, d: &mut DawState, prefs: &mut Settings
     }
     drops(m, c, ui, all);
     act
+}
+
+/// What doesn't work fully, as one line that unfolds. Hidden ones stay away until the session
+/// ends; a new one shows.
+fn warnings(m: &mut MultiUi, mut all: Vec<((u64, String), String)>, ui: &mut Ui) {
+    all.retain(|w| !m.hidden.contains(&w.0));
+    if all.is_empty() {
+        return;
+    }
+    ui.horizontal(|ui| {
+        let (r, arrow) = ui.allocate_exact_size(egui::vec2(14.0, 18.0), egui::Sense::click());
+        crate::ui::icons::fold(ui.painter(), r, m.warnings_open, pal::warn());
+        let title = if all.len() == 1 { "1 warning".to_string() } else { format!("{} warnings", all.len()) };
+        let line = label_leaving(ui, 60.0, egui::Label::new(RichText::new(title).color(pal::warn())).sense(egui::Sense::click()));
+        if (arrow | line).hint("Show or fold away what doesn't work fully here").clicked() {
+            m.warnings_open = !m.warnings_open;
+        }
+        if ui.small_button("Hide").hint("Put these away for this session. New ones still show.").clicked() {
+            m.hidden.extend(all.iter().map(|w| w.0.clone()));
+        }
+    });
+    if m.warnings_open {
+        // (many of them leave room for the rest)
+        egui::ScrollArea::vertical().id_salt("multi_warnings").max_height(ts(130.0)).auto_shrink([false, true]).show(ui, |ui| {
+            for (_, text) in all {
+                note(ui, text);
+            }
+        });
+    }
 }
 
 fn scroll(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
@@ -1433,6 +1470,38 @@ mod tests {
         click(&mut k, "Delete");
         assert!(!all.join("one").exists() && all.join("two/kick.wav").exists() && k.error.is_none());
         let _ = std::fs::remove_dir_all(&all);
+    }
+
+    /// Folded at first; Hide puts them away, and only a new one comes back.
+    #[test]
+    fn warnings_fold_and_hide() {
+        let ctx = egui::Context::default();
+        let mut m = MultiUi::default();
+        let run = |m: &mut MultiUi, n: u64, events: Vec<Event>| {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(330.0, 400.0))), events, ..Default::default() };
+            let out = ctx.run_ui(input, |ui| {
+                warnings(m, (0..n).map(|i| ((i, "Synth".to_string()), format!("track {i} lacks it"))).collect(), ui);
+                assert!(ui.min_rect().width() <= 331.0 && ui.min_rect().height() < 200.0);
+            });
+            let texts: Vec<(String, egui::Pos2)> = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.visual_bounding_rect().center())),
+                _ => None,
+            }).collect();
+            texts
+        };
+        let click = |m: &mut MultiUi, n: u64, what: &str| {
+            run(m, n, vec![]);
+            let pos = run(m, n, vec![]).into_iter().find(|t| t.0 == what).unwrap_or_else(|| panic!("no {what}")).1;
+            run(m, n, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                run(m, n, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }]);
+            }
+            run(m, n, vec![]).into_iter().map(|t| t.0).collect::<Vec<_>>()
+        };
+        assert!(click(&mut m, 40, "40 warnings").contains(&"track 0 lacks it".to_string()));
+        assert_eq!(click(&mut m, 40, "40 warnings"), ["40 warnings", "Hide"]);
+        assert!(click(&mut m, 40, "Hide").is_empty());
+        assert_eq!(click(&mut m, 41, "1 warning"), ["1 warning", "Hide", "track 40 lacks it"]);
     }
 
     #[test]

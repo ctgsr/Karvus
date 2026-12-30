@@ -300,7 +300,7 @@ impl Output {
     /// Play what `f` puts into its buffer: interleaved, of that many channels, all to be set.
     pub fn start(self, what: &'static str, f: impl FnMut(&mut [f32], usize) + Send + 'static) -> Result<Stream> {
         Ok(match self.dev {
-            Dev::Cpal(d, cfg, format) => Stream::Cpal { _s: play_on(&d, cfg, format, f, move |e| eprintln!("{what} error: {e}"))? },
+            Dev::Cpal(d, cfg, format) => Stream::Cpal { _s: play_on(&d, cfg, format, f, move |e| crate::log::say!("audio", "{what} error: {e}"))? },
             #[cfg(all(windows, feature = "asio"))]
             Dev::Asio(d) => Stream::Asio { _s: d.play(Box::new(f)) },
         })
@@ -365,7 +365,7 @@ impl Input {
     /// Give what is recorded to `f` (interleaved, of that many channels).
     pub fn start(self, f: impl FnMut(&[f32], usize) + Send + 'static) -> Result<Stream> {
         Ok(match self.dev {
-            Dev::Cpal(d, cfg, format) => Stream::Cpal { _s: record_on(&d, cfg, format, f, |e| eprintln!("audio input error: {e}"))? },
+            Dev::Cpal(d, cfg, format) => Stream::Cpal { _s: record_on(&d, cfg, format, f, |e| crate::log::say!("audio", "input error: {e}"))? },
             #[cfg(all(windows, feature = "asio"))]
             Dev::Asio(d) => {
                 d.open_input()?;

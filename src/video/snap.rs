@@ -3,7 +3,8 @@
 
 use super::fx::VideoFx;
 use super::model::*;
-use crate::daw::project::{ClipData, Project, TrackKind};
+use crate::daw::project::{ClipData, Note, Project, TrackKind};
+use crate::daw::pulse::{waves, Clock, SEEN_HZ};
 use crate::dsp::pitch::PitchAlgo;
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -109,6 +110,14 @@ pub struct VoiceMods {
     /// time of the sound's start), and how far into them the clip starts.
     pub way: Option<crate::daw::clipmove::Path>,
     pub from: f64,
+    /// The sampler as an oscillator: when each wave starts, in seconds from the note's start.
+    pub waves: Vec<f64>,
+}
+
+impl VoiceMods {
+    fn none() -> Self {
+        Self { vibrato: Default::default(), scratch: Default::default(), spb: 0.5, unit: 1.0, way: None, from: 0.0, waves: Vec::new() }
+    }
 }
 
 impl Event {
@@ -134,7 +143,11 @@ impl Event {
                 let p = crate::daw::voicemod::fold(pos * 1000.0, lo * 1000.0, hi * 1000.0, m.scratch.edge).map(|p| p / 1000.0);
                 p.unwrap_or(pos).clamp(self.src_lo, self.src_hi)
             }
-            _ => (self.src_start + dt * self.rate).clamp(self.src_lo, self.src_hi),
+            m => {
+                // each wave shows the picture from the start again
+                let from = m.as_ref().map_or(0.0, |m| m.waves[..m.waves.partition_point(|w| *w <= dt)].last().copied().unwrap_or(0.0));
+                (self.src_start + (dt - from) * self.rate).clamp(self.src_lo, self.src_hi)
+            }
         }
     }
     /// The vibrato's LFO (-1..1) at song time `t`, 0 without one.
@@ -556,18 +569,36 @@ impl VideoSnap {
                                         if st.reverse {
                                             e.rate = -e.rate;
                                         }
-                                        if st.one_shot && e.rate != 0.0 && !st.scratch.active() {
+                                        if st.one_shot && e.rate != 0.0 && !st.scratch.active() && !st.osc.on {
                                             e.end = end.max(start + (fb - f0) * (b - a) / e.rate.abs());
                                         }
                                     }
                                     if let Some(sm) = sm.filter(|sm| sm.settings.vibrato.active() || sm.settings.scratch.active()) {
                                         let spb = tm.dur(c.start + n.start, c.start + n.start + 1.0);
                                         let st = &sm.settings;
-                                        let m = VoiceMods { vibrato: st.vibrato.clone(), scratch: st.scratch.clone(), spb, unit: st.scratch.unit(end - start, spb), way: None, from: 0.0 };
+                                        let m = VoiceMods { vibrato: st.vibrato.clone(), scratch: st.scratch.clone(), spb, unit: st.scratch.unit(end - start, spb), way: None, from: 0.0, waves: Vec::new() };
                                         // a scratch that starts backwards starts from the far end (as the sampler does)
                                         if m.scratch.active() && m.scratch.rate(0.0, m.unit) < 0.0 && e.src_hi < 1e9 {
                                             e.src_start = e.src_lo + e.src_hi - e.src_start;
                                         }
+                                        e.mods = Some(Arc::new(m));
+                                    }
+                                    if let Some(osc) = sm.map(|sm| &sm.settings.osc).filter(|o| o.on) {
+                                        // too fast to see: the first frame
+                                        let mut at = Vec::new();
+                                        let up = osc.semis() + slot.transpose as f64;
+                                        let len = n.len.min(c.len - n.start);
+                                        if 440.0 * 2f64.powf((n.pitch() + up - 69.0) / 12.0) < SEEN_HZ {
+                                            let clock = Clock { tempo: &tm, zero: c.start };
+                                            at = waves(&Note { len, ..n.clone() }, &notes, up, 440.0, clock, 20_000).unwrap_or_default();
+                                            at.iter_mut().for_each(|b| *b = tm.secs(c.start + n.start + *b) - start);
+                                        }
+                                        if at.is_empty() {
+                                            e.rate = 0.0;
+                                        }
+                                        let mut m = e.mods.take().map_or_else(VoiceMods::none, |m| (*m).clone());
+                                        m.scratch.on = false;
+                                        m.waves = at;
                                         e.mods = Some(Arc::new(m));
                                     }
                                     if v.speed == Speed::Still {
@@ -617,7 +648,7 @@ impl VideoSnap {
                         let mods = way.map(|w| {
                             let spb = 60.0 / tm.bpm(c.start).max(1.0);
                             let whole = if a.moves.whole > 0.0 { a.moves.whole } else { tm.dur(c.start, c.end()) };
-                            Arc::new(VoiceMods { vibrato: a.moves.vibrato.clone(), scratch: a.moves.scratch.clone(), spb, unit: a.moves.scratch.unit(whole, spb), way: Some(w), from: a.moves.from })
+                            Arc::new(VoiceMods { vibrato: a.moves.vibrato.clone(), scratch: a.moves.scratch.clone(), spb, unit: a.moves.scratch.unit(whole, spb), way: Some(w), from: a.moves.from, waves: Vec::new() })
                         });
                         // the clip's fades fade its picture too (after its own effects)
                         let mut fx = clip_fx(c);
@@ -886,6 +917,17 @@ mod tests {
         assert_eq!(s.layer(t).unwrap().events.iter().map(|e| e.steps).collect::<Vec<_>>(), vec![[0, 0], [0, 1], [1, 1], [1, 2], [2, 2]]);
     }
 
+
+    /// The sampler as an oscillator: slow waves start the picture again, fast ones hold it.
+    #[test]
+    fn oscillator_waves_restart_the_picture() {
+        let ev = |waves: Vec<f64>, rate: f64| Event { start: 1.0, end: 2.0, index: 0, steps: [0, 0], key: 60, vel: 100, source: 0, src_start: 3.0, rate, src_lo: 0.0, src_hi: 9.0, flip: (false, false), voice: 1, mods: Some(Arc::new(VoiceMods { waves, ..VoiceMods::none() })), fx: None, shade: Shade::default() };
+        let e = ev(vec![0.0, 0.25, 0.5], 1.0);
+        for (t, want) in [(1.1, 3.1), (1.3, 3.05), (1.6, 3.1)] {
+            assert!((e.src_time(t) - want).abs() < 1e-9, "{t}");
+        }
+        assert_eq!(ev(vec![], 0.0).src_time(1.7), 3.0);
+    }
 
     /// Chords flip once, showing their top note (or bottom / loudest); per note they step on
     /// every note as before; voice 1 stays the lowest note.

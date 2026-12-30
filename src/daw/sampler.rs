@@ -187,6 +187,9 @@ pub struct SamplerSettings {
     /// FM, ring modulation and distortion on each note.
     #[serde(default)]
     pub warp: NoteWarp,
+    /// Each held note starts the sample again once per wave of its pitch.
+    #[serde(default)]
+    pub osc: super::pulse::Osc,
 }
 
 /// Preparation of the sample before it is mapped to keys (with `flatten`): which engine
@@ -264,6 +267,7 @@ impl Default for SamplerSettings {
             fade_out: 0.0,
             channels: Channels::Stereo,
             warp: NoteWarp::default(),
+            osc: Default::default(),
         }
     }
 }
@@ -894,6 +898,11 @@ struct Voice {
     hz: f64,
     fm: f64,
     ring: f64,
+    /// As an oscillator: how far into a wave it is (0..1), the pitch of its waves as written (Hz),
+    /// and where in `buf` each one starts.
+    wave: f64,
+    tone: f64,
+    begin: f64,
     /// Filter state per channel (two integrators of the state-variable filter).
     filt: [[f32; 2]; 4],
     /// The sub-sampler it plays (0: the main sample).
@@ -1022,7 +1031,8 @@ impl SamplerVoices {
             }
         }
         // (live engines: how fast it moves through the sample has nothing to do with its pitch)
-        let playing = rt.inner.parts.as_ref();
+        // (not as an oscillator: a wave is shorter than anything they work with)
+        let playing = rt.inner.parts.as_ref().filter(|_| !s.osc.on);
         let (buf, step) = match rendered {
             None if playing.is_some() => {
                 let src = rt.source().clone();
@@ -1050,8 +1060,9 @@ impl SamplerVoices {
         // where a glide starts: a note that still sounds (or is held), or the last one's key
         let held = self.voices.iter().rposition(|v| v.sounds() && !v.released_by_noteoff && v.sub == sub);
         let glide_ms = self.param(s, SParam::Glide);
+        let moves = s.keytrack || s.osc.on;
         let from = match s.glide_mode {
-            _ if glide_ms <= 0.0 || !s.keytrack => None,
+            _ if glide_ms <= 0.0 || !moves => None,
             GlideMode::Off | GlideMode::Old => None,
             GlideMode::Overlap => held.map(|i| &self.voices[i]),
             _ => self.voices.iter().rfind(|v| v.sounds()),
@@ -1060,7 +1071,7 @@ impl SamplerVoices {
             // the other notes of a chord that starts now don't glide from each other
             Some(v) if !s.mono && v.t < 0.005 && !v.glided => None,
             Some(v) => Some(v.key_now()),
-            None if s.glide_mode == GlideMode::Always && glide_ms > 0.0 && s.keytrack => self.last_key[sub as usize],
+            None if s.glide_mode == GlideMode::Always && glide_ms > 0.0 && moves => self.last_key[sub as usize],
             None => None,
         };
         self.last_key[sub as usize] = Some(key as f64);
@@ -1096,7 +1107,7 @@ impl SamplerVoices {
         let note_len = if known { note_len } else { (hi - pos) / (step * out_sr).max(1e-9) };
         let unit = s.scratch.unit(note_len, spb);
         // a scratch that starts backwards starts from the far end
-        let pos = if s.scratch.active() && s.scratch.rate(0.0, unit) < 0.0 { (lo + hi - pos - 1.0).max(lo) } else { pos };
+        let pos = if s.scratch.active() && !s.osc.on && s.scratch.rate(0.0, unit) < 0.0 { (lo + hi - pos - 1.0).max(lo) } else { pos };
         let (loop_a, loop_b) = {
             let a = la.min(lb);
             let b = lb.max(la + 16.0).min(len);
@@ -1130,6 +1141,9 @@ impl SamplerVoices {
                 hz: root_hz * ratio * 2f64.powf((cents + roll.cents) / 1200.0),
                 fm: 0.0,
                 ring: 0.0,
+                wave: 0.0,
+                tone: midi_to_hz(key as f64 + (cents + roll.cents) / 100.0, 440.0),
+                begin: pos,
                 glide,
                 glide_semis,
                 glide_rate,
@@ -1166,7 +1180,7 @@ impl SamplerVoices {
                 if let (Some(v), Some(o)) = (&mut v.live, &o.live) {
                     v.1 = o.1.clone();
                 }
-                (v.fm, v.ring) = (o.fm, o.ring);
+                (v.fm, v.ring, v.wave) = (o.fm, o.ring, o.wave);
                 (v.dir, v.turned, v.stage, v.env, v.t, v.held, v.filt) = (o.dir, o.turned, o.stage, o.env, o.t, o.held, o.filt);
                 // the old voice fades out as this one fades in (the two add up to one)
                 v.fade_in = 1.0 / (s.declick_ms.max(0.5) * 0.001 * out_sr).max(1.0);
@@ -1192,7 +1206,7 @@ impl SamplerVoices {
                 if looping && s.loop_exit {
                     v.dir = 1.0;
                 }
-                if !s.one_shot || (looping && !s.loop_exit) || s.scratch.active() {
+                if !s.one_shot || (looping && !s.loop_exit) || s.scratch.active() || s.osc.on {
                     v.stage = Stage::Release;
                     v.off = Some(v.t);
                 } else if looping {
@@ -1327,7 +1341,8 @@ impl SamplerVoices {
         let mut vibrato = s.vibrato.clone();
         vibrato.depth_cents = self.param(s, SParam::VibratoDepth);
         vibrato.rate_hz = self.param(s, SParam::VibratoRate);
-        let (vib, scr) = (vibrato.active(), s.scratch.active());
+        let osc = s.osc.on.then(|| (s.osc.share(), 2f64.powf(s.osc.semis() / 12.0) / out_sr));
+        let (vib, scr) = (vibrato.active(), s.scratch.active() && osc.is_none());
         // the modulated values, smoothed over ~5 ms, sample by sample
         let target = [
             10f64.powf((self.param(s, SParam::Volume) - s.volume_db) / 20.0),
@@ -1498,7 +1513,8 @@ impl SamplerVoices {
                 if vib {
                     pitch *= vibrato.ratio(v.t, spb);
                 }
-                let step = if v.live.is_some() { v.step } else { v.step * pitch };
+                // (as an oscillator only its waves have the pitch, not what sounds in them)
+                let step = if v.live.is_some() || osc.is_some() { v.step } else { v.step * pitch };
                 // the modulators run at the note's own pitch, however it bends
                 let hz = (v.hz * pitch).clamp(1.0, out_sr * 0.5);
                 let (mut bend, mut ring) = (0.0, 0.0);
@@ -1537,6 +1553,23 @@ impl SamplerVoices {
                         v.glide_semis = if v.glide_semis > 0.0 { (v.glide_semis - v.glide_rate).max(0.0) } else { (v.glide_semis + v.glide_rate).min(0.0) };
                     }
                 };
+                if let Some((share, oct)) = osc {
+                    // (at least one sample of every wave sounds)
+                    let sounds = (v.wave < share || v.pos < v.begin + step) && v.pos < v.hi - 1.0;
+                    let (a, b) = if sounds { both(&v.buf, v.pos + shift, step) } else { (0.0, 0.0) };
+                    out(v, a, b);
+                    slide(v);
+                    v.pos += step;
+                    v.t += dt;
+                    let by = (v.tone * pitch * oct).clamp(0.0, 0.5);
+                    v.wave += by;
+                    if v.wave >= 1.0 {
+                        // it began between two samples
+                        v.wave -= 1.0;
+                        v.pos = v.begin + v.wave / by * step;
+                    }
+                    continue;
+                }
                 if scr {
                     // the curve drives the readhead; the edge mode decides what lies outside
                     let rate = s.scratch.rate(v.t, v.unit);
@@ -2236,12 +2269,45 @@ mod tests {
         assert_eq!(x, offline(&s, &src, &ev, 1.0)[0]);
     }
 
+    /// A click started again at the pitch of each key is that pitch, whatever the sample's.
+    #[test]
+    fn the_sample_as_an_oscillator() {
+        let src = tone(44100, 0.4);
+        let mut s = SamplerSettings { osc: crate::daw::pulse::Osc { on: true, ..Default::default() }, keytrack: false, one_shot: true, ..clean() };
+        // where each wave starts: the sine jumps back to its start
+        let ev = |key: u8, bend: f64| [MidiEvent::note_on(0, key, 127), MidiEvent::tuning(0, key, bend), MidiEvent::note_off(44100, key)];
+        for (key, bend, octave, hz) in [(57u8, 0.0, 0, 220.0), (57, 12.0, 0, 440.0), (69, 0.0, -1, 220.0), (69, -0.5, 0, 427.47)] {
+            s.osc.octave = octave;
+            let [x, _] = offline(&s, &src, &ev(key, bend), 1.2);
+            // (what repeats: the best shift around one wave)
+            let w = &x[4000..40000];
+            let at = |lag: usize| w[..w.len() - lag].iter().zip(&w[lag..]).map(|(a, b)| ((a - b) as f64).powi(2)).sum::<f64>();
+            let waves = 10;
+            let want = 44100.0 / hz * waves as f64;
+            let best = (want as usize - 40..want as usize + 40).min_by(|a, b| at(*a).total_cmp(&at(*b))).unwrap();
+            assert!((best as f64 - want).abs() <= 1.0, "key {key} by {bend}: {best} for {want}");
+            // ends with the key, though the sampler is one-shot
+            assert!(level(&x[46000..]) < 1e-6);
+        }
+        // a sound shorter than a wave leaves the rest silent, and starts again
+        (s.osc.octave, s.osc.length) = (-4, 0.1);
+        let [x, _] = offline(&s, &src, &ev(69, 0.0), 1.2);
+        let wave = (44100.0 / 27.5) as usize;
+        for i in 1..20 {
+            let p = i * 44100 * 2 / 55;
+            assert!(level(&x[p + 5..p + wave / 12]) > 0.05 && level(&x[p + wave / 8..p + wave - 10]) < 1e-6, "wave {i}");
+        }
+        // it is a playback setting: heard at once, with the renders there are
+        assert_eq!(s.render_key(), SamplerSettings { osc: Default::default(), ..s.clone() }.render_key());
+    }
+
     /// Settings no one would choose (projects and MCP can hold them) make no NaN and no panic.
     #[test]
     fn wild_settings() {
         let src = tone(44100, 0.3);
         for w in [f64::NAN, f64::INFINITY, -1e12, 1e12] {
             let mut s = clean();
+            s.osc = crate::daw::pulse::Osc { on: w > 0.0, octave: i32::MIN, length: w };
             (s.drive, s.loop_fade, s.hold_ms, s.fade_in, s.fade_out) = (w, w, w, w, w);
             s.pitch_env = ModEnv { on: true, amount: w.clamp(-96.0, 96.0), attack_ms: w, decay_ms: w, sustain: w, release_ms: w };
             s.unison = Unison { voices: 1000, detune_cents: 50.0, width: w };

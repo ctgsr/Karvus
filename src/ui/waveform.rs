@@ -330,7 +330,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     if let Some(ph) = playhead {
         let x = s2x(ph as f64);
         if x >= rect.left() && x <= rect.right() {
-            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(lw(2.0), pal::playhead()));
+            backdrop::playhead(&painter, x, rect.y_range(), Stroke::new(lw(2.0), pal::playhead()));
         }
     }
 

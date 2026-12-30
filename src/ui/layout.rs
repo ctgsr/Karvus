@@ -2,6 +2,7 @@
 
 use crate::ui::HintExt as _;
 use super::shortcuts::{on, Cmd};
+use super::layouts;
 use super::theme::*;
 use super::tutorial::{mark, Spot};
 use crate::app::{App, JobTarget, Mode, Tab};
@@ -9,7 +10,7 @@ use crate::dsp::effects::EffectType;
 use egui::{RichText, Ui};
 
 pub fn draw(app: &mut App, ui: &mut Ui) {
-    egui::Panel::top("menubar").frame(egui::Frame::new().fill(pal::top_bar()).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| {
+    backdrop::panel(ui, egui::Panel::top("menubar"), backdrop::Place::Top, pal::top_bar(), egui::Margin::symmetric(8, 4), |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
             let logo = ui.add(egui::Label::new(RichText::new("KARVUS").strong().color(pal::accent())).sense(egui::Sense::click()));
             if logo.on_hover_cursor(egui::CursorIcon::PointingHand).hint("About Karvus").clicked() {
@@ -67,22 +68,22 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     handle_drop(app, ui);
     shortcuts(app, ui);
 
-    egui::Panel::top("transport").frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::symmetric(10, 6))).show(ui, |ui| {
+    let lay = app.prefs.layout.clone();
+    backdrop::panel(ui, layouts::edge("transport", lay.transport), backdrop::Place::Top, pal::bg(), egui::Margin::symmetric(10, 6), |ui| {
         transport(app, ui);
     });
-    egui::Panel::bottom("status").frame(egui::Frame::new().fill(pal::bg_deep()).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| {
-        status_bar(app, ui);
+    if let Some(p) = layouts::strip("status", lay.status) {
+        backdrop::panel(ui, p, backdrop::Place::Status, pal::bg_deep(), egui::Margin::symmetric(10, 4), |ui| status_bar(app, ui));
+    }
+    if let Some(p) = layouts::strip("keyboard", lay.keyboard) {
+        backdrop::panel(ui, p.resizable(false).exact_size(92.0), backdrop::Place::Editor, pal::bg(), egui::Margin::symmetric(10, 6), |ui| super::keyboard::keyboard(app, ui));
+    }
+    let side = layouts::side("side", lay.editor_side).resizable(true).default_size(430.0).size_range(340.0..=760.0);
+    backdrop::panel(ui, side, backdrop::Place::Editor, pal::bg(), 10, |ui| {
+        mark(ui.ctx(), Spot::EditorSide, ui.max_rect());
+        side_panel(app, ui)
     });
-    egui::Panel::bottom("keyboard").resizable(false).exact_size(92.0).frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::symmetric(10, 6))).show(ui, |ui| {
-        super::keyboard::keyboard(app, ui);
-    });
-    egui::Panel::right("side").resizable(true).default_size(430.0).size_range(340.0..=760.0)
-        .frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::same(10)))
-        .show(ui, |ui| {
-            mark(ui.ctx(), Spot::EditorSide, ui.max_rect());
-            side_panel(app, ui)
-        });
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::same(8))).show(ui, |ui| {
+    backdrop::central(ui, backdrop::Place::Editor, pal::bg(), 8, |ui| {
         mark(ui.ctx(), Spot::EditorWave, ui.max_rect());
         super::waveform::view(app, ui);
     });
@@ -433,6 +434,7 @@ fn status_bar(app: &mut App, ui: &mut Ui) {
 fn side_panel(app: &mut App, ui: &mut Ui) {
     ui.horizontal_wrapped(|ui| {
         for (t, label) in [
+            (Tab::Improve, "Improve"),
             (Tab::Tune, "Tune"),
             (Tab::StretchPitch, "Stretch/Pitch"),
             (Tab::Effects, "Effects"),
@@ -461,6 +463,7 @@ fn side_panel(app: &mut App, ui: &mut Ui) {
         return;
     }
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match app.tab {
+        Tab::Improve => super::improve::panel(app, ui),
         Tab::Tune => super::tune::panel(app, ui),
         Tab::StretchPitch => super::stretch::panel(app, ui),
         Tab::Effects => super::effects::panel(app, ui),

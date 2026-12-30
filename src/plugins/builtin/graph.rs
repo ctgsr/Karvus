@@ -647,7 +647,7 @@ impl Graph {
                             Kind::Fx(fx)
                         }
                         Err(e) => {
-                            eprintln!("effect graph: {}: {e}", c.plugin.name);
+                            crate::log::say!("graph", "{}: {e}", c.plugin.name);
                             lost.push(n.id);
                             Kind::MidSide
                         }

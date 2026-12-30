@@ -711,7 +711,8 @@ pub fn load(r: &PluginRef, sample_rate: f64) -> Result<Box<dyn Plugin>> {
         return builtin::create(r.sub_id.as_deref().unwrap_or(""), sample_rate);
     }
     let _g = db::guard("loading", &r.path);
-    let p = load_unguarded(r, sample_rate)?;
+    crate::log::detail!("plugin", "loading {} ({}) from {}", r.name, r.format.label(), r.path.display());
+    let p = load_unguarded(r, sample_rate).inspect_err(|e| crate::log::say!("plugin", "{} ({}) didn't load: {e:#}", r.name, r.format.label()))?;
     let mut f = FILES.lock();
     let name = p.name();
     if !f.iter().any(|(fm, n, _)| *fm == r.format && *n == name) {
@@ -725,7 +726,8 @@ pub fn open_editor(p: &mut dyn Plugin) -> Result<()> {
     let (fmt, name) = (p.format(), p.name());
     let path = FILES.lock().iter().find(|(f, n, _)| *f == fmt && *n == name).map(|(_, _, p)| p.clone());
     let _g = path.map(|path| db::guard("opening the editor of", &path));
-    p.open_editor()
+    crate::log::detail!("plugin", "opening the window of {name} ({})", fmt.label());
+    p.open_editor().inspect_err(|e| crate::log::say!("plugin", "the window of {name} didn't open: {e:#}"))
 }
 
 fn load_unguarded(r: &PluginRef, sample_rate: f64) -> Result<Box<dyn Plugin>> {

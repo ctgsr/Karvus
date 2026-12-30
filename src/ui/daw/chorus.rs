@@ -325,7 +325,7 @@ fn blocks(ui: &mut Ui, song: &Song, c: &ChorusUi, bpb: f64, names: &[Option<Stri
         }
         if let Some((x, r)) = c.heard.as_ref().and_then(|h| h.now).map(|n| ((n % per_row) as f32 * px, (n / per_row) as usize)) {
             if r < rows {
-                p.vline(area.left() + x, row_top(r)..=row_top(r) + row_h - gap, Stroke::new(lw(1.5), pal::playhead()));
+                backdrop::playhead(&p, area.left() + x, egui::Rangef::new(row_top(r), row_top(r) + row_h - gap), Stroke::new(lw(1.5), pal::playhead()));
             }
         }
         // the edge zone is narrow on short blocks, so they can still be clicked

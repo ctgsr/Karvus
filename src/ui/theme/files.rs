@@ -2,6 +2,7 @@
 //! saved themes, and the folder of fonts and pictures themes use (`assets`, named by content).
 
 use super::{Face, Look, Palette, Theme};
+use crate::ui::layouts::Layout;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -19,6 +20,9 @@ pub struct ThemeFile {
     /// (missing in files from before themes had one)
     #[serde(default)]
     pub look: Look,
+    /// Where the window's parts are, if the theme brings that along.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<Layout>,
     /// Fonts and pictures by asset name, base64 (exports only).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub assets: BTreeMap<String, String>,
@@ -36,10 +40,16 @@ pub fn clean_name(s: &str) -> String {
 
 impl ThemeFile {
     pub fn new(name: &str, t: &Theme) -> Self {
-        Self { name: name.into(), palette: t.palette, look: t.look.clone(), assets: BTreeMap::new() }
+        Self { name: name.into(), palette: t.palette, look: t.look.clone(), layout: None, assets: BTreeMap::new() }
     }
     pub fn theme(&self) -> Theme {
         Theme { palette: self.palette, look: self.look.clone() }
+    }
+    fn clean(&mut self) {
+        self.look.sanitize();
+        if let Some(l) = &mut self.layout {
+            l.sanitize();
+        }
     }
     /// The assets the theme uses.
     fn used(&self) -> Vec<String> {
@@ -49,15 +59,21 @@ impl ThemeFile {
                 v.push(n.clone());
             }
         }
-        if !self.look.picture.file.is_empty() {
-            v.push(self.look.picture.file.clone());
-        }
+        v.extend(std::iter::once(&self.look.picture).chain(self.look.pictures.values()).map(|p| p.file.clone()).filter(|f| !f.is_empty()));
+        v.sort();
+        v.dedup();
         v
     }
     /// Write the theme with its fonts and picture inside, to give to others.
     pub fn export(mut self, path: &Path, dir: &Path) -> anyhow::Result<()> {
+        let mut size = 0;
         for n in self.used() {
             let bytes = read_asset(dir, &n).ok_or_else(|| anyhow::anyhow!("the theme's font or picture is missing"))?;
+            // (what `import` takes, base64 being a third longer)
+            size += bytes.len() as u64 * 4 / 3;
+            if size > MAX_FILE - (1 << 20) {
+                anyhow::bail!("its pictures and fonts are too large together (at most {} MB)", (MAX_FILE >> 20) * 3 / 4);
+            }
             self.assets.insert(n, base64::engine::general_purpose::STANDARD.encode(bytes));
         }
         write(path, &self)
@@ -72,7 +88,7 @@ impl ThemeFile {
         if t.name.is_empty() {
             t.name = path.file_stem().map(|s| clean_name(&s.to_string_lossy())).filter(|n| !n.is_empty()).unwrap_or_else(|| "Custom".into());
         }
-        t.look.sanitize();
+        t.clean();
         let mut assets = std::mem::take(&mut t.assets);
         for n in t.used() {
             if let Some(b) = assets.remove(&n) {
@@ -116,7 +132,7 @@ pub fn saved(dir: &Path) -> Vec<ThemeFile> {
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
         .filter_map(|e| serde_json::from_slice::<ThemeFile>(&std::fs::read(e.path()).ok()?).ok())
         .map(|mut t| {
-            t.look.sanitize();
+            t.clean();
             t
         })
         .collect();
@@ -277,16 +293,23 @@ mod tests {
         out.into_inner()
     }
 
-    /// A theme goes from one computer to another in one file, its font and picture included.
+    /// A theme goes from one computer to another in one file, its fonts and all its pictures included, and the layout.
     #[test]
     fn export_import_with_assets() {
         let (a, b) = (Tmp::new("a"), Tmp::new("b"));
         let mut t = presets::find("Terminal").unwrap().theme();
         t.look.picture.file = add_picture_in(&a.0, png()).unwrap();
         t.look.style.font = Face::File(add_font_in(&a.0, epaint_default_fonts::HACK_REGULAR.to_vec()).unwrap());
+        let mut other = png();
+        other.extend(b"more");
+        let mixer = add_picture_in(&a.0, other.clone()).unwrap();
+        t.look.pictures.insert("mixer".into(), super::super::Picture { file: mixer.clone(), ..Default::default() });
         let f = a.0.join("out.json");
-        ThemeFile::new("Mine", &t).export(&f, &a.0).unwrap();
+        let layout = Some(Layout { wide_dock: true, ..Default::default() });
+        ThemeFile { layout: layout.clone(), ..ThemeFile::new("Mine", &t) }.export(&f, &a.0).unwrap();
         let back = ThemeFile::import(&f, &b.0).unwrap();
+        assert_eq!(back.layout, layout);
+        assert_eq!(read_asset(&b.0, &mixer).unwrap(), other);
         assert_eq!((back.name.as_str(), back.theme()), ("Mine", t.clone()));
         assert_eq!(read_asset(&b.0, &t.look.picture.file).unwrap(), png());
         assert!(back.assets.is_empty());

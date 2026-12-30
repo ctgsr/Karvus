@@ -1,6 +1,7 @@
 mod app;
 #[cfg(all(windows, feature = "asio"))]
 mod asio_host;
+mod audikus;
 mod audio;
 mod audio_dev;
 mod chain;
@@ -21,6 +22,8 @@ mod prof;
 mod presets;
 mod rawimport;
 mod finder;
+mod improve;
+mod log;
 mod mcp;
 mod recent;
 mod sandbox;
@@ -105,6 +108,7 @@ fn main() {
     if let Ok(icon) = eframe::icon_data::from_png_bytes(ui::about::ICON_PNG) {
         viewport = viewport.with_icon(icon);
     }
+    log::catch_panics();
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     if let Err(e) = eframe::run_native("Karvus", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, file))))) {
         eprintln!("failed to start UI: {e}");
@@ -179,6 +183,55 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             let meta = audio::SampleMeta { root_note: root.map(|r| r.0), fine_cents: 0.0, loop_points: None };
             audio::save_wav(out.as_ref(), &tuned, audio::WavFormat::Pcm24, &meta)?;
             println!("{:.2} Hz -> {:.2} Hz ({:+.2} st), wrote {}", src, a.target_hz.unwrap_or(0.0), a.shift_semitones(), out);
+            Ok(())
+        }
+        "--improve" => {
+            let (Some(inp), Some(out)) = (args.get(1), args.get(2)) else { return Err(anyhow!("--improve IN OUT [TYPE] [AMOUNT] [match] [ref=FILE]")) };
+            let (buf, _) = audio::load_file(inp.as_ref())?;
+            let mut s = improve::Settings::default();
+            let mut to = None;
+            for a in &args[3..] {
+                if let Some(f) = a.strip_prefix("ref=") {
+                    to = Some(improve::reference(&audio::load_file(f.as_ref())?.0).ok_or_else(|| anyhow!("nothing to hear in {f}"))?);
+                } else if let Some(k) = improve::Kind::ALL.into_iter().find(|k| format!("{k:?}").eq_ignore_ascii_case(a)) {
+                    s.kind = Some(k);
+                } else if let Ok(v) = a.parse() {
+                    s.amount = v;
+                }
+            }
+            let (mut b, r, mut p) = improve::improve(&buf, &s, to.as_ref()).map_err(|e| anyhow!(e))?;
+            if args.iter().any(|a| a == "match") {
+                let t = std::time::Instant::now();
+                let f = improve::search::find(&buf, &r, &p, to.as_ref(), &Default::default(), &Default::default()).ok_or_else(|| anyhow!("nothing found"))?;
+                f.values.iter().for_each(|(i, v)| s.set(*i, *v));
+                println!("best match: {:.1} -> {:.1} in {:.1} s", f.before, f.after, t.elapsed().as_secs_f32());
+                p = improve::plan(&r, &s, to.as_ref());
+                b = improve::render(&buf, &r, &p, to.as_ref());
+            }
+            println!("{:?}, {:.0} ms -> {:.0} ms", p.kind, buf.duration_secs() * 1000.0, b.duration_secs() * 1000.0);
+            for (st, why) in improve::Step::ALL.iter().zip(&p.why) {
+                let (sw, main, more) = st.params();
+                let show = |i: &usize| format!("{} {:.1}", improve::PARAMS[*i].0, p.values[*i]);
+                println!("  [{}] {:<11} {:<28} {why}", if p.on(sw) { 'x' } else { ' ' }, st.name(), std::iter::once(&main).chain(more).map(show).collect::<Vec<_>>().join(", "));
+            }
+            audio::save_wav(out.as_ref(), &b, audio::WavFormat::Pcm24, &Default::default())?;
+            Ok(())
+        }
+        "--improve-measure" => {
+            // one line of numbers for each file: what `improve/targets.rs` is made of
+            use std::io::BufRead;
+            let files: Vec<String> = std::io::stdin().lock().lines().map_while(Result::ok).collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
+                    s.spawn(|| {
+                        while let Some(f) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                            let Some(r) = audio::load_file(f.as_ref()).ok().filter(|b| b.0.duration_secs() < 30.0).and_then(|b| improve::measure::measure(&b.0)) else { continue };
+                            println!("{}", serde_json::json!({ "file": f, "curve": r.shape.curve.to_vec(), "env": r.shape.env.map(|e| e.to_vec()).to_vec(), "d20": r.shape.d20, "snap": r.shape.snap, "crest": r.shape.crest, "features": r.features.to_vec(), "hit": [r.hit.0, r.hit.1], "all": [r.all.0, r.all.1], "sr": r.sr, "floor": r.floor_db, "noisy": r.noisy, "voiced": r.voiced, "hz": r.hz, "main": r.main_hz, "harsh": r.harsh.0, "peak": r.peak_db }));
+                        }
+                    });
+                }
+            });
             Ok(())
         }
         "--multiplayer-test" => collab::check::run(&args),

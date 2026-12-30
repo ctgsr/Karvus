@@ -119,7 +119,7 @@ fn get() -> Option<&'static Mutex<Space3d>> {
         .get_or_init(|| match Space3d::new() {
             Ok(s) => Some(Mutex::new(s)),
             Err(e) => {
-                eprintln!("karvus: 3D scenes can't be drawn: {e:#}");
+                crate::log::say!("video", "3D scenes can't be drawn: {e:#}");
                 None
             }
         })
@@ -167,7 +167,7 @@ pub fn render<'f>(snap: &VideoSnap, s: &SpaceSnap, t: f64, w: u32, h: u32, frame
         Err(e) => {
             // (once, not for every frame)
             static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| eprintln!("karvus: 3D scene: {e:#}"));
+            SAID.call_once(|| crate::log::say!("video", "3D scene: {e:#}"));
             None
         }
     }
@@ -328,7 +328,7 @@ impl Space3d {
         let adapter = ask(false).or_else(|_| ask(true)).map_err(|e| anyhow!("no GPU adapter: {e}"))?;
         let limits = wgpu::Limits { max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d.min(16384), ..wgpu::Limits::downlevel_defaults() };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("karvus-3d"), required_limits: limits, ..Default::default() })).map_err(|e| anyhow!("no GPU device: {e}"))?;
-        device.on_uncaptured_error(Arc::new(|e| eprintln!("karvus: GPU error (3D): {e}")));
+        device.on_uncaptured_error(Arc::new(|e| crate::log::say!("video", "GPU error (3D): {e}")));
         Ok((device, queue))
     }
 
@@ -438,7 +438,7 @@ impl Space3d {
             Ok(m) if !m.mesh.is_empty() => Some(m),
             Ok(_) => None,
             Err(e) => {
-                eprintln!("karvus: 3D model: {e:#}");
+                crate::log::say!("video", "3D model: {e:#}");
                 None
             }
         };

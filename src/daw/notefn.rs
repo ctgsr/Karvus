@@ -2,7 +2,8 @@
 //! tables), applied to the selected notes (or all). The piano roll previews them live.
 
 use super::project::{KeyScale, Note};
-use super::{bend, noteshape};
+use super::tempo::Tempo;
+use super::{bend, noteshape, pulse};
 use super::scales::NAMED;
 use super::tuning::{key_row, max_row, scale_steps};
 use crate::dsp::effects::{choice, lin, text, toggle, ParamDesc};
@@ -37,6 +38,7 @@ pub enum NoteFn {
     Voicing,
     Just,
     Glide,
+    Oscillator,
 }
 
 /// What the LFO and ramps are written on.
@@ -88,18 +90,22 @@ fn beat_label(v: f32) -> String {
     if v < 0.5 { "last".into() } else { format!("{}", v.round() as i32) }
 }
 
+fn octave_label(v: f32) -> String {
+    format!("{:+}", v.round() as i32).replace("+0", "0")
+}
+
 impl NoteFn {
-    pub const ALL: [NoteFn; 27] = [
+    pub const ALL: [NoteFn; 28] = [
         Self::Quantize, Self::Humanize, Self::Strum, Self::Flam, Self::Arpeggiate, Self::Chop, Self::Velocity, Self::Length, Self::Reverse, Self::Mirror,
         Self::Meter, Self::Swing, Self::Stretch, Self::ChangeScale, Self::Lfo,
-        Self::Join, Self::Repeat, Self::Unison, Self::Transform, Self::Timing, Self::Ramp, Self::Polish, Self::Bake, Self::Steps, Self::Voicing, Self::Just, Self::Glide,
+        Self::Join, Self::Repeat, Self::Unison, Self::Transform, Self::Timing, Self::Ramp, Self::Polish, Self::Bake, Self::Steps, Self::Voicing, Self::Just, Self::Glide, Self::Oscillator,
     ];
 
     /// The menu it is in.
     pub fn group(self) -> &'static str {
         match self {
             Self::Quantize | Self::Humanize | Self::Swing | Self::Stretch | Self::Meter | Self::Timing => "Time",
-            Self::Strum | Self::Flam | Self::Arpeggiate | Self::Chop | Self::Velocity | Self::Length | Self::Join | Self::Repeat | Self::Unison => "Notes",
+            Self::Strum | Self::Flam | Self::Arpeggiate | Self::Chop | Self::Velocity | Self::Length | Self::Join | Self::Repeat | Self::Unison | Self::Oscillator => "Notes",
             Self::Reverse | Self::Mirror | Self::ChangeScale | Self::Transform | Self::Voicing | Self::Just | Self::Glide => "Pitch and chords",
             Self::Lfo | Self::Ramp | Self::Polish | Self::Bake | Self::Steps => "Lines and curves",
         }
@@ -147,6 +153,7 @@ impl NoteFn {
             Self::Voicing => "Voicing of chords",
             Self::Just => "Just intonation",
             Self::Glide => "Glide to the next chord",
+            Self::Oscillator => "Oscillator (pulses at the pitch)",
         }
     }
 
@@ -179,6 +186,7 @@ impl NoteFn {
             Self::Voicing => "Lay chords out another way: inversions, dropped voices, open voicings, or as close as possible to the chord before",
             Self::Just => "Tune notes to pure ratios with the lowest note sounding under them, or with the key",
             Self::Glide => "Each voice of a chord slides to its note in the next one",
+            Self::Oscillator => "Start the sound again so fast that the repeats become the pitch: hundreds of tiny notes a second, following slides and pitch lines. For the same sound on every key, turn off Keys in the sampler",
         }
     }
 
@@ -263,6 +271,10 @@ impl NoteFn {
             }
             Self::Glide => {
                 const P: &[ParamDesc] = &[lin("Beats", 0.02, 8.0, 0.5, ""), lin("Curve", -1.0, 1.0, 0.0, ""), lin("Longest gap", 0.0, 4.0, 0.25, "beats")];
+                P
+            }
+            Self::Oscillator => {
+                const P: &[ParamDesc] = &[text("Octave", -6.0, 6.0, 0.0, octave_label), lin("A4", 300.0, 600.0, 440.0, "Hz"), lin("Pulse length", 1.0, 100.0, 100.0, "%")];
                 P
             }
             Self::Mirror => {
@@ -463,6 +475,15 @@ fn lfo(n: &mut Note, params: &[f32]) {
     write_lfo(n, params, before);
 }
 
+/// `apply` to the notes of a clip at `place` (its start and offset) in the song. Also says how
+/// many notes there was no room to change.
+pub fn apply_at(f: NoteFn, p: &[f32], notes: &[Note], grid: f64, tempo: &Tempo, place: (f64, f64), ks: &KeyScale) -> (Vec<Note>, usize) {
+    match f {
+        NoteFn::Oscillator => pulse::write(p, notes, pulse::Clock { tempo, zero: place.0 - place.1 }),
+        _ => (apply(f, p, notes, grid, tempo.bpm(place.0) / 60.0, ks), 0),
+    }
+}
+
 /// Apply `f` to the notes where `mask` is true (all of them when none is); returns the new
 /// list (notes may be added or removed). `grid` is the piano roll snap in beats; `bps` the
 /// beats per second (for ms values), `ks` the song's tuning.
@@ -474,6 +495,11 @@ pub fn apply(f: NoteFn, p: &[f32], notes: &[Note], grid: f64, bps: f64, ks: &Key
     let ms = |v: f64| v / 1000.0 * bps;
     let grid = if grid > 0.0 { grid } else { 0.25 };
     match f {
+        // (at one tempo: `apply_at` follows the song's)
+        NoteFn::Oscillator => {
+            let tempo = Tempo::new(bps * 60.0, 4, &Default::default());
+            return pulse::write(&all_params, notes, pulse::Clock { tempo: &tempo, zero: 0.0 }).0;
+        }
         NoteFn::Quantize => {
             let (strength, swing, ends) = (p(0) / 100.0, p(1) / 100.0, p(2) > 0.5);
             let q = |b: f64| {

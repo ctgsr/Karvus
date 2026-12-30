@@ -292,7 +292,7 @@ pub fn get() -> Option<&'static Gpu> {
     GPU.get_or_init(|| match Gpu::new() {
         Ok(g) => Some(g),
         Err(e) => {
-            eprintln!("karvus: no GPU video compositor ({e:#}); using the CPU");
+            crate::log::say!("video", "no GPU video compositor ({e:#}); using the CPU");
             None
         }
     })
@@ -426,7 +426,7 @@ impl Gpu {
         let limits = wgpu::Limits { max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d.min(16384), ..wgpu::Limits::downlevel_defaults() };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("karvus-video"), required_limits: limits, ..Default::default() })).map_err(|e| anyhow!("no GPU device: {e}"))?;
         // errors are caught per render (error scopes); anything else is logged, not a panic
-        device.on_uncaptured_error(Arc::new(|e| eprintln!("karvus: GPU error: {e}")));
+        device.on_uncaptured_error(Arc::new(|e| crate::log::say!("video", "GPU error: {e}")));
         let cell_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("karvus-cell"), source: wgpu::ShaderSource::Wgsl(include_str!("cell.wgsl").into()) });
         let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("karvus-post"), source: wgpu::ShaderSource::Wgsl(include_str!("post.wgsl").into()) });
         let cell_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

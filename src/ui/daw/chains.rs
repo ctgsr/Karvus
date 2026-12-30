@@ -13,6 +13,21 @@ struct Menu {
     error: Option<String>,
 }
 
+/// "Move up" and "Move down" in the menu of effect `i` of `n`: (from, to).
+pub fn move_items(ui: &mut Ui, i: usize, n: usize) -> Option<(usize, usize)> {
+    let mut to = None;
+    if ui.add_enabled(i > 0, egui::Button::new("Move up")).clicked() {
+        to = Some((i, i - 1));
+    }
+    if ui.add_enabled(i + 1 < n, egui::Button::new("Move down")).clicked() {
+        to = Some((i, i + 1));
+    }
+    if to.is_some() {
+        ui.close();
+    }
+    to
+}
+
 /// A button that opens the menu for the chain at `at`. `label`: its text.
 pub fn button(ui: &mut Ui, d: &mut DawState, at: ChainAt, label: RichText, small: bool) {
     let b = egui::Button::new(label);

@@ -386,7 +386,7 @@ pub fn start<A: FnOnce(&dyn Fn(f32)) -> AudioBuf + Send + 'static>(s: &RenderSet
                             match crate::video::export::render_to_file(&snap, &buf, &o, &cache, &c, t0, secs, &hw_args, &tag) {
                                 // the hardware encoder failed mid-way: the software one starts over
                                 Err(e) if !c.load(Ordering::Relaxed) => {
-                                    eprintln!("karvus: {} failed ({e:#}); encoding in software", hw.label());
+                                    crate::log::say!("render", "{} failed ({e:#}); encoding in software", hw.label());
                                     crate::video::export::render_to_file(&snap, &buf, &o, &cache, &c, t0, secs, &sw, &report)
                                 }
                                 r => r,

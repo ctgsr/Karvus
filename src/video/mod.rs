@@ -60,7 +60,7 @@ pub fn gpu_in_use() -> bool {
 
 fn gpu_failed(e: &anyhow::Error) {
     if !GPU_FAILED.swap(true, Ordering::Relaxed) {
-        eprintln!("karvus: GPU video failed ({e:#}); drawing on the CPU from now on");
+        crate::log::say!("video", "GPU video failed ({e:#}); drawing on the CPU from now on");
     }
 }
 

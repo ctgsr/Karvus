@@ -7,9 +7,11 @@ use super::strip::{balance, chips, db_text, fader, peak_box, vmeter_peak, Chip, 
 use super::track_color;
 use crate::app::App;
 use crate::daw::automation::Target;
-use crate::daw::project::{ClipData, TrackKind, TrackSend};
+use crate::daw::project::{ClipData, PluginSlot, TrackKind, TrackSend};
+use crate::daw::ChainAt;
 use crate::ui::fxpanel;
 use crate::ui::theme::*;
+use crate::ui::widgets::Reorder;
 use crate::video::fx::VideoFx;
 use egui::{vec2, CollapsingHeader, RichText, Ui};
 
@@ -32,6 +34,56 @@ pub fn view(app: &mut App, ui: &mut Ui) {
 
 fn heading(title: &str) -> CollapsingHeader<'_> {
     CollapsingHeader::new(RichText::new(title).small().strong().color(pal::text_dim())).default_open(true)
+}
+
+/// What was done to a list of effects.
+#[derive(Default)]
+struct RowsDid {
+    clicked: Option<u64>,
+    remove: Option<u64>,
+    /// (from, to)
+    moved: Option<(usize, usize)>,
+    dirty: bool,
+}
+
+/// A chain's effects, one row each: on / off, the name (drag it up or down, or right-click
+/// it, to move the effect) and ×.
+fn fx_rows(ui: &mut Ui, list: &mut [PluginSlot], sel: Option<u64>, click: &str) -> RowsDid {
+    let mut did = RowsDid::default();
+    let mut order = Reorder::new(true);
+    let n = list.len();
+    for (i, slot) in list.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            did.dirty |= ui.checkbox(&mut slot.enabled, "").hint("On / bypassed").changed();
+            // the × first, from the right, so a long name can't push it out
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("×").hint("Remove").clicked() {
+                    did.remove = Some(slot.id);
+                }
+                let name = egui::Button::new(RichText::new(&slot.name).small()).selected(sel == Some(slot.id)).truncate().sense(egui::Sense::click_and_drag());
+                let r = ui.add_sized([ui.available_width().max(30.0), 18.0], name);
+                order.item(&r);
+                let r = r.hint(format!("{click}. Drag up or down, or right-click, to move it in the chain"));
+                if r.clicked() {
+                    did.clicked = Some(slot.id);
+                }
+                r.context_menu(|ui| {
+                    if let Some(m) = super::chains::move_items(ui, i, n) {
+                        did.moved = Some(m);
+                    }
+                    ui.separator();
+                    if ui.button("Remove").clicked() {
+                        did.remove = Some(slot.id);
+                        ui.close();
+                    }
+                });
+            });
+        });
+    }
+    if let Some(m) = order.finish(ui) {
+        did.moved = Some(m);
+    }
+    did
 }
 
 fn track(app: &mut App, ui: &mut Ui, tid: u64) {
@@ -63,186 +115,193 @@ fn track(app: &mut App, ui: &mut Ui, tid: u64) {
         ui.label(RichText::new(kind).small().color(pal::text_dim()));
     });
 
-    heading("TRACK").show(ui, |ui| {
-        let Some(t) = d.project.track_mut(tid) else { return };
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
-            for i in 0..super::TRACK_COLOR_COUNT {
-                let (r, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::click());
-                ui.painter().rect_filled(r, cr(3.0), track_color(i));
-                if t.color % super::TRACK_COLOR_COUNT == i {
-                    ui.painter().rect_stroke(r, cr(3.0), egui::Stroke::new(lw(2.0), pal::text()), egui::StrokeKind::Outside);
-                }
-                if resp.hint("Track colour").clicked() {
-                    t.color = i;
-                }
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Output").small().color(pal::text_dim()));
-            let cur = outputs.iter().find(|o| o.0 == output).map(|o| o.1.clone()).unwrap_or("Master".into());
-            egui::ComboBox::from_id_salt(ui.scope_id().with("out")).width(ui.available_width() - 8.0).selected_text(cur).show_ui(ui, |ui| {
-                for (g, n) in &outputs {
-                    if ui.selectable_label(*g == output, n).clicked() {
-                        new_output = Some(*g);
-                    }
-                }
-            });
-        });
-        ui.horizontal(|ui| {
-            let armable = t.kind != TrackKind::Group;
-            let mut list = vec![Chip("M", t.mute, ChipKind::Mute, "Mute"), Chip("S", t.solo, ChipKind::Solo, "Solo"), Chip("Ø", t.invert, ChipKind::Ghost, "Flip the polarity"), Chip("V", t.video_only, ChipKind::Accent, "Video only: no sound, only the track's video shows")];
-            if armable {
-                list.push(Chip("R", t.armed, ChipKind::Record, if t.kind == TrackKind::Audio { "Arm for recording: Record puts the audio input on this track" } else { "Arm for recording: MIDI inputs play this track, and Record puts their notes on it" }));
-            }
-            match chips(ui, &list) {
-                Some(0) => t.mute = !t.mute,
-                Some(1) => t.solo = !t.solo,
-                Some(2) => t.invert = !t.invert,
-                Some(3) => t.video_only = !t.video_only,
-                Some(_) => t.armed = !t.armed,
-                None => {}
-            }
-            dirty |= (t.mute, t.solo, t.invert, t.video_only) != (list[0].1, list[1].1, list[2].1, list[3].1);
-            ui.add_space(6.0);
-            if chips(ui, &[Chip("A", t.show_auto, ChipKind::Accent, "Show the track's automation lanes under it")]).is_some() {
-                t.show_auto = !t.show_auto;
-            }
-        });
-    });
-
-    // freeze (not groups)
-    let frozen = d.project.track(tid).filter(|t| t.kind != TrackKind::Group).map(|t| t.frozen.is_some());
-    if let Some(frozen) = frozen {
-        let busy = d.freeze.is_some() || d.bounce.is_some();
-        ui.horizontal(|ui| {
-            if frozen {
-                if ui.button("Unfreeze").hint("Play the instruments and effects live again, to edit them").clicked() {
-                    d.unfreeze_track(tid);
-                }
-            } else if ui.add_enabled(!busy, egui::Button::new("Freeze")).hint("Render the track (after its effects) and play that instead, to save CPU. The video still follows its notes.").clicked() {
-                d.freeze_track(tid);
-            }
-        });
-    }
-
-    heading("FADER").show(ui, |ui| {
-        let lanes = [Target::TrackVolume(tid), Target::TrackPan(tid)];
-        let (auto_vol, auto_pan) = (d.automated_vol(lanes[0]), d.automated_pan(lanes[1]));
-        let Some((mut vol, mut pan)) = d.project.track(tid).map(|t| (auto_vol.unwrap_or(t.volume), auto_pan.unwrap_or(t.pan))) else { return };
-        ui.scope(|ui| {
-            ui.set_max_width(150.0);
-            if balance(ui, &mut pan).changed() {
-                if let Some(t) = d.project.track_mut(tid) {
-                    t.pan = pan;
-                }
-                d.take_over(lanes[1]);
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            if fader(ui, &mut vol, 150.0, col).changed() {
-                if let Some(t) = d.project.track_mut(tid) {
-                    t.volume = vol;
-                }
-                d.take_over(lanes[0]);
-            }
-            vmeter_peak(ui, meter_v, peak.peak, 150.0);
-            ui.vertical(|ui| {
-                ui.label(RichText::new(format!("{} dB", db_text(vol))).monospace().color(if auto_vol.is_some() { pal::accent() } else { pal::text() }));
-                ui.add_space(4.0);
-                reset_peak = peak_box(ui, peak.hold, 54.0);
-                if let Some(on) = d.lanes_on(&lanes) {
-                    ui.add_space(4.0);
-                    if chips(ui, &[Chip("Auto", on, ChipKind::Accent, "Volume and pan automation. On: the lanes move the fader and the balance. Moving one by hand turns its lane off; click to turn them on or off")]).is_some() {
-                        d.set_lanes_on(&lanes, !on);
-                    }
-                }
-            });
-        });
-    });
-
     let mut open_fx = None;
     let mut remove_fx = None;
-    heading("INSERTS").show(ui, |ui| {
-        if super::frozen_banner(&mut app.daw, ui, tid) {
-            ui.disable();
-        }
-        let Some(t) = app.daw.project.track_mut(tid) else { return };
-        if t.fx.is_empty() {
-            ui.label(RichText::new("No effects").small().color(pal::text_dim()));
-        }
-        for slot in t.fx.iter_mut() {
-            ui.horizontal(|ui| {
-                dirty |= ui.checkbox(&mut slot.enabled, "").hint("On / bypassed").changed();
-                // the × first, from the right, so a long name can't push it out
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("×").hint("Remove").clicked() {
-                        remove_fx = Some(slot.id);
-                    }
-                    if ui.add_sized([ui.available_width().max(30.0), 18.0], egui::Button::new(RichText::new(&slot.name).small()).truncate()).hint("Show its parameters in the mixer").clicked() {
-                        open_fx = Some(slot.id);
-                    }
+    for part in app.prefs.layout.inspector_parts.shown(&crate::ui::layouts::INSPECTOR) {
+        match part {
+            "track" => {
+                let d = &mut app.daw;
+                heading("TRACK").show(ui, |ui| {
+                    let Some(t) = d.project.track_mut(tid) else { return };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                        for i in 0..super::TRACK_COLOR_COUNT {
+                            let (r, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::click());
+                            ui.painter().rect_filled(r, cr(3.0), track_color(i));
+                            if t.color % super::TRACK_COLOR_COUNT == i {
+                                ui.painter().rect_stroke(r, cr(3.0), egui::Stroke::new(lw(2.0), pal::text()), egui::StrokeKind::Outside);
+                            }
+                            if resp.hint("Track colour").clicked() {
+                                t.color = i;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Output").small().color(pal::text_dim()));
+                        let cur = outputs.iter().find(|o| o.0 == output).map(|o| o.1.clone()).unwrap_or("Master".into());
+                        egui::ComboBox::from_id_salt(ui.scope_id().with("out")).width(ui.available_width() - 8.0).selected_text(cur).show_ui(ui, |ui| {
+                            for (g, n) in &outputs {
+                                if ui.selectable_label(*g == output, n).clicked() {
+                                    new_output = Some(*g);
+                                }
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        let armable = t.kind != TrackKind::Group;
+                        let mut list = vec![Chip("M", t.mute, ChipKind::Mute, "Mute"), Chip("S", t.solo, ChipKind::Solo, "Solo"), Chip("Ø", t.invert, ChipKind::Ghost, "Flip the polarity"), Chip("V", t.video_only, ChipKind::Accent, "Video only: no sound, only the track's video shows")];
+                        if armable {
+                            list.push(Chip("R", t.armed, ChipKind::Record, if t.kind == TrackKind::Audio { "Arm for recording: Record puts the audio input on this track" } else { "Arm for recording: MIDI inputs play this track, and Record puts their notes on it" }));
+                        }
+                        match chips(ui, &list) {
+                            Some(0) => t.mute = !t.mute,
+                            Some(1) => t.solo = !t.solo,
+                            Some(2) => t.invert = !t.invert,
+                            Some(3) => t.video_only = !t.video_only,
+                            Some(_) => t.armed = !t.armed,
+                            None => {}
+                        }
+                        dirty |= (t.mute, t.solo, t.invert, t.video_only) != (list[0].1, list[1].1, list[2].1, list[3].1);
+                        ui.add_space(6.0);
+                        if chips(ui, &[Chip("A", t.show_auto, ChipKind::Accent, "Show the track's automation lanes under it")]).is_some() {
+                            t.show_auto = !t.show_auto;
+                        }
+                    });
                 });
-            });
-        }
-        let r = ui.button("+ Insert");
-        egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            ui.set_width(440.0);
-            ui.set_max_height(460.0);
-            if let Some(crate::ui::plugins::Pick::Plugin(r)) = crate::ui::plugins::picker(app, ui, crate::ui::plugins::PickerMode::Effects, "insp_fx") {
-                app.daw.add_fx(Some(tid), &r);
-                ui.close();
-            }
-        });
-        super::chains::button(ui, &mut app.daw, crate::daw::ChainAt::Track(Some(tid)), RichText::new("Saved chains"), false);
-    });
-    let d = &mut app.daw;
 
-    heading("SENDS").show(ui, |ui| {
-        let Some(t) = d.project.track_mut(tid) else { return };
-        if t.sends.is_empty() {
-            ui.label(RichText::new(if send_dests.is_empty() { "Add a group track to send to (a reverb bus…)" } else { "No sends" }).small().color(pal::text_dim()));
-        }
-        let mut remove = None;
-        for s in t.sends.iter_mut() {
-            ui.horizontal(|ui| {
-                dirty |= ui.checkbox(&mut s.enabled, "").changed();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("×").hint("Remove").clicked() {
-                        remove = Some(s.id);
-                    }
-                    dirty |= ui.add(egui::Button::new(RichText::new("pre").small()).selected(s.pre)).hint("Before the fader: the send ignores the track's fader and pan").clicked() && {
-                        s.pre = !s.pre;
-                        true
-                    };
-                    ui.spacing_mut().slider_width = (ui.available_width() - 60.0).clamp(30.0, 90.0);
-                    dirty |= ui.add(egui::Slider::new(&mut s.amount, 0.0..=1.5).show_value(false)).hint(format!("{} dB", db_text(s.amount))).changed();
-                    ui.add(egui::Label::new(RichText::new(names.get(&s.to).cloned().unwrap_or_default()).small()).truncate());
-                });
-            });
-        }
-        if let Some(id) = remove {
-            t.sends.retain(|s| s.id != id);
-            dirty = true;
-        }
-        if !send_dests.is_empty() {
-            ui.menu_button("+ Send", |ui| {
-                for (g, n) in &send_dests {
-                    if ui.button(n).clicked() {
-                        add_send = Some(*g);
-                        ui.close();
-                    }
+                // freeze (not groups)
+                let frozen = d.project.track(tid).filter(|t| t.kind != TrackKind::Group).map(|t| t.frozen.is_some());
+                if let Some(frozen) = frozen {
+                    let busy = d.freeze.is_some() || d.bounce.is_some();
+                    ui.horizontal(|ui| {
+                        if frozen {
+                            if ui.button("Unfreeze").hint("Play the instruments and effects live again, to edit them").clicked() {
+                                d.unfreeze_track(tid);
+                            }
+                        } else if ui.add_enabled(!busy, egui::Button::new("Freeze")).hint("Render the track (after its effects) and play that instead, to save CPU. The video still follows its notes.").clicked() {
+                            d.freeze_track(tid);
+                        }
+                    });
                 }
-            });
+            }
+            "fader" => {
+                let d = &mut app.daw;
+                heading("FADER").show(ui, |ui| {
+                    let lanes = [Target::TrackVolume(tid), Target::TrackPan(tid)];
+                    let (auto_vol, auto_pan) = (d.automated_vol(lanes[0]), d.automated_pan(lanes[1]));
+                    let Some((mut vol, mut pan)) = d.project.track(tid).map(|t| (auto_vol.unwrap_or(t.volume), auto_pan.unwrap_or(t.pan))) else { return };
+                    ui.scope(|ui| {
+                        ui.set_max_width(150.0);
+                        if balance(ui, &mut pan).changed() {
+                            if let Some(t) = d.project.track_mut(tid) {
+                                t.pan = pan;
+                            }
+                            d.take_over(lanes[1]);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        if fader(ui, &mut vol, 150.0, col).changed() {
+                            if let Some(t) = d.project.track_mut(tid) {
+                                t.volume = vol;
+                            }
+                            d.take_over(lanes[0]);
+                        }
+                        vmeter_peak(ui, meter_v, peak.peak, 150.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(format!("{} dB", db_text(vol))).monospace().color(if auto_vol.is_some() { pal::accent() } else { pal::text() }));
+                            ui.add_space(4.0);
+                            reset_peak = peak_box(ui, peak.hold, 54.0);
+                            if let Some(on) = d.lanes_on(&lanes) {
+                                ui.add_space(4.0);
+                                if chips(ui, &[Chip("Auto", on, ChipKind::Accent, "Volume and pan automation. On: the lanes move the fader and the balance. Moving one by hand turns its lane off; click to turn them on or off")]).is_some() {
+                                    d.set_lanes_on(&lanes, !on);
+                                }
+                            }
+                        });
+                    });
+                });
+            }
+            "inserts" => {
+                heading("INSERTS").show(ui, |ui| {
+                    if super::frozen_banner(&mut app.daw, ui, tid) {
+                        ui.disable();
+                    }
+                    let Some(t) = app.daw.project.track_mut(tid) else { return };
+                    if t.fx.is_empty() {
+                        ui.label(RichText::new("No effects").small().color(pal::text_dim()));
+                    }
+                    let did = fx_rows(ui, &mut t.fx, None, "Click: its parameters in the mixer");
+                    dirty |= did.dirty;
+                    (open_fx, remove_fx) = (did.clicked, did.remove);
+                    if let Some((from, to)) = did.moved {
+                        app.daw.move_fx(ChainAt::Track(Some(tid)), from, to);
+                    }
+                    let r = ui.button("+ Insert");
+                    egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                        ui.set_width(440.0);
+                        ui.set_max_height(460.0);
+                        if let Some(crate::ui::plugins::Pick::Plugin(r)) = crate::ui::plugins::picker(app, ui, crate::ui::plugins::PickerMode::Effects, "insp_fx") {
+                            app.daw.add_fx(Some(tid), &r);
+                            ui.close();
+                        }
+                    });
+                    super::chains::button(ui, &mut app.daw, crate::daw::ChainAt::Track(Some(tid)), RichText::new("Saved chains"), false);
+                });
+            }
+            "sends" => {
+                let d = &mut app.daw;
+                heading("SENDS").show(ui, |ui| {
+                    let Some(t) = d.project.track_mut(tid) else { return };
+                    if t.sends.is_empty() {
+                        ui.label(RichText::new(if send_dests.is_empty() { "Add a group track to send to (a reverb bus…)" } else { "No sends" }).small().color(pal::text_dim()));
+                    }
+                    let mut remove = None;
+                    for s in t.sends.iter_mut() {
+                        ui.horizontal(|ui| {
+                            dirty |= ui.checkbox(&mut s.enabled, "").changed();
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("×").hint("Remove").clicked() {
+                                    remove = Some(s.id);
+                                }
+                                dirty |= ui.add(egui::Button::new(RichText::new("pre").small()).selected(s.pre)).hint("Before the fader: the send ignores the track's fader and pan").clicked() && {
+                                    s.pre = !s.pre;
+                                    true
+                                };
+                                ui.spacing_mut().slider_width = (ui.available_width() - 60.0).clamp(30.0, 90.0);
+                                dirty |= ui.add(egui::Slider::new(&mut s.amount, 0.0..=1.5).show_value(false)).hint(format!("{} dB", db_text(s.amount))).changed();
+                                ui.add(egui::Label::new(RichText::new(names.get(&s.to).cloned().unwrap_or_default()).small()).truncate());
+                            });
+                        });
+                    }
+                    if let Some(id) = remove {
+                        t.sends.retain(|s| s.id != id);
+                        dirty = true;
+                    }
+                    if !send_dests.is_empty() {
+                        ui.menu_button("+ Send", |ui| {
+                            for (g, n) in &send_dests {
+                                if ui.button(n).clicked() {
+                                    add_send = Some(*g);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            "comment" => {
+                let d = &mut app.daw;
+                CollapsingHeader::new(RichText::new("COMMENT").small().strong().color(pal::text_dim())).default_open(false).show(ui, |ui| {
+                    if let Some(t) = d.project.track_mut(tid) {
+                        ui.add(egui::TextEdit::multiline(&mut t.comment).hint_text("Notes about this track…").desired_rows(3).desired_width(f32::INFINITY));
+                    }
+                });
+            }
+            _ => {}
         }
-    });
-
-    CollapsingHeader::new(RichText::new("COMMENT").small().strong().color(pal::text_dim())).default_open(false).show(ui, |ui| {
-        if let Some(t) = d.project.track_mut(tid) {
-            ui.add(egui::TextEdit::multiline(&mut t.comment).hint_text("Notes about this track…").desired_rows(3).desired_width(f32::INFINITY));
-        }
-    });
+    }
+    let d = &mut app.daw;
 
     if let Some(g) = new_output {
         if !d.set_track_group(tid, g) {
@@ -340,17 +399,14 @@ fn clip(app: &mut App, ui: &mut Ui, cid: u64) {
         heading("CLIP EFFECTS").show(ui, |ui| {
             ui.label(RichText::new("Only this clip goes through them (its tail rings on after it ends).").small().color(pal::text_dim()));
             if let Some(list) = app.daw.clip_fx_mut(cid) {
-                for slot in list.iter_mut() {
-                    ui.horizontal(|ui| {
-                        dirty |= ui.checkbox(&mut slot.enabled, "").changed();
-                        let w = ui.available_width() - 24.0;
-                        if ui.add_sized([w.max(30.0), 18.0], egui::Button::new(RichText::new(&slot.name).small()).selected(sel == Some(slot.id)).truncate()).clicked() {
-                            sel = if sel == Some(slot.id) { None } else { Some(slot.id) };
-                        }
-                        if ui.small_button("×").clicked() {
-                            remove = Some(slot.id);
-                        }
-                    });
+                let did = fx_rows(ui, list, sel, "Click: its parameters below");
+                dirty |= did.dirty;
+                remove = did.remove;
+                if let Some(id) = did.clicked {
+                    sel = if sel == Some(id) { None } else { Some(id) };
+                }
+                if let Some((from, to)) = did.moved {
+                    app.daw.move_fx(ChainAt::Clip(cid), from, to);
                 }
             }
             let r = ui.button("+ Effect");
@@ -410,5 +466,91 @@ fn clip(app: &mut App, ui: &mut Ui, cid: u64) {
     });
     if dirty {
         d.snap_dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daw::DawState;
+    use egui::{pos2, Event, PointerButton, Pos2, RawInput, Rect};
+
+    fn names(d: &DawState) -> Vec<String> {
+        d.project.master_fx.iter().map(|s| s.name.clone()).collect()
+    }
+
+    /// One frame of the master's effects; returns the painted texts with their middles.
+    fn frame(ctx: &egui::Context, d: &mut DawState, events: Vec<Event>) -> (Vec<(String, Pos2)>, RowsDid) {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 400.0))), events, ..Default::default() };
+        let mut did = RowsDid::default();
+        let out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let now = fx_rows(ui, &mut d.project.master_fx, None, "Click");
+                if let Some((from, to)) = now.moved {
+                    d.move_fx(ChainAt::Track(None), from, to);
+                }
+                did = now;
+            });
+        });
+        fn walk(s: &egui::Shape, v: &mut Vec<(String, Pos2)>) {
+            match s {
+                egui::Shape::Text(t) => v.push((t.galley.text().to_string(), t.visual_bounding_rect().center())),
+                egui::Shape::Vec(x) => x.iter().for_each(|s| walk(s, v)),
+                _ => {}
+            }
+        }
+        let mut v = Vec::new();
+        out.shapes.iter().for_each(|s| walk(&s.shape, &mut v));
+        (v, did)
+    }
+
+    /// Effects are moved by dragging their names and from the right-click menu; a click
+    /// still opens one.
+    #[test]
+    fn effects_move_by_hand() {
+        use crate::plugins::builtin::{plugin_ref, ALL};
+        let mut d = DawState::new();
+        for desc in ALL.iter().filter(|x| ["Utility", "Delay", "Limiter"].contains(&x.name)) {
+            d.add_fx(None, &plugin_ref(desc));
+        }
+        let start = names(&d);
+        assert_eq!(start.len(), 3, "{start:?}");
+        let (a, b, c) = (start[0].as_str(), start[1].as_str(), start[2].as_str());
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut d, vec![]);
+        let at = |t: &[(String, Pos2)], s: &str| t.iter().find(|x| x.0 == s).unwrap_or_else(|| panic!("no {s} in {t:?}")).1;
+        let press = |p: Pos2, button: PointerButton, pressed: bool| Event::PointerButton { pos: p, button, pressed, modifiers: Default::default() };
+
+        // the first one past the last
+        let t = frame(&ctx, &mut d, vec![]).0;
+        let (from, to) = (at(&t, a), at(&t, c) + vec2(0.0, 8.0));
+        frame(&ctx, &mut d, vec![Event::PointerMoved(from)]);
+        frame(&ctx, &mut d, vec![press(from, PointerButton::Primary, true)]);
+        frame(&ctx, &mut d, vec![Event::PointerMoved(from.lerp(to, 0.5))]);
+        frame(&ctx, &mut d, vec![Event::PointerMoved(to)]);
+        assert_eq!(names(&d), start, "nothing moves before the button is let go");
+        frame(&ctx, &mut d, vec![press(to, PointerButton::Primary, false)]);
+        assert_eq!(names(&d), [b, c, a]);
+
+        // right-click, Move up / Move down
+        for (who, item, want) in [(a, "Move up", [b, a, c]), (b, "Move down", [a, b, c])] {
+            let p = at(&frame(&ctx, &mut d, vec![]).0, who);
+            frame(&ctx, &mut d, vec![Event::PointerMoved(p)]);
+            frame(&ctx, &mut d, vec![press(p, PointerButton::Secondary, true)]);
+            frame(&ctx, &mut d, vec![press(p, PointerButton::Secondary, false)]);
+            frame(&ctx, &mut d, vec![]);
+            let m = at(&frame(&ctx, &mut d, vec![]).0, item);
+            frame(&ctx, &mut d, vec![Event::PointerMoved(m)]);
+            frame(&ctx, &mut d, vec![press(m, PointerButton::Primary, true)]);
+            frame(&ctx, &mut d, vec![press(m, PointerButton::Primary, false)]);
+            assert_eq!(names(&d), want, "{item}");
+            frame(&ctx, &mut d, vec![Event::PointerMoved(pos2(290.0, 390.0))]);
+        }
+
+        let p = at(&frame(&ctx, &mut d, vec![]).0, c);
+        frame(&ctx, &mut d, vec![Event::PointerMoved(p)]);
+        frame(&ctx, &mut d, vec![press(p, PointerButton::Primary, true)]);
+        let did = frame(&ctx, &mut d, vec![press(p, PointerButton::Primary, false)]).1;
+        assert_eq!(did.clicked, Some(d.project.master_fx[2].id));
     }
 }

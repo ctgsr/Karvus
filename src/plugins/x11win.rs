@@ -34,7 +34,7 @@ fn install_xlib_error_handler() {
         }
         unsafe extern "C" fn handler(_d: *mut std::ffi::c_void, e: *mut XErrorEvent) -> i32 {
             let e = unsafe { &*e };
-            eprintln!("[x11] ignored X error {} (request {}) on resource {:#x}", e.error_code, e.request_code, e.resourceid);
+            crate::log::say!("x11", "ignored X error {} (request {}) on resource {:#x}", e.error_code, e.request_code, e.resourceid);
             0
         }
         if let Ok(lib) = libloading::Library::new("libX11.so.6") {

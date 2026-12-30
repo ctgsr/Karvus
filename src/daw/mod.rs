@@ -6,6 +6,7 @@ pub mod behind;
 pub mod bend;
 pub mod byhand;
 pub mod chords;
+pub mod audikus;
 pub mod chorus;
 pub mod chorusbuild;
 pub mod cleanup;
@@ -32,6 +33,7 @@ pub mod transcribe;
 pub mod scales;
 pub mod tuning;
 pub mod project;
+pub mod pulse;
 pub mod relink;
 pub mod render;
 pub mod retune;
@@ -125,6 +127,9 @@ pub struct Windows {
     pub dock_max: bool,
     pub focus: Win,
     pub raise: Option<Win>,
+    /// The order of the tabs, and where the dock is (from `settings.layout`).
+    pub order: Vec<Win>,
+    pub edge: crate::ui::layouts::Edge,
 }
 
 impl Windows {
@@ -132,7 +137,7 @@ impl Windows {
     pub const DEFAULT_DOCKED: [Win; 7] = [Win::Devices, Win::Session, Win::PianoRoll, Win::Instrument, Win::Mixer, Win::Automation, Win::Video];
 
     pub fn new() -> Self {
-        let mut w = Self { open: [false; WIN_COUNT], docked: [false; WIN_COUNT], tab: Win::Devices, dock_open: true, dock_max: false, focus: Win::Devices, raise: None };
+        let mut w = Self { open: [false; WIN_COUNT], docked: [false; WIN_COUNT], tab: Win::Devices, dock_open: true, dock_max: false, focus: Win::Devices, raise: None, order: Win::ALL.to_vec(), edge: Default::default() };
         for d in Self::DEFAULT_DOCKED {
             w.docked[d as usize] = true;
         }
@@ -192,7 +197,7 @@ impl Windows {
 
     /// The panels in the dock, in tab order.
     pub fn tabs(&self) -> Vec<Win> {
-        Win::ALL.into_iter().filter(|w| self.is_docked(*w)).collect()
+        self.order.iter().copied().filter(|w| self.is_docked(*w)).collect()
     }
 
     /// Move a floating window into the dock, as its shown tab.
@@ -224,7 +229,7 @@ impl Windows {
     /// The layout for the settings: the docked panels by name, then "-Name" for each panel
     /// that could dock but floats, so a panel added later starts where it belongs by default.
     pub fn docked_names(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.tabs().iter().map(|w| format!("{w:?}")).collect();
+        let mut v: Vec<String> = Win::ALL.iter().filter(|w| self.is_docked(**w)).map(|w| format!("{w:?}")).collect();
         v.extend(Win::ALL.into_iter().filter(|w| Self::dockable(*w) && !self.is_docked(*w)).map(|w| format!("-{w:?}")));
         v
     }
@@ -377,6 +382,8 @@ pub struct NoteTool {
     pub preview: bool,
     /// What the clip holds now (to update only when something changed).
     pub shown: Option<(Vec<f32>, bool)>,
+    /// Notes the tool left as they were, as there is no room for what they would become.
+    pub left: usize,
     /// The clip's length before it (time tools change it).
     pub len: f64,
     /// Other selected MIDI clips, which Apply transforms too when `also` is on.
@@ -718,6 +725,7 @@ pub struct DawState {
     pub stems_gpu: bool,
     /// The Chorus builder window.
     pub chorus: crate::ui::daw::chorus::ChorusUi,
+    pub audikus: crate::ui::daw::audikus::AudikusUi,
     pub share: crate::ui::daw::share::ShareUi,
     pub multi: crate::ui::daw::multiplayer::MultiUi,
     /// The Video mode's selection, tool and drag.
@@ -1022,6 +1030,7 @@ impl DawState {
             stems: Default::default(),
             stems_gpu: crate::settings::get().transcribe_gpu,
             chorus: Default::default(),
+            audikus: Default::default(),
             share: Default::default(),
             film_ui: Default::default(),
             pattern_clipboard: None,
@@ -1912,8 +1921,10 @@ impl DawState {
 
     /// Apply a note tool to every note of the MIDI clips `others`. `main` has had it already
     /// (the piano roll's clip; pass it in `others` too when it hasn't); tools that move time
-    /// move all of them, from the bar the first one starts in.
-    pub fn transform_clips(&mut self, f: notefn::NoteFn, params: &[f32], main: u64, others: &[u64], grid: f64) {
+    /// move all of them, from the bar the first one starts in. Returns how many notes there was
+    /// no room to change.
+    pub fn transform_clips(&mut self, f: notefn::NoteFn, params: &[f32], main: u64, others: &[u64], grid: f64) -> usize {
+        let mut left = 0;
         let tempo = self.project.tempo();
         let ks = self.project.key_scale;
         // linked copies get the notes the first copy got (main's pattern: what main has now)
@@ -1925,13 +1936,13 @@ impl DawState {
         }
         for &o in others {
             let Some(c) = self.project.clip_mut(o) else { continue };
-            let bps = tempo.bpm(c.start) / 60.0;
             let ClipData::Midi(ns) = &c.data else { continue };
             let notes = match done.iter().find(|d| c.pattern != 0 && d.0 == c.pattern) {
                 Some(d) => d.1.clone(),
                 None => {
                     let ns: Vec<Note> = ns.iter().map(|n| Note { selected: false, ..n.clone() }).collect();
-                    let out = notefn::apply(f, params, &ns, grid, bps, &ks);
+                    let (out, n) = notefn::apply_at(f, params, &ns, grid, &tempo, (c.start, c.offset), &ks);
+                    left += n;
                     if c.pattern != 0 {
                         done.push((c.pattern, out.clone()));
                     }
@@ -1959,6 +1970,7 @@ impl DawState {
             self.grow_clip(o);
         }
         self.snap_dirty = true;
+        left
     }
 
     /// The song's time signature from the start (later changes stay).
@@ -2551,6 +2563,22 @@ impl DawState {
         }
     }
 
+    fn fx_at_mut(&mut self, at: ChainAt) -> Option<&mut Vec<PluginSlot>> {
+        match at {
+            ChainAt::Track(Some(id)) => self.project.track_mut(id).map(|t| &mut t.fx),
+            ChainAt::Track(None) => Some(&mut self.project.master_fx),
+            ChainAt::Clip(c) => self.clip_fx_mut(c),
+        }
+    }
+
+    /// Move the effect at `from` in a chain so that it ends up at `to`.
+    pub fn move_fx(&mut self, at: ChainAt, from: usize, to: usize) {
+        if let Some(list) = self.fx_at_mut(at) {
+            crate::ui::widgets::move_item(list, from, to);
+            self.snap_dirty = true;
+        }
+    }
+
     /// Snapshot effects for pasting: `fx_id`, or the whole chain with None.
     pub fn copy_fx(&self, track: Option<u64>, fx_id: Option<u64>) -> Vec<FxCopy> {
         self.copy_fx_at(ChainAt::Track(track), fx_id)
@@ -2592,12 +2620,7 @@ impl DawState {
                 }
             }
         }
-        let list = match at {
-            ChainAt::Track(Some(id)) => self.project.track_mut(id).map(|t| &mut t.fx),
-            ChainAt::Track(None) => Some(&mut self.project.master_fx),
-            ChainAt::Clip(c) => self.clip_fx_mut(c),
-        };
-        if let Some(list) = list {
+        if let Some(list) = self.fx_at_mut(at) {
             list.extend(slots);
         }
         self.snap_dirty = true;
@@ -4210,6 +4233,49 @@ mod tests {
             (c + v * p.cos(), s + v * p.sin())
         });
         c.hypot(s) / n
+    }
+
+    /// The Oscillator tool and the sampler's switch: the repeats are the pitch, through a slide
+    /// too, and both start their waves at the same moments.
+    #[test]
+    fn notes_as_an_oscillator() {
+        let sr = 44100u32;
+        // a click, then silence: every wave can be counted
+        let mut ch = vec![0.0f32; 44100];
+        ch[..4].fill(0.8);
+        let mut d = DawState::new();
+        d.project.bpm = 120.0;
+        let tid = d.project.tracks.iter().find(|t| t.kind == TrackKind::Instrument).unwrap().id;
+        d.load_sample_into(tid, None, Arc::new(AudioBuf { channels: vec![ch], sample_rate: sr }), "click", None, Some((60, 0.0)));
+        let cid = d.add_midi_clip(tid, 0.0, 16.0).unwrap();
+        let notes = vec![Note { len: 6.0, key: 57, vel: 127, ..Default::default() }, Note { start: 2.0, len: 2.0, key: 69, vel: 127, slide: true, ..Default::default() }];
+        *d.selected_notes_mut().unwrap() = notes;
+        let set = |d: &mut DawState, on: bool| {
+            let s = d.project.track_mut(tid).unwrap().instruments[0].sampler_mut().unwrap();
+            (s.settings.keytrack, s.settings.declick_ms, s.settings.release_ms, s.settings.osc.on) = (false, 0.0, 1.0, on);
+            d.snap_dirty = true;
+            d.update(false);
+        };
+        let clicks = |d: &DawState| {
+            let x = engine::Shared::offline(sr).render_offline(&d.project.snapshot(), sr as u64 * 4, &|_| {}).channels[0].clone();
+            (1..x.len()).filter(|&i| x[i].abs() > 0.1 && x[i - 1].abs() <= 0.1).collect::<Vec<_>>()
+        };
+        set(&mut d, true);
+        let live = clicks(&d);
+        set(&mut d, false);
+        assert_eq!(d.transform_clips(notefn::NoteFn::Oscillator, &[], cid, &[cid], 0.25), 0);
+        d.update(false);
+        let made = clicks(&d);
+        for (name, c) in [("live", &live), ("notes", &made)] {
+            let hz = |a: f64, b: f64| c.iter().filter(|&&i| (a..b).contains(&(i as f64 / sr as f64))).count() as f64 / (b - a);
+            assert!((hz(0.0, 1.0) - 220.0).abs() <= 2.0, "{name}: {}", hz(0.0, 1.0));
+            assert!((hz(1.0, 2.0) - 220.0 / 2f64.ln()).abs() <= 3.0, "{name}: {}", hz(1.0, 2.0));
+            assert!((hz(2.0, 3.0) - 440.0).abs() <= 2.0, "{name}: {}", hz(2.0, 3.0));
+            assert!(c.iter().all(|&i| i < 3 * sr as usize + 50), "{name} ends with the note");
+        }
+        assert!((live.len() as i64 - made.len() as i64).abs() <= 2);
+        let most = live.iter().zip(&made).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(most <= 25, "{most} samples apart");
     }
 
     #[test]

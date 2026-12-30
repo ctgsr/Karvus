@@ -200,7 +200,7 @@ impl Page {
             Page::Pitch => "How flatten works, and the pitch engine's settings",
             Page::Stretch => "The stretch engine's settings",
             Page::Envelopes => "The shape of volume, pitch and filter over each note",
-            Page::Voices => "Unison, FM / ring modulation / distortion of each note, how a glide moves",
+            Page::Voices => "Unison, FM / ring modulation / distortion of each note, the sample as an oscillator, how a glide moves",
             Page::Motion => "Vibrato and scratch",
             Page::Sample => "Fades, channels, velocity, random differences, clean-up, finding the root",
             Page::Syllables => "Numbered parts of the sample that notes can pick",
@@ -213,7 +213,7 @@ impl Page {
             Page::Pitch => s.flatten,
             Page::Stretch => s.stretch.mode != StretchMode::Off,
             Page::Envelopes => s.pitch_env.on || s.filter_env.on,
-            Page::Voices => s.unison.count() > 1 || s.warp.active(),
+            Page::Voices => s.unison.count() > 1 || s.warp.active() || s.osc.on,
             Page::Motion => s.vibrato.on || s.scratch.on,
             Page::Sample => s.chance != Default::default() || s.fade_in > 0.0 || s.fade_out > 0.0 || s.channels != Channels::Stereo || s.prep.cleanup.active(),
             Page::Syllables => !s.syllables.is_empty(),
@@ -226,7 +226,7 @@ impl Page {
             Page::Pitch => &[Card::Flatten, Card::PitchOptions],
             Page::Stretch => &[Card::StretchOptions],
             Page::Envelopes => &[Card::VolumeEnv, Card::PitchEnv, Card::FilterEnv],
-            Page::Voices => &[Card::Unison, Card::Warp, Card::Glide],
+            Page::Voices => &[Card::Unison, Card::Warp, Card::Osc, Card::Glide],
             Page::Motion => &[Card::Vibrato, Card::Scratch],
             Page::Sample => &[Card::Sample, Card::Cleanup, Card::Chance, Card::Follow, Card::Root],
             Page::Syllables => &[Card::Syllables],
@@ -246,6 +246,7 @@ enum Card {
     Root,
     Unison,
     Warp,
+    Osc,
     Glide,
     Vibrato,
     Scratch,
@@ -285,6 +286,7 @@ fn draw_card(ui: &mut Ui, c: Card, s: &mut Sampler, conv: OctaveConvention, sid:
         Card::Root => root_module(ui, s, conv, sid, df),
         Card::Unison => unison_module(ui, &mut s.settings),
         Card::Warp => warp_module(ui, &mut s.settings),
+        Card::Osc => osc_module(ui, &mut s.settings),
         Card::Glide => glide_module(ui, &mut s.settings),
         Card::Vibrato => vibrato_module(ui, &mut s.settings.vibrato, sid, true),
         Card::Scratch => scratch_module(ui, &mut s.settings.scratch, sid, "note"),
@@ -502,6 +504,7 @@ fn wide(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention, sid:
                 });
                 if full {
                     warp_module(ui, &mut s.settings);
+                    osc_module(ui, &mut s.settings);
                     cleanup_module(ui, &mut s.settings);
                     root_module(ui, s, conv, sid, df);
                     sample_module(ui, &mut s.settings);
@@ -2031,6 +2034,25 @@ fn warp_module(ui: &mut Ui, st: &mut SamplerSettings) {
     });
 }
 
+fn osc_module(ui: &mut Ui, st: &mut SamplerSettings) {
+    module(ui, "OSCILLATOR", |ui| {
+        ui.horizontal(|ui| {
+            ui.toggle_value(&mut st.osc.on, "On").hint("A held note starts the sample again once per wave of its pitch, hundreds of times a second: the repeats are the tone you hear. Slides, glide and vibrato change it. The piano roll's Oscillator tool writes the same as notes");
+            ui.add_enabled_ui(st.osc.on, |ui| {
+                let mut o = st.osc.octave as f64;
+                if knob(ui, &mut o, -6.0, 6.0, 0.0, false, "Octave", |v| format!("{:+}", v.round() as i32)).hint("How far the repeats are from the note. A few octaves down they are a rattle").changed() {
+                    st.osc.octave = o.round() as i32;
+                }
+                knob(ui, &mut st.osc.length, 0.01, 1.0, 1.0, false, "Pulse", pct).hint("How much of each wave sounds: short ones are thin and buzz");
+                let mut same = !st.keytrack;
+                if ui.toggle_value(&mut same, "Same on all keys").hint("Every key plays the sample at one pitch, and only the repeats follow the notes (the same as turning off Keys)").changed() {
+                    st.keytrack = !same;
+                }
+            });
+        });
+    });
+}
+
 fn syllable_module(ui: &mut Ui, s: &mut Sampler, sid: u64) {
     let sample = s.sample.clone();
     let st = &mut s.settings;
@@ -2619,7 +2641,7 @@ mod tests {
     #[test]
     fn everything_at_once_when_big() {
         let b = Bench::new(vec2(1900.0, 960.0));
-        for l in ["VOLUME ENVELOPE", "PITCH ENVELOPE", "CLEAN-UP", "UNISON", "NOTE WARP  (each note by itself)", "FILTER FOLLOWS", "SAMPLE"] {
+        for l in ["VOLUME ENVELOPE", "PITCH ENVELOPE", "CLEAN-UP", "UNISON", "NOTE WARP  (each note by itself)", "OSCILLATOR", "FILTER FOLLOWS", "SAMPLE"] {
             b.find(l);
             assert_eq!(b.labels.iter().filter(|x| x.0 == l).count(), 1, "{l}");
         }

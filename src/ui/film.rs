@@ -1,5 +1,5 @@
 //! The Video mode: the film (`video::film`) on a timeline under the picture, with the media
-//! browser on the left and the selected clip's settings on the right. Every edit is a
+//! browser and the selected clip's settings on its sides. Every edit is a
 //! `film::Op`, the same ones the MCP tools take. While something is dragged the timeline shows
 //! what the edit would give; it is done when the button is let go.
 
@@ -227,38 +227,45 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
 fn page(app: &mut App, ui: &mut Ui) {
     let_go(&mut app.daw);
     keys(app, ui);
-    let bar = |c: Color32, y: i8| egui::Frame::new().fill(c).inner_margin(egui::Margin::symmetric(10, y));
-    egui::Panel::top("film_transport").frame(bar(pal::bg(), 6)).show(ui, |ui| super::daw::transport(app, ui));
-    egui::Panel::bottom("film_status").frame(bar(pal::bg_deep(), 4)).show(ui, |ui| super::daw::status(app, ui));
-    let side = egui::Frame::new().fill(pal::bg()).inner_margin(egui::Margin::same(6));
+    use super::layouts::{self, edge, side};
+    let lay = app.prefs.layout.clone();
+    let at = backdrop::Place::Video;
+    backdrop::panel(ui, edge("film_transport", lay.transport), backdrop::Place::Top, pal::bg(), egui::Margin::symmetric(10, 6), |ui| super::daw::transport(app, ui));
+    if let Some(p) = layouts::strip("film_status", lay.status) {
+        backdrop::panel(ui, p, backdrop::Place::Status, pal::bg_deep(), egui::Margin::symmetric(10, 4), |ui| super::daw::status(app, ui));
+    }
     let h = ui.available_height();
     follow_selection(&mut app.daw);
     // (the settings have the whole height: there are many of them)
     if app.daw.inspector.open {
-        egui::Panel::right("film_props").resizable(true).default_size(300.0).size_range(240.0..=460.0).frame(side).show(ui, |ui| {
+        let p = side("film_props", lay.film_settings).resizable(true).default_size(300.0).size_range(240.0..=460.0);
+        backdrop::panel(ui, p, at, pal::bg(), 6, |ui| {
             mark(ui.ctx(), Spot::FilmSide, ui.max_rect());
             properties(&mut app.daw, ui)
         });
     }
-    egui::Panel::bottom("film_timeline").resizable(true).default_size((h * 0.38).max(220.0)).size_range(150.0..=(h * 0.75).max(160.0)).frame(side).show(ui, |ui| {
+    let p = edge("film_timeline", lay.timeline).resizable(true).default_size((h * 0.38).max(220.0)).size_range(150.0..=(h * 0.75).max(160.0));
+    backdrop::panel(ui, p, at, pal::bg(), 6, |ui| {
         mark(ui.ctx(), Spot::Timeline, ui.max_rect());
         timeline(&mut app.daw, ui)
     });
     remember(app, ui);
     if app.daw.film_ui.graph.open {
-        egui::Panel::bottom("film_graph").resizable(true).default_size((h * 0.3).max(180.0)).size_range(110.0..=(h * 0.6).max(140.0)).frame(side).show(ui, |ui| super::graph::view(&mut app.daw, ui, HEAD_W));
+        let p = edge("film_graph", lay.timeline).resizable(true).default_size((h * 0.3).max(180.0)).size_range(110.0..=(h * 0.6).max(140.0));
+        backdrop::panel(ui, p, at, pal::bg(), 6, |ui| super::graph::view(&mut app.daw, ui, HEAD_W));
     }
     let song = app.daw.film_ui.song.map(|tab| {
-        let p = egui::Panel::bottom("film_song").resizable(true).default_size((h * 0.36).max(200.0)).size_range(120.0..=(h * 0.6).max(140.0)).frame(side);
-        p.show(ui, |ui| song_panel(app, ui, tab)).response.rect
+        let p = edge("film_song", lay.timeline).resizable(true).default_size((h * 0.36).max(200.0)).size_range(120.0..=(h * 0.6).max(140.0));
+        backdrop::panel(ui, p, at, pal::bg(), 6, |ui| song_panel(app, ui, tab)).response.rect
     });
     if let Some(p) = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.press_origin()).flatten()) {
         app.daw.film_ui.song_keys = song.is_some_and(|r| r.contains(p));
     }
     if app.daw.inspector.browser {
-        egui::Panel::left("film_browser").resizable(true).default_size(250.0).size_range(170.0..=480.0).frame(side).show(ui, |ui| left(app, ui));
+        let p = side("film_browser", lay.film_browser).resizable(true).default_size(250.0).size_range(170.0..=480.0);
+        backdrop::panel(ui, p, at, pal::bg(), 6, |ui| left(app, ui));
     }
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(pal::bg_deep()).inner_margin(egui::Margin::same(6))).show(ui, |ui| {
+    backdrop::central(ui, at, pal::bg_deep(), 6, |ui| {
         let r = super::daw::video::preview(app, ui);
         on_picture(&mut app.daw, ui, r);
     });
@@ -1160,7 +1167,7 @@ pub fn timeline(d: &mut DawState, ui: &mut Ui) {
         lp.rect_filled(Rect::from_x_y_ranges(v.x(d.project.loop_start)..=v.x(d.project.loop_end), lanes.top()..=lanes.top() + 4.0), 0.0, pal::accent());
     }
     key_rows(d, ui, &v, &keys, rows_area);
-    lp.vline(v.x(d.position_beats()), lanes.y_range(), Stroke::new(lw(1.5), pal::playhead()));
+    backdrop::playhead(&lp, v.x(d.position_beats()), lanes.y_range(), Stroke::new(lw(1.5), pal::playhead()));
     lp.add(egui::Shape::convex_polygon(vec![pos2(v.x(d.position_beats()) - 5.0, lanes.top()), pos2(v.x(d.position_beats()) + 5.0, lanes.top()), pos2(v.x(d.position_beats()), lanes.top() + 8.0)], pal::playhead(), Stroke::NONE));
     drop_media(d, ui, &resp, &v, &cp);
     heads(d, ui, &v, &keys, rows_area);

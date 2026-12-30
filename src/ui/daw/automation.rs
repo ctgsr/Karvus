@@ -400,7 +400,7 @@ fn time_bar(d: &mut DawState, ui: &mut Ui, bar: Rect) {
     p.rect_filled(thumb, cr(4.0), if resp.hovered() || resp.dragged() { pal::accent().gamma_multiply(0.8) } else { pal::text_dim().gamma_multiply(0.6) });
     // the playhead
     let px = x_of(pos);
-    p.vline(px, bar.y_range(), egui::Stroke::new(lw(1.5), pal::playhead()));
+    backdrop::playhead(&p, px, bar.y_range(), egui::Stroke::new(lw(1.5), pal::playhead()));
     if let Some(at) = resp.interact_pointer_pos() {
         let b = ((at.x - bar.left()) / bar.width()) as f64 * total;
         if resp.dragged() || resp.clicked() {
@@ -813,7 +813,7 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, header: Rect, env: Rect, vie
         for w in line.windows(2) {
             p.add(egui::Shape::convex_polygon(vec![w[0], w[1], pos2(w[1].x, env.bottom()), pos2(w[0].x, env.bottom())], lc.gamma_multiply(0.12), Stroke::NONE));
         }
-        p.add(egui::Shape::line(line, Stroke::new(lw(1.8), lc)));
+        backdrop::curve(&p, Glows::Curves, line, Stroke::new(lw(1.8), lc));
     }
     let dot = |b: f64, v: f32| {
         let c = pos2(x_of(b), y_of(v));
@@ -845,7 +845,7 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, header: Rect, env: Rect, vie
     }
     let px = x_of(pos);
     if px >= env.left() && px <= env.right() {
-        p.line_segment([pos2(px, env.top()), pos2(px, env.bottom())], Stroke::new(lw(1.5), pal::playhead()));
+        backdrop::playhead(&p, px, env.y_range(), Stroke::new(lw(1.5), pal::playhead()));
     }
     if let Some(h) = resp.hover_pos() {
         match clip_at(a, h) {
@@ -1027,7 +1027,7 @@ fn lfo_display(ui: &mut Ui, l: &Lfo, now: (f64, f32)) {
         for w in pts.windows(2) {
             p.add(egui::Shape::convex_polygon(vec![w[0], w[1], pos2(w[1].x, base), pos2(w[0].x, base)], col.gamma_multiply(0.15), Stroke::NONE));
         }
-        p.add(egui::Shape::line(pts.to_vec(), Stroke::new(lw(2.0), col)));
+        backdrop::curve(&p, Glows::Curves, pts.to_vec(), Stroke::new(lw(2.0), col));
     };
     match l.kind {
         Kind::Lfo | Kind::Steps => {

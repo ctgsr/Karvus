@@ -24,10 +24,11 @@ pub enum Tab {
     Nostr,
     Sharing,
     Tutorials,
+    Debug,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 12] = [Tab::General, Tab::Appearance, Tab::Audio, Tab::Midi, Tab::Plugins, Tab::Video, Tab::Models, Tab::Editor, Tab::Shortcuts, Tab::Nostr, Tab::Sharing, Tab::Tutorials];
+    pub const ALL: [Tab; 13] = [Tab::General, Tab::Appearance, Tab::Audio, Tab::Midi, Tab::Plugins, Tab::Video, Tab::Models, Tab::Editor, Tab::Shortcuts, Tab::Nostr, Tab::Sharing, Tab::Tutorials, Tab::Debug];
     pub fn name(self) -> &'static str {
         match self {
             Tab::General => "General",
@@ -42,6 +43,7 @@ impl Tab {
             Tab::Nostr => "Nostr",
             Tab::Sharing => "Sharing",
             Tab::Tutorials => "Tutorials",
+            Tab::Debug => "Debug",
         }
     }
     fn about(self) -> &'static str {
@@ -58,6 +60,7 @@ impl Tab {
             Tab::Nostr => "Your accounts and profile, and where posts go",
             Tab::Sharing => "Multiplayer, and assistants that work on your project",
             Tab::Tutorials => "Short guides to every part of Karvus",
+            Tab::Debug => "The log, and what to send with a bug report",
         }
     }
 }
@@ -171,12 +174,13 @@ fn page(app: &mut App, ui: &mut Ui) {
             Tab::Nostr => nostr(app, ui),
             Tab::Sharing => sharing(app, ui),
             Tab::Tutorials => super::tutorial::list(app, ui),
+            Tab::Debug => super::debug::page(app, ui),
         }
         ui.add_space(12.0);
     });
 }
 
-fn section(ui: &mut Ui, title: &str) {
+pub(super) fn section(ui: &mut Ui, title: &str) {
     ui.add_space(8.0);
     ui.label(RichText::new(title).strong().color(pal::section()).size(ts(14.0)));
     ui.add_space(2.0);
@@ -198,7 +202,7 @@ pub(super) fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 /// A setting: its name in a column that lines up over the page, then its controls.
-fn row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+pub(super) fn row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
     ui.horizontal(|ui| {
         let w = ts(130.0).min(ui.available_width() * 0.35);
         let (r, _) = ui.allocate_exact_size(vec2(w, ui.spacing().interact_size.y), Sense::hover());
@@ -208,7 +212,7 @@ fn row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> egui::Inn
     })
 }
 
-fn note(ui: &mut Ui, text: impl Into<String>) {
+pub(super) fn note(ui: &mut Ui, text: impl Into<String>) {
     ui.add(egui::Label::new(RichText::new(text).small().color(pal::text_dim())).wrap());
 }
 

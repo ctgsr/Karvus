@@ -1,7 +1,10 @@
 //! The Theme window (Settings > Appearance, or its shortcut): a gallery of built-in and saved
-//! themes, every colour, the style and the background picture. Changes show at once; they are
+//! themes, every colour, the style, backgrounds (pictures, gradients), effects (glow, textures)
+//! and the layout of the window (`layouts::page`). Changes show at once; they are
 //! saved with the settings.
 
+use super::layouts::Layout;
+use super::theme::backdrop::{Place, SURFACES};
 use super::theme::files::{self, ThemeFile};
 use super::theme::*;
 use super::widgets::{card, reset_button};
@@ -19,6 +22,8 @@ enum Page {
     Colours,
     Style,
     Background,
+    Effects,
+    Layout,
 }
 
 /// A theme with its name, as the undo list keeps it.
@@ -28,6 +33,10 @@ type Named = (String, Theme);
 pub struct ThemesUi {
     pub open: bool,
     page: Page,
+    /// The place whose own picture is edited (None: the theme's picture).
+    place: Option<Place>,
+    /// Saving and exporting put the layout in too.
+    with_layout: bool,
     search: String,
     /// The user's themes (None: not read yet).
     saved: Option<Vec<ThemeFile>>,
@@ -66,6 +75,19 @@ pub fn window(app: &mut App, ui: &mut Ui) {
 }
 
 impl ThemesUi {
+    /// Open the window on a page by its name (screenshots).
+    pub fn open_page(&mut self, name: &str) {
+        self.open = true;
+        self.page = match name {
+            "Colours" => Page::Colours,
+            "Style" => Page::Style,
+            "Background" => Page::Background,
+            "Effects" => Page::Effects,
+            "Layout" => Page::Layout,
+            _ => Page::Themes,
+        };
+    }
+
     /// The window's contents, on the themes saved in `dir`.
     fn show(&mut self, ui: &mut Ui, prefs: &mut Settings, dir: &Path) {
         let before = prefs.theme();
@@ -77,7 +99,7 @@ impl ThemesUi {
         }
         self.top(ui, prefs, dir);
         ui.horizontal(|ui| {
-            for (p, l) in [(Page::Themes, "Themes"), (Page::Colours, "Colours"), (Page::Style, "Style"), (Page::Background, "Background")] {
+            for (p, l) in [(Page::Themes, "Themes"), (Page::Colours, "Colours"), (Page::Style, "Style"), (Page::Background, "Background"), (Page::Effects, "Effects"), (Page::Layout, "Layout")] {
                 ui.selectable_value(&mut self.page, p, l);
             }
         });
@@ -87,6 +109,8 @@ impl ThemesUi {
             Page::Colours => self.colours(ui, prefs),
             Page::Style => self.style(ui, prefs),
             Page::Background => self.background(ui, prefs),
+            Page::Effects => effects(ui, &mut prefs.look),
+            Page::Layout => super::layouts::page(ui, &mut prefs.layout),
         });
         if prefs.theme() != before {
             set(ui.ctx(), &prefs.theme());
@@ -155,16 +179,27 @@ impl ThemesUi {
                     };
                 }
             }
-            if ui.button("Export…").hint("Save this theme as one file to share, its font and picture included").clicked() {
+            if ui.button("Export…").hint("Save this theme as one file to share, its fonts and all its pictures included").clicked() {
                 let file: String = prefs.theme.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).collect();
                 if let Some(f) = rfd::FileDialog::new().add_filter("Karvus theme", &["json"]).set_file_name(format!("{file}.json")).save_file() {
-                    self.message = match ThemeFile::new(&prefs.theme, &prefs.theme()).export(&f, dir) {
+                    self.message = match self.file(&prefs.theme, prefs).export(&f, dir) {
                         Ok(()) => format!("Theme saved to {}", super::home_short(&f)),
                         Err(e) => format!("Couldn't save the theme: {e}"),
                     };
                 }
             }
+            ui.checkbox(&mut self.with_layout, "With my layout").hint("Export and Save put the window's layout (the Layout page) into the theme as well. Whoever uses it is asked before anything moves.");
         });
+        // a theme never moves things by itself
+        let bring = self.saved.iter().flatten().find(|t| t.name == prefs.theme).and_then(|t| t.layout.clone()).filter(|l| *l != prefs.layout);
+        if let Some(l) = bring {
+            ui.horizontal(|ui| {
+                ui.label(format!("{} comes with a layout of its own.", prefs.theme));
+                if ui.button("Use its layout").hint("Move the window's parts to where the theme has them. The Layout page can put them back.").clicked() {
+                    prefs.layout = l;
+                }
+            });
+        }
         if !self.message.is_empty() {
             ui.label(RichText::new(&self.message).color(pal::text_dim()));
         }
@@ -190,9 +225,19 @@ impl ThemesUi {
         self.previews.clear();
     }
 
+    /// The current theme as a file called `name`, with the layout if it is wanted, or the one
+    /// that the saved theme has.
+    fn file(&self, name: &str, prefs: &Settings) -> ThemeFile {
+        let layout: Option<Layout> = if self.with_layout { Some(prefs.layout.clone()) } else { self.layout_of(name) };
+        ThemeFile { layout, ..ThemeFile::new(name, &prefs.theme()) }
+    }
+    fn layout_of(&self, name: &str) -> Option<Layout> {
+        self.saved.iter().flatten().find(|t| t.name == name).and_then(|t| t.layout.clone())
+    }
+
     /// Save the current theme as `name`.
     fn save_as(&mut self, prefs: &mut Settings, name: &str, dir: &Path) {
-        match files::save(dir, &ThemeFile::new(name, &prefs.theme())) {
+        match files::save(dir, &self.file(name, prefs)) {
             Ok(()) => {
                 prefs.theme = name.to_string();
                 self.message = format!("Saved {name}");
@@ -224,7 +269,7 @@ impl ThemesUi {
                     if ui.add_enabled(free, egui::Button::new("Rename")).hint(format!("Give {old} the name typed here")).clicked() {
                         // the saved theme gets the new name; unsaved changes stay unsaved
                         if let Some(t) = self.original(&old) {
-                            match files::save(dir, &ThemeFile::new(&name, &t)).and_then(|_| files::delete(dir, &old)) {
+                            match files::save(dir, &ThemeFile { layout: self.layout_of(&old), ..ThemeFile::new(&name, &t) }).and_then(|_| files::delete(dir, &old)) {
                                 Ok(()) => {
                                     prefs.theme = name;
                                     self.name.clear();
@@ -415,9 +460,24 @@ impl ThemesUi {
     }
 
     fn background(&mut self, ui: &mut Ui, prefs: &mut Settings) {
-        let p = &mut prefs.look.picture;
+        let look = &mut prefs.look;
+        super::widgets::section(ui, "Pictures");
         card(ui, |ui| {
-            ui.label("A picture behind the arrangement and the piano roll.");
+            ui.horizontal(|ui| {
+                label(ui, "Picture for", "One picture can show in many places; a place can also have a picture of its own instead");
+                let name = |p: Option<Place>| p.map_or("The whole theme", |p| p.label());
+                egui::ComboBox::from_id_salt("theme_place").width(170.0).height(400.0).selected_text(name(self.place)).show_ui(ui, |ui| {
+                    for p in std::iter::once(None).chain(Place::ALL.iter().copied().map(Some)) {
+                        let own = p.is_some_and(|p| look.pictures.contains_key(p.id()));
+                        ui.selectable_value(&mut self.place, p, if own { format!("{} (own picture)", name(p)) } else { name(p).to_string() });
+                    }
+                });
+            });
+            let mut p = match self.place {
+                None => look.picture.clone(),
+                // (a new one starts with the settings of the theme's)
+                Some(at) => look.pictures.get(at.id()).cloned().unwrap_or_else(|| Picture { file: String::new(), ..look.picture.clone() }),
+            };
             ui.horizontal(|ui| {
                 if ui.button("Choose picture…").hint("PNG, JPEG or WebP. Karvus keeps a copy.").clicked() {
                     if let Some(f) = rfd::FileDialog::new().add_filter("Picture", &["png", "jpg", "jpeg", "webp"]).pick_file() {
@@ -434,20 +494,171 @@ impl ThemesUi {
                     p.file.clear();
                 }
             });
-            ui.add_enabled_ui(!p.file.is_empty(), |ui| {
-                let row = |ui: &mut Ui, label: &str, s: egui::Slider<'_>, help: &str| {
+            ui.add_enabled_ui(!p.file.is_empty(), |ui| picture_rows(ui, &mut p));
+            if self.place.is_none() {
+                ui.add_enabled_ui(!p.file.is_empty(), |ui| {
+                    ui.separator();
                     ui.horizontal(|ui| {
-                        ui.add_sized([120.0, 18.0], egui::Label::new(label));
-                        ui.add(s).hint(help);
+                        ui.label("Shows behind");
+                        if ui.small_button("Everything").hint("One picture across the whole window").clicked() {
+                            Place::ALL.iter().for_each(|x| p.show_in(*x, true));
+                            p.spread = true;
+                        }
+                        if ui.small_button("Nothing").clicked() {
+                            Place::ALL.iter().for_each(|x| p.show_in(*x, false));
+                        }
                     });
-                };
-                row(ui, "Dim", egui::Slider::new(&mut p.dim, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)), "How much the lanes cover the picture. More makes notes and clips easier to read.");
-                row(ui, "Blur", egui::Slider::new(&mut p.blur, 0.0..=30.0).step_by(0.5), "Soften the picture");
-                ui.checkbox(&mut p.arrangement, "Behind the arrangement");
-                ui.checkbox(&mut p.piano_roll, "Behind the piano roll");
-            });
+                    grid(ui, "places", Place::ALL.to_vec(), |ui, x| {
+                        let mut on = p.shows(x);
+                        if ui.checkbox(&mut on, x.label()).changed() {
+                            p.show_in(x, on);
+                        }
+                    });
+                });
+            }
+            match self.place {
+                None => look.picture = p,
+                Some(at) if p.file.is_empty() => _ = look.pictures.remove(at.id()),
+                Some(at) => _ = look.pictures.insert(at.id().into(), p),
+            }
+        });
+        super::widgets::section(ui, "See-through");
+        card(ui, |ui| {
+            for (name, v, range, help) in look.style.solid_rows() {
+                ui.horizontal(|ui| {
+                    label(ui, name, help);
+                    ui.add(egui::Slider::new(v, range).custom_formatter(percent)).hint(help);
+                    if reset_button(ui, *v != 1.0).clicked() {
+                        *v = 1.0;
+                    }
+                });
+            }
+        });
+        super::widgets::section(ui, "Gradients");
+        card(ui, |ui| {
+            ui.label(RichText::new("Each fades from its own colour (Colours page) to the one here.").small().color(pal::text_dim()));
+            for (id, name) in Place::ALL.iter().map(|p| (p.id(), p.label())).chain(SURFACES) {
+                let mut g = look.gradients.get(id).copied().unwrap_or_default();
+                let before = g;
+                ui.push_id(id, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([170.0, 18.0], |ui: &mut Ui| ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.checkbox(&mut g.on, name)).inner);
+                        if g.on {
+                            hex_button(ui, &mut g.to);
+                            ui.add(egui::Slider::new(&mut g.amount, 0.0..=1.0).show_value(false)).hint(format!("How strong: {:.0} %", g.amount * 100.0));
+                            ui.add(egui::DragValue::new(&mut g.angle).range(0.0..=360.0).speed(1.0).suffix("°")).hint("Direction: 0° to the right, 90° down");
+                        }
+                    });
+                });
+                if g != before {
+                    look.gradients.insert(id.into(), g);
+                }
+            }
         });
     }
+}
+
+fn percent(v: f64, _: std::ops::RangeInclusive<usize>) -> String {
+    format!("{:.0} %", v * 100.0)
+}
+
+fn label(ui: &mut Ui, text: &str, help: &str) {
+    ui.add_sized([130.0, 18.0], egui::Label::new(text)).hint(help);
+}
+
+fn hex_button(ui: &mut Ui, c: &mut Hex) {
+    let mut v = c.0;
+    if ui.color_edit_button_srgba_unmultiplied(&mut v).changed() {
+        *c = Hex(v);
+    }
+}
+
+fn picture_rows(ui: &mut Ui, p: &mut Picture) {
+    let std = Picture::default();
+    ui.horizontal(|ui| {
+        label(ui, "Fit", "");
+        for (f, name) in PictureFit::ALL {
+            ui.selectable_value(&mut p.fit, *f, *name);
+        }
+    });
+    let rows: [(&str, &mut f32, std::ops::RangeInclusive<f32>, f32, &str); 7] = [
+        ("Dim", &mut p.dim, 0.0..=1.0, std.dim, "How much the place's own colour covers the picture. More makes text, notes and clips easier to read."),
+        ("Zoom", &mut p.zoom, 0.1..=5.0, std.zoom, "Size of the picture"),
+        ("Left to right", &mut p.x, 0.0..=1.0, std.x, "Which part shows, or where a small picture is"),
+        ("Top to bottom", &mut p.y, 0.0..=1.0, std.y, "Which part shows, or where a small picture is"),
+        ("Black and white", &mut p.grey, 0.0..=1.0, std.grey, "Takes the colour out"),
+        ("Tint", &mut p.tint_amount, 0.0..=1.0, std.tint_amount, "Turns the picture into shades of one colour"),
+        ("Blur", &mut p.blur, 0.0..=30.0, std.blur, "Soften the picture"),
+    ];
+    for (name, v, range, d, help) in rows {
+        ui.horizontal(|ui| {
+            label(ui, name, help);
+            let s = egui::Slider::new(v, range);
+            ui.add(if name == "Blur" { s.step_by(0.5) } else { s.custom_formatter(percent).custom_parser(|t| t.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0)) }).hint(help);
+            if name == "Tint" {
+                hex_button(ui, &mut p.tint);
+            }
+            if reset_button(ui, *v != d).clicked() {
+                *v = d;
+            }
+        });
+    }
+    ui.checkbox(&mut p.spread, "One picture across the whole window").hint("Each place shows its part of one big picture, as if the panels were glass. Off: every place shows the picture by itself.");
+}
+
+/// The Effects page: glow and textures.
+fn effects(ui: &mut Ui, look: &mut Look) {
+    super::widgets::section(ui, "Glow");
+    card(ui, |ui| {
+        let g = &mut look.glow;
+        ui.horizontal(|ui| {
+            label(ui, "Strength", "Light around things");
+            ui.add(egui::Slider::new(&mut g.strength, 0.0..=1.0).custom_formatter(percent));
+        });
+        ui.add_enabled_ui(g.strength > 0.0, |ui| {
+            ui.horizontal(|ui| {
+                label(ui, "Size", "How far the light reaches");
+                ui.add(egui::Slider::new(&mut g.size, 2.0..=40.0).step_by(1.0));
+            });
+            ui.horizontal(|ui| {
+                label(ui, "Colour", "");
+                let mut own = g.color.is_none();
+                if ui.checkbox(&mut own, "Each thing's own").changed() {
+                    let [r, gr, b, _] = pal::accent().to_array();
+                    g.color = (!own).then_some(Hex([r, gr, b, 255]));
+                }
+                if let Some(c) = &mut g.color {
+                    hex_button(ui, c);
+                }
+            });
+            grid(ui, "glows", Glows::ALL.to_vec(), |ui, x| {
+                let mut on = !g.off.contains(x.id());
+                if ui.checkbox(&mut on, x.label()).changed() {
+                    if on { g.off.remove(x.id()); } else { g.off.insert(x.id().into()); }
+                }
+            });
+        });
+    });
+    super::widgets::section(ui, "Texture");
+    card(ui, |ui| {
+        let t = &mut look.texture;
+        ui.horizontal_wrapped(|ui| {
+            for (k, name) in TextureKind::ALL {
+                ui.selectable_value(&mut t.kind, *k, *name);
+            }
+        });
+        ui.add_enabled_ui(t.kind != TextureKind::None, |ui| {
+            ui.horizontal(|ui| {
+                label(ui, "Strength", "");
+                ui.add(egui::Slider::new(&mut t.strength, 0.0..=1.0).custom_formatter(percent));
+            });
+            ui.horizontal(|ui| {
+                label(ui, "Size", "");
+                ui.add(egui::Slider::new(&mut t.size, 0.5..=4.0).step_by(0.1));
+            });
+            ui.checkbox(&mut t.over, "Over everything").hint("On top of the whole window, like a screen of its own. Off: only on the backgrounds. Rendered videos never have it.");
+        });
+    });
 }
 
 fn search(ui: &mut Ui, text: &mut String, hint: &str) {
@@ -579,12 +790,13 @@ mod tests {
         prefs: Settings,
         dir: PathBuf,
         texts: Vec<(String, Rect)>,
+        _one: parking_lot::MutexGuard<'static, ()>,
     }
 
     impl Bench {
         fn new(name: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("karvus_themes_ui_{name}_{}", std::process::id()));
-            Self { ctx: egui::Context::default(), state: Default::default(), prefs: Settings::default(), dir, texts: Vec::new() }
+            Self { ctx: egui::Context::default(), state: Default::default(), prefs: Settings::default(), dir, texts: Vec::new(), _one: test_lock() }
         }
         fn frame(&mut self, events: Vec<Event>) {
             let input = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 3000.0))), events, ..Default::default() };
@@ -647,11 +859,43 @@ mod tests {
         assert!(files::saved(&b.dir).is_empty());
     }
 
+    /// Gradients, places, glow and textures by hand, and a theme that brings a layout only moves
+    /// things when asked to.
+    #[test]
+    fn backgrounds_effects_and_layout() {
+        let mut b = Bench::new("effects");
+        b.click("Background");
+        b.click("Track headers");
+        assert!(b.prefs.look.gradients["header"].on);
+        // (clicks need a picture first)
+        b.prefs.look.picture.file = format!("{}.png", "a".repeat(64));
+        b.click("Everything");
+        assert!(b.prefs.look.picture.spread && Place::ALL.iter().all(|p| b.prefs.look.picture.shows(*p)));
+        b.click("Status bar");
+        assert!(!b.prefs.look.picture.shows(Place::Status) || !b.prefs.look.gradients.is_empty());
+        b.click("Remove");
+        b.click("Effects");
+        b.click("Scanlines");
+        assert_eq!(b.prefs.look.texture.kind, TextureKind::Scanlines);
+        b.click("Layout");
+        b.click("Wide dock");
+        assert!(b.prefs.layout.wide_dock);
+        b.click("With my layout");
+        b.click("Themes");
+        b.click("Duplicate");
+        assert!(files::saved(&b.dir)[0].layout.as_ref().is_some_and(|l| l.wide_dock));
+        b.prefs.layout = Layout::default();
+        b.frame(vec![]);
+        assert!(!b.prefs.layout.wide_dock);
+        b.click("Use its layout");
+        assert!(b.prefs.layout.wide_dock);
+    }
+
     /// Every page draws, and a search opens the group with the colour.
     #[test]
     fn pages_draw_and_search_finds() {
         let mut b = Bench::new("pages");
-        for p in ["Style", "Background", "Colours"] {
+        for p in ["Style", "Background", "Effects", "Layout", "Colours"] {
             b.click(p);
         }
         b.state.search = "meter, over".into();

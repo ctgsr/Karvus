@@ -22,16 +22,19 @@ const INDENT: f32 = 12.0;
 
 pub fn view(app: &mut App, ui: &mut Ui) {
     let full = ui.available_rect_before_wrap();
-    let lane_x0 = full.left() + HEADER_W;
-    let ruler = Rect::from_min_max(pos2(lane_x0, full.top()), pos2(full.right(), full.top() + RULER_H));
+    // the track names are on the left, or on the right of the lanes
+    let right = app.prefs.layout.headers == crate::ui::layouts::Side::Right;
+    let (lane_x0, lane_x1) = if right { (full.left(), full.right() - HEADER_W) } else { (full.left() + HEADER_W, full.right()) };
+    let head_x = if right { lane_x1 } else { full.left() };
+    let ruler = Rect::from_min_max(pos2(lane_x0, full.top()), pos2(lane_x1, full.top() + RULER_H));
     // the scene lane (cues as blocks) shows once the project has scenes
     // the tempo lane: when asked for, or while the song has tempo / signature changes
     let tempo_h = if app.daw.tempo_lane || !app.daw.project.tempo_map.is_empty() { TEMPO_H } else { 0.0 };
-    let tempo_rect = Rect::from_min_max(pos2(lane_x0, ruler.bottom()), pos2(full.right(), ruler.bottom() + tempo_h));
+    let tempo_rect = Rect::from_min_max(pos2(lane_x0, ruler.bottom()), pos2(lane_x1, ruler.bottom() + tempo_h));
     let scene_h = if app.daw.project.video.scenes.is_empty() { 0.0 } else { SCENE_H };
-    let scene_rect = Rect::from_min_max(pos2(lane_x0, tempo_rect.bottom()), pos2(full.right(), tempo_rect.bottom() + scene_h));
-    let lanes = Rect::from_min_max(pos2(lane_x0, scene_rect.bottom()), full.max);
-    let headers = Rect::from_min_max(pos2(full.left(), scene_rect.bottom()), pos2(lane_x0, full.bottom()));
+    let scene_rect = Rect::from_min_max(pos2(lane_x0, tempo_rect.bottom()), pos2(lane_x1, tempo_rect.bottom() + scene_h));
+    let lanes = Rect::from_min_max(pos2(lane_x0, scene_rect.bottom()), pos2(lane_x1, full.bottom()));
+    let headers = Rect::from_min_max(pos2(head_x, scene_rect.bottom()), pos2(head_x + HEADER_W, full.bottom()));
 
     // ---------------------------------------------------------------- scroll / zoom
     let hover = ui.rect_contains_pointer(Rect::from_min_max(pos2(full.left(), full.top()), full.max));
@@ -42,7 +45,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         if zoom != 1.0 {
             let px = pointer.map(|p| p.x).unwrap_or(lane_x0);
             // zooming out stops once the whole song fits (and never past 2 px a beat for a short one)
-            let fit = ((full.right() - lane_x0) / (d.project.song_end().max(16.0) * 1.05) as f32).min(2.0);
+            let fit = ((lane_x1 - lane_x0) / (d.project.song_end().max(16.0) * 1.05) as f32).min(2.0);
             zoom_time_at(&mut d.view_beat, &mut d.px_per_beat, zoom, px - lane_x0, fit.max(0.02), 600.0);
         } else if shift || scroll.x.abs() > scroll.y.abs() {
             let dx = if shift { scroll.y + scroll.x } else { scroll.x };
@@ -64,14 +67,14 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let pos_beats = d.position_beats();
     if d.follow && d.engine.shared.is_playing() {
         let px = x_of(pos_beats);
-        if px > full.right() - 40.0 || px < lane_x0 {
+        if px > lane_x1 - 40.0 || px < lane_x0 {
             d.view_beat = (pos_beats - 2.0).max(0.0);
         }
     }
     // to a place someone pointed out, or where the person one follows is
     if let Some(b) = d.show_beat.take() {
         let px = x_of(b);
-        if px > full.right() - 40.0 || px < lane_x0 {
+        if px > lane_x1 - 40.0 || px < lane_x0 {
             d.view_beat = (b - 2.0).max(0.0);
             ui.ctx().request_repaint();
         }
@@ -123,7 +126,8 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             lane_painter.rect_filled(r.rect, 0.0, pal::bg_deep().gamma_multiply(veil));
         }
     }
-    let (first, last) = (view_beat, beat_of(full.right()));
+    backdrop::over(&lane_painter, lanes, backdrop::Place::Arrangement);
+    let (first, last) = (view_beat, beat_of(lane_x1));
     let versions = d.project.versions();
     // bar lines (every 4th when zoomed far out), beats between them when there's room
     let bars: Vec<(i64, f64)> = tempo.bar_lines(first, last).collect();
@@ -197,7 +201,11 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             let ink_c = rc.ink.gamma_multiply(fade);
             let col = ink_c;
             let surf = |x: Color32| if selected { crate::ui::color::blend(x, pal::text(), 0.2) } else { x };
+            if selected {
+                backdrop::glow(&lane_painter, Glows::Selected, r, round(r), rc.ink);
+            }
             lane_painter.rect_filled(r, round(r), surf(rc.body).gamma_multiply(crate::ui::color::BODY_ALPHA * fade));
+            backdrop::surface(&lane_painter, "clip", r, round(r));
             let head = Rect::from_min_size(r.min, vec2(r.width(), 14.0f32.min(r.height())));
             let scrim = surf(rc.scrim).gamma_multiply(fade);
             lane_painter.rect_filled(head, egui::CornerRadius { nw: round(r) as u8, ne: round(r) as u8, sw: 0, se: 0 }, scrim);
@@ -801,6 +809,11 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     super::stems::open_clip(app, cid);
                     return;
                 }
+                if ui.button("Audikus…").hint("Rebuild the clip out of another sound's waveform").clicked() {
+                    ui.close();
+                    super::audikus::open_clip(d, cid);
+                    return;
+                }
                 if ui.button("Load into a new sampler track").clicked() {
                     if let Some((_, c)) = d.project.clip(cid) {
                         if let ClipData::Audio(a) = &c.data {
@@ -926,7 +939,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         let beat = snap_beat(beat_of(p.x), app.daw.snap).max(0.0);
         let tid = row_at(p.y);
         let is_inst = tid.and_then(|t| app.daw.project.track(t)).map(|t| t.kind == TrackKind::Instrument).unwrap_or(false);
-        if is_inst && p.x < lanes.left() + 0.0 {
+        if is_inst && !lanes.x_range().contains(p.x) {
             continue;
         }
         if is_inst {
@@ -1003,7 +1016,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     if rr.dragged() || (d.clip_drag.is_some() && resp.dragged()) {
         if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
             let dt = ui.input(|i| i.stable_dt).min(0.1);
-            if edge_scroll(&mut d.view_beat, ppb, p.x, lane_x0, full.right(), dt) {
+            if edge_scroll(&mut d.view_beat, ppb, p.x, lane_x0, lane_x1, dt) {
                 ui.ctx().request_repaint();
             }
         }
@@ -1015,7 +1028,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let mut jump = None;
     for m in &d.project.markers {
         let x = x_of(m.beat);
-        if x < lane_x0 - 80.0 || x > full.right() {
+        if x < lane_x0 - 80.0 || x > lane_x1 {
             continue;
         }
         // a pennant in the label-object colours (the clip body treatment of the marker hue)
@@ -1094,7 +1107,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         if o.here.playing {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
         }
-        if x >= lane_x0 && x <= full.right() {
+        if x >= lane_x0 && x <= lane_x1 {
             painter.line_segment([pos2(x, full.top()), pos2(x, full.bottom())], Stroke::new(lw(1.0), o.color.gamma_multiply(if o.here.playing { 0.9 } else { 0.5 })));
             let g = painter.layout_no_wrap(o.name.clone(), fid(9.0), crate::ui::color::polarity_text(o.color));
             let tag = Rect::from_min_size(pos2(x, full.top()), g.size() + vec2(6.0, 2.0));
@@ -1111,7 +1124,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         for (w, a) in [(8.0, 0.08), (4.0, 0.18)] {
             painter.line_segment([pos2(px, full.top()), pos2(px, full.bottom())], Stroke::new(w, c.gamma_multiply(a)));
         }
-        painter.line_segment([pos2(px, full.top()), pos2(px, full.bottom())], Stroke::new(lw(2.0), c));
+        backdrop::playhead(&painter, px, full.y_range(), Stroke::new(lw(2.0), c));
         if rec {
             let t = ui.input(|i| i.time);
             if (t * 2.0) as i64 % 2 == 0 {
@@ -1132,7 +1145,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     if !auto_rows.is_empty() {
         let below = Rect::from_min_max(pos2(full.left(), lanes.top()), full.max);
         let view = super::automation::LaneView { view_beat, px_per_beat: ppb, snap: app.daw.snap, own_wheel: false, veil };
-        automation_rows(&mut app.daw, ui, &auto_rows, below, lane_x0, view);
+        automation_rows(&mut app.daw, ui, &auto_rows, below, head_x, lane_x0, view);
     }
 }
 
@@ -1196,9 +1209,9 @@ pub fn ghost(d: &crate::daw::DawState, p: &egui::Painter, env: Rect, track: u64,
     }
 }
 
-/// The automation rows under the tracks: each lane's header in the header column (from
-/// `area.left()` to `lane_x0`) and its envelope right of it, clipped to `area`.
-fn automation_rows(d: &mut crate::daw::DawState, ui: &mut Ui, auto_rows: &[AutoRow], area: Rect, lane_x0: f32, view: super::automation::LaneView) {
+/// The automation rows under the tracks: each lane's header in the header column (at
+/// `head_x`) and its envelope in the lanes, which start at `lane_x0`, clipped to `area`.
+fn automation_rows(d: &mut crate::daw::DawState, ui: &mut Ui, auto_rows: &[AutoRow], area: Rect, head_x: f32, lane_x0: f32, view: super::automation::LaneView) {
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(area));
     c.set_clip_rect(area.intersect(ui.clip_rect()));
     let mut delete = None;
@@ -1207,10 +1220,10 @@ fn automation_rows(d: &mut crate::daw::DawState, ui: &mut Ui, auto_rows: &[AutoR
             continue;
         }
         let indent = row.depth as f32 * INDENT;
-        let header = Rect::from_min_max(pos2(area.left() + indent + 14.0, row.rect.top() + 1.0), pos2(lane_x0 - 2.0, row.rect.bottom() - 1.0));
+        let header = Rect::from_min_max(pos2(head_x + indent + 14.0, row.rect.top() + 1.0), pos2(head_x + HEADER_W - 2.0, row.rect.bottom() - 1.0));
         // a thin line in the track's colour ties the lanes to their track
         let col = d.project.track(row.track).map(|t| track_color(t.color)).unwrap_or(pal::accent());
-        c.painter().rect_filled(Rect::from_min_size(pos2(area.left() + indent + 6.0, row.rect.top()), vec2(3.0, row.rect.height())), cr(1.0), col.gamma_multiply(0.6));
+        c.painter().rect_filled(Rect::from_min_size(pos2(head_x + indent + 6.0, row.rect.top()), vec2(3.0, row.rect.height())), cr(1.0), col.gamma_multiply(0.6));
         match row.lane {
             Some(lid) => {
                 let env = Rect::from_min_max(pos2(lane_x0, row.rect.top() + 1.0), pos2(row.rect.right(), row.rect.bottom() - 1.0));
@@ -1621,9 +1634,9 @@ fn scene_lane(d: &mut crate::daw::DawState, ui: &mut Ui, rect: Rect, view_beat: 
 fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], content_bottom: f32, top: f32, tempo_h: f32, scene_h: f32) {
     let d = &mut app.daw;
     let p = ui.painter_at(headers);
-    p.rect_filled(headers, 0.0, pal::bg());
+    backdrop::beside(&p, headers, backdrop::Place::Arrangement, pal::bg());
     let corner = Rect::from_min_max(pos2(headers.left(), top), pos2(headers.right(), top + RULER_H));
-    ui.painter().rect_filled(Rect::from_min_max(corner.min, pos2(corner.right(), headers.top())), 0.0, pal::bg());
+    backdrop::beside(ui.painter(), Rect::from_min_max(corner.min, pos2(corner.right(), headers.top())), backdrop::Place::Arrangement, pal::bg());
     ui.painter().text(corner.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "TRACKS", fid(11.0), pal::accent());
     if tempo_h > 0.0 {
         ui.painter().text(pos2(corner.left() + 8.0, corner.bottom() + tempo_h * 0.5), Align2::LEFT_CENTER, "TEMPO", fid(10.0), pal::wave());
@@ -1676,7 +1689,8 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
         let col = track_color(t.color);
         let indent = depth as f32 * INDENT;
         let r = Rect::from_min_max(pos2(r.left() + indent, r.top()), r.max);
-        p.rect_filled(r.shrink(1.0), cr(3.0), if selected { pal::header_selected() } else if t.kind == TrackKind::Group { pal::header_group() } else { pal::header() });
+        p.rect_filled(r.shrink(1.0), cr(3.0), (if selected { pal::header_selected() } else if t.kind == TrackKind::Group { pal::header_group() } else { pal::header() }).gamma_multiply(card_solid()));
+        backdrop::surface(&p, "header", r.shrink(1.0), cr(3.0));
         p.rect_filled(Rect::from_min_size(r.min + vec2(1.0, 1.0), vec2(4.0, r.height() - 2.0)), cr(2.0), col);
         // the others in the session who are on it
         for (i, o) in others.iter().filter(|o| o.here.track == Some(*id)).enumerate() {
@@ -2063,7 +2077,7 @@ mod tests {
             let _ = ctx.run_ui(input, |ui| {
                 let area = Rect::from_min_max(pos2(0.0, 30.0), pos2(820.0, 200.0));
                 let under = ui.interact(area, ui.scope_id().with("lanes"), Sense::click_and_drag());
-                automation_rows(d, ui, &rows, area, HEADER_W, view);
+                automation_rows(d, ui, &rows, area, 0.0, HEADER_W, view);
                 *hit |= under.clicked() || under.drag_started();
             });
         };

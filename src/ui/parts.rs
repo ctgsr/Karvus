@@ -11,7 +11,7 @@
 
 use super::color;
 use super::theme::*;
-use egui::{pos2, vec2, Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind};
+use egui::{pos2, vec2, Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
 
 /// A knob's round part. Angles in radians, `zero` and `t` as positions (0..1) between `from`
 /// and `to`: the value runs from `zero` to `t`.
@@ -36,6 +36,8 @@ impl Knob {
         let (c, r) = (self.centre, self.radius);
         let pointer = Stroke::new(lw((r / 9.0).clamp(1.5, 2.5)), pal::knob_pointer());
         let (lo, hi) = (self.zero.min(self.t), self.zero.max(self.t));
+        // the further from its rest, the brighter
+        backdrop::glow(p, Glows::Knobs, Rect::from_center_size(c, Vec2::splat(r * 2.0)), r, self.value.gamma_multiply((hi - lo).sqrt().min(1.0)));
         match look {
             KnobLook::Arc => return false,
             KnobLook::Dial => {
@@ -117,6 +119,7 @@ pub fn meter(p: &Painter, look: MeterLook, bar: Rect, t: f32, at: impl Fn(f32) -
         return;
     }
     let y_of = |f: f32| bar.bottom() - f * bar.height();
+    backdrop::glow(p, Glows::Meters, Rect::from_min_max(pos2(bar.left(), y_of(t)), bar.max), 2.0, at(t));
     match look {
         MeterLook::Gradient => {
             let steps = 4u32;

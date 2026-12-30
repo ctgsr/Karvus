@@ -80,6 +80,18 @@ pub fn pick_files(d: rfd::AsyncFileDialog) -> Pending<Option<Vec<PathBuf>>> {
     Pending { fut: Box::pin(async move { f.await.map(|v| v.iter().map(|h| h.path().to_path_buf()).collect()) }) }
 }
 
+/// Pick one file (`None`: cancelled).
+pub fn pick_file(d: rfd::AsyncFileDialog) -> Pending<Option<PathBuf>> {
+    let f = d.pick_file();
+    Pending { fut: Box::pin(async move { f.await.map(|h| h.path().to_path_buf()) }) }
+}
+
+/// Where to save a file (`None`: cancelled).
+pub fn save_file(d: rfd::AsyncFileDialog) -> Pending<Option<PathBuf>> {
+    let f = d.save_file();
+    Pending { fut: Box::pin(async move { f.await.map(|h| h.path().to_path_buf()) }) }
+}
+
 /// Pick a folder (`None`: cancelled).
 pub fn pick_folder(d: rfd::AsyncFileDialog) -> Pending<Option<PathBuf>> {
     let f = d.pick_folder();

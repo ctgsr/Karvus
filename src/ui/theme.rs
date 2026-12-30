@@ -1,6 +1,6 @@
 //! Colours, fonts, shapes and the egui style. A `Theme` is the main colours (`Palette`) plus a
 //! `Look`: overrides of single colours, track colours, style (fonts, corners, knob shapes…) and a
-//! background picture. `Res` is a theme worked out: every colour of the `tokens!` table, unset
+//! background pictures, gradients, glow and a texture (drawn by `backdrop`). `Res` is a theme worked out: every colour of the `tokens!` table, unset
 //! ones derived from the main colours. Draw with `pal::name()` for colours, `fid` / `fmono` for
 //! painted text, `ts` for sizes, `lw` for line widths and `cr` for corner radii; those read the
 //! current theme (Settings > Appearance, the Theme window in `ui/themes.rs`).
@@ -9,7 +9,7 @@ use super::color;
 use egui::{Color32, CornerRadius, FontId, Stroke, Visuals};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
 
 pub mod backdrop;
@@ -119,7 +119,7 @@ pub enum Face {
 macro_rules! looks {
     ($(#[$m:meta])* $name:ident { $first:ident = $fl:literal, $($v:ident = $l:literal),* }) => {
         $(#[$m])*
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
         pub enum $name { #[default] $first, $($v),* }
         impl $name {
             pub const ALL: &'static [($name, &'static str)] = &[($name::$first, $fl), $(($name::$v, $l)),*];
@@ -131,6 +131,8 @@ looks!(FaderLook { Cap = "Cap", Round = "Round", Bar = "Bar", Slim = "Slim" });
 looks!(MeterLook { Gradient = "Gradient", Segments = "Segments", Solid = "Solid" });
 looks!(NoteLook { Flat = "Flat", Gloss = "Gloss", Outline = "Outline" });
 looks!(ClipLook { Quiet = "Quiet", Solid = "Solid", Outline = "Outline" });
+looks!(PictureFit { Fill = "Fill", Whole = "Whole picture", Stretch = "Stretch", Tile = "Tiles" });
+looks!(TextureKind { None = "None", Scanlines = "Scanlines", Grain = "Film grain", Paper = "Paper", Brushed = "Brushed metal", Dots = "Dots" });
 
 /// Everything about a theme that isn't a colour.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -160,6 +162,10 @@ pub struct Style {
     pub meter: MeterLook,
     pub note: NoteLook,
     pub clip: ClipLook,
+    /// How solid windows and menus, cards, and buttons are (1 = nothing shows through).
+    pub windows: f32,
+    pub cards: f32,
+    pub buttons: f32,
 }
 
 impl Default for Style {
@@ -183,11 +189,23 @@ impl Default for Style {
             meter: Default::default(),
             note: Default::default(),
             clip: Default::default(),
+            windows: 1.0,
+            cards: 1.0,
+            buttons: 1.0,
         }
     }
 }
 
 impl Style {
+    /// How solid things are, for the editor (as `rows`).
+    #[allow(clippy::type_complexity)]
+    pub fn solid_rows(&mut self) -> [(&'static str, &mut f32, std::ops::RangeInclusive<f32>, &'static str); 3] {
+        [
+            ("Windows and menus", &mut self.windows, 0.5..=1.0, "Less than 100 %: what is behind a window shows through"),
+            ("Cards", &mut self.cards, 0.0..=1.0, "Boxes inside panels, mixer strips, track names and devices: less shows the panel's picture or gradient through them"),
+            ("Buttons", &mut self.buttons, 0.1..=1.0, "Less shows what is behind buttons"),
+        ]
+    }
     /// The number settings for the editor: name, field, range, what it does.
     #[allow(clippy::type_complexity)]
     pub fn rows(&mut self) -> [(&'static str, &mut f32, std::ops::RangeInclusive<f32>, &'static str); 11] {
@@ -211,6 +229,9 @@ impl Style {
         for ((_, v, range, _), (_, d, _, _)) in self.rows().into_iter().zip(std.rows()) {
             *v = if v.is_finite() { v.clamp(*range.start(), *range.end()) } else { *d };
         }
+        for ((_, v, range, _), _) in self.solid_rows().into_iter().zip(0..) {
+            *v = if v.is_finite() { v.clamp(*range.start(), *range.end()) } else { 1.0 };
+        }
         for f in [&mut self.font, &mut self.mono] {
             if matches!(f, Face::File(n) if !files::is_asset(n)) {
                 *f = Face::Standard;
@@ -230,11 +251,149 @@ pub struct Picture {
     pub blur: f32,
     pub arrangement: bool,
     pub piano_roll: bool,
+    /// The other places it shows (ids of `backdrop::Place`).
+    pub more: BTreeSet<String>,
+    /// One picture across the whole window, each place showing its part of it.
+    pub spread: bool,
+    pub fit: PictureFit,
+    pub zoom: f32,
+    /// Which part shows when there is more than fits (0 = left / top, 1 = right / bottom).
+    pub x: f32,
+    pub y: f32,
+    /// Towards black and white, 0..1.
+    pub grey: f32,
+    /// Towards shades of a colour.
+    pub tint: Hex,
+    pub tint_amount: f32,
 }
 
 impl Default for Picture {
     fn default() -> Self {
-        Self { file: String::new(), dim: 0.75, blur: 0.0, arrangement: true, piano_roll: true }
+        Self { file: String::new(), dim: 0.75, blur: 0.0, arrangement: true, piano_roll: true, more: BTreeSet::new(), spread: false, fit: PictureFit::Fill, zoom: 1.0, x: 0.5, y: 0.5, grey: 0.0, tint: Hex([255, 140, 40, 255]), tint_amount: 0.0 }
+    }
+}
+
+impl Picture {
+    pub fn shows(&self, p: backdrop::Place) -> bool {
+        match p {
+            backdrop::Place::Arrangement => self.arrangement,
+            backdrop::Place::PianoRoll => self.piano_roll,
+            p => self.more.contains(p.id()),
+        }
+    }
+    pub fn show_in(&mut self, p: backdrop::Place, on: bool) {
+        match p {
+            backdrop::Place::Arrangement => self.arrangement = on,
+            backdrop::Place::PianoRoll => self.piano_roll = on,
+            p if on => _ = self.more.insert(p.id().into()),
+            p => _ = self.more.remove(p.id()),
+        }
+    }
+    fn sanitize(&mut self) {
+        let std = Picture::default();
+        let fix = |v: &mut f32, lo: f32, hi: f32, std: f32| *v = if v.is_finite() { v.clamp(lo, hi) } else { std };
+        fix(&mut self.dim, 0.0, 1.0, std.dim);
+        fix(&mut self.blur, 0.0, 30.0, std.blur);
+        fix(&mut self.zoom, 0.1, 5.0, std.zoom);
+        for v in [&mut self.x, &mut self.y] {
+            fix(v, 0.0, 1.0, 0.5);
+        }
+        for v in [&mut self.grey, &mut self.tint_amount] {
+            fix(v, 0.0, 1.0, 0.0);
+        }
+        self.more.retain(|id| backdrop::Place::ALL.iter().any(|p| p.id() == id));
+        if !files::is_asset(&self.file) || self.file.ends_with(".ttf") {
+            self.file.clear();
+        }
+    }
+}
+
+/// A second colour that a surface fades into, from its own.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Gradient {
+    pub on: bool,
+    pub to: Hex,
+    /// How far it gets there, 0..1.
+    pub amount: f32,
+    /// Degrees: 0 = to the right, 90 = down.
+    pub angle: f32,
+}
+
+impl Default for Gradient {
+    fn default() -> Self {
+        Self { on: false, to: Hex([120, 60, 220, 255]), amount: 0.5, angle: 90.0 }
+    }
+}
+
+/// What can glow: id (saved: keep stable) and name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glows {
+    Playhead,
+    Buttons,
+    Selected,
+    Meters,
+    Knobs,
+    Curves,
+}
+
+impl Glows {
+    pub const ALL: [Glows; 6] = [Glows::Playhead, Glows::Buttons, Glows::Selected, Glows::Meters, Glows::Knobs, Glows::Curves];
+    pub fn id(self) -> &'static str {
+        match self {
+            Glows::Playhead => "playhead",
+            Glows::Buttons => "buttons",
+            Glows::Selected => "selected",
+            Glows::Meters => "meters",
+            Glows::Knobs => "knobs",
+            Glows::Curves => "curves",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Glows::Playhead => "Playhead",
+            Glows::Buttons => "Buttons that are on",
+            Glows::Selected => "Selected clips and notes",
+            Glows::Meters => "Meters",
+            Glows::Knobs => "Knobs",
+            Glows::Curves => "Curves",
+        }
+    }
+}
+
+/// Light around things.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Glow {
+    /// 0 = none.
+    pub strength: f32,
+    /// How far it reaches, in points.
+    pub size: f32,
+    /// None: each thing in its own colour.
+    pub color: Option<Hex>,
+    /// The kinds of things without it (ids of `Glows`).
+    pub off: BTreeSet<String>,
+}
+
+impl Default for Glow {
+    fn default() -> Self {
+        Self { strength: 0.0, size: 12.0, color: None, off: BTreeSet::new() }
+    }
+}
+
+/// A fine pattern on the backgrounds, or over everything.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Texture {
+    pub kind: TextureKind,
+    pub strength: f32,
+    pub size: f32,
+    pub over: bool,
+}
+
+impl Default for Texture {
+    fn default() -> Self {
+        Self { kind: TextureKind::None, strength: 0.25, size: 1.0, over: false }
     }
 }
 
@@ -248,17 +407,33 @@ pub struct Look {
     pub tracks: Option<[[u8; 3]; TRACKS]>,
     pub style: Style,
     pub picture: Picture,
+    /// Pictures of single places (by `backdrop::Place::id`), instead of that one.
+    pub pictures: BTreeMap<String, Picture>,
+    /// By the id of a place or of one of `backdrop::SURFACES`.
+    pub gradients: BTreeMap<String, Gradient>,
+    pub glow: Glow,
+    pub texture: Texture,
 }
 
 impl Look {
     pub fn sanitize(&mut self) {
         self.style.sanitize();
-        let p = &mut self.picture;
-        p.dim = if p.dim.is_finite() { p.dim.clamp(0.0, 1.0) } else { 0.75 };
-        p.blur = if p.blur.is_finite() { p.blur.clamp(0.0, 30.0) } else { 0.0 };
-        if !files::is_asset(&p.file) {
-            p.file.clear();
-        }
+        self.picture.sanitize();
+        self.pictures.retain(|id, p| {
+            p.sanitize();
+            !p.file.is_empty() && backdrop::Place::ALL.iter().any(|p| p.id() == id)
+        });
+        let fix = |v: &mut f32, lo: f32, hi: f32, std: f32| *v = if v.is_finite() { v.clamp(lo, hi) } else { std };
+        self.gradients.retain(|id, g| {
+            fix(&mut g.amount, 0.0, 1.0, 0.5);
+            fix(&mut g.angle, 0.0, 360.0, 90.0);
+            backdrop::is_surface(id)
+        });
+        fix(&mut self.glow.strength, 0.0, 1.0, 0.0);
+        fix(&mut self.glow.size, 2.0, 40.0, 12.0);
+        self.glow.off.retain(|id| Glows::ALL.iter().any(|g| g.id() == id));
+        fix(&mut self.texture.strength, 0.0, 1.0, 0.25);
+        fix(&mut self.texture.size, 0.5, 4.0, 1.0);
     }
 }
 
@@ -453,6 +628,12 @@ pub struct Res {
     pub light: bool,
     pub style: Style,
     pub picture: Picture,
+    pub pictures: BTreeMap<String, Picture>,
+    pub gradients: BTreeMap<String, Gradient>,
+    pub glow: Glow,
+    pub texture: Texture,
+    /// The cards' colour when nothing shows through them.
+    card: Color32,
     colors: Vec<Color32>,
     tracks: [Color32; TRACKS],
 }
@@ -469,11 +650,13 @@ impl Res {
             Some(c) => c.map(rgb),
             None => ORDER.map(|k| color::track_hue_color(color::TRACK_HUES[k], !light)),
         };
-        let mut res = Res { p: t.palette, light, style: look.style, picture: look.picture, colors: Vec::with_capacity(Tok::ALL.len()), tracks };
+        let mut res = Res { p: t.palette, light, style: look.style, picture: look.picture, pictures: look.pictures, gradients: look.gradients, glow: look.glow, texture: look.texture, card: Color32::BLACK, colors: Vec::with_capacity(Tok::ALL.len()), tracks };
         for t in Tok::ALL {
             let c = look.colors.get(t.id()).map(|c| c.color()).unwrap_or_else(|| t.default(&res));
             res.colors.push(c);
         }
+        res.card = res.get(Tok::Card);
+        res.colors[Tok::Card as usize] = res.card.gamma_multiply(res.style.cards);
         res
     }
     pub fn get(&self, t: Tok) -> Color32 {
@@ -520,16 +703,16 @@ impl Res {
         let g = |t| self.get(t);
         let worst = |c: Color32, on: &[Color32]| on.iter().map(|b| color::contrast(c, *b)).fold(f64::MAX, f64::min);
         [
-            ("Text on panels", worst(g(Tok::Text), &[bg, raised, g(Tok::Card)]), 4.5),
-            ("Labels on panels", worst(g(Tok::Label), &[bg, raised, g(Tok::Card)]), 4.0),
-            ("Dim text on panels", worst(dim, &[bg, raised, g(Tok::Card)]), 3.0),
+            ("Text on panels", worst(g(Tok::Text), &[bg, raised, self.card]), 4.5),
+            ("Labels on panels", worst(g(Tok::Label), &[bg, raised, self.card]), 4.0),
+            ("Dim text on panels", worst(dim, &[bg, raised, self.card]), 3.0),
             ("Button text", worst(g(Tok::ButtonText), &[g(Tok::Button)]), 4.0),
             ("Main button text", worst(g(Tok::PrimaryText), &[g(Tok::Primary)]), 4.0),
             ("Chosen item text", worst(g(Tok::SelectedText), &[g(Tok::Selected)]), 4.0),
             ("Section titles", worst(g(Tok::Section), &[bg, raised]), 2.8),
             ("Ruler text", worst(g(Tok::RulerText), &[g(Tok::Ruler)]), 3.0),
             ("Key names", worst(g(Tok::KeyText), &[g(Tok::KeyWhite)]), 3.0),
-            ("Knob names", worst(g(Tok::KnobLabel), &[g(Tok::Card)]), 3.0),
+            ("Knob names", worst(g(Tok::KnobLabel), &[self.card]), 3.0),
         ]
         .into_iter()
         .filter(|(_, c, min)| c < min)
@@ -589,6 +772,18 @@ pub fn cr(radius: f32) -> f32 {
     radius * with(|r| r.style.corner) / 6.0
 }
 
+/// How solid mixer strips and devices are (cards painted by hand).
+pub fn card_solid() -> f32 {
+    with(|r| r.style.cards)
+}
+
+/// The current theme is shared by all tests of a run: one that changes it holds this.
+#[cfg(test)]
+pub fn test_lock() -> parking_lot::MutexGuard<'static, ()> {
+    static ONE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    ONE.lock()
+}
+
 /// Use `t` from now on and restyle egui with it.
 pub fn set(ctx: &egui::Context, t: &Theme) {
     let res = Arc::new(Res::new(t));
@@ -630,7 +825,7 @@ fn apply(ctx: &egui::Context, r: &Res) {
     let s = &r.style;
     let mut v = if r.light { Visuals::light() } else { Visuals::dark() };
     v.panel_fill = rgb(r.p.bg);
-    v.window_fill = rgb(r.p.bg_raised);
+    v.window_fill = rgb(r.p.bg_raised).gamma_multiply(s.windows);
     v.extreme_bg_color = g(Tok::Field);
     v.faint_bg_color = color::blend(rgb(r.p.bg), r.ink(), 0.03);
     v.selection.bg_fill = g(Tok::Selected);
@@ -646,8 +841,8 @@ fn apply(ctx: &egui::Context, r: &Res) {
     // buttons: hover and press follow the state rules in `ui::color` unless the theme sets them
     let outline = Stroke::new(s.outline, if s.outline > 0.0 { g(Tok::ButtonBorder) } else { Color32::TRANSPARENT });
     for (x, fill) in [(&mut w.inactive, g(Tok::Button)), (&mut w.hovered, g(Tok::ButtonHover)), (&mut w.active, g(Tok::ButtonPress)), (&mut w.open, g(Tok::ButtonPress))] {
-        x.weak_bg_fill = fill;
-        x.bg_fill = fill;
+        x.weak_bg_fill = fill.gamma_multiply(s.buttons);
+        x.bg_fill = x.weak_bg_fill;
         if s.outline > 0.0 {
             x.bg_stroke = outline;
         }
@@ -717,6 +912,27 @@ mod tests {
         assert_eq!(Hex::parse("#ff8000"), Some(Hex([255, 128, 0, 255])));
         assert_eq!(Hex::parse("ff800040").map(|h| h.text()), Some("#ff800040".into()));
         assert_eq!((Hex::parse("#é1234"), Hex::parse("#12"), Hex::parse("#gg0000")), (None, None, None));
+    }
+
+    /// Themes from before pictures in other places, gradients, glow and textures look as they
+    /// did, and wild values of those are put right too.
+    #[test]
+    fn older_and_wild_looks() {
+        let l: Look = serde_json::from_str(r#"{"picture": {"dim": 0.5, "piano_roll": false}}"#).unwrap();
+        assert!(l.picture.arrangement && !l.picture.piano_roll && l.picture.more.is_empty() && l.picture.fit == PictureFit::Fill);
+        assert!(l.pictures.is_empty() && l.gradients.is_empty() && l.glow.strength == 0.0 && l.texture.kind == TextureKind::None);
+        assert_eq!((l.style.windows, l.style.cards, l.style.buttons), (1.0, 1.0, 1.0));
+        let mut l = Look::default();
+        l.style.windows = 0.0;
+        l.pictures.insert("mixer".into(), Picture { file: "../x.png".into(), ..Default::default() });
+        l.gradients.insert("nowhere".into(), Gradient::default());
+        l.gradients.insert("button".into(), Gradient { amount: f32::NAN, angle: 1e9, ..Default::default() });
+        (l.glow.strength, l.glow.size, l.texture.size) = (9.0, f32::INFINITY, 0.0);
+        l.picture.more.insert("moon".into());
+        l.sanitize();
+        assert!(l.pictures.is_empty() && l.picture.more.is_empty() && l.gradients.len() == 1);
+        assert_eq!((l.gradients["button"].amount, l.gradients["button"].angle), (0.5, 360.0));
+        assert_eq!((l.glow.strength, l.glow.size, l.texture.size, l.style.windows), (1.0, 12.0, 0.5, 0.5));
     }
 
     /// The shades of the "Karvus" theme come out as they were drawn, and light themes flip them.

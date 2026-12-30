@@ -6,7 +6,7 @@ use crate::ui::HintExt as _;
 use crate::ui::theme::*;
 use crate::app::App;
 use crate::daw::project::InstKind;
-use crate::ui::widgets::{move_item, Reorder};
+use crate::ui::widgets::Reorder;
 use egui::{vec2, Color32, RichText, Sense, Ui};
 
 /// Width of a device card: built-ins with card layouts are wider.
@@ -160,16 +160,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     });
     match act {
         Some(Act::Remove(id)) => app.daw.remove_fx(track, id),
-        Some(Act::Move(from, to)) => {
-            let list = match track {
-                Some(t) => app.daw.project.track_mut(t).map(|t| &mut t.fx),
-                None => Some(&mut app.daw.project.master_fx),
-            };
-            if let Some(list) = list {
-                move_item(list, from, to);
-                app.daw.snap_dirty = true;
-            }
-        }
+        Some(Act::Move(from, to)) => app.daw.move_fx(crate::daw::ChainAt::Track(track), from, to),
         Some(Act::ShowInstrument) => app.daw.show(crate::daw::Win::Instrument),
         Some(Act::Add(r)) => app.daw.add_fx(track, &r),
         None => {}
@@ -178,7 +169,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
 
 /// One device: a fixed-size card with a coloured top edge.
 fn device_frame(ui: &mut Ui, w: f32, h: f32, edge: Color32, add: impl FnOnce(&mut Ui)) {
-    let r = egui::Frame::new().fill(pal::bg_raised()).corner_radius(cr(4.0)).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+    let r = egui::Frame::new().fill(pal::bg_raised().gamma_multiply(card_solid())).corner_radius(cr(4.0)).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
         ui.set_width(w);
         ui.set_height(h - 14.0);
         ui.vertical(|ui| add(ui));
