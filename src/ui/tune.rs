@@ -364,6 +364,11 @@ pub fn pitch_params_ui(ui: &mut Ui, p: &mut crate::dsp::pitch::PitchParams, id: 
             ui.add(egui::Slider::new(&mut p.formant_shift, -24.0..=24.0).text("Formant shift").suffix(" st"));
             rb_ui(ui, &mut p.stretch.rb, id);
         }
+        PitchAlgo::Signalsmith => {
+            ui.checkbox(&mut p.preserve_formants, "Preserve formants");
+            ui.add(egui::Slider::new(&mut p.formant_shift, -24.0..=24.0).text("Formant shift").suffix(" st"));
+        }
+        PitchAlgo::Bungee => {}
         PitchAlgo::Harmonic | PitchAlgo::ZeroPadded => {
             ui.checkbox(&mut p.preserve_formants, "Preserve formants (no chipmunk)");
         }
@@ -447,6 +452,7 @@ pub fn stretch_params_ui(ui: &mut Ui, p: &mut crate::dsp::stretch::StretchParams
             ui.label(RichText::new("Bigger FFT = smoother, more smeared. Use 8192+ for pads.").small().color(pal::text_dim()));
         }
         StretchAlgo::RubberBand => rb_ui(ui, &mut p.rb, id),
+        StretchAlgo::Signalsmith | StretchAlgo::Bungee => {}
         StretchAlgo::Cyclic => {
             ui.add(egui::Slider::new(&mut p.window_ms, 5.0..=300.0).text("Cycle").suffix(" ms").logarithmic(true)).hint("Short cycles buzz, long ones stutter");
         }

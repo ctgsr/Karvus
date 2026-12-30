@@ -155,6 +155,8 @@ pub struct PluginBrowser {
     pub extra_dir: String,
     pub inst_kind: KindFilter,
     pub fx_kind: KindFilter,
+    /// Only effects of this kind ("Voice", "Space"…).
+    pub fx_group: Option<&'static str>,
     pub favorites_only: bool,
     pub highlight: usize,
     /// Formats left out of the list.
@@ -398,6 +400,7 @@ impl App {
                 extra_dir: String::new(),
                 inst_kind: KindFilter::Instruments,
                 fx_kind: KindFilter::Effects,
+                fx_group: None,
                 favorites_only: false,
                 highlight: 0,
                 hidden: crate::settings::get().hidden_formats.into_iter().collect(),
@@ -437,6 +440,11 @@ impl App {
         app.apply_debug();
         // ... with "About", the About window
         app.about_open = std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("about")).unwrap_or(false);
+        // ... with "Plugins", the browser on its list of effects
+        if std::env::var("KARVUS_WINDOWS").is_ok_and(|w| w.split(',').any(|x| x.trim().eq_ignore_ascii_case("plugins"))) {
+            app.daw.browser_tab = crate::daw::BrowserTab::Plugins;
+            cc.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("browser_plugin_mode"), false));
+        }
         // ... with "Themes", the Theme window; KARVUS_THEME=NAME uses a built-in theme
         app.themes.open = std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("themes")).unwrap_or(false);
         if let Some(t) = std::env::var("KARVUS_THEME").ok().and_then(|n| ui::theme::presets::find(&n)) {

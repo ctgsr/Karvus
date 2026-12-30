@@ -10,7 +10,8 @@
 
 use super::{Cx, Desc, Dsp};
 use crate::dsp::effects::{biquad_coeffs, lin, log, toggle, ParamDesc};
-use crate::dsp::rt::{hadamard8, sane, Biquad, DelayLine, EnvFollower, Rest, Smoother};
+use crate::dsp::rt::tank::Stage;
+use crate::dsp::rt::{sane, Biquad, DelayLine, EnvFollower, Rest, Smoother};
 use crate::plugins::MidiEvent;
 
 const P: &[ParamDesc] = &[
@@ -71,47 +72,6 @@ const ROT8: [(f32, f32); 8] = {
 const IN_SIGNS: [f32; 8] = [1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0];
 const OUT_L: [f32; 8] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0];
 const OUT_R: [f32; 8] = [1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0];
-
-struct Stage {
-    lines: [DelayLine; 8],
-    /// Each line's share of the stage span (fixed pseudo-random).
-    frac: [f32; 8],
-    flip: [f32; 8],
-}
-
-impl Stage {
-    fn new(seed: u32, max: usize) -> Self {
-        let mut h = seed.wrapping_mul(2654435761);
-        let mut rnd = || {
-            h ^= h << 13;
-            h ^= h >> 17;
-            h ^= h << 5;
-            (h >> 8) as f32 / (1u32 << 24) as f32
-        };
-        let mut frac = [0.0; 8];
-        let mut flip = [1.0; 8];
-        for i in 0..8 {
-            frac[i] = (i as f32 + 0.15 + 0.7 * rnd()) / 8.0;
-            flip[i] = if rnd() < 0.5 { -1.0 } else { 1.0 };
-        }
-        let mut lines: [DelayLine; 8] = Default::default();
-        for l in lines.iter_mut() {
-            l.resize(max);
-        }
-        Self { lines, frac, flip }
-    }
-    #[inline]
-    fn run(&mut self, x: &mut [f32; 8], span: f32) {
-        for i in 0..8 {
-            self.lines[i].write(x[i]);
-            x[i] = self.lines[i].read((self.frac[i] * span).max(1.0));
-        }
-        hadamard8(x);
-        for i in 0..8 {
-            x[i] *= self.flip[i];
-        }
-    }
-}
 
 #[derive(Default)]
 struct Reverb {

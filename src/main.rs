@@ -172,6 +172,8 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
                     "psola" => dsp::pitch::PitchAlgo::Psola,
                     "freqshift" => dsp::pitch::PitchAlgo::FrequencyShift,
                     "rubberband" | "rb" => dsp::pitch::PitchAlgo::RubberBand,
+                    "signalsmith" => dsp::pitch::PitchAlgo::Signalsmith,
+                    "bungee" => dsp::pitch::PitchAlgo::Bungee,
                     "harmonic" => dsp::pitch::PitchAlgo::Harmonic,
                     "zeropad" => dsp::pitch::PitchAlgo::ZeroPadded,
                     _ => dsp::pitch::PitchAlgo::Spectral,

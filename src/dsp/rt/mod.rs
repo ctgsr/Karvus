@@ -1,6 +1,16 @@
 //! Streaming DSP building blocks for the built-in devices (audio thread: no allocation
 //! after construction / `reset`).
 
+pub mod cloud;
+pub mod limit;
+pub mod ring;
+pub mod shift;
+pub mod split;
+pub mod stft;
+pub mod tank;
+pub mod track;
+pub mod wear;
+
 /// One-pole smoothing towards a target, for parameters that would click if they jumped.
 #[derive(Clone, Copy, Debug)]
 pub struct Smoother {
@@ -123,6 +133,9 @@ impl Default for Biquad {
 }
 
 impl Biquad {
+    pub fn new(c: Coeffs) -> Self {
+        Self { c, z1: 0.0, z2: 0.0 }
+    }
     pub fn clear(&mut self) {
         self.z1 = 0.0;
         self.z2 = 0.0;

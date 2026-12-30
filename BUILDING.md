@@ -7,7 +7,7 @@ older.
 To **build** Karvus you need:
 
 - Rust (with rustup)
-- a C and C++ compiler (the WORLD vocoder and the JSFX engine in `third_party/ysfx` are compiled from source)
+- a C and C++20 compiler (the WORLD vocoder, the JSFX engine in `third_party/ysfx` and Signalsmith Stretch and Bungee in `third_party` are compiled from source)
 - on Linux: `pkg-config`, the ALSA headers (audio and MIDI input) and the JACK headers (`jack.pc`: only checked for, nothing is linked; build with `--no-default-features` to leave the JACK backend out)
 
 To **run** it, you can also install:

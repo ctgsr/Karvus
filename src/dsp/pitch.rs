@@ -39,14 +39,18 @@ pub enum PitchAlgo {
     LiveGrains,
     /// Voice, pitched while it plays: source + filter.
     LiveFilter,
+    /// Signalsmith Stretch: smooth, with formants.
+    Signalsmith,
+    /// Bungee: quick.
+    Bungee,
 }
 
 impl PitchAlgo {
-    pub const ALL: [PitchAlgo; 14] = [
+    pub const ALL: [PitchAlgo; 16] = [
         PitchAlgo::Resample, PitchAlgo::StretchResample, PitchAlgo::Psola, PitchAlgo::Spectral,
         PitchAlgo::FrequencyShift, PitchAlgo::RubberBand, PitchAlgo::Harmonic, PitchAlgo::ZeroPadded,
         PitchAlgo::VoiceWorld, PitchAlgo::VoiceHarmonics, PitchAlgo::VoiceFilter, PitchAlgo::VoiceClear,
-        PitchAlgo::LiveGrains, PitchAlgo::LiveFilter,
+        PitchAlgo::LiveGrains, PitchAlgo::LiveFilter, PitchAlgo::Signalsmith, PitchAlgo::Bungee,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -64,6 +68,8 @@ impl PitchAlgo {
             PitchAlgo::VoiceClear => "Voice: keep consonants (Rubber Band)",
             PitchAlgo::LiveGrains => "Live voice: grains",
             PitchAlgo::LiveFilter => "Live voice: source + filter",
+            PitchAlgo::Signalsmith => "Signalsmith (smooth, +formants)",
+            PitchAlgo::Bungee => "Bungee (quick, anything)",
         }
     }
     pub fn from_index(i: usize) -> Self {
@@ -157,6 +163,11 @@ pub fn rb_opts(p: &PitchParams) -> crate::dsp::rubberband::RbOptions {
     o
 }
 
+/// What Signalsmith does with the formants.
+pub fn formants(p: &PitchParams) -> crate::dsp::signalsmith::Formants {
+    crate::dsp::signalsmith::Formants { keep: p.preserve_formants || p.formant_shift != 0.0, by: 2f32.powf(p.formant_shift / 12.0) }
+}
+
 /// Time-varying shift; `ratio_at(sample_pos)` gives the frequency ratio at an input position.
 pub fn shift_curve(buf: &AudioBuf, ratio_at: &(dyn Fn(usize) -> f64 + Sync), p: &PitchParams) -> AudioBuf {
     match p.algo {
@@ -183,6 +194,8 @@ pub fn shift_curve(buf: &AudioBuf, ratio_at: &(dyn Fn(usize) -> f64 + Sync), p: 
         PitchAlgo::Spectral => super::memo::map(buf, |c| {
             spectral_shift(c, p.fft_size, ratio_at, p.preserve_formants, p.formant_shift)
         }),
+        PitchAlgo::Signalsmith => crate::dsp::signalsmith::process(buf, 1.0, ratio_at, formants(p)),
+        PitchAlgo::Bungee => crate::dsp::bungee::process(buf, 1.0, ratio_at),
         PitchAlgo::RubberBand => crate::dsp::rubberband::pitch_curve(buf, ratio_at, &rb_opts(p)),
         PitchAlgo::Harmonic => super::memo::map(buf, |c| super::harmonic::harmonic_shift(c, buf.sample_rate, ratio_at, p.preserve_formants)),
         PitchAlgo::ZeroPadded => super::memo::map(buf, |c| super::harmonic::zeropad_shift(c, buf.sample_rate, ratio_at, p.preserve_formants)),

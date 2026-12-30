@@ -8,29 +8,54 @@
 
 pub mod amp;
 pub mod analysis;
+pub mod autotune;
+pub mod bandecho;
 pub mod character;
+pub mod cleanshift;
+pub mod colour;
 pub mod comp;
 pub mod delay;
+pub mod dynamics;
+pub mod echoes;
 pub mod eq;
+#[cfg(test)]
+mod everyone;
 pub mod filter;
+pub mod fine;
 pub mod fl;
 pub mod gate;
 pub mod glitch;
+pub mod grains;
 pub mod graph;
 pub mod limiter;
+pub mod loud;
+pub mod rooms;
+pub mod spring;
 pub mod meters;
 pub mod mixtools;
 pub mod midiout;
 pub mod sfplayer;
 pub mod modal;
 pub mod modfx;
+pub mod motion;
+pub mod partials;
+pub mod weird;
 pub mod pcm;
 pub mod ott;
 pub mod repeat;
 pub mod reverb;
+pub mod speech;
 pub mod synth;
+pub mod thicken;
+pub mod tones;
 pub mod utility;
 pub mod voice;
+mod each;
+mod shapes;
+pub mod tape;
+pub mod dirt;
+pub mod pedals;
+pub mod ruin;
 pub mod waverom;
 
 use super::{Format, MidiEvent, ParamInfo, Plugin, PluginRef, Transport};
@@ -61,10 +86,20 @@ pub struct Desc {
 /// Every built-in device, in picker order.
 pub static ALL: &[&Desc] = &[
     &eq::DESC, &comp::DESC, &character::GLUE, &character::OPTO, &character::FET, &character::VARIMU, &limiter::DESC, &gate::DESC, &filter::DESC, &utility::DESC, &graph::DESC, &ott::DESC, &mixtools::BALANCER, &mixtools::WIDENER,
+    &dynamics::MULTI, &dynamics::DYNEQ, &dynamics::PUNCH, &dynamics::DRUM, &dynamics::PUMP, &loud::CLIP, &loud::MAXI, &loud::MASTER, &loud::AUTO, &fine::TAMER,
+    &colour::AIR, &colour::SUB, &colour::BASS, &colour::ISO, &colour::TILT, &colour::GRAPHIC, &colour::IMAGE,
     &reverb::DESC, &delay::DESC, &mixtools::REVERSE,
-    &modfx::CHORUS, &modfx::FLANGER, &modfx::PHASER, &modfx::TREMOLO, &modfx::AUTOPAN,
+    &rooms::PLATE, &rooms::HALL, &rooms::ROOM, &rooms::HYBRID, &rooms::GATED, &rooms::SHIMMER, &rooms::PAD, &rooms::CLOUD, &spring::SPRING,
+    &echoes::TAPE, &echoes::MULTI, &echoes::PITCH, &echoes::FLOATY, &echoes::TWO, &grains::GRAIN, &grains::CRYSTAL, &bandecho::BAND, &bandecho::SPEC, &fine::COMP,
+    &modfx::CHORUS, &modfx::FLANGER, &modfx::PHASER, &modfx::TREMOLO, &modfx::AUTOPAN, &dynamics::CURVE,
+    &motion::ROTARY, &motion::ENSEMBLE, &motion::VIBE, &motion::ENDLESS, &motion::BOTH, &motion::WAH, &motion::PLUCK, &motion::TRANCE,
     &repeat::REPEAT, &repeat::TAPESTOP, &glitch::CRUSH, &pcm::DESC, &glitch::DISTORTION, &amp::DESC, &glitch::RINGMOD, &glitch::FREQSHIFT,
+    &motion::RANDOM, &weird::CLOUD, &weird::CROSS, &weird::COMB, &weird::TRACKING, &weird::REDRAW, &weird::GLITCH, &weird::DISPERSE, &partials::BODY, &partials::FREEZE, &partials::MANGLE, &partials::RESO,
+    &autotune::AUTOTUNE, &autotune::HARMONIZER, &cleanshift::DESC, &thicken::OCTAVER, &thicken::UNISON, &thicken::DOUBLER,
+    &speech::DEESSER, &speech::LEVELER, &speech::DENOISER, &speech::WHISPER, &autotune::CRACK, &tones::VOWEL, &tones::RESONATOR, &speech::PHONE,
     &voice::PITCH, &voice::ROBOT, &voice::VOCODER,
+    &tape::TAPE, &tape::DECK, &tape::DISC, &ruin::EROSION, &ruin::MP3, &ruin::RATE, &ruin::LAYER,
+    &dirt::TUBE, &dirt::DESK, &dirt::SAT, &dirt::THREE, &dirt::BANDS, &loud::WAR, &pedals::PEDAL, &pedals::FUZZ, &pedals::NEURON, &pedals::CRISP,
     &analysis::SPECTRUM, &analysis::OSCILLOSCOPE, &analysis::TUNER, &meters::LOUDNESS, &meters::CORRELATION,
     &waverom::DESC, &modal::DESC, &sfplayer::DESC, &midiout::DESC,
 ];
@@ -110,9 +145,10 @@ pub trait Dsp: Send {
 /// `Dsp` needs, worked out from the data.
 fn prepare(id: &str, data: &[u8], sr: f32) -> Option<Box<dyn Any + Send>> {
     match id {
-        "karvus.amp" => amp::prepare(data, sr),
+        "karvus.amp" | "karvus.hybridroom" => amp::prepare(data, sr),
         midiout::ID => midiout::prepare(data),
         sfplayer::ID => sfplayer::prepare(data),
+        speech::DENOISER_ID => speech::prepare_noise(data),
         _ => None,
     }
 }
@@ -161,7 +197,7 @@ pub struct Shared {
 }
 
 impl Shared {
-    fn new(desc: &'static Desc) -> Self {
+    pub(crate) fn new(desc: &'static Desc) -> Self {
         Self {
             desc,
             vals: desc.params.iter().map(|p| AtomicU32::new(p.default.to_bits())).collect(),
@@ -217,7 +253,7 @@ impl Shared {
     }
     /// Whether the graph changed since the last call (its latency may have).
     pub fn take_changed(&self) -> bool {
-        self.changed.swap(false, Ordering::Relaxed)
+        self.graph.is_some() && self.changed.swap(false, Ordering::Relaxed)
     }
     /// The effects inside an Effect Graph.
     pub fn inner(&self) -> Vec<super::SharedPlugin> {
@@ -231,6 +267,18 @@ impl Shared {
     pub fn collect(&self) {
         let old = self.mail.try_lock().filter(|m| !m.new).and_then(|mut m| m.thing.take());
         drop(old);
+        if self.desc.id == speech::DENOISER_ID {
+            // once Learn is off again (a call later: the audio thread may be in the middle of it)
+            let on = self.get(speech::NOISE_LEARN) > 0.5;
+            if self.changed.swap(on, Ordering::Relaxed) && !on && let Some(s) = &self.scope {
+                let mut noise = [0.0; speech::NOISE_BANDS];
+                s.read(&mut noise);
+                if noise.iter().any(|v| *v != 0.0) {
+                    self.set_data(speech::noise_data(&noise));
+                    self.set(speech::NOISE_FROM, 1.0);
+                }
+            }
+        }
     }
     /// The device's data block (UI thread, like `set_data`).
     pub fn data(&self) -> Arc<Vec<u8>> {
@@ -396,7 +444,17 @@ pub struct BuiltinPlugin {
 /// Devices with a sidechain input: the key drives their detector (Compressor, Gate) or
 /// replaces the carrier (Vocoder).
 pub fn takes_sidechain(id: &str) -> bool {
-    matches!(id, "karvus.compressor" | "karvus.glue" | "karvus.opto" | "karvus.fet" | "karvus.varimu" | "karvus.gate" | "karvus.vocoder" | "karvus.clampdown" | "karvus.pressbox" | "karvus.carrier")
+    matches!(id, "karvus.compressor" | "karvus.glue" | "karvus.opto" | "karvus.fet" | "karvus.varimu" | "karvus.gate" | "karvus.vocoder" | "karvus.clampdown" | "karvus.pressbox" | "karvus.carrier" | "karvus.multiband" | "karvus.dyneq" | "karvus.spectralcomp" | "karvus.crossmod") || follows_notes(id)
+}
+
+/// Effects that play the notes of a track: their own, or the one their sidechain names.
+pub fn follows_notes(id: &str) -> bool {
+    matches!(id, "karvus.autotune" | "karvus.harmonizer" | "karvus.resonator" | dynamics::PUMPER_ID | grains::CRYSTAL_ID | motion::PLUCK_ID | partials::RESO_ID | weird::NOTE_GLITCH_ID)
+}
+
+/// Effects that are given notes.
+pub fn takes_notes(id: &str) -> bool {
+    id == graph::ID || follows_notes(id)
 }
 
 impl BuiltinPlugin {
@@ -615,13 +673,49 @@ pub(crate) mod tests {
 
     /// Render `input` through device `id` with the given plain parameter values.
     pub fn render(id: &str, set: &[(&str, f32)], input: &AudioBuf) -> AudioBuf {
+        render_with(id, set, input, &[])
+    }
+
+    /// `render`, with these notes.
+    pub fn render_with(id: &str, set: &[(&str, f32)], input: &AudioBuf, events: &[MidiEvent]) -> AudioBuf {
         let mut p = create(id, input.sample_rate as f64).unwrap();
         let sh = p.builtin_shared().unwrap();
         for (name, v) in set {
             let i = sh.desc.params.iter().position(|d| d.name == *name).unwrap_or_else(|| panic!("no param {name}"));
             sh.set(i, *v);
         }
-        p.process(input, 0.0).unwrap()
+        let events: Vec<_> = events.iter().map(|e| (e.offset as usize, *e)).collect();
+        p.process_with_events(input, 0.0, &events).unwrap()
+    }
+
+    /// The Denoiser keeps the noise it heard while Learn was on, and saves it.
+    #[test]
+    fn learned_noise_is_kept() {
+        let mut p = create(speech::DENOISER_ID, 48_000.0).unwrap();
+        let sh = p.builtin_shared().unwrap();
+        let mut noise = AudioBuf::new(2, 48_000, 48_000);
+        let mut r = crate::dsp::rt::Noise::default();
+        for i in 0..48_000 {
+            let v = r.next() * 0.02;
+            noise.channels[0][i] = v;
+            noise.channels[1][i] = v;
+        }
+        let quiet = |p: &mut dyn Plugin, x: &AudioBuf| rms(&p.process(x, 0.0).unwrap().channels[0][24_000..]);
+        sh.collect();
+        assert_eq!(sh.get(speech::NOISE_FROM), 0.0);
+        sh.set(speech::NOISE_LEARN, 1.0);
+        let _ = p.process(&noise, 0.0).unwrap();
+        sh.collect();
+        sh.set(speech::NOISE_LEARN, 0.0);
+        sh.collect();
+        assert_eq!(sh.get(speech::NOISE_FROM), 1.0);
+        let after = quiet(&mut *p, &noise);
+        assert!(after < rms(&noise.channels[0]) * 0.5, "{after}");
+        let state = p.save_state().unwrap();
+        let mut q = create(speech::DENOISER_ID, 48_000.0).unwrap();
+        assert!(q.load_state(&state));
+        let again = quiet(&mut *q, &noise);
+        assert!((again / after - 1.0).abs() < 0.05, "{again} {after}");
     }
 
     /// Like `render`, with the song playing at `bpm` from beat 0 (the transport advances

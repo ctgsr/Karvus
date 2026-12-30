@@ -102,10 +102,11 @@ pub enum SParam {
     RingAmount,
     WarpDrive,
     Formant,
+    WaveAmount,
 }
 
 impl SParam {
-    pub const ALL: [SParam; 21] = [
+    pub const ALL: [SParam; 22] = [
         SParam::Volume,
         SParam::Pan,
         SParam::Pitch,
@@ -127,8 +128,9 @@ impl SParam {
         SParam::RingAmount,
         SParam::WarpDrive,
         SParam::Formant,
+        SParam::WaveAmount,
     ];
-    pub const COUNT: usize = 21;
+    pub const COUNT: usize = 22;
 
     pub fn of(i: u8) -> Option<SParam> {
         Self::ALL.get(i as usize).copied()
@@ -159,6 +161,7 @@ impl SParam {
             SParam::RingAmount => "Ring mod mix",
             SParam::WarpDrive => "Note distortion",
             SParam::Formant => "Formant (live voices)",
+            SParam::WaveAmount => "Sync / wave shape",
         }
     }
     /// Normalised 0..1 -> the parameter's own unit (dB, -1..1, semitones, Hz, ms, 0..1, cents).
@@ -177,7 +180,7 @@ impl SParam {
             SParam::PitchEnv => n * 96.0 - 48.0,
             SParam::FilterEnv => n * 16.0 - 8.0,
             SParam::Detune => n * n * 200.0,
-            SParam::Drive | SParam::RingAmount | SParam::WarpDrive => n,
+            SParam::Drive | SParam::RingAmount | SParam::WarpDrive | SParam::WaveAmount => n,
             SParam::FmAmount => n * n * super::voicing::MOST_FM,
             SParam::Formant => n * 48.0 - 24.0,
         }
@@ -196,7 +199,7 @@ impl SParam {
             SParam::PitchEnv => (v + 48.0) / 96.0,
             SParam::FilterEnv => (v + 8.0) / 16.0,
             SParam::Detune => (v.max(0.0) / 200.0).sqrt(),
-            SParam::Drive | SParam::RingAmount | SParam::WarpDrive => v,
+            SParam::Drive | SParam::RingAmount | SParam::WarpDrive | SParam::WaveAmount => v,
             SParam::FmAmount => (v.max(0.0) / super::voicing::MOST_FM).sqrt(),
             SParam::Formant => (v + 24.0) / 48.0,
         };
@@ -225,6 +228,7 @@ impl SParam {
             SParam::FmAmount => s.warp.fm,
             SParam::RingAmount => s.warp.ring,
             SParam::WarpDrive => s.warp.drive,
+            SParam::WaveAmount => s.warp.wave_amount,
             SParam::Formant => s.pitch.formant_shift as f64,
         }
     }
@@ -250,6 +254,7 @@ impl SParam {
             SParam::FmAmount => s.warp.fm = v,
             SParam::RingAmount => s.warp.ring = v,
             SParam::WarpDrive => s.warp.drive = v,
+            SParam::WaveAmount => s.warp.wave_amount = v,
             SParam::Formant => s.pitch.formant_shift = v as f32,
         }
     }
@@ -263,7 +268,7 @@ impl SParam {
             SParam::FilterEnv => format!("{v:+.1} oct"),
             SParam::Detune => format!("{v:.0} c"),
             SParam::Cutoff => if v >= 1000.0 { format!("{:.2} kHz", v / 1000.0) } else { format!("{v:.0} Hz") },
-            SParam::Resonance | SParam::Sustain | SParam::Start | SParam::Drive | SParam::RingAmount | SParam::WarpDrive => format!("{:.0}%", v * 100.0),
+            SParam::Resonance | SParam::Sustain | SParam::Start | SParam::Drive | SParam::RingAmount | SParam::WarpDrive | SParam::WaveAmount => format!("{:.0}%", v * 100.0),
             SParam::Attack | SParam::Decay | SParam::Release | SParam::Glide => format!("{v:.0} ms"),
             SParam::FmAmount => format!("{v:.2}"),
             SParam::VibratoDepth => format!("{v:.0} c"),

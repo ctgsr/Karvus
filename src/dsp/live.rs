@@ -287,6 +287,8 @@ pub struct Move {
     pub formant: f64,
     /// Phase modulation, in waves.
     pub bend: f64,
+    /// Where each wave is read (sync and the like).
+    pub taps: crate::daw::voicing::Taps,
     /// The sample's rate over the output's.
     pub step: f64,
 }
@@ -431,15 +433,20 @@ impl Live {
             }
             self.wait += gap.max(1.0);
         }
-        let off = if m.bend != 0.0 { m.bend * p.usual / m.ratio } else { 0.0 };
+        let wave = p.usual / m.ratio;
+        let off = if m.bend != 0.0 { m.bend * wave } else { 0.0 };
         let mut out = [0.0f32; 2];
         let two = buf.num_channels() > 1;
         for g in self.grains.iter_mut().filter(|g| g.age < g.len) {
             let w = (0.5 - 0.5 * (std::f64::consts::TAU * g.age / g.len).cos()) as f32 * g.gain;
             let at = g.pos + off;
-            let a = read(&buf.channels[0], at, Interp::Cubic, 1.0);
+            let [a, b] = m.taps.sum(|t| {
+                let at = at + t * wave;
+                let a = read(&buf.channels[0], at, Interp::Cubic, 1.0);
+                [a, if two { read(&buf.channels[1], at, Interp::Cubic, 1.0) } else { a }]
+            });
             out[0] += a * w;
-            out[1] += if two { read(&buf.channels[1], at, Interp::Cubic, 1.0) } else { a } * w;
+            out[1] += b * w;
             g.pos += g.rate;
             g.age += 1.0;
         }
@@ -520,9 +527,10 @@ impl Live {
         let mut out = [0.0f32; 2];
         for c in 0..p.buzz.len() {
             let x = &p.buzz[c];
-            let mut e = read(x, self.head + bend, Interp::Cubic, 1.0);
+            let from = |at: f64| m.taps.sum(|t| [read(x, at + bend + t * p.usual, Interp::Cubic, 1.0), 0.0])[0];
+            let mut e = from(self.head);
             if fade > 0.0 {
-                e += (read(x, self.leaving + bend, Interp::Cubic, 1.0) - e) * fade;
+                e += (from(self.leaving) - e) * fade;
             }
             let mut f = e * gain;
             let b = &mut self.back[c];
@@ -555,7 +563,7 @@ pub fn shift(buf: &AudioBuf, engine: Engine, ratio_at: &dyn Fn(usize) -> f64, fo
     let formant = 2f64.powf(formant_semis.clamp(-24.0, 24.0) as f64 / 12.0);
     let mut out = AudioBuf::new(buf.num_channels(), buf.len(), buf.sample_rate);
     for i in 0..buf.len() {
-        let y = v.next(&p, buf, Move { at: i as f64, speed: 1.0, ratio: ratio_at(i), formant, bend: 0.0, step: 1.0 });
+        let y = v.next(&p, buf, Move { at: i as f64, speed: 1.0, ratio: ratio_at(i), formant, bend: 0.0, taps: Default::default(), step: 1.0 });
         for (c, y) in out.channels.iter_mut().zip(y) {
             c[i] = y;
         }
@@ -646,7 +654,7 @@ mod tests {
                 let n = if speed == 2.0 { 15000 } else { 30000 };
                 let y: Vec<f32> = (0..n)
                     .map(|_| {
-                        let y = v.next(&p, &x, Move { at, speed, ratio: 1.5, formant: 1.0, bend: 0.0, step: 1.0 });
+                        let y = v.next(&p, &x, Move { at, speed, ratio: 1.5, formant: 1.0, bend: 0.0, taps: Default::default(), step: 1.0 });
                         at += speed;
                         y[0]
                     })
@@ -659,7 +667,7 @@ mod tests {
             let mut v = Live::new(3);
             for i in 0..40000 {
                 let f = i as f64;
-                let y = v.next(&p, &x, Move { at: (f * 7.3) % 50000.0 - 2000.0, speed: (f * 0.01).sin() * 9.0, ratio: 2f64.powf((f * 0.003).sin() * 6.0), formant: 2f64.powf((f * 0.002).cos() * 4.0), bend: (f * 0.02).sin() * 2.0, step: 0.9 });
+                let y = v.next(&p, &x, Move { at: (f * 7.3) % 50000.0 - 2000.0, speed: (f * 0.01).sin() * 9.0, ratio: 2f64.powf((f * 0.003).sin() * 6.0), formant: 2f64.powf((f * 0.002).cos() * 4.0), bend: (f * 0.02).sin() * 2.0, taps: Default::default(), step: 0.9 });
                 assert!(y.iter().all(|v| v.is_finite() && v.abs() < 20.0));
             }
         }

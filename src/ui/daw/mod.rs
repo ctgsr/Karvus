@@ -7,6 +7,7 @@ pub mod automation;
 pub mod builtin;
 pub mod devices;
 pub mod devpanel;
+pub mod draw;
 pub mod dock;
 pub mod files;
 pub mod graph;

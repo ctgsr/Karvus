@@ -2,7 +2,8 @@
 
 use super::{Cx, Desc, Dsp};
 use crate::dsp::effects::{biquad_coeffs, choice, int, lin, log, ParamDesc};
-use crate::dsp::fft::{Fft, C32};
+use crate::dsp::fft::C32;
+use crate::dsp::rt::stft::Stft;
 use crate::dsp::rt::{sane, Biquad, DelayLine, EnvFollower, Noise, Saw, Smoother};
 use crate::plugins::MidiEvent;
 use std::f32::consts::PI;
@@ -21,7 +22,7 @@ const PITCH_P: &[ParamDesc] = &[
 pub static PITCH: Desc = Desc {
     id: "karvus.pitch",
     name: "Pitch shifter",
-    category: "Glitch",
+    category: "Voice",
     instrument: false,
     help: "Realtime pitch shift with two crossfading read heads. A short window is grainy and quick, a long one smoother; feedback stacks shifts into rising or falling cascades. For clean, high-quality shifts use the sampler's algorithms.",
     params: PITCH_P,
@@ -88,7 +89,7 @@ const ROBOT_P: &[ParamDesc] = &[log("Pitch", 40.0, 1000.0, 110.0, "Hz"), lin("Mi
 pub static ROBOT: Desc = Desc {
     id: "karvus.robot",
     name: "Robotize",
-    category: "Glitch",
+    category: "Voice",
     instrument: false,
     help: "Flattens any voice onto one pitch: the classic robot. Every short frame keeps its spectrum but loses its phase, and frames repeat at the chosen pitch. Automate Pitch for robot melodies.",
     params: ROBOT_P,
@@ -99,96 +100,36 @@ pub static ROBOT: Desc = Desc {
 
 #[derive(Default)]
 struct Robot {
-    fft: Option<Fft>,
-    n: usize,
-    win: Vec<f32>,
-    hist: [Vec<f32>; 2],
-    h: usize,
-    ola: [Vec<f32>; 2],
-    r: usize,
-    count: f32,
-    frame: Vec<f32>,
-    time: Vec<f32>,
-    spec: Vec<C32>,
-    /// A copy of the input delayed like the output, for the dry part of the mix.
-    dry: [DelayLine; 2],
+    frames: Stft,
     sr: f32,
 }
 
 impl Dsp for Robot {
     fn reset(&mut self, sr: f32) {
-        // about 21 ms frames
-        let n = ((sr * 0.021) as usize).next_power_of_two().max(256);
-        let fft = Fft::new(n);
-        let bins = fft.bins();
-        *self = Self {
-            fft: Some(fft),
-            n,
-            win: crate::dsp::fft::hann(n),
-            hist: [vec![0.0; n], vec![0.0; n]],
-            ola: [vec![0.0; 2 * n], vec![0.0; 2 * n]],
-            frame: vec![0.0; n],
-            time: vec![0.0; n],
-            spec: vec![C32::default(); bins],
-            sr,
-            ..Default::default()
-        };
-        for d in self.dry.iter_mut() {
-            d.resize(n + 4);
-        }
+        self.sr = sr;
+        self.frames.resize(Stft::size_for(sr, 21.0));
     }
 
     fn latency(&self, _p: &[f32]) -> usize {
-        self.n
+        self.frames.size()
     }
 
     fn process(&mut self, cx: &Cx, input: [&[f32]; 2], output: [&mut [f32]; 2], _events: &[MidiEvent]) {
         let p = cx.p;
-        let n = self.n;
-        let hop = (self.sr / p[0].max(1.0)).clamp(8.0, n as f32);
-        // Hann² frames at this hop sum to about 3n / (8 hop)
-        let norm = hop / (0.375 * n as f32);
+        // (frames repeat at the pitch)
+        let hop = (self.sr / p[0].max(1.0)).clamp(8.0, self.frames.size() as f32);
         let wet = p[1] / 100.0;
-        let len = 2 * n;
-        let Some(fft) = self.fft.as_mut() else { return };
         let [ol, or] = output;
         for i in 0..ol.len() {
-            for c in 0..2 {
-                self.hist[c][self.h] = input[c][i];
-                self.dry[c].write(input[c][i]);
-            }
-            self.h = (self.h + 1) % n;
-            self.count += 1.0;
-            if self.count >= hop {
-                self.count -= hop;
-                for c in 0..2 {
-                    for k in 0..n {
-                        self.frame[k] = self.hist[c][(self.h + k) % n] * self.win[k];
-                    }
-                    fft.forward(&self.frame, &mut self.spec);
-                    // keep the magnitudes, drop the phases: a zero-phase pulse with this spectrum
-                    for b in self.spec.iter_mut() {
-                        *b = C32::new(b.norm(), 0.0);
-                    }
-                    fft.inverse(&mut self.spec, &mut self.time);
-                    for k in 0..n {
-                        let v = self.time[(k + n / 2) % n] * self.win[k] * norm;
-                        self.ola[c][(self.r + k) % len] += v;
-                    }
+            // keep the magnitudes, drop the phases: a zero-phase pulse with this spectrum
+            let y = self.frames.next([input[0][i], input[1][i]], hop, true, |s| {
+                for b in s.iter_mut().flatten() {
+                    *b = C32::new(b.norm(), 0.0);
                 }
-            }
-            for c in 0..2 {
-                let y = self.ola[c][self.r];
-                self.ola[c][self.r] = 0.0;
-                let x = self.dry[c].read(n as f32);
-                let out = x + (y - x) * wet;
-                if c == 0 {
-                    ol[i] = out;
-                } else {
-                    or[i] = out;
-                }
-            }
-            self.r = (self.r + 1) % len;
+            });
+            let x = self.frames.dry();
+            ol[i] = x[0] + (y[0] - x[0]) * wet;
+            or[i] = x[1] + (y[1] - x[1]) * wet;
         }
     }
 }
@@ -215,7 +156,7 @@ const VOCODER_P: &[ParamDesc] = &[
 pub static VOCODER: Desc = Desc {
     id: "karvus.vocoder",
     name: "Vocoder",
-    category: "Glitch",
+    category: "Voice",
     instrument: false,
     help: "Makes the input speak through a synth: its band levels shape a built-in saw carrier at Note with an optional chord. Formant moves the bands; Sibilance lets the input's S and T sounds through. With Carrier on Sidechain, another track (picked in the mixer) is the synth instead.",
     params: VOCODER_P,

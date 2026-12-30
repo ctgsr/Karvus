@@ -460,6 +460,34 @@ fn xleth_open(name: &str, j: &serde_json::Value) -> (PathBuf, DawState, Vec<Stri
     (tmp, d, w)
 }
 
+/// Only what the project says flips a picture: nothing by itself, never two things at once.
+#[test]
+fn xleth_flips_once() {
+    use crate::video::model::FlipMode;
+    let flips = |enabled: bool, start: i64, modifier: serde_json::Value| {
+        let mut j = xleth_song();
+        j["tracks"][0]["videoFlipConfig"] = serde_json::json!({ "enabled": enabled, "states": [{ "orientation": "none" }, { "orientation": "horizontal" }], "modifier": modifier, "startStateIndex": start });
+        let (tmp, d, w) = xleth_open("xleth_flips", &j);
+        let _ = std::fs::remove_dir_all(&tmp);
+        // (a track that says nothing of flips has none)
+        assert_eq!(track(&d, "tune").video.flip, FlipMode::Off);
+        let v = &track(&d, "cuts").video;
+        let look = v.fx.iter().find(|f| f.kind == crate::video::fx::VideoFxType::Rhythm).map(|f| (f.p(0), f.p(1), f.p(4)));
+        (v.flip, look, w.iter().any(|w| w.contains("a track's flips")))
+    };
+    let on = |kind: &str| serde_json::json!({ "type": kind, "config": {} });
+    let beats = |n: i64, unit: &str| serde_json::json!({ "type": "every-n-beats", "config": { "n": n, "subdivision": unit } });
+    assert_eq!(flips(false, 0, on("every-note")), (FlipMode::Off, None, false));
+    assert_eq!(flips(true, 0, on("every-note")), (FlipMode::Off, Some((0.0, 0.0, 0.0)), false));
+    assert_eq!(flips(true, 1, on("new-note")), (FlipMode::Off, Some((0.0, 1.0, 1.0)), false));
+    // (a start past the last one is the last one)
+    assert_eq!(flips(true, 2, on("every-note")), (FlipMode::Off, Some((0.0, 0.0, 1.0)), false));
+    assert_eq!(flips(true, 0, beats(1, "beat")), (FlipMode::ByBeat, None, false));
+    assert_eq!(flips(true, 0, beats(1, "bar")), (FlipMode::ByBar, None, false));
+    // what there is nothing for is said, not guessed
+    assert_eq!(flips(true, 0, beats(2, "beat")), (FlipMode::Off, None, true));
+}
+
 /// A hand-written XLETH project: its sound, routing, effects and picture.
 #[test]
 fn xleth_project() {

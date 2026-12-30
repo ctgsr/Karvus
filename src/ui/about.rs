@@ -123,7 +123,13 @@ fn body(app: &mut App, ui: &mut Ui) {
              The FL Studio project reader is ported from DawVert (GPL-3.0-or-later); the Ableton Live reader \
              follows DawVert and LYNX (AGPL-3.0-or-later). MuScriptor models, \
              downloaded separately, are CC BY-NC 4.0 (Kyutai and Mirelo). The vocoder uses WORLD \
-             (Masanori Morise, modified BSD licence) through rsworld-sys (MIT). Many video effects and the \
+             (Masanori Morise, modified BSD licence) through rsworld-sys (MIT). The Clean shifter is Signalsmith Stretch \
+             (Geraint Luff, Signalsmith Audio, MIT), one of the pitch and stretch engines too, as is Bungee \
+             (Parabola Research, MPL-2.0); the De-esser listens for sharpness as Airwindows DeBess does \
+             (Chris Johnson, MIT), whose Galactic gave the idea for the Endless Pad; Neuron's cell is that of \
+             Surge XT (Jatin Chowdhury and the Surge Synth Team, GPL-3.0-or-later). Crisp Top, Note Glitch, Disperser and \
+             Loudness War follow ideas of NIH-plug's effects (Robbert van der Helm, GPL-3.0-or-later), Cloud Reverb \
+             that of Cloud Seed (Ghost Note Audio, MIT). Many video effects and the \
              motion tracking come from EffectCraft (MIT or Apache-2.0).",
         )
         .color(pal::text_dim()),

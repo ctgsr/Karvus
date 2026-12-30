@@ -17,6 +17,10 @@ pub mod rt;
 pub mod rubberband;
 pub mod shape;
 pub mod shaper;
+pub mod signalsmith;
+pub mod bungee;
+#[cfg(test)]
+mod engine_tests;
 pub mod stretch;
 pub mod tune;
 pub mod voice;

@@ -964,7 +964,7 @@ impl Plan {
     }
 
     /// Run `n` samples from `pos` of the block.
-    fn run(&mut self, cx: &Cx, input: [&[f32]; 2], pos: usize, n: usize) {
+    fn run(&mut self, cx: &Cx, input: [&[f32]; 2], pos: usize, n: usize, notes: &[MidiEvent]) {
         let Plan { steps, bufs, tmp, key, wet, .. } = self;
         for s in steps.iter_mut() {
             for (feeds, sum) in [(&mut s.feeds, &mut *tmp), (&mut s.keys, &mut *key)] {
@@ -1006,7 +1006,7 @@ impl Plan {
                         let t = cx.transport;
                         g.set_transport(&crate::plugins::Transport { beat: if t.playing { crate::dsp::rt::beat_at(t, pos, cx.sr) } else { t.beat }, sample_pos: t.sample_pos + if t.playing { pos as u64 } else { 0 }, ..*t });
                         g.set_sidechain(if s.keys.is_empty() { None } else { Some([&key[0][..n], &key[1][..n]]) });
-                        g.process_block([&tmp[0][..n], &tmp[1][..n]], [&mut wl[..n], &mut wr[..n]], &[]);
+                        g.process_block([&tmp[0][..n], &tmp[1][..n]], [&mut wl[..n], &mut wr[..n]], if f.builtin.as_ref().is_some_and(|b| super::takes_notes(b.desc.id)) { notes } else { &[] });
                     }
                     let m = s.mix;
                     for c in 0..2 {
@@ -1066,8 +1066,13 @@ impl Plan {
 struct Runner {
     plan: Option<Box<Plan>>,
     held: Vec<bool>,
+    /// The notes of one step, for effects that follow them.
+    notes: Vec<MidiEvent>,
     out: f32,
 }
+
+/// Notes passed on in one step (`STEP` or a block).
+const MAX_NOTES: usize = 512;
 
 /// A graph's plan, as mail for its `Runner`.
 pub fn mail(g: &Graph, sr: f32) -> Box<dyn Any + Send> {
@@ -1076,7 +1081,7 @@ pub fn mail(g: &Graph, sr: f32) -> Box<dyn Any + Send> {
 
 impl Dsp for Runner {
     fn reset(&mut self, _sr: f32) {
-        *self = Self { plan: None, held: vec![false; 128], out: 1.0 };
+        *self = Self { plan: None, held: vec![false; 128], notes: Vec::with_capacity(MAX_NOTES), out: 1.0 };
     }
 
     fn take(&mut self, mail: &mut Option<Box<dyn Any + Send>>) {
@@ -1116,7 +1121,10 @@ impl Dsp for Runner {
                 let held = self.held.iter().any(|h| *h);
                 plan.modulate(cx, pos, n, level, (hit, held));
             }
-            plan.run(cx, input, pos, n);
+            // (those that follow notes hear them too)
+            self.notes.clear();
+            self.notes.extend(events.iter().filter(|e| (pos..pos + n).contains(&(e.offset as usize))).take(MAX_NOTES).map(|e| MidiEvent { offset: e.offset - pos as u32, ..*e }));
+            plan.run(cx, input, pos, n, &self.notes);
             let g = (to - self.out) / n as f32;
             for i in 0..n {
                 self.out += g;
@@ -1217,6 +1225,27 @@ mod tests {
         g.node_mut(a).unwrap().mix = 0.5;
         sh.set_graph(g).unwrap();
         assert!((p.process(&x, 0.0).unwrap().channels[0][5000] - 0.2).abs() < 0.02);
+    }
+
+    /// An effect that follows notes gets those the graph is given, in small steps too.
+    #[test]
+    fn notes_go_on_to_effects() {
+        let x = crate::dsp::rt::track::tests::voice(48_000.0, 48_000, |_| 220.0);
+        let x = AudioBuf::from_channels(vec![x.clone(), x], 48_000);
+        for modulated in [false, true] {
+            let (mut p, sh) = device();
+            let mut g = Graph::default();
+            let a = g.add(fx("karvus.autotune"), (0.0, 0.0), Some(0)).unwrap();
+            set(&g, a, "Follow", 1.0);
+            set(&g, a, "Speed", 0.0);
+            if modulated {
+                g.link(Source::Macro(0), a, index("karvus.autotune", "Formant"), 0.0).unwrap();
+            }
+            sh.set_graph(g).unwrap();
+            let y = p.process_with_events(&x, 0.0, &[(100, crate::plugins::MidiEvent::note_on(0, 60, 100))]).unwrap();
+            let hz = crate::dsp::pitch_detect::detect_hz(&y.channels[0][24_000..], 48_000, &Default::default(), crate::dsp::pitch_detect::Summary::Median).unwrap();
+            assert!((hz / 261.63).log2().abs() * 1200.0 < 15.0, "{hz}");
+        }
     }
 
     #[test]

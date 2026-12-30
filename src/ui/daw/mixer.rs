@@ -661,6 +661,7 @@ fn fx_panel(app: &mut App, ui: &mut Ui, action: &mut Option<Action>) {
         Some(sh) => crate::plugins::builtin::takes_sidechain(sh.desc.id),
         None => crate::plugins::caps(&plugin).takes_sidechain,
     };
+    let follows = shared.as_ref().is_some_and(|sh| crate::plugins::builtin::follows_notes(sh.desc.id));
     if keyed {
         let tracks: Vec<(u64, String)> = d.project.tracks.iter().filter(|t| Some(t.id) != track).map(|t| (t.id, t.name.clone())).collect();
         let slot = match track {
@@ -669,10 +670,15 @@ fn fx_panel(app: &mut App, ui: &mut Ui, action: &mut Option<Action>) {
         };
         if let Some(slot) = slot {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Sidechain").small().color(pal::text_dim())).hint("Another track's output (after its effects and fader, heard even when muted) drives this effect: ducking, keyed gating, a vocoder's carrier");
-                let name = slot.sidechain.and_then(|s| tracks.iter().find(|t| t.0 == s)).map(|t| t.1.clone()).unwrap_or("None (own input)".into());
+                let (label, none, tip) = if follows {
+                    ("Notes from", "This track", "Which track's notes it follows: a voice on this track can sing the melody of another, even of a muted one")
+                } else {
+                    ("Sidechain", "None (own input)", "Another track's output (after its effects and fader, heard even when muted) drives this effect: ducking, keyed gating, a vocoder's carrier")
+                };
+                ui.label(RichText::new(label).small().color(pal::text_dim())).hint(tip);
+                let name = slot.sidechain.and_then(|s| tracks.iter().find(|t| t.0 == s)).map(|t| t.1.clone()).unwrap_or(none.into());
                 egui::ComboBox::from_id_salt(("sc", id)).width(150.0).selected_text(name).show_ui(ui, |ui| {
-                    dirty |= ui.selectable_value(&mut slot.sidechain, None, "None (own input)").changed();
+                    dirty |= ui.selectable_value(&mut slot.sidechain, None, none).changed();
                     for (tid, n) in &tracks {
                         dirty |= ui.selectable_value(&mut slot.sidechain, Some(*tid), n).changed();
                     }

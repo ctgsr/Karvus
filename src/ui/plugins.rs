@@ -125,6 +125,39 @@ fn formats_menu(ui: &mut Ui, hidden: &mut std::collections::HashSet<Format>) -> 
     if menu::is_in_menu(ui) { menu::SubMenuButton::new(text).config(stay).ui(ui, list).0 } else { menu::MenuButton::new(text).config(stay).ui(ui, list).0 }
 }
 
+/// Kinds of effects, and the words by which other makers' plugins tell theirs.
+const KINDS: &[(&str, &[&str])] = &[
+    ("Voice", &["voice", "vocal", "pitch", "formant", "vocoder", "deesser", "de-esser"]),
+    ("Mixing", &["mixing", "eq", "equalizer", "dynamics", "compressor", "limiter", "gate", "mastering", "filter", "tools", "utility"]),
+    ("Space", &["space", "reverb", "delay", "spatial"]),
+    ("Modulation", &["modulation", "chorus", "flanger", "phaser", "tremolo"]),
+    ("Glitch", &["glitch", "granular", "multi"]),
+    ("Distortion", &["distortion", "drive", "saturation", "amp", "amplifier", "simulator"]),
+    ("Lo-fi", &["lo-fi", "lofi", "tape", "vinyl", "bitcrusher"]),
+    ("Spectral", &["spectral"]),
+    ("Analysis", &["analysis", "analyzer", "analyser", "meter"]),
+];
+
+fn is_kind(kind: &str, category: &str) -> bool {
+    let words = KINDS.iter().find(|k| k.0 == kind).map_or(&[][..], |k| k.1);
+    category.split(|c: char| c.is_whitespace() || c == '|' || c == ',').any(|w| words.iter().any(|k| w.eq_ignore_ascii_case(k)))
+}
+
+/// The kinds, to click one (again: all). True when that changed.
+fn kinds_row(ui: &mut Ui, now: &mut Option<&'static str>) -> bool {
+    let before = *now;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        for (k, _) in KINDS {
+            let on = *now == Some(*k);
+            if ui.selectable_label(on, RichText::new(*k).small()).hint("Show only effects of this kind; click again for all").clicked() {
+                *now = (!on).then_some(*k);
+            }
+        }
+    });
+    *now != before
+}
+
 /// Searchable plugin list; returns what the user picked.
 pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<Pick> {
     let mut pick = None;
@@ -166,6 +199,10 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
         ui.toggle_value(&mut b.favorites_only, RichText::new("Favorites").small()).hint("Show favorites only");
     });
     let kind = *kind;
+    if kind == KindFilter::Effects && kinds_row(ui, &mut b.fx_group) {
+        b.highlight = 0;
+    }
+    let group = b.fx_group.filter(|_| kind == KindFilter::Effects);
     let (done, total, running) = b.db.progress();
     if running {
         ui.horizontal(|ui| {
@@ -211,6 +248,9 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
     }
     if fav_only {
         groups.retain(|g| g.fav);
+    }
+    if let Some(k) = group {
+        groups.retain(|g| is_kind(k, &g.category));
     }
     for g in groups.iter_mut() {
         g.sort(everyone.as_deref());
@@ -433,6 +473,44 @@ mod tests {
         assert_eq!(have(&[entry(&other)]), (false, Some(other.format), 2));
         assert_eq!(have(&[]), (true, None, 2));
         assert_ne!(first, other.format);
+    }
+
+    /// Each effect of Karvus's own is found under one kind at least, and kinds of others by their words.
+    #[test]
+    fn effects_have_a_kind() {
+        for d in crate::plugins::builtin::all().filter(|d| !d.instrument) {
+            let c = format!("built-in {}", d.category);
+            assert!(KINDS.iter().any(|k| is_kind(k.0, &c)), "{}: {c}", d.id);
+        }
+        assert!(is_kind("Space", "Fx|Reverb") && is_kind("Mixing", "audio-effect equalizer stereo") && !is_kind("Mixing", "Fx|Reverb"));
+    }
+
+    /// A click on a kind shows only that, the next one everything again.
+    #[test]
+    fn a_kind_by_click() {
+        let ctx = egui::Context::default();
+        let (mut now, mut t) = (None, 0.0);
+        let mut step = |now: &mut Option<&'static str>, events: Vec<Event>| {
+            t += 0.1;
+            let mut changed = false;
+            let input = RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(230.0, 300.0))), time: Some(t), events, ..Default::default() };
+            let out = ctx.run_ui(input, |ui| changed |= kinds_row(ui, now));
+            (out, changed)
+        };
+        step(&mut now, vec![]);
+        let (out, _) = step(&mut now, vec![]);
+        // all of them fit a narrow browser
+        let at: Vec<(String, Pos2)> = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_string(), t.pos + t.galley.size() / 2.0)) } else { None }).collect();
+        assert_eq!(at.len(), KINDS.len());
+        assert!(at.iter().all(|a| a.1.x < 230.0), "{at:?}");
+        let p = at.iter().find(|a| a.0 == "Space").unwrap().1;
+        for want in [Some("Space"), None] {
+            let press = |pressed| Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            step(&mut now, vec![Event::PointerMoved(p)]);
+            step(&mut now, vec![press(true)]);
+            assert!(step(&mut now, vec![press(false)]).1);
+            assert_eq!(now, want);
+        }
     }
 
     /// Several kinds can be ticked in one go (Karvus's own too): the menu stays open.

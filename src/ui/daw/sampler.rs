@@ -1733,6 +1733,8 @@ const PITCH: Engines<PitchAlgo> = &[
     ("GENERAL", &[
         (PitchAlgo::Resample, "Resample", "Classic varispeed: pitch and length change together. Plays instantly"),
         (PitchAlgo::RubberBand, "Rubber Band", "Studio quality on nearly everything"),
+        (PitchAlgo::Signalsmith, "Signalsmith", "Smooth, for small shifts; can keep or move the formants. Renders several times faster than Rubber Band"),
+        (PitchAlgo::Bungee, "Bungee", "Clear and the quickest to render"),
         (PitchAlgo::StretchResample, "Stretch + resample", "Any of the stretch engines, then varispeed back to length"),
         (PitchAlgo::Spectral, "Spectral", "A phase vocoder with formant control"),
         (PitchAlgo::Harmonic, "Harmonic shift", "Pitched sounds: sharp harmonics"),
@@ -1756,6 +1758,8 @@ const PITCH: Engines<PitchAlgo> = &[
 const STRETCH: Engines<StretchAlgo> = &[
     ("GENERAL", &[
         (StretchAlgo::RubberBand, "Rubber Band", "Studio quality on nearly everything"),
+        (StretchAlgo::Signalsmith, "Signalsmith", "Smooth between three quarters and one and a half times the length; grows metallic on long stretches"),
+        (StretchAlgo::Bungee, "Bungee", "Quick to render, steady on long stretches too"),
         (StretchAlgo::MultiRes, "Multi-resolution vocoder", "Full mixes: tight highs, solid lows"),
         (StretchAlgo::PhaseLocked, "Phase vocoder", "Smooth, phase-locked"),
         (StretchAlgo::PvTransient, "Phase vocoder + transients", "Smooth, with punchier hits"),
@@ -2016,17 +2020,33 @@ fn times(ui: &mut Ui, v: &mut f64, default: f64, name: &str) -> egui::Response {
 
 fn warp_module(ui: &mut Ui, st: &mut SamplerSettings) {
     module(ui, "NOTE WARP  (each note by itself)", |ui| {
+        use crate::daw::voicing::{ModWave, WaveShape};
         let w = &mut st.warp;
         ui.horizontal(|ui| {
-            let r = knob(ui, &mut w.fm, 0.0, crate::daw::voicing::MOST_FM, 0.0, false, "FM", |v| SParam::FmAmount.text(v)).hint("Frequency modulation by a sine that follows the note: from a shimmer to bells and growls");
+            let sync = matches!(w.wave, WaveShape::Sync | WaveShape::Reverse);
+            let text = |v: f64| if sync && v > 0.0 { format!("×{:.2}", crate::daw::voicing::MOST_SYNC.powf(v)) } else { pct(v) };
+            let r = knob(ui, &mut w.wave_amount, 0.0, 1.0, 0.0, false, "Amount", text).hint("How far each wave of the note is changed; for sync, how fast the sample runs, times the note. Automate it or give it an LFO to sweep. Clearest on steady, pitched sounds");
+            automatable(ui, &r, SParam::WaveAmount);
+            ui.add_enabled_ui(w.wave.jumps(), |ui| {
+                knob(ui, &mut w.wave_soft, 0.0, 1.0, 0.0, false, "Soft", pct).hint("Rounds the jump where a wave starts again (Sync) or steps (Stairs)");
+            });
+            knob(ui, &mut w.wave_decay_ms, 0.0, 3000.0, 0.0, false, "Falls in", |v| if v < 1.0 { "Stays".into() } else { format!("{v:.0}ms") }).hint("The amount falls away over each note: a sweep of its own");
+            choice(ui, "waveshape", 96.0, &mut w.wave, &WaveShape::ALL, WaveShape::label, WaveShape::hint);
+        });
+        ui.horizontal(|ui| {
+            let r = knob(ui, &mut w.fm, 0.0, crate::daw::voicing::MOST_FM, 0.0, false, "FM", |v| SParam::FmAmount.text(v)).hint("Frequency modulation by a wave that follows the note: from a shimmer to bells and growls");
             automatable(ui, &r, SParam::FmAmount);
             times(ui, &mut w.fm_ratio, 1.0, "Speed").hint("The modulator's pitch, times the note's. Whole numbers stay in tune");
             knob(ui, &mut w.fm_decay_ms, 0.0, 3000.0, 0.0, false, "Falls in", |v| if v < 1.0 { "Stays".into() } else { format!("{v:.0}ms") }).hint("The modulation fades away over each note, for plucks and bells");
+            choice(ui, "fmwave", 64.0, &mut w.fm_wave, &ModWave::ALL, ModWave::label, |_| "");
         });
         ui.horizontal(|ui| {
-            let r = knob(ui, &mut w.ring, 0.0, 1.0, 0.0, false, "Ring", pct).hint("Ring modulation by a sine that follows the note");
+            let r = knob(ui, &mut w.ring, 0.0, 1.0, 0.0, false, "Ring", pct).hint("Ring modulation by a wave that follows the note");
             automatable(ui, &r, SParam::RingAmount);
-            times(ui, &mut w.ring_ratio, 1.5, "Speed").hint("The sine's pitch, times the note's");
+            times(ui, &mut w.ring_ratio, 1.5, "Speed").hint("The wave's pitch, times the note's");
+            choice(ui, "ringwave", 64.0, &mut w.ring_wave, &ModWave::ALL, ModWave::label, |_| "");
+        });
+        ui.horizontal(|ui| {
             let r = knob(ui, &mut w.drive, 0.0, 1.0, 0.0, false, "Distort", pct).hint("Distortion of each note before a chord comes together, so chords stay clear");
             automatable(ui, &r, SParam::WarpDrive);
             choice(ui, "warpshape", 64.0, &mut w.shape, &crate::daw::voicing::WarpShape::ALL, crate::daw::voicing::WarpShape::label, crate::daw::voicing::WarpShape::hint);

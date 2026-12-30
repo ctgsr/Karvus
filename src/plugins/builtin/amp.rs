@@ -96,7 +96,7 @@ const SPEAKERS: [Speaker; 7] = [
 ];
 
 /// Most samples of an own cabinet impulse (at the device's sample rate).
-const MOST: usize = 16384;
+pub const MOST: usize = 16384;
 /// Longest one read from a file, in seconds.
 const MOST_SECS: f64 = 0.3;
 

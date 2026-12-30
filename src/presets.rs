@@ -3,6 +3,8 @@
 //! (`<device id>/<name>.json`, `audio/<name>.json` and `video/<name>.json`). Device presets store parameters
 //! by name, like project files, so they survive new parameters.
 
+mod fx;
+
 use crate::daw::sampler::SamplerSettings;
 use crate::daw::FxCopy;
 use crate::plugins::builtin::Shared;
@@ -50,6 +52,92 @@ pub fn factory_devices(device: &str) -> Vec<DevicePreset> {
             fp(device, "Bright lead", &[("Depth", 70.0), ("High gain", 3.0), ("Low gain", -3.0)]),
             fp(device, "Only up", &[("Downward", 0.0), ("Depth", 60.0)]),
             fp(device, "Fast and nasty", &[("Time", 20.0)]),
+        ],
+        "karvus.autotune" => vec![
+            fp(device, "Hard tune", &[("Scale", 2.0), ("Speed", 0.0)]),
+            fp(device, "Pop vocal", &[("Scale", 1.0), ("Speed", 25.0), ("Humanize", 30.0)]),
+            fp(device, "Gentle fix", &[("Speed", 120.0), ("Humanize", 60.0), ("Keep vibrato", 100.0)]),
+            fp(device, "Sing the notes", &[("Follow", 1.0), ("Speed", 5.0)]),
+            fp(device, "Robot giant", &[("Scale", 11.0), ("Speed", 0.0), ("Transpose", -12.0), ("Formant", -4.0)]),
+            fp(device, "Chipmunk choir girl", &[("Scale", 1.0), ("Speed", 10.0), ("Transpose", 12.0), ("Formant", 5.0)]),
+        ],
+        "karvus.harmonizer" => vec![
+            fp(device, "Thirds and fifths", &[("Voice 1 interval", 2.0), ("Voice 2 interval", 4.0)]),
+            fp(device, "Low choir", &[("Voice 1 interval", -3.0), ("Voice 2 interval", -7.0), ("Voice 2 formant", -2.0), ("Voice 3 interval", 2.0), ("Voice 3 level", -8.0), ("Loosen", 50.0)]),
+            fp(device, "Four part", &[("Voice 1 interval", 2.0), ("Voice 2 interval", 4.0), ("Voice 3 interval", -3.0), ("Voice 3 level", -5.0), ("Voice 4 interval", -7.0), ("Voice 4 level", -5.0), ("Voice 4 formant", -2.0)]),
+            fp(device, "Play the chord", &[("Follow", 2.0), ("Voice 1 level", 0.0), ("Voice 2 level", 0.0), ("Voice 3 level", 0.0), ("Voice 4 level", 0.0), ("Lead", -48.0)]),
+            fp(device, "Octaves apart", &[("Follow", 0.0), ("Voice 1 interval", 12.0), ("Voice 2 interval", -12.0)]),
+        ],
+        "karvus.crack" => vec![
+            fp(device, "Teenager", &[("Chance", 45.0), ("Rate", 2.0)]),
+            fp(device, "Yodel", &[("When", 2.0), ("Chance", 100.0), ("Length", 140.0), ("Glide", 4.0)]),
+            fp(device, "Breaks when shouting", &[("When", 1.0), ("Chance", 90.0), ("Threshold", -14.0)]),
+            fp(device, "Squeaky toy", &[("Chance", 100.0), ("Rate", 8.0), ("Length", 50.0), ("Whole throat", 1.0)]),
+        ],
+        "karvus.octaver" => vec![
+            fp(device, "Deep double", &[("One down", -3.0)]),
+            fp(device, "Two floors down", &[("One down", -4.0), ("Two down", -2.0), ("Tone", 2500.0)]),
+            fp(device, "Organ stack", &[("Mode", 1.0), ("One down", -6.0), ("One up", -8.0)]),
+            fp(device, "Fuzzy bass pedal", &[("Mode", 2.0), ("One down", 0.0), ("Two down", -8.0), ("Tone", 1200.0)]),
+        ],
+        "karvus.unison" => vec![
+            fp(device, "Wide and gentle", &[("Copies", 4.0), ("Detune", 9.0), ("Blend", 50.0)]),
+            fp(device, "Seven saws", &[("Copies", 7.0), ("Detune", 28.0), ("Blend", 85.0), ("Spread", 100.0)]),
+            fp(device, "Crowd", &[("Copies", 8.0), ("Detune", 45.0), ("Blend", 100.0), ("Loosen", 30.0)]),
+            fp(device, "Octave shine", &[("Copies", 5.0), ("Octaves", 1.0), ("Detune", 12.0)]),
+        ],
+        "karvus.doubler" => vec![
+            fp(device, "Lead vocal", &[]),
+            fp(device, "Tight", &[("Delay", 9.0), ("Detune", 6.0), ("Drift", 20.0)]),
+            fp(device, "Sloppy takes", &[("Delay", 32.0), ("Detune", 14.0), ("Drift", 100.0), ("Takes", -2.0)]),
+        ],
+        "karvus.cleanshift" => vec![
+            fp(device, "Fourth down", &[("Semitones", -5.0)]),
+            fp(device, "Octave up, same throat", &[("Semitones", 12.0), ("Keep formants", 1.0)]),
+            fp(device, "Deeper voice, same note", &[("Keep formants", 1.0), ("Formant", -4.0)]),
+            fp(device, "Smaller voice, same note", &[("Keep formants", 1.0), ("Formant", 4.0)]),
+        ],
+        "karvus.deesser" => vec![
+            fp(device, "Gentle", &[("Range", 5.0), ("Sensitivity", 45.0)]),
+            fp(device, "Harsh recording", &[("Range", 16.0), ("Sensitivity", 62.0), ("Frequency", 4500.0)]),
+            fp(device, "Quick (sharpness)", &[("Finds", 1.0), ("Sensitivity", 70.0), ("Range", 12.0)]),
+        ],
+        "karvus.leveler" => vec![
+            fp(device, "Even speech", &[]),
+            fp(device, "Slow ride", &[("Speed", 1.5), ("Most up", 6.0), ("Most down", 6.0)]),
+            fp(device, "Flat as a board", &[("Speed", 0.12), ("Most up", 20.0), ("Most down", 20.0)]),
+        ],
+        "karvus.denoiser" => vec![
+            fp(device, "Light hiss", &[("Amount", 8.0), ("Sensitivity", 1.0)]),
+            fp(device, "Noisy room", &[("Amount", 20.0), ("Sensitivity", 5.0), ("Smoothing", 70.0)]),
+            fp(device, "Watery on purpose", &[("Amount", 40.0), ("Sensitivity", 12.0), ("Smoothing", 0.0)]),
+        ],
+        "karvus.whisper" => vec![
+            fp(device, "Whisper", &[]),
+            fp(device, "Hoarse", &[("Amount", 45.0)]),
+            fp(device, "Ghost", &[("Formant", -5.0), ("Air", 8.0), ("Clarity", 80.0)]),
+            fp(device, "Tiny whisper", &[("Formant", 6.0), ("Clarity", 70.0)]),
+        ],
+        "karvus.vowel" => vec![
+            fp(device, "Slow A to U", &[("Vowel", 2.0), ("LFO depth", 4.0), ("LFO rate", 0.3)]),
+            fp(device, "Wah on the beat", &[("Vowel", 2.5), ("LFO depth", 3.0), ("LFO sync", 3.0), ("LFO shape", 3.0)]),
+            fp(device, "Says it when loud", &[("Vowel", 4.0), ("Follow level", -4.0), ("Sharpness", 70.0)]),
+            fp(device, "Giant O", &[("Vowel", 3.0), ("Size", 7.0), ("Sharpness", 65.0)]),
+        ],
+        "karvus.resonator" => vec![
+            fp(device, "Minor strings", &[]),
+            fp(device, "Drums to harp", &[("Note", 60.0), ("Chord", 7.0), ("Decay", 2.5), ("Mix", 60.0), ("Brightness", 75.0), ("Output", -3.0)]),
+            fp(device, "Bells", &[("Note", 72.0), ("Chord", 13.0), ("Stiffness", 60.0), ("Decay", 4.0), ("Brightness", 90.0)]),
+            fp(device, "Played by the notes", &[("Chord", 14.0), ("Mix", 100.0), ("Decay", 1.0), ("Output", -5.0)]),
+            fp(device, "Low drone", &[("Note", 36.0), ("Chord", 2.0), ("Decay", 12.0), ("Brightness", 30.0), ("Mix", 35.0)]),
+        ],
+        "karvus.telephone" => vec![
+            fp(device, "Old phone", &[]),
+            fp(device, "Bad mobile line", &[("Kind", 1.0), ("Break-up", 55.0)]),
+            fp(device, "Over and out", &[("Kind", 2.0), ("Drive", 18.0), ("Noise", 40.0), ("Break-up", 15.0)]),
+            fp(device, "Train station", &[("Kind", 4.0), ("Drive", 16.0)]),
+            fp(device, "Doorbell", &[("Kind", 5.0), ("Noise", 35.0)]),
+            fp(device, "Neighbours", &[("Kind", 7.0), ("Mono", 0.0), ("Drive", 0.0), ("Noise", 0.0)]),
         ],
         "karvus.amp" => vec![
             fp(device, "Clean sparkle", &[("Amp", 0.0), ("Gain", 4.0), ("Treble", 6.5), ("Cabinet", 2.0), ("Off centre", 15.0)]),
@@ -121,7 +209,7 @@ pub fn factory_devices(device: &str) -> Vec<DevicePreset> {
             fp(device, "Telephone of doom", &[("Bits", 4.0), ("Rate", 4000.0), ("Jitter", 30.0), ("Drive", 6.0)]),
         ],
         "karvus.ferro" => crate::plugins::builtin::fl::dx10::presets().iter().map(|(n, v)| fp(device, n, v)).collect(),
-        _ => Vec::new(),
+        _ => fx::FX.iter().filter(|(d, _)| *d == device).flat_map(|(_, all)| all.iter().map(|(name, set)| fp(device, name, set))).collect(),
     }
 }
 
@@ -209,6 +297,8 @@ pub fn factory_samplers() -> Vec<SamplerPreset> {
         p("Live voice: robot choir", json!({ "pitch": { "algo": "LiveFilter" }, "unison": { "voices": 4, "detune_cents": 18.0, "width": 0.9 }, "warp": { "ring": 0.25, "ring_ratio": 2.0 } })),
         p("Oscillator (the sample as a wave)", json!({ "osc": { "on": true }, "keytrack": false, "attack_ms": 2.0, "release_ms": 15.0 })),
         p("Bell (note FM)", json!({ "warp": { "fm": 3.0, "fm_ratio": 3.5, "fm_decay_ms": 700.0 }, "release_ms": 400.0 })),
+        p("Sync lead (falling sweep)", json!({ "mono": true, "legato": true, "warp": { "wave": "Sync", "wave_amount": 0.7, "wave_decay_ms": 900.0 } })),
+        p("Reversing sync growl", json!({ "warp": { "wave": "Reverse", "wave_amount": 0.45 }, "drive": 0.25 })),
         p("Power chords (note distortion)", json!({ "warp": { "drive": 0.65, "shape": "Clip" } })),
         p("Voice: whisper", json!({ "pitch": { "algo": "VoiceWorld", "breath": 3.0 } })),
         p("Voice: giant", json!({ "pitch": { "algo": "VoiceFilter", "formant_shift": -5.0 } })),

@@ -1205,15 +1205,17 @@ pub struct FxSnap {
     pub sidechain: Option<u64>,
     /// Samples the plugin delays its sound by.
     pub latency: usize,
-    /// It takes the track's notes (an effect graph's envelopes).
+    /// It takes the track's notes (an effect graph's envelopes, Autotune).
     pub notes: bool,
+    /// With a sidechain: that track's notes instead of its own.
+    pub follows: bool,
 }
 
 impl From<&PluginSlot> for FxSnap {
     fn from(p: &PluginSlot) -> Self {
         // (a short lock on the UI thread: plugins report their latency for compensation)
         let latency = if p.enabled { p.plugin.lock().latency() } else { 0 };
-        Self { id: p.id, plugin: p.plugin.clone(), enabled: p.enabled, mix: p.mix, sidechain: p.sidechain, latency, notes: p.builtin.as_ref().is_some_and(|s| s.desc.id == crate::plugins::builtin::graph::ID) }
+        Self { id: p.id, plugin: p.plugin.clone(), enabled: p.enabled, mix: p.mix, sidechain: p.sidechain, latency, notes: p.builtin.as_ref().is_some_and(|s| crate::plugins::builtin::takes_notes(s.desc.id)), follows: p.builtin.as_ref().is_some_and(|s| crate::plugins::builtin::follows_notes(s.desc.id)) }
     }
 }
 

@@ -50,6 +50,30 @@ fn k_filters(sr: f64) -> [Bq; 2] {
     [shelf, hp]
 }
 
+/// The energy of a stereo sound as the ear weighs it, sample by sample.
+#[derive(Clone, Copy, Default)]
+pub struct Weigh([[Bq; 2]; 2]);
+
+impl Weigh {
+    pub fn new(sr: f32) -> Self {
+        Self([k_filters(sr as f64); 2])
+    }
+    #[inline]
+    pub fn next(&mut self, x: [f32; 2]) -> f32 {
+        let mut e = 0.0;
+        for (f, x) in self.0.iter_mut().zip(x) {
+            let v = f[0].next(x as f64);
+            let v = f[1].next(v);
+            e += v * v;
+        }
+        e as f32
+    }
+    /// A mean of these energies as LUFS.
+    pub fn lufs(mean: f32) -> f32 {
+        -0.691 + 10.0 * mean.max(1e-20).log10()
+    }
+}
+
 fn lufs(ms: f64) -> f64 {
     if ms <= 0.0 { f64::NEG_INFINITY } else { -0.691 + 10.0 * ms.log10() }
 }

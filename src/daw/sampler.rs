@@ -8,7 +8,7 @@
 
 use super::automation::SParam;
 use super::voicemod::{self, Edge, Scratch, Syllable, Vibrato};
-use super::voicing::{stretch_step, Chance, Channels, GlideMode, GlideShape, ModEnv, NoteWarp, SampleStretch, StretchMode, Unison, MAX_UNISON, MOST_FM};
+use super::voicing::{stretch_step, Chance, Channels, GlideMode, GlideShape, Lead, ModEnv, NoteWarp, SampleStretch, StretchMode, Taps, Unison, MAX_UNISON, MOST_FM, MOST_SYNC};
 use crate::audio::AudioBuf;
 use crate::dsp::live;
 use crate::dsp::notes::midi_to_hz;
@@ -547,6 +547,12 @@ impl Inner {
         if p.algo == PitchAlgo::RubberBand && e.algo == StretchAlgo::RubberBand {
             return crate::dsp::rubberband::process(src, f, r, &rb_opts(p));
         }
+        if p.algo == PitchAlgo::Signalsmith && e.algo == StretchAlgo::Signalsmith {
+            return crate::dsp::signalsmith::process(src, f, &|_| r, crate::dsp::pitch::formants(p));
+        }
+        if p.algo == PitchAlgo::Bungee && e.algo == StretchAlgo::Bungee {
+            return crate::dsp::bungee::process(src, f, &|_| r);
+        }
         if p.algo == PitchAlgo::VoiceWorld && e.algo == StretchAlgo::VoiceWorld {
             let shape = crate::dsp::voice::Shape { formant: p.formant_shift, breath: p.breath, harmonics: false };
             if let Some(b) = crate::dsp::voice::world(src, f, &|_| r, shape) {
@@ -898,6 +904,11 @@ struct Voice {
     hz: f64,
     fm: f64,
     ring: f64,
+    /// Where it is in a wave of its note (0..1), how many there were, and what its shape leaves
+    /// as a constant level.
+    lead: f64,
+    waves: u32,
+    still: [f32; 2],
     /// As an oscillator: how far into a wave it is (0..1), the pitch of its waves as written (Hz),
     /// and where in `buf` each one starts.
     wave: f64,
@@ -934,7 +945,7 @@ pub struct SamplerVoices {
     subs: Vec<(u8, u8)>,
     /// Smoothed (gain factor, pan, pitch factor, cutoff Hz) per sub-sampler, so modulation
     /// never clicks.
-    smooth: [Option<[f64; 9]>; MAX_SUBS + 1],
+    smooth: [Option<[f64; 10]>; MAX_SUBS + 1],
     /// Per-sample values of one span.
     span: Vec<Span>,
     /// Notes started so far (what `Chance` rolls for, and voices' `note`).
@@ -961,6 +972,7 @@ struct Span {
     ring: f32,
     warp: f32,
     formant: f32,
+    wave: f32,
 }
 
 impl Voice {
@@ -1141,6 +1153,9 @@ impl SamplerVoices {
                 hz: root_hz * ratio * 2f64.powf((cents + roll.cents) / 1200.0),
                 fm: 0.0,
                 ring: 0.0,
+                lead: 0.0,
+                waves: 0,
+                still: [0.0; 2],
                 wave: 0.0,
                 tone: midi_to_hz(key as f64 + (cents + roll.cents) / 100.0, 440.0),
                 begin: pos,
@@ -1181,6 +1196,7 @@ impl SamplerVoices {
                     v.1 = o.1.clone();
                 }
                 (v.fm, v.ring, v.wave) = (o.fm, o.ring, o.wave);
+                (v.lead, v.waves, v.still) = (o.lead, o.waves, o.still);
                 (v.dir, v.turned, v.stage, v.env, v.t, v.held, v.filt) = (o.dir, o.turned, o.stage, o.env, o.t, o.held, o.filt);
                 // the old voice fades out as this one fades in (the two add up to one)
                 v.fade_in = 1.0 / (s.declick_ms.max(0.5) * 0.001 * out_sr).max(1.0);
@@ -1354,10 +1370,14 @@ impl SamplerVoices {
             sane01(self.param(s, SParam::RingAmount)),
             sane01(self.param(s, SParam::WarpDrive)),
             sane01(self.param(s, SParam::Formant) / 48.0 + 0.5) * 48.0 - 24.0,
+            sane01(self.param(s, SParam::WaveAmount)),
         ];
         let modulated = |p: SParam| self.mods[p as usize].is_some();
         let warped = (target[5] > 0.0 || modulated(SParam::FmAmount), target[6] > 0.0 || modulated(SParam::RingAmount), target[7] > 0.0 || modulated(SParam::WarpDrive));
+        let shaped = target[9] > 0.0 || modulated(SParam::WaveAmount);
+        let settle = 1.0 - (-std::f64::consts::TAU * 10.0 / out_sr).exp() as f32;
         let (fm_ratio, ring_ratio) = s.warp.ratios();
+        let (fm_wave, ring_wave) = (s.warp.fm_wave, s.warp.ring_wave);
         let driven = target[4] > 0.0 || self.mods[SParam::Drive as usize].is_some();
         let filter_on = s.filter.on || self.mods[SParam::Cutoff as usize].is_some();
         let k = (2.0 - 2.0 * s.filter.reso.clamp(0.0, 1.0) * 0.98) as f32;
@@ -1375,7 +1395,7 @@ impl SamplerVoices {
             for j in 0..3 {
                 cur[j] += (target[j] - cur[j]) * a;
             }
-            for j in 4..9 {
+            for j in 4..10 {
                 cur[j] += (target[j] - cur[j]) * a;
             }
             // the cutoff glides in octaves
@@ -1392,7 +1412,7 @@ impl SamplerVoices {
             } else {
                 (0.0, 0.0)
             };
-            self.span[i] = Span { gain: cur[0] as f32, pan: [(1.0 - pan).min(1.0), (1.0 + pan).min(1.0)], pitch: cur[2] as f32, g, cutoff: cur[3] as f32, drive, after, fm: cur[5] as f32, ring: cur[6] as f32, warp: cur[7] as f32, formant };
+            self.span[i] = Span { gain: cur[0] as f32, pan: [(1.0 - pan).min(1.0), (1.0 + pan).min(1.0)], pitch: cur[2] as f32, g, cutoff: cur[3] as f32, drive, after, fm: cur[5] as f32, ring: cur[6] as f32, warp: cur[7] as f32, formant, wave: cur[9] as f32 };
         }
         self.smooth[sub as usize] = Some(cur);
         let mode = s.filter.mode;
@@ -1427,7 +1447,7 @@ impl SamplerVoices {
         for v in self.voices.iter_mut().filter(|v| v.sub == sub) {
             let nch = v.buf.num_channels().max(1);
             // (left and right are read at one place)
-            let both = |buf: &AudioBuf, p: f64, step: f64| -> (f32, f32) {
+            let one = |buf: &AudioBuf, p: f64, step: f64| -> (f32, f32) {
                 if nch > 1 {
                     let [a, b] = read2([&buf.channels[0], &buf.channels[1]], p, s.interp, step);
                     (a, b)
@@ -1517,20 +1537,64 @@ impl SamplerVoices {
                 let step = if v.live.is_some() || osc.is_some() { v.step } else { v.step * pitch };
                 // the modulators run at the note's own pitch, however it bends
                 let hz = (v.hz * pitch).clamp(1.0, out_sr * 0.5);
+                // where in its waves the sample is read (`period`: one of them, in samples of it)
+                let (mut taps, mut run, mut period, mut held) = (Taps::PLAIN, 1.0, 0.0, 0.0);
+                if shaped {
+                    let much = sp.wave as f64 * s.warp.wave_fall(v.t);
+                    let (at, by) = match osc {
+                        Some((_, oct)) => (v.wave, (v.tone * pitch * oct).clamp(1e-6, 0.5)),
+                        None => (v.lead, hz / out_sr),
+                    };
+                    (taps, run) = s.warp.wave.taps(much, s.warp.wave_soft, Lead { at, by, count: v.waves, pulses: osc.is_some() });
+                    period = step / by;
+                    held = (much * 20.0).min(1.0) as f32;
+                    if osc.is_none() {
+                        v.lead += by;
+                        if v.lead >= 1.0 {
+                            v.lead -= 1.0;
+                            v.waves = v.waves.wrapping_add(1).max(1);
+                        }
+                    }
+                }
+                // (past the end of what plays, whole waves earlier)
+                let (back, here) = (v.dir < 0.0, v.pos);
+                let ends = if s.loop_mode != LoopMode::Off && osc.is_none() && !scr { (v.loop_a, v.loop_b) } else { (v.lo, v.hi - 1.0) };
+                let both = |buf: &AudioBuf, p: f64, step: f64| -> (f32, f32) {
+                    if taps.is_plain() {
+                        return one(buf, p, step);
+                    }
+                    let [a, b] = taps.sum(|t| {
+                        let mut d = t * period;
+                        let over = if back { ends.0 - (here - d) } else { here + d - ends.1 };
+                        if over > 0.0 && d > 0.0 {
+                            d -= (over / period).ceil() * period;
+                        }
+                        let (a, b) = one(buf, if back { p - d } else { p + d }, step * run.min(MOST_SYNC));
+                        [a, b]
+                    });
+                    (a, b)
+                };
                 let (mut bend, mut ring) = (0.0, 0.0);
                 if warped.0 {
-                    bend = (std::f64::consts::TAU * v.fm).sin() * sp.fm as f64 * s.warp.fall(v.t) / std::f64::consts::TAU;
-                    v.fm = (v.fm + (hz * fm_ratio / out_sr).min(0.5)).fract();
+                    let by = (hz * fm_ratio / out_sr).min(0.5);
+                    bend = fm_wave.at(v.fm, by) * sp.fm as f64 * s.warp.fall(v.t) / std::f64::consts::TAU;
+                    v.fm = (v.fm + by).fract();
                 }
                 if warped.1 {
-                    ring = (std::f64::consts::TAU * v.ring).sin() as f32 as f64;
-                    v.ring = (v.ring + (hz * ring_ratio / out_sr).min(0.5)).fract();
+                    let by = (hz * ring_ratio / out_sr).min(0.5);
+                    ring = ring_wave.at(v.ring, by);
+                    v.ring = (v.ring + by).fract();
                 }
                 // (in samples of the sound it reads)
                 let shift = bend * out_sr / hz * step;
                 let mut out = |v: &mut Voice, mut a: f32, mut b: f32| {
+                    if shaped {
+                        v.still[0] += (a - v.still[0]) * settle;
+                        v.still[1] += (b - v.still[1]) * settle;
+                        (a, b) = (a - v.still[0] * held, b - v.still[1] * held);
+                    }
                     if warped.1 {
-                        let by = 1.0 + sp.ring * (std::f32::consts::SQRT_2 * ring as f32 - 1.0);
+                        let by = 1.0 + sp.ring * (ring_wave.level() * ring as f32 - 1.0);
                         (a, b) = (a * by, b * by);
                     }
                     if warped.2 {
@@ -1566,6 +1630,7 @@ impl SamplerVoices {
                     if v.wave >= 1.0 {
                         // it began between two samples
                         v.wave -= 1.0;
+                        v.waves = v.waves.wrapping_add(1);
                         v.pos = v.begin + v.wave / by * step;
                     }
                     continue;
@@ -1577,7 +1642,7 @@ impl SamplerVoices {
                         let st = step * rate.abs().max(0.05);
                         let (a, b) = if let Some((parts, l)) = &mut v.live {
                             // a hand on the record: the pitch goes with it, and stops with it
-                            let m = live::Move { at: p, speed: step * rate, ratio: v.ratio * pitch * rate.abs(), formant: sp.formant as f64, bend, step: v.buf.sample_rate as f64 / out_sr };
+                            let m = live::Move { at: p, speed: step * rate, ratio: v.ratio * pitch * rate.abs(), formant: sp.formant as f64, bend, taps, step: v.buf.sample_rate as f64 / out_sr };
                             let still = (rate.abs() * 8.0).min(1.0) as f32;
                             let [a, b] = l.next(parts, &v.buf, m);
                             (a * still, b * still)
@@ -1599,7 +1664,7 @@ impl SamplerVoices {
                 let looping = s.loop_mode != LoopMode::Off && !(s.loop_exit && v.off.is_some());
                 let (mut a, mut b);
                 if let Some((parts, l)) = &mut v.live {
-                    let m = live::Move { at: v.pos, speed: step * v.dir, ratio: v.ratio * pitch, formant: sp.formant as f64, bend, step: v.buf.sample_rate as f64 / out_sr };
+                    let m = live::Move { at: v.pos, speed: step * v.dir, ratio: v.ratio * pitch, formant: sp.formant as f64, bend, taps, step: v.buf.sample_rate as f64 / out_sr };
                     [a, b] = l.next(parts, &v.buf, m);
                     if !looping {
                         // what the engine still rings with ends with the sample
@@ -1762,7 +1827,11 @@ mod tests {
                 let ev: Vec<MidiEvent> = (0..8).map(|k| MidiEvent::note_on(0, 48 + up + k, 100)).collect();
                 let t = std::time::Instant::now();
                 play_events(&rt, &ev, 44100 * 4);
-                println!("{algo:?} +{up}: {:.1}% of a core", t.elapsed().as_secs_f64() * 25.0);
+                let plain = t.elapsed().as_secs_f64();
+                let synced = rt.with_play_settings(SamplerSettings { warp: NoteWarp { wave_amount: 0.6, ..Default::default() }, ..s.clone() });
+                let t = std::time::Instant::now();
+                play_events(&synced, &ev, 44100 * 4);
+                println!("{algo:?} +{up}: {:.1}% of a core, synced {:.1}%", plain * 25.0, t.elapsed().as_secs_f64() * 25.0);
             }
         }
     }
@@ -1815,8 +1884,108 @@ mod tests {
         let y = run(NoteWarp { fm: 3.0, fm_decay_ms: 60.0, ..Default::default() }, PitchAlgo::Resample, &[60]);
         assert!(at(&y, 2.0 * hz(60.0)) < 0.05);
         // wild files
-        let y = run(NoteWarp { fm: f64::NAN, fm_ratio: f64::INFINITY, ring: 9.0, ring_ratio: -3.0, drive: 1e9, fm_decay_ms: f64::NAN, shape: Default::default() }, PitchAlgo::LiveFilter, &[60]);
+        let y = run(NoteWarp { fm: f64::NAN, fm_ratio: f64::INFINITY, ring: 9.0, ring_ratio: -3.0, drive: 1e9, fm_decay_ms: f64::NAN, ..Default::default() }, PitchAlgo::LiveFilter, &[60]);
         assert!(y.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn waves_are_synced_to_the_note() {
+        use super::super::voicing::{ModWave, WaveShape};
+        let src = tone(44100, 1.5);
+        let buzz = swelling(44100, 1.5, midi_to_hz(60.0, 440.0));
+        let rt = |w: NoteWarp, algo: PitchAlgo, more: &dyn Fn(&mut SamplerSettings)| {
+            let mut s = SamplerSettings { vel_sens: 0.0, warp: w, ..Default::default() };
+            s.pitch.algo = algo;
+            more(&mut s);
+            SamplerRt::new(s.clone(), prepare_source(if algo == PitchAlgo::LiveFilter { &buzz } else { &src }, &s))
+        };
+        let run = |w: NoteWarp, algo: PitchAlgo, key: u8| play_events(&rt(w, algo, &|_| ()), &[MidiEvent::note_on(0, key, 100)], 30000);
+        let at = |x: &[f32], hz: f64| {
+            let x = &x[8000..24000];
+            let (mut a, mut b) = (0.0, 0.0);
+            for (i, v) in x.iter().enumerate() {
+                let p = i as f64 * hz / 44100.0 * std::f64::consts::TAU;
+                let w = 0.5 - 0.5 * (i as f64 / x.len() as f64 * std::f64::consts::TAU).cos();
+                (a, b) = (a + *v as f64 * p.cos() * w, b + *v as f64 * p.sin() * w);
+            }
+            (a * a + b * b).sqrt() * 4.0 / x.len() as f64
+        };
+        let shape = |wave, wave_amount| NoteWarp { wave, wave_amount, ..Default::default() };
+        let amount = |r: f64| r.ln() / MOST_SYNC.ln();
+        let hz = |k: u8| midi_to_hz(k as f64, 440.0);
+
+        // (the engines aren't equally loud: everything is beside the strongest part)
+        let parts = |x: &[f32], f: f64, off: f64| (1..13).map(|k| at(x, (k as f64 - off) * f)).collect::<Vec<_>>();
+        let most = |x: &[f64]| x.iter().fold(0.0, |a: f64, b| a.max(*b));
+        let mut wrong = Vec::new();
+        for algo in [PitchAlgo::Resample, PitchAlgo::LiveGrains, PitchAlgo::LiveFilter] {
+            let plain = run(NoteWarp::default(), algo, 60);
+            for s in WaveShape::ALL {
+                assert_eq!(run(shape(s, 0.0), algo, 60), plain, "{algo:?} {s:?} at 0");
+            }
+            for key in [55u8, 60, 67] {
+                let f = hz(key);
+                let old = parts(&run(NoteWarp::default(), algo, key), f, 0.0);
+                for s in WaveShape::ALL {
+                    let y = run(shape(s, if s == WaveShape::Reverse { amount(2.3) } else if s == WaveShape::Sync { amount(2.5) } else { 0.8 }), algo, key);
+                    let (new, between) = (parts(&y, f, 0.0), parts(&y, f, 0.5));
+                    let moved = new.iter().zip(&old).map(|(a, b)| (a - b).abs()).sum::<f64>() / old.iter().sum::<f64>();
+                    let below = most(&between) / most(&new);
+                    // changed, and at whole times the note's pitch (the sample itself runs 2.5 times
+                    // as fast in Sync, and must not be heard there); turning round takes two waves:
+                    // an octave below, too
+                    if moved < 0.15 || (if s == WaveShape::Reverse { below < 0.1 } else { below > 0.05 }) || y.iter().any(|v| v.abs() > 2.0) {
+                        wrong.push(format!("{algo:?} {key} {s:?}: changed {moved:.3}, between {below:.3}, {old:.3?} -> {new:.3?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+        // the jump is band-limited: what folds back lies between the harmonics
+        let y = run(shape(WaveShape::Sync, amount(3.4)), PitchAlgo::Resample, 91);
+        let f = hz(91);
+        let folded = (1..14).flat_map(|k| [0.23, 0.5, 0.71].map(|o| (k as f64 + o) * f)).map(|h| at(&y, h)).fold(0.0, f64::max);
+        assert!(folded < 0.02 * at(&y, 3.0 * f), "{folded} beside {}", at(&y, 3.0 * f));
+        // softer: less at the top
+        let high = |soft: f64| {
+            let y = run(NoteWarp { wave_soft: soft, ..shape(WaveShape::Sync, amount(3.4)) }, PitchAlgo::Resample, 60);
+            (20..40).map(|k| at(&y, k as f64 * hz(60))).sum::<f64>()
+        };
+        assert!(high(1.0) < 0.4 * high(0.0), "{} {}", high(1.0), high(0.0));
+
+        // it falls away
+        let y = run(NoteWarp { wave_decay_ms: 40.0, ..shape(WaveShape::Sync, 0.6) }, PitchAlgo::Resample, 60);
+        assert!(at(&y, 3.0 * hz(60)) < 0.01 && at(&y, hz(60)) > 0.1);
+        // automation moves it, from nothing too
+        let r = rt(NoteWarp::default(), PitchAlgo::Resample, &|_| ());
+        let mut v = SamplerVoices { spb: 0.5, ..Default::default() };
+        v.mods[SParam::WaveAmount as usize] = Some(amount(2.5) as f32);
+        let (mut a, mut b) = (vec![0.0f32; 30000], vec![0.0f32; 30000]);
+        v.render(&r, &[MidiEvent::note_on(0, 60, 100)], [&mut a, &mut b], 44100.0);
+        assert!(at(&a, 3.0 * hz(60)) > 0.03);
+        // it plays at once, without a new render
+        let s = SamplerSettings { warp: shape(WaveShape::Sync, 0.5), ..Default::default() };
+        assert_eq!(s.render_key(), SamplerSettings::default().render_key());
+
+        // every way of playing, wild values, the shortest loop, both ends: finite, and no louder than makes sense
+        let wild = |x: f64| NoteWarp { fm_wave: ModWave::Saw, ring_wave: ModWave::Square, fm: 2.0, ring: 0.5, wave_amount: x, wave_soft: x, wave_decay_ms: x, ..Default::default() };
+        for wave in WaveShape::ALL {
+            for x in [f64::NAN, f64::INFINITY, -1.0, 0.01, 0.5, 1.0, 1e9] {
+                for how in 0..4 {
+                    let r = rt(NoteWarp { wave, ..wild(x) }, PitchAlgo::Resample, &|s| match how {
+                        1 => (s.loop_mode, s.loop_start, s.loop_end) = (LoopMode::PingPong, 0.2, 0.2001),
+                        2 => s.osc.on = true,
+                        3 => (s.start, s.end, s.reverse) = (0.5, 0.502, true),
+                        _ => {}
+                    });
+                    for key in [0u8, 60, 127] {
+                        let y = play_events(&r, &[MidiEvent::note_on(0, key, 127)], 3000);
+                        assert!(y.iter().all(|v| v.is_finite() && v.abs() < 8.0), "{wave:?} {x} {how} {key}");
+                    }
+                }
+            }
+        }
     }
 
     /// Peak in [a, b) ms of the output.

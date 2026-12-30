@@ -72,7 +72,7 @@ pub fn section(d: &mut DawState, ui: &mut Ui, cid: u64) {
         }
         ui.end_row();
     });
-    if now.engine == Engine::RubberBand {
+    if now.engine.formants() {
         let mut keep = now.formants;
         if ui.checkbox(&mut keep, "Keep formants").hint("A pitched voice keeps the size of its throat, so it doesn't turn into a chipmunk").changed() {
             d.shift_clips(&ids, |s| crate::daw::clipshift::Shift { formants: keep, ..s });

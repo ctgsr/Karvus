@@ -130,41 +130,283 @@ impl WarpShape {
     }
 }
 
+/// What a modulator's wave looks like.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModWave {
+    #[default]
+    Sine,
+    Triangle,
+    Saw,
+    Square,
+}
+
+/// What rounds off a jump of 1 at the start of a wave, `by` waves a sample.
+#[inline]
+fn blep(ph: f64, by: f64) -> f64 {
+    if by <= 0.0 || by >= 0.5 {
+        0.0
+    } else if ph < by {
+        let t = 1.0 - ph / by;
+        -0.5 * t * t
+    } else if ph > 1.0 - by {
+        let t = 1.0 - (1.0 - ph) / by;
+        0.5 * t * t
+    } else {
+        0.0
+    }
+}
+
+impl ModWave {
+    pub const ALL: [ModWave; 4] = [ModWave::Sine, ModWave::Triangle, ModWave::Saw, ModWave::Square];
+    pub fn label(self) -> &'static str {
+        match self {
+            ModWave::Sine => "Sine",
+            ModWave::Triangle => "Triangle",
+            ModWave::Saw => "Saw",
+            ModWave::Square => "Square",
+        }
+    }
+    /// The wave at `ph` (0..1), -1..1, when it moves on `by` waves a sample.
+    #[inline]
+    pub fn at(self, ph: f64, by: f64) -> f64 {
+        match self {
+            ModWave::Sine => (std::f64::consts::TAU * ph).sin(),
+            ModWave::Triangle => 1.0 - 4.0 * ((ph + 0.25).fract() - 0.5).abs(),
+            ModWave::Saw => {
+                let q = (ph + 0.5).fract();
+                2.0 * q - 1.0 - 2.0 * blep(q, by)
+            }
+            ModWave::Square => (if ph < 0.5 { 1.0 } else { -1.0 }) + 2.0 * blep(ph, by) - 2.0 * blep((ph + 0.5).fract(), by),
+        }
+    }
+    /// What makes it as loud as a level of 1.
+    pub fn level(self) -> f32 {
+        match self {
+            ModWave::Sine => std::f32::consts::SQRT_2,
+            ModWave::Triangle | ModWave::Saw => 1.732_050_8,
+            ModWave::Square => 1.0,
+        }
+    }
+}
+
+/// The fastest a synced sample runs, times the note.
+pub const MOST_SYNC: f64 = 16.0;
+
+/// How each wave of a note reads its sample: the note leads, the sample follows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WaveShape {
+    #[default]
+    Sync,
+    Reverse,
+    Bend,
+    Squeeze,
+    Mirror,
+    Stairs,
+}
+
+/// The places a voice reads at for one output sample, in waves from where it is, and how much
+/// of each.
+#[derive(Clone, Copy, Debug)]
+pub struct Taps {
+    n: usize,
+    at: [f64; 3],
+    much: [f32; 3],
+}
+
+impl Default for Taps {
+    fn default() -> Self {
+        Self::PLAIN
+    }
+}
+
+impl Taps {
+    /// The sample as it is.
+    pub const PLAIN: Taps = Taps { n: 1, at: [0.0; 3], much: [1.0, 0.0, 0.0] };
+    fn one(at: f64) -> Taps {
+        Taps { at: [at, 0.0, 0.0], ..Self::PLAIN }
+    }
+    /// `at`, with `k` of `other` in its place.
+    fn two(at: f64, other: f64, k: f64) -> Taps {
+        if k <= 0.0 { Self::one(at) } else { Taps { n: 2, at: [at, other, 0.0], much: [1.0 - k as f32, k as f32, 0.0] } }
+    }
+    pub fn is_plain(&self) -> bool {
+        self.n == 1 && self.at[0] == 0.0
+    }
+    /// Everything it reads, added up.
+    #[inline]
+    pub fn sum(&self, mut read: impl FnMut(f64) -> [f32; 2]) -> [f32; 2] {
+        if self.is_plain() {
+            return read(0.0);
+        }
+        let mut out = [0.0; 2];
+        for (at, k) in self.at.iter().zip(self.much).take(self.n) {
+            let x = read(*at);
+            out = [out[0] + x[0] * k, out[1] + x[1] * k];
+        }
+        out
+    }
+}
+
+/// Where a voice is in the waves of its note.
+#[derive(Clone, Copy, Debug)]
+pub struct Lead {
+    /// In this wave, 0..1, and how far one output sample moves on.
+    pub at: f64,
+    pub by: f64,
+    /// Waves so far.
+    pub count: u32,
+    /// Each wave starts at the same place of the sample (the oscillator).
+    pub pulses: bool,
+}
+
+impl WaveShape {
+    pub const ALL: [WaveShape; 6] = [WaveShape::Sync, WaveShape::Reverse, WaveShape::Bend, WaveShape::Squeeze, WaveShape::Mirror, WaveShape::Stairs];
+    pub fn label(self) -> &'static str {
+        match self {
+            WaveShape::Sync => "Sync",
+            WaveShape::Reverse => "Reversing sync",
+            WaveShape::Bend => "Bend",
+            WaveShape::Squeeze => "Squeeze",
+            WaveShape::Mirror => "Mirror",
+            WaveShape::Stairs => "Stairs",
+        }
+    }
+    pub fn hint(self) -> &'static str {
+        match self {
+            WaveShape::Sync => "Oscillator sync (hard): the sample runs faster and starts again with every wave of the note. Sweep the amount for the classic tearing sound",
+            WaveShape::Reverse => "Oscillator sync (soft): the sample turns round with every wave instead of starting again. Hollow, at most amounts with an octave below",
+            WaveShape::Bend => "Leans each wave to one side: brighter and thinner",
+            WaveShape::Squeeze => "Squeezes each wave together and rests until the next, like the width of a pulse",
+            WaveShape::Mirror => "Plays each wave forwards, then backwards",
+            WaveShape::Stairs => "Holds each wave in fewer and fewer steps: gritty, but in tune",
+        }
+    }
+    /// Has it jumps that `soft` can round?
+    pub fn jumps(self) -> bool {
+        matches!(self, WaveShape::Sync | WaveShape::Stairs)
+    }
+
+    /// Where to read, and how fast that moves (times the sample's own speed). `much` and `soft`: 0..1.
+    pub fn taps(self, much: f64, soft: f64, l: Lead) -> (Taps, f64) {
+        let (a, w) = (sane(much, 0.0, 1.0, 0.0), sane(l.at, 0.0, 1.0, 0.0));
+        if a <= 0.0 {
+            return (Taps::PLAIN, 1.0);
+        }
+        let soft = sane(soft, 0.0, 1.0, 0.0);
+        // (shapes that are something else from the start come in over the first few percent)
+        let dry = (1.0 - a * 20.0).max(0.0);
+        // (how far the next wave starts from the start of this one)
+        let next = if l.pulses { 0.0 } else { 1.0 };
+        let turn = |m: f64, up: f64, down: f64| if w < m { up } else { down };
+        match self {
+            WaveShape::Sync => {
+                let r = MOST_SYNC.powf(a);
+                let main = (r - 1.0) * w;
+                let over = 0.5 * soft;
+                if over > 2.0 * l.by {
+                    // the next wave comes in while this one ends
+                    let u = ((w - 1.0 + over) / over).clamp(0.0, 1.0);
+                    return (Taps::two(main, next - w + r * (w - 1.0), u * u * (3.0 - 2.0 * u)), r);
+                }
+                // the jump from the end of one wave to the start of the next
+                let k = if l.pulses || (w < l.by && l.count == 0) { 0.0 } else { blep(w, l.by) } as f32;
+                if k == 0.0 {
+                    return (Taps::one(main), r);
+                }
+                let start = if k < 0.0 { -w } else { 1.0 - w };
+                (Taps { n: 3, at: [main, start, start - 1.0 + r], much: [1.0, k, -k] }, r)
+            }
+            WaveShape::Reverse => {
+                let r = MOST_SYNC.powf(a);
+                let at = if l.count % 2 == 0 { (r - 1.0) * w } else { r * (1.0 - w) - w - next };
+                (Taps::two(at, 0.0, dry), r)
+            }
+            WaveShape::Bend => {
+                let m = 0.5 - 0.45 * a;
+                (Taps::one(turn(m, 0.5 * w / m, 0.5 + 0.5 * (w - m) / (1.0 - m)) - w), turn(m, 0.5 / m, 0.5 / (1.0 - m)))
+            }
+            WaveShape::Squeeze => {
+                let m = 1.0 - 0.95 * a;
+                (Taps::one((w / m).min(1.0) - w), 1.0 / m)
+            }
+            WaveShape::Mirror => {
+                let m = 1.0 - 0.5 * a;
+                (Taps::two(turn(m, w / m, (1.0 - w) / (1.0 - m)) - w, 0.0, dry), turn(m, 1.0 / m, 1.0 / (1.0 - m)))
+            }
+            WaveShape::Stairs => {
+                let n = 2f64.powf(7.0 - 6.0 * a);
+                let (step, part) = ((w * n).floor(), (w * n).fract());
+                let u = if soft > 0.0 { ((part - 1.0 + soft) / soft).clamp(0.0, 1.0) } else { 0.0 };
+                (Taps::two(((step + u * u * (3.0 - 2.0 * u)) / n).min(1.0) - w, 0.0, dry), 1.0)
+            }
+        }
+    }
+}
+
 /// Changes to every note by itself, before the notes of a chord come together. The modulators
 /// follow each note's pitch.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NoteWarp {
-    /// Frequency modulation (index, 0..`MOST_FM`) by a sine at `fm_ratio` times the note.
+    /// Frequency modulation (index, 0..`MOST_FM`) by `fm_wave` at `fm_ratio` times the note.
     pub fm: f64,
     pub fm_ratio: f64,
+    pub fm_wave: ModWave,
     /// It falls away over each note in this time (0: it stays).
     pub fm_decay_ms: f64,
-    /// Ring modulation (0..1, dry to wet) by a sine at `ring_ratio` times the note.
+    /// Ring modulation (0..1, dry to wet) by `ring_wave` at `ring_ratio` times the note.
     pub ring: f64,
     pub ring_ratio: f64,
+    pub ring_wave: ModWave,
     /// Distortion, 0..1.
     pub drive: f64,
     pub shape: WarpShape,
+    /// How each wave reads the sample, how much of that (0: not at all) and how round its jumps
+    /// are, 0..1. It falls away over each note in this time (0: it stays).
+    pub wave: WaveShape,
+    pub wave_amount: f64,
+    pub wave_soft: f64,
+    pub wave_decay_ms: f64,
 }
 
 impl Default for NoteWarp {
     fn default() -> Self {
-        Self { fm: 0.0, fm_ratio: 1.0, fm_decay_ms: 0.0, ring: 0.0, ring_ratio: 1.5, drive: 0.0, shape: WarpShape::Warm }
+        Self {
+            fm: 0.0,
+            fm_ratio: 1.0,
+            fm_wave: ModWave::Sine,
+            fm_decay_ms: 0.0,
+            ring: 0.0,
+            ring_ratio: 1.5,
+            ring_wave: ModWave::Sine,
+            drive: 0.0,
+            shape: WarpShape::Warm,
+            wave: WaveShape::Sync,
+            wave_amount: 0.0,
+            wave_soft: 0.0,
+            wave_decay_ms: 0.0,
+        }
     }
+}
+
+fn fallen(ms: f64, t: f64) -> f64 {
+    if ms > 0.0 { (-3.0 * t * 1000.0 / ms).exp() } else { 1.0 }
 }
 
 impl NoteWarp {
     pub fn active(&self) -> bool {
-        self.fm > 0.0 || self.ring > 0.0 || self.drive > 0.0
+        self.fm > 0.0 || self.ring > 0.0 || self.drive > 0.0 || self.wave_amount > 0.0
     }
     /// Modulator speeds, as times the note's own.
     pub fn ratios(&self) -> (f64, f64) {
         (sane(self.fm_ratio, 0.0, 32.0, 1.0), sane(self.ring_ratio, 0.0, 32.0, 1.0))
     }
-    /// How much of the modulation is left `t` seconds into a note.
+    /// How much of the modulation is left `t` seconds into a note, and of the wave's shape.
     pub fn fall(&self, t: f64) -> f64 {
-        if self.fm_decay_ms > 0.0 { (-3.0 * t * 1000.0 / self.fm_decay_ms).exp() } else { 1.0 }
+        fallen(self.fm_decay_ms, t)
+    }
+    pub fn wave_fall(&self, t: f64) -> f64 {
+        fallen(self.wave_decay_ms, t)
     }
     /// One sample through the distortion at `drive` (0..1).
     #[inline]
@@ -434,6 +676,30 @@ impl Channels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waves_are_whole() {
+        for s in WaveShape::ALL {
+            for a in [0.02, 0.3, 0.7, 1.0] {
+                // on a steady wave nothing jumps from one wave into the next, but where it should
+                let sine = |x: f64| [(std::f64::consts::TAU * x).sin() as f32, 0.0];
+                let y = |x: f64, soft: f64| {
+                    let (count, at) = (x.floor() as u32, x.fract());
+                    s.taps(a, soft, Lead { at, by: 1e-5, count, pulses: false }).0.sum(|t| sine(x + t))[0]
+                };
+                let soft = if s.jumps() { 1.0 } else { 0.0 };
+                for k in 1..5 {
+                    let (l, r) = (y(k as f64 - 1e-6, soft), y(k as f64 + 1e-6, soft));
+                    assert!((l - r).abs() < 0.01, "{s:?} {a} at {k}: {l} {r}");
+                }
+            }
+        }
+        for w in ModWave::ALL {
+            let y: Vec<f64> = (0..1000).map(|i| w.at(i as f64 / 1000.0, 0.01)).collect();
+            let rms = (y.iter().map(|v| v * v).sum::<f64>() / 1000.0).sqrt();
+            assert!((rms * w.level() as f64 - 1.0).abs() < 0.03 && y.iter().sum::<f64>().abs() < 5.0 && y.iter().all(|v| v.abs() <= 1.001), "{w:?} {rms}");
+        }
+    }
 
     #[test]
     fn stretch_factors() {

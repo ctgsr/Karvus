@@ -42,13 +42,24 @@ pub enum Engine {
     Grains,
     /// Like a tape: faster is higher, so pitch and length are one setting.
     Tape,
+    // (saved by name)
+    /// Smooth, small changes.
+    Signalsmith,
+    /// Quick.
+    Bungee,
 }
 
 impl Engine {
-    pub const ALL: [Engine; 8] = [Engine::RubberBand, Engine::Voice, Engine::World, Engine::Psola, Engine::Vocoder, Engine::Drums, Engine::Grains, Engine::Tape];
+    /// Whether keeping the formants is a choice.
+    pub fn formants(self) -> bool {
+        matches!(self, Engine::RubberBand | Engine::Signalsmith)
+    }
+    pub const ALL: [Engine; 10] = [Engine::RubberBand, Engine::Signalsmith, Engine::Bungee, Engine::Voice, Engine::World, Engine::Psola, Engine::Vocoder, Engine::Drums, Engine::Grains, Engine::Tape];
     pub fn label(self) -> &'static str {
         match self {
             Engine::RubberBand => "Rubber Band (anything)",
+            Engine::Signalsmith => "Signalsmith (small changes)",
+            Engine::Bungee => "Bungee (quick)",
             Engine::Voice => "Voice: clear consonants",
             Engine::World => "Voice: WORLD vocoder",
             Engine::Psola => "PSOLA (one voice or note)",
@@ -68,7 +79,7 @@ pub struct Shift {
     /// How many times as long.
     pub stretch: f64,
     pub engine: Engine,
-    /// Keep the formants (Rubber Band; the voice engines always do).
+    /// Keep the formants (Rubber Band and Signalsmith; the voice engines always do).
     pub formants: bool,
 }
 
@@ -115,7 +126,7 @@ impl Shift {
     }
     /// The same sound?
     fn same(&self, o: &Shift) -> bool {
-        self.is_plain() && o.is_plain() || (self.cents, self.stretch, self.engine) == (o.cents, o.stretch, o.engine) && (self.engine != Engine::RubberBand || self.formants == o.formants)
+        self.is_plain() && o.is_plain() || (self.cents, self.stretch, self.engine) == (o.cents, o.stretch, o.engine) && (!self.engine.formants() || self.formants == o.formants)
     }
     /// For the clip: "+3 st · 150%".
     pub fn text(&self) -> String {
@@ -320,6 +331,8 @@ fn render(orig: &AudioBuf, (lo, hi): (usize, usize), s: &Shift) -> AudioBuf {
     };
     let mut out = match s.engine {
         Engine::RubberBand => crate::dsp::rubberband::process(src, s.stretch, ratio, &crate::dsp::rubberband::RbOptions { preserve_formants: s.formants, ..Default::default() }),
+        Engine::Signalsmith => crate::dsp::signalsmith::process(src, s.stretch, &|_| ratio, crate::dsp::signalsmith::Formants { keep: s.formants, by: 1.0 }),
+        Engine::Bungee => crate::dsp::bungee::process(src, s.stretch, &|_| ratio),
         Engine::Voice => apart(StretchAlgo::VoiceSpeech, PitchAlgo::VoiceClear),
         Engine::World => {
             let shape = crate::dsp::voice::Shape { formant: 0.0, breath: 1.0, harmonics: false };

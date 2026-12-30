@@ -153,6 +153,7 @@ struct TrackRt {
     /// Stretches of patterns that keys started.
     runs: super::trigger::Runs,
     events: Vec<MidiEvent>,
+    heard: Heard,
     l: Vec<f32>,
     r: Vec<f32>,
     tl: Vec<f32>,
@@ -201,6 +202,20 @@ impl Delay {
             r[i] = self.buf[1][rd];
             self.w = (self.w + 1) & m;
         }
+    }
+}
+
+/// The notes of other tracks that a track's effects follow (their sidechain), in this block.
+#[derive(Clone, Default)]
+struct Heard {
+    events: Vec<MidiEvent>,
+    /// Which effect hears which of them.
+    of: Vec<(u64, usize, usize)>,
+}
+
+impl Heard {
+    fn of(&self, fx: u64) -> &[MidiEvent] {
+        self.of.iter().find(|o| o.0 == fx).and_then(|o| self.events.get(o.1..o.2)).unwrap_or(&[])
     }
 }
 
@@ -492,7 +507,11 @@ fn track_block(t: &TrackSnap, trt: &mut TrackRt, keys: &[[Vec<f32>; 2]], now: &N
             } else {
                 g.set_sidechain(None);
             }
-            g.process_block([&trt.l[..n], &trt.r[..n]], [&mut trt.tl[..n], &mut trt.tr[..n]], if fx.notes { &trt.events } else { &[] });
+            g.process_block([&trt.l[..n], &trt.r[..n]], [&mut trt.tl[..n], &mut trt.tr[..n]], match fx.sidechain {
+                _ if !fx.notes => &[],
+                Some(_) if fx.follows => trt.heard.of(fx.id),
+                _ => &trt.events,
+            });
         }
         let m = fx.mix;
         blend(&mut trt.l[..n], &trt.tl[..n], m);
@@ -606,6 +625,7 @@ struct LaneState {
     keys: Vec<[Vec<f32>; 2]>,
     /// Its notes in each block.
     notes: Vec<Vec<MidiEvent>>,
+    heard: Vec<Heard>,
 }
 
 /// Runs that are ready for the master (they come in order), and whether something went wrong.
@@ -664,7 +684,7 @@ impl<'a> Round<'a> {
         let l = &self.lanes[lane];
         let t = &self.snap.tracks[l.track];
         let mut st = l.state.lock();
-        let LaneState { rt, keys, notes } = &mut *st;
+        let LaneState { rt, keys, notes, heard } = &mut *st;
         let mut out = l.outs[run].write();
         let from: Vec<_> = l.from.iter().map(|&i| (&self.snap.tracks[self.lanes[i].track], self.lanes[i].outs[run].read())).collect();
         for (at, k) in (run * self.run..self.moments.len()).take(self.run).enumerate() {
@@ -700,6 +720,7 @@ impl<'a> Round<'a> {
                 }
             }
             std::mem::swap(&mut rt.events, &mut notes[k]);
+            std::mem::swap(&mut rt.heard, &mut heard[k]);
             track_block(t, rt, keys, &Now { snap: self.snap, av: &m.av, tp: m.tp, offline: true, side: true, sr: self.sr, n, p: m.p, b: m.b });
             out[0][at..at + n].copy_from_slice(&rt.ol[..n]);
             out[1][at..at + n].copy_from_slice(&rt.or[..n]);
@@ -777,6 +798,7 @@ impl SideBySide {
             let st = l.state.get_mut();
             st.keys = l.keyed.iter().map(|_| [vec![0.0; BLOCK], vec![0.0; BLOCK]]).collect();
             st.notes = vec![Vec::new(); AHEAD];
+            st.heard = vec![Heard::default(); AHEAD];
         }
         // into a group that isn't there: the master
         let master = (0..lanes.len()).filter(|&i| Some(&ts[lanes[i].track]).is_some_and(|t| t.audible && !t.silent && t.parent.and_then(idx).is_none())).collect();
@@ -797,7 +819,9 @@ impl SideBySide {
             moments.push(rt.prepare(snap, true, p + at as u64, (total - at).min(BLOCK), &[]));
             for l in &mut self.lanes {
                 let trt = rt.tracks.get_mut(&snap.tracks[l.track].id).expect("prepared");
-                std::mem::swap(&mut trt.events, &mut l.state.get_mut().notes[at / BLOCK]);
+                let st = l.state.get_mut();
+                std::mem::swap(&mut trt.events, &mut st.notes[at / BLOCK]);
+                std::mem::swap(&mut trt.heard, &mut st.heard[at / BLOCK]);
             }
         }
         for l in &mut self.lanes {
@@ -1185,6 +1209,23 @@ impl Rt {
             }
             // at one offset: note offs, then note ons, then the tunings of the new notes
             trt.events.sort_by_key(|e| (e.offset, if e.is_tuning() || e.is_expr() { 2u8 } else { e.is_note_on() as u8 }));
+        }
+        // effects that follow another track's notes
+        for t in snap.tracks.iter() {
+            let Some(trt) = self.tracks.get_mut(&t.id) else { continue };
+            let mut heard = std::mem::take(&mut trt.heard);
+            heard.events.clear();
+            heard.of.clear();
+            for (fx, src) in t.fx.iter().filter(|f| f.enabled && f.follows).filter_map(|f| Some((f.id, f.sidechain?))) {
+                let from = heard.events.len();
+                if let Some(s) = self.tracks.get(&src) {
+                    heard.events.extend_from_slice(&s.events);
+                }
+                heard.of.push((fx, from, heard.events.len()));
+            }
+            if let Some(trt) = self.tracks.get_mut(&t.id) {
+                trt.heard = heard;
+            }
         }
         // modulators: outputs at the block's start, the notes, then outputs at its end
         let (c0, c1) = (self.clock, self.clock + n as f64 / sr);

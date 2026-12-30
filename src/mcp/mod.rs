@@ -724,7 +724,7 @@ mod tests {
         // a live voice with warped notes
         ok(call("add_track", json!({ "kind": "instrument", "name": "V" })));
         let s = ok(call("load_sample", json!({ "track": "V", "path": wav })))["instrument"].clone();
-        ok(call("set_sampler", json!({ "track": "V", "instrument": s, "settings": { "pitch": { "algo": "LiveGrains" }, "warp": { "fm": 1.0, "shape": "Fold" } } })));
+        ok(call("set_sampler", json!({ "track": "V", "instrument": s, "settings": { "pitch": { "algo": "LiveGrains" }, "warp": { "fm": 1.0, "shape": "Fold", "wave": "Reverse", "wave_amount": 0.5, "ring_wave": "Saw" } } })));
         assert!(call("set_sampler", json!({ "track": "V", "instrument": s, "settings": { "warp": { "fmm": 1.0 } } })).0);
         let p = dir.join("p.karvus");
         ok(call("save", json!({ "path": p })));

@@ -5056,11 +5056,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Autotune sings the notes of the track its "Notes from" names, muted or not.
+    #[test]
+    fn a_voice_sings_another_tracks_notes() {
+        use crate::plugins::builtin;
+        let sr = 48_000u32;
+        let mut d = DawState::new();
+        d.project.bpm = 120.0;
+        let voice = d.project.add_track(TrackKind::Audio, "Voice");
+        let tune = d.project.tracks[0].id;
+        assert!(d.project.tracks[0].kind == TrackKind::Instrument);
+        let x = crate::dsp::rt::track::tests::voice(sr as f32, sr as usize * 2, |_| 220.0);
+        d.add_audio_clip(Some(voice), 0.0, Arc::new(AudioBuf::from_channels(vec![x.clone(), x], sr)), "voice", None);
+        d.add_midi_clip(tune, 0.0, 4.0);
+        let c = d.project.track_mut(tune).unwrap().clips.last_mut().unwrap();
+        c.data = ClipData::Midi(vec![Note { key: 60, start: 0.0, len: 4.0, vel: 100, ..Default::default() }]);
+        d.project.track_mut(tune).unwrap().mute = true;
+        d.add_fx(Some(voice), &builtin::plugin_ref(&&builtin::autotune::AUTOTUNE));
+        let f = &mut d.project.track_mut(voice).unwrap().fx[0];
+        let sh = f.builtin.clone().unwrap();
+        let set = |n: &str, v: f32| sh.set(sh.desc.params.iter().position(|p| p.name == n).unwrap(), v);
+        set("Follow", 1.0);
+        set("Speed", 0.0);
+        f.sidechain = Some(tune);
+        let sung = |d: &DawState| {
+            let out = engine::Shared::offline(sr).render_offline(&d.project.snapshot(), sr as u64 * 2, &|_| {});
+            crate::dsp::pitch_detect::detect_hz(&out.channels[0][sr as usize / 2..], sr, &Default::default(), crate::dsp::pitch_detect::Summary::Median).unwrap()
+        };
+        let hz = sung(&d);
+        assert!((hz / 261.63).log2().abs() * 1200.0 < 15.0, "{hz}");
+    }
+
     #[test]
     fn track_order_runs_keys_first() {
         use project::{track_order, FxSnap, TrackSnap};
         let pl = crate::plugins::share(crate::plugins::builtin::create("karvus.gate", 48000.0).unwrap());
-        let t = |id: u64, key: Option<u64>| TrackSnap { id, launch: vec![], parent: None, volume: 1.0, pan: 0.0, invert: false, sends: vec![], delay: 0, audible: true, clips: vec![], insts: vec![], arts: vec![], trig: None, fx: key.map(|k| FxSnap { id: 100 + id, plugin: pl.clone(), enabled: true, mix: 1.0, latency: 0, notes: false, sidechain: Some(k) }).into_iter().collect(), frozen: None, silent: false };
+        let t = |id: u64, key: Option<u64>| TrackSnap { id, launch: vec![], parent: None, volume: 1.0, pan: 0.0, invert: false, sends: vec![], delay: 0, audible: true, clips: vec![], insts: vec![], arts: vec![], trig: None, fx: key.map(|k| FxSnap { id: 100 + id, plugin: pl.clone(), enabled: true, mix: 1.0, latency: 0, notes: false, sidechain: Some(k), follows: false }).into_iter().collect(), frozen: None, silent: false };
         assert_eq!(track_order(&[t(1, Some(3)), t(2, None), t(3, Some(2))]), vec![1, 2, 0]);
         // a loop still runs every track once
         let o = track_order(&[t(1, Some(2)), t(2, Some(1)), t(3, None)]);

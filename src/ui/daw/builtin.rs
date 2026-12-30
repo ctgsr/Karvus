@@ -6,7 +6,7 @@ use crate::ui::HintExt as _;
 use crate::dsp::effects::PK;
 use crate::dsp::rt::gain_to_db;
 use crate::dsp::rt::biquad_db;
-use crate::plugins::builtin::{analysis, comp, eq, filter, from_norm, gate, limiter, modfx, to_norm, utility, Shared};
+use crate::plugins::builtin::{amp, analysis, autotune, colour, comp, dynamics, echoes, eq, filter, from_norm, gate, limiter, modfx, motion, rooms, speech, to_norm, utility, Shared};
 use crate::ui::theme::*;
 use crate::ui::widgets::knob;
 use egui::{pos2, vec2, Color32, Pos2, Rect, RichText, Sense, Stroke, Ui};
@@ -245,6 +245,22 @@ pub fn panel(ui: &mut Ui, sh: &Shared, id: &str) {
                     ui.vertical(|ui| params(ui, sh));
                 });
             }
+            "karvus.autotune" => {
+                tuned_note(ui, sh);
+                super::devpanel::panel(ui, sh);
+            }
+            "karvus.deesser" => {
+                ui.horizontal_top(|ui| {
+                    gr_meter(ui, sh, speech::DEESS_GR, 24.0);
+                    ui.vertical(|ui| params(ui, sh));
+                });
+            }
+            "karvus.leveler" => {
+                ui.horizontal_top(|ui| {
+                    ride_meter(ui, sh);
+                    ui.vertical(|ui| params(ui, sh));
+                });
+            }
             "karvus.gate" => {
                 ui.horizontal_top(|ui| {
                     level_meters(ui, sh, &[(gate::METER_IN, "In")]);
@@ -280,13 +296,92 @@ pub fn panel(ui: &mut Ui, sh: &Shared, id: &str) {
                     ui.vertical(|ui| params(ui, sh));
                 });
             }
+            "karvus.hybridroom" => {
+                cabinet_row(ui, sh, "Load an impulse…", "The first moments of a room of your own: an impulse response (WAV or another sound file, up to 0.3 s of it). It is saved inside the project.", (rooms::START, rooms::OWN));
+                super::devpanel::panel(ui, sh);
+            }
+            "karvus.multiband" => {
+                let n = 3 + sh.get(0) as usize;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    (0..n).for_each(|k| gr_meter(ui, sh, k, 24.0));
+                    ui.vertical(|ui| super::devpanel::panel(ui, sh));
+                });
+            }
+            "karvus.punch" | "karvus.tamer" | "karvus.spectralcomp" | "karvus.clipper" => {
+                ui.horizontal_top(|ui| {
+                    gr_meter(ui, sh, 0, 24.0);
+                    ui.vertical(|ui| params(ui, sh));
+                });
+            }
+            "karvus.dyneq" => {
+                dyneq_graph(ui, sh);
+                super::devpanel::panel(ui, sh);
+            }
+            "karvus.masterchain" => {
+                ui.horizontal_top(|ui| {
+                    gr_meter(ui, sh, 0, 12.0);
+                    gr_meter(ui, sh, 1, 12.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(format!("Turned up by {:+.1} dB for the loudness", sh.meter(2))).small().color(pal::text_dim()));
+                        params(ui, sh);
+                    });
+                });
+            }
+            "karvus.autogain" => {
+                let l = sh.meter(0);
+                let heard = if l < 0.0 { format!("Hears {l:.1} LUFS") } else { "Hears nothing yet".into() };
+                ui.label(RichText::new(format!("{heard}, turns it by {:+.1} dB", sh.meter(1))).color(pal::text()));
+                params(ui, sh);
+            }
+            "karvus.maximizer" => {
+                use crate::plugins::builtin::loud;
+                // (three side by side and a meter, in whatever room there is)
+                let w = ((ui.available_width() - 30.0) / 3.0 - ui.spacing().item_spacing.x).clamp(80.0, 200.0);
+                ui.horizontal_top(|ui| {
+                    for (k, title) in ["Low", "Mid", "High"].into_iter().enumerate() {
+                        let from = loud::CURVES_FROM + k * 5;
+                        let idx: Vec<usize> = (from..from + 5).collect();
+                        let c: Vec<f32> = idx.iter().map(|i| sh.get(*i)).collect();
+                        super::draw::levels(ui, sh, title, &idx, &loud::LEVELS, w, sh.meter(k), |x| loud::follow(&c, x));
+                    }
+                    gr_meter(ui, sh, 3, 24.0);
+                });
+                some_params(ui, sh, 0..loud::CURVES_FROM);
+            }
+            "karvus.curveshaper" => {
+                let from = dynamics::POINTS_FROM;
+                super::draw::numbered(ui, sh, from..from + dynamics::POINTS, 90.0, 4, None);
+                some_params(ui, sh, 0..from);
+            }
+            "karvus.trancegate" => {
+                let (from, many) = (motion::STEPS_FROM, [8, 16, 32][(sh.get(0) as usize).min(2)]);
+                super::draw::numbered(ui, sh, from..from + many, 80.0, 4, Some(sh.meter(0) as usize));
+                some_params(ui, sh, 0..from);
+            }
+            "karvus.graphiceq" => {
+                let ten = sh.get(0) < 0.5;
+                let shown: Vec<usize> = (0..colour::SLIDERS).filter(|k| !ten || colour::of_ten(*k)).map(|k| colour::SLIDERS_FROM + k).collect();
+                let label = |k: usize| {
+                    let n = sh.desc.params[shown[k]].name.trim_end_matches(" Hz");
+                    n.strip_suffix("000").map_or(n.to_string(), |k| format!("{k}k"))
+                };
+                super::draw::bars(ui, sh, &super::draw::Bars { params: &shown, height: 130.0, label: &label, now: None, every: 0 });
+                some_params(ui, sh, 0..colour::SLIDERS_FROM);
+            }
+            "karvus.multitap" => {
+                let taps: Vec<(usize, usize)> = (0..echoes::TAPS).map(|k| echoes::TAP_FROM + k * echoes::TAP_EACH).map(|i| (i, i + 1)).collect();
+                super::draw::sticks(ui, sh, &taps, 90.0);
+                super::devpanel::panel(ui, sh);
+            }
             "karvus.graph" => super::graph::panel(ui, sh),
             "karvus.ott" => {
                 ott_graph(ui, sh);
                 super::devpanel::panel(ui, sh);
             }
             "karvus.amp" => {
-                cabinet_row(ui, sh);
+                level_meters(ui, sh, &[(0, "In"), (1, "Out")]);
+                cabinet_row(ui, sh, "Load a cabinet…", "A speaker cabinet impulse response (WAV or another sound file, up to 0.3 s of it). It is saved inside the project.", (amp::CABINET, amp::OWN));
                 super::devpanel::panel(ui, sh);
             }
             crate::plugins::builtin::sfplayer::ID => {
@@ -317,23 +412,29 @@ pub fn panel(ui: &mut Ui, sh: &Shared, id: &str) {
 /// Generic controls for every parameter: knobs for numbers, buttons for toggles, combos
 /// for choices.
 pub fn params(ui: &mut Ui, sh: &Shared) {
+    some_params(ui, sh, 0..sh.desc.params.len());
+}
+
+/// `params` for a part of the table (the rest is drawn in some other way).
+fn some_params(ui: &mut Ui, sh: &Shared, which: std::ops::Range<usize>) {
     let d = sh.desc;
     // a free time / rate does nothing while the device is synced to the tempo
     let synced = |sync: &str| d.params.iter().position(|p| p.name == sync).map(|i| sh.get(i) > 0.5).unwrap_or(false);
     let hidden = |name: &str| match name {
-        "Time" | "Rate" => synced("Sync"),
+        "Time" | "Rate" => synced("Sync") || synced("Step sync"),
+        "Free rate" | "Free length" => synced("Length"),
         "LFO rate" => synced("LFO sync"),
         _ => false,
     };
     ui.horizontal_wrapped(|ui| {
-        for (i, p) in d.params.iter().enumerate() {
+        for (i, p) in d.params.iter().enumerate().take(which.end).skip(which.start) {
             if matches!(p.kind, PK::Lin(_) | PK::Log(_) | PK::Int | PK::Text(_) | PK::Shown(_)) && !hidden(p.name) {
                 param_knob(ui, sh, i);
             }
         }
     });
     ui.horizontal_wrapped(|ui| {
-        for i in 0..d.params.len() {
+        for i in which {
             switch(ui, sh, i);
         }
     });
@@ -355,6 +456,14 @@ pub fn switch_as(ui: &mut Ui, sh: &Shared, i: usize, label: &str) {
             }
         }
         PK::Choice(opts) => {
+            // (a label never stays behind on the line above its menu)
+            if ui.layout().main_wrap() && ui.cursor().left() > ui.max_rect().left() + 1.0 {
+                let font = egui::TextStyle::Small.resolve(ui.style());
+                let w = ui.painter().layout_no_wrap(label.into(), font, pal::text_dim()).size().x;
+                if ui.available_size_before_wrap().x < w + ui.spacing().item_spacing.x + ui.spacing().combo_width {
+                    ui.end_row();
+                }
+            }
             ui.label(RichText::new(label).small().color(pal::text_dim()));
             let mut c = sh.get(i).round() as usize;
             let before = c;
@@ -706,8 +815,9 @@ fn ott_graph(ui: &mut Ui, sh: &Shared) {
     }
 }
 
-/// The amp's own cabinet impulse: its name and the button that loads one.
-fn cabinet_row(ui: &mut Ui, sh: &Shared) {
+/// An impulse of one's own (a cabinet, a place): its name and the button that loads one. `which`:
+/// the parameter that chooses it, and its value.
+fn cabinet_row(ui: &mut Ui, sh: &Shared, load: &str, hint: &str, which: (usize, usize)) {
     use crate::plugins::builtin::amp;
     type Open = (usize, crate::ui::dialog::Pending<Option<Vec<std::path::PathBuf>>>);
     thread_local! {
@@ -725,7 +835,7 @@ fn cabinet_row(ui: &mut Ui, sh: &Shared) {
         match amp::cabinet_file(&f) {
             Ok(d) => {
                 sh.set_data(d);
-                sh.set(amp::CABINET, amp::OWN as f32);
+                sh.set(which.0, which.1 as f32);
                 ui.data_mut(|d| d.remove::<String>(err));
             }
             Err(e) => ui.data_mut(|d| {
@@ -734,9 +844,8 @@ fn cabinet_row(ui: &mut Ui, sh: &Shared) {
         }
     }
     ui.horizontal(|ui| {
-        level_meters(ui, sh, &[(0, "In"), (1, "Out")]);
         ui.vertical(|ui| {
-            if ui.button("Load a cabinet…").hint("A speaker cabinet impulse response (WAV or another sound file, up to 0.3 s of it). It is saved inside the project.").clicked() {
+            if ui.button(load).hint(hint).clicked() {
                 let d = crate::ui::dialog::new().add_filter("Sound", &["wav", "flac", "aif", "aiff", "ogg", "mp3"]);
                 OPEN.with(|o| *o.borrow_mut() = Some((me, crate::ui::dialog::pick_files(d))));
             }
@@ -769,6 +878,65 @@ fn gr_meter(ui: &mut Ui, sh: &Shared, slot: usize, range: f32) {
     if gr > 0.05 {
         p.text(pos2(bar.center().x, bar.top() + 8.0), egui::Align2::CENTER_CENTER, format!("{gr:.0}"), fmono(9.0), pal::primary_text());
     }
+}
+
+/// The note a voice sings, the one it is put on, and by how much it moves.
+fn tuned_note(ui: &mut Ui, sh: &Shared) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().min(420.0), 34.0), Sense::hover());
+    let p = ui.painter_at(r);
+    p.rect_filled(r, cr(4.0), pal::graph());
+    let bar = Rect::from_min_max(pos2(r.left() + 118.0, r.center().y - 3.0), pos2(r.right() - 62.0, r.center().y + 3.0));
+    p.rect_filled(bar, cr(3.0), pal::graph_grid());
+    p.line_segment([pos2(bar.center().x, r.top() + 8.0), pos2(bar.center().x, r.bottom() - 8.0)], Stroke::new(lw(1.0), pal::graph_strong()));
+    let (sung, note, by) = (sh.meter(autotune::TUNE_SUNG), sh.meter(autotune::TUNE_NOTE), sh.meter(autotune::TUNE_BY));
+    if sung <= 0.0 {
+        p.text(pos2(r.left() + 10.0, r.center().y), egui::Align2::LEFT_CENTER, "–", fid(16.0), pal::text_dim());
+        return;
+    }
+    let name = |m: f32| crate::dsp::notes::OctaveConvention::FlStudio.midi_to_name(m.round() as i32);
+    p.text(pos2(r.left() + 10.0, r.center().y), egui::Align2::LEFT_CENTER, name(sung), fid(14.0), pal::text_dim());
+    p.text(pos2(r.left() + 56.0, r.center().y), egui::Align2::LEFT_CENTER, name(note), fid(18.0), pal::accent());
+    let x = bar.center().x + bar.width() * 0.5 * (by / 2.0).clamp(-1.0, 1.0);
+    p.rect_filled(Rect::from_two_pos(pos2(bar.center().x, bar.top()), pos2(x, bar.bottom())), cr(3.0), pal::accent());
+    p.text(pos2(r.right() - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, format!("{:+.0} ct", by * 100.0), fmono(11.0), pal::text());
+}
+
+/// Where the Voice leveler holds its fader (-24 to +24 dB).
+fn ride_meter(ui: &mut Ui, sh: &Shared) {
+    let h = 110.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(34.0, h + 14.0), Sense::hover());
+    let bar = Rect::from_min_size(pos2(rect.left() + 10.0, rect.top()), vec2(14.0, h));
+    let p = ui.painter();
+    p.rect_filled(bar, cr(2.0), pal::meter_back());
+    let db = sh.meter(speech::LEVEL_GAIN).clamp(-24.0, 24.0);
+    let y = bar.center().y - h * 0.5 * db / 24.0;
+    p.rect_filled(Rect::from_two_pos(pos2(bar.left(), bar.center().y), pos2(bar.right(), y)), cr(2.0), pal::target());
+    p.line_segment([bar.left_center(), bar.right_center()], Stroke::new(lw(1.0), pal::text_dim()));
+    p.text(pos2(bar.center().x, rect.top() + h + 7.0), egui::Align2::CENTER_CENTER, format!("{db:+.1}"), fmono(9.0), pal::text_dim());
+}
+
+/// The bands of the Dynamic EQ: the curve as set, and as it is now.
+fn dyneq_graph(ui: &mut Ui, sh: &Shared) {
+    use crate::plugins::builtin::dynamics::{DYN_EACH, DYN_FROM};
+    let w = ui.available_width().clamp(260.0, 700.0);
+    let (r, _) = ui.allocate_exact_size(vec2(w, 120.0), Sense::hover());
+    let g = ui.painter_at(r);
+    g.rect_filled(r, cr(4.0), pal::graph());
+    freq_grid(ui, r, 24.0);
+    let band = |k: usize, i: usize| sh.get(DYN_FROM + k * DYN_EACH + i);
+    let shape = |k: usize, gain: f32, f: f32| {
+        if gain == 0.0 {
+            return 0.0;
+        }
+        let (oct, wide) = ((f / band(k, 1)).log2(), band(k, 2));
+        match band(k, 0) as usize {
+            0 => gain / (1.0 + (2.0 * oct / wide).powi(2)),
+            1 => gain / (1.0 + 4f32.powf(oct)),
+            _ => gain / (1.0 + 4f32.powf(-oct)),
+        }
+    };
+    freq_curve(ui, r, 24.0, pal::graph_strong(), 1.0, |f| (0..6).map(|k| shape(k, band(k, 3), f)).sum());
+    freq_curve(ui, r, 24.0, pal::accent(), 2.0, |f| (0..6).map(|k| shape(k, sh.meter(k), f)).sum());
 }
 
 /// Gate state: a light that is lit while the gate is open.

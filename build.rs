@@ -24,6 +24,8 @@ fn main() {
     build_info();
     windows_icon();
     ysfx();
+    signalsmith();
+    bungee();
     muscriptor();
     cxx_runtime();
 }
@@ -124,6 +126,46 @@ fn ysfx() {
             println!("cargo:rustc-link-lib={l}");
         }
     }
+}
+
+/// Signalsmith Stretch (third_party/signalsmith-stretch, C++ headers) and the C functions
+/// src/dsp/signalsmith.rs calls.
+fn signalsmith() {
+    println!("cargo:rerun-if-changed=third_party/signalsmith-stretch");
+    let mut b = cc::Build::new();
+    b.cpp(true).std("c++14").cpp_link_stdlib(None).warnings(false).opt_level(3).define("_USE_MATH_DEFINES", None);
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        b.flag("/EHsc");
+    }
+    b.include("third_party/signalsmith-stretch").file("third_party/signalsmith-stretch/karvus.cpp").compile("karvus_signalsmith");
+}
+
+/// Bungee (third_party/bungee, C++20, with its FFT and the headers of Eigen) and the C function
+/// src/dsp/bungee.rs calls.
+fn bungee() {
+    let root = std::path::Path::new("third_party/bungee");
+    println!("cargo:rerun-if-changed=third_party/bungee");
+    let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    let mut c = cc::Build::new();
+    c.warnings(false).opt_level(3).file(root.join("pffft/pffft.c")).file(root.join("pffft/fftpack.c"));
+    if msvc {
+        c.define("_USE_MATH_DEFINES", None);
+    }
+    let mut b = cc::Build::new();
+    b.cpp(true).std("c++20").cpp_link_stdlib(None).warnings(false).opt_level(3);
+    b.define("BUNGEE_SELF_TEST", "0").define("BUNGEE_VERSION", "\"f52feaf\"").define("BUNGEE_VISIBILITY", "").define("eigen_assert", "BUNGEE_ASSERT1").define("EIGEN_DONT_PARALLELIZE", "1").define("_USE_MATH_DEFINES", None);
+    if msvc {
+        b.flag("/EHsc");
+    } else {
+        b.flag("-fwrapv");
+    }
+    b.include(root).include(root.join("pffft")).include(root.join("eigen"));
+    let mut files: Vec<_> = std::fs::read_dir(root.join("src")).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "cpp")).collect();
+    files.sort();
+    b.files(files).file(root.join("karvus.cpp"));
+    // (C++ first: it uses the C part)
+    b.compile("karvus_bungee");
+    c.compile("karvus_pffft");
 }
 
 /// Builds the MuScriptor helper (tools/muscriptor, CMake) for audio to MIDI and links it

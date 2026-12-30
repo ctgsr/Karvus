@@ -138,6 +138,8 @@ fn shown(b: &mut Builder, t: &Value, id: u64) {
     // its video always plays at its own speed, from the region's start
     v.speed = Speed::Normal;
     v.sync_sampler = false;
+    // (a new track flips by itself, which would undo or add to what the project says)
+    v.flip = FlipMode::Off;
     if played {
         v.opacity = NoteOpacity { velocity: true, ..Default::default() };
     }
@@ -154,14 +156,17 @@ fn shown(b: &mut Builder, t: &Value, id: u64) {
     }
     if let Some(f) = t.get("videoFlipConfig").filter(|f| yes(f, "enabled")) {
         let states: Vec<_> = list(f, "states").iter().take(64).map(|x| turned(word(x, "orientation"))).collect();
-        let first = int(f, "startStateIndex").unwrap_or(0).clamp(0, 63) as usize;
+        let first = int(f, "startStateIndex").unwrap_or(0).clamp(0, states.len().max(1) as i64 - 1) as usize;
         let on = f.get("modifier").map_or("", |m| word(m, "type"));
+        let every = f.get("modifier").and_then(|m| m.get("config")).unwrap_or(&Value::Null);
         match rhythm(&states, first) {
             _ if states.iter().all(|s| *s == (false, false, 0)) => {}
             Some((look, start)) if on == "every-note" || on == "new-note" => {
                 v.add_fx(fx(VideoFxType::Rhythm, &[(0, look as f64), (1, (on == "new-note") as u8 as f64), (4, start as f64)]));
             }
-            Some((0, 0)) if on == "every-n-beats" => v.flip = FlipMode::ByBeat,
+            Some((0, 0)) if on == "every-n-beats" && int(every, "n").unwrap_or(1) <= 1 => {
+                v.flip = if word(every, "subdivision") == "bar" { FlipMode::ByBar } else { FlipMode::ByBeat };
+            }
             _ => b.lost("a track's flips"),
         }
     }

@@ -42,14 +42,19 @@ pub enum StretchAlgo {
     VoiceGrains,
     /// Voice: the vowels stretch, consonants keep nearly their length.
     VoiceSpeech,
+    /// Signalsmith Stretch: smooth, best near the own length.
+    Signalsmith,
+    /// Bungee: quick, steady on long stretches.
+    Bungee,
 }
 
 impl StretchAlgo {
-    pub const ALL: [StretchAlgo; 17] = [
+    pub const ALL: [StretchAlgo; 19] = [
         StretchAlgo::Resample, StretchAlgo::Ola, StretchAlgo::Wsola, StretchAlgo::PhaseVocoder,
         StretchAlgo::PhaseLocked, StretchAlgo::PvTransient, StretchAlgo::PaulStretch, StretchAlgo::Granular,
         StretchAlgo::RubberBand, StretchAlgo::Psola, StretchAlgo::Cyclic, StretchAlgo::HitsTone, StretchAlgo::MultiRes,
         StretchAlgo::Slices, StretchAlgo::VoiceWorld, StretchAlgo::VoiceGrains, StretchAlgo::VoiceSpeech,
+        StretchAlgo::Signalsmith, StretchAlgo::Bungee,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -70,6 +75,8 @@ impl StretchAlgo {
             StretchAlgo::VoiceWorld => "Voice: WORLD vocoder",
             StretchAlgo::VoiceGrains => "Voice: grains that follow the pitch",
             StretchAlgo::VoiceSpeech => "Voice: keep consonants short",
+            StretchAlgo::Signalsmith => "Signalsmith (smooth, small changes)",
+            StretchAlgo::Bungee => "Bungee (quick, anything)",
         }
     }
     pub fn from_index(i: usize) -> Self {
@@ -146,6 +153,8 @@ pub fn stretch(buf: &AudioBuf, factor: f64, p: &StretchParams) -> AudioBuf {
             granular(buf, factor, g, p.overlap.max(2), p.jitter, out_len, p.seed)
         }
         StretchAlgo::RubberBand => crate::dsp::rubberband::process(buf, factor, 1.0, &p.rb),
+        StretchAlgo::Signalsmith => crate::dsp::signalsmith::process(buf, factor, &|_| 1.0, Default::default()),
+        StretchAlgo::Bungee => crate::dsp::bungee::process(buf, factor, &|_| 1.0),
         StretchAlgo::Psola => {
             let st = super::pitch_detect::DetectSettings { min_hz: 40.0, max_hz: 2000.0, ..Default::default() };
             let hz = super::pitch_detect::analyze(&buf.mono(), buf.sample_rate, &st).summary(super::pitch_detect::Summary::Median);
