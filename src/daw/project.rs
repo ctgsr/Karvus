@@ -160,22 +160,42 @@ pub struct AudioClip {
     pub video_at: VideoAt,
     /// Its own vibrato and scratch.
     pub moves: super::clipmove::ClipMoves,
+    /// Its pitch and stretch. `buf`, `offset` and `video_at` are those of the shifted sound
+    /// once it is made.
+    pub shift: super::clipshift::Shifted,
     pub fade_in: Fade,
     pub fade_out: Fade,
 }
 
 /// Where in its video a clip's audio starts, and whether both run backwards there.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VideoAt {
     pub secs: f64,
     pub back: bool,
+    /// Seconds of video per second of audio: not 1 for a sound that was stretched.
+    #[serde(skip_serializing_if = "is_one")]
+    pub speed: f64,
+}
+
+fn is_one(x: &f64) -> bool {
+    *x == 1.0
+}
+
+impl Default for VideoAt {
+    fn default() -> Self {
+        Self { secs: 0.0, back: false, speed: 1.0 }
+    }
 }
 
 impl VideoAt {
-    /// Seconds of video per second of audio (1, or -1 backwards).
+    /// Seconds of video per second of audio (negative backwards).
     pub fn rate(&self) -> f64 {
-        if self.back { -1.0 } else { 1.0 }
+        if self.back { -self.speed } else { self.speed }
+    }
+    /// As it is, if a file can say so.
+    pub fn checked(self) -> Self {
+        if self.secs.is_finite() && (0.001..=1000.0).contains(&self.speed) { self } else { Self::default() }
     }
     /// The video's time at `secs` into the audio.
     pub fn time(&self, secs: f64) -> f64 {
@@ -1024,7 +1044,10 @@ impl Project {
             match &c.data {
                 ClipData::Midi(n) => json(&mut h, n),
                 ClipData::Audio(a) => {
-                    (Arc::as_ptr(&a.buf) as usize, a.offset, a.gain.to_bits()).hash(&mut h);
+                    (Arc::as_ptr(a.original()) as usize, a.plain().0, a.gain.to_bits()).hash(&mut h);
+                    if !a.shift.want.is_plain() {
+                        json(&mut h, &a.shift.want);
+                    }
                     json(&mut h, &a.fade_in);
                     json(&mut h, &a.fade_out);
                     json(&mut h, &a.moves);

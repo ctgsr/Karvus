@@ -3,6 +3,7 @@
 
 use super::tools::*;
 use crate::daw::automation::{pan_to_norm, vol_to_norm, Lane, Lfo, Point, Route, SParam, Target};
+use crate::daw::clipshift::{Engine, STRETCH};
 use crate::daw::project::{ClipData, InstKind, Marker, PluginSlot, Project, TrackKind, TrackSend};
 use crate::daw::tempo::{SigPoint, TempoPoint};
 use crate::daw::{BounceFrom, DawState};
@@ -104,7 +105,23 @@ pub fn set_clip(c: &mut Ctx, a: &Value) -> Result<Value> {
     let [fin, fout] = fades;
     let (fin, fout) = (fin?, fout?);
     let moves: Vec<(&str, &Value)> = ["vibrato", "scratch"].iter().filter_map(|k| a.get(*k).filter(|v| !v.is_null()).map(|v| (*k, v))).collect();
-    let sound = gain.is_some() || !moves.is_empty() || [fin, fout].iter().any(|f| f.0.is_some() || f.1.is_some());
+    let pitch = within(a, "pitch", -48.0, 48.0)?;
+    let stretch = within(a, "stretch", *STRETCH.start(), *STRETCH.end())?;
+    let formants = flag(a, "keep_formants");
+    let engine: Option<Engine> = str_arg(a, "engine").map(|e| serde_json::from_value(json!(e)).map_err(|_| anyhow!("engine is one of {:?}", Engine::ALL))).transpose()?;
+    let shift = pitch.is_some() || stretch.is_some() || formants.is_some() || engine.is_some();
+    if shift {
+        if c.daw.project.clip(id).is_some_and(|(t, _)| t.frozen.is_some()) {
+            bail!("the clip's track is frozen: unfreeze it first");
+        }
+        if c.daw.project.is_film_sound(id) && (stretch.is_some() || engine == Some(Engine::Tape)) {
+            bail!("this sound belongs to a clip of the film: set the speed there (edit_film)");
+        }
+        if engine == Some(Engine::Tape) && pitch.is_some() && stretch.is_some() {
+            bail!("a tape's pitch and speed are one: give pitch or stretch");
+        }
+    }
+    let sound = shift || gain.is_some() || !moves.is_empty() || [fin, fout].iter().any(|f| f.0.is_some() || f.1.is_some());
     let clip = c.daw.project.clip_mut(id).ok_or_else(|| anyhow!("no clip {id}"))?;
     let len = clip.len;
     match &mut clip.data {
@@ -129,11 +146,19 @@ pub fn set_clip(c: &mut Ctx, a: &Value) -> Result<Value> {
                 f.curve = k.map_or(f.curve, |k| k as f32);
             }
         }
-        ClipData::Midi(_) if sound => bail!("gain, fades, vibrato and scratch are for audio clips; notes have velocities, and the sampler has the others"),
+        ClipData::Midi(_) if sound => bail!("pitch, stretch, gain, fades, vibrato and scratch are for audio clips; notes have velocities, and the sampler has the others"),
         ClipData::Midi(_) => {}
     }
     if let Some(n) = str_arg(a, "name") {
         clip.name = n.to_string();
+    }
+    if shift {
+        c.daw.shift_clips(&[id], |mut s| {
+            s.formants = formants.unwrap_or(s.formants);
+            s = engine.map_or(s, |e| s.with_engine(e));
+            s = pitch.map_or(s, |p| s.with_cents(p * 100.0));
+            stretch.map_or(s, |x| s.with_stretch(x))
+        });
     }
     if let Some(k) = key {
         c.daw.set_clip_key(id, k as u8);
@@ -808,6 +833,10 @@ pub fn clip_extras(o: &mut Value, clip: &crate::daw::project::Clip) {
     }
     if let ClipData::Audio(x) = &clip.data {
         o["gain"] = json!(x.gain);
+        let s = x.shift.want;
+        if !s.is_plain() {
+            (o["pitch"], o["stretch"], o["engine"], o["keep_formants"]) = (json!(s.cents / 100.0), json!(s.stretch), json!(s.engine), json!(s.formants));
+        }
         if x.moves.active() {
             o["vibrato"] = json!(x.moves.vibrato);
             o["scratch"] = json!(x.moves.scratch);

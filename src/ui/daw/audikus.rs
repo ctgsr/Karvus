@@ -309,6 +309,7 @@ pub fn open_clip(d: &mut DawState, id: u64) {
 }
 
 fn take_clip(d: &mut DawState, id: u64) {
+    d.finish_clips();
     match d.audikus_clip(id) {
         Ok(x) => d.audikus.set_target(x),
         Err(e) => d.audikus.say(Err(e)),
@@ -1542,7 +1543,7 @@ mod tests {
             let t = d.add_track(TrackKind::Audio);
             let x = (0..44100).map(|i| (i as f32 * 0.0627).sin() * 0.3).collect();
             let id = d.project.new_id();
-            let data = AudioClip { buf: Arc::new(AudioBuf::from_channels(vec![x], 44100)), offset: 0, gain: 1.0, path: None, video: None, moves: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() };
+            let data = AudioClip { buf: Arc::new(AudioBuf::from_channels(vec![x], 44100)), offset: 0, gain: 1.0, path: None, video: None, moves: Default::default(), shift: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() };
             d.project.track_mut(t).unwrap().clips.push(Clip { id, name: "Tone".into(), start: 0.0, len: 2.0, data: ClipData::Audio(data), ..Default::default() });
             // (not the user's own presets)
             d.audikus.open = true;

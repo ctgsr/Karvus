@@ -185,7 +185,9 @@ fn td_psola(x: &[f32], factor: f64, period: f32, out_len: usize) -> Vec<f32> {
         if t_out as usize >= out_len + half as usize {
             break;
         }
-        let t_in = (t_out / factor).round() as isize;
+        // (whole periods from where it goes, so that the waves of all grains line up: between
+        // them the pitch would move with the length)
+        let t_in = ((t_out / factor / p).round() * p).round() as isize;
         for (g, w) in win.iter().enumerate() {
             let src = t_in - half + g as isize;
             let dst = t_out.round() as isize - half + g as isize;
@@ -509,6 +511,32 @@ mod tests {
                 let o = stretch(&b, f, &p);
                 assert_eq!(o.len(), (22050.0 * f) as usize, "{:?}", algo);
                 assert!(o.peak() > 0.1 && o.peak() < 2.0, "{:?} f={} peak={}", algo, f, o.peak());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod psola_tests {
+    use super::*;
+
+    /// Longer or shorter, a tone keeps its pitch and its level.
+    #[test]
+    fn td_psola_keeps_the_pitch() {
+        let sr = 44100;
+        for hz in [110.0f64, 220.0, 523.25] {
+            let x: Vec<f32> = (0..sr * 2).map(|i| { let p = i as f64 * hz / sr as f64 * std::f64::consts::TAU; (p.sin() * 0.4 + (2.0 * p).sin() * 0.1) as f32 }).collect();
+            let b = AudioBuf::from_channels(vec![x], sr as u32);
+            for factor in [0.6, 1.3, 1.5, 2.0, 3.7] {
+                let o = stretch(&b, factor, &StretchParams { algo: StretchAlgo::Psola, ..Default::default() });
+                assert_eq!(o.len(), (b.len() as f64 * factor).round() as usize);
+                let y = &o.channels[0][o.len() / 5..o.len() * 4 / 5];
+                let up: Vec<usize> = (1..y.len()).filter(|&i| y[i - 1] <= 0.0 && y[i] > 0.0).collect();
+                let got = (up.len() - 1) as f64 / (up[up.len() - 1] - up[0]) as f64 * sr as f64;
+                let cents = 1200.0 * (got / hz).log2();
+                assert!(cents.abs() < 6.0, "{hz} Hz, {factor} times as long: {cents:.1} cents off");
+                let rms = (y.iter().map(|v| v * v).sum::<f32>() / y.len() as f32).sqrt();
+                assert!((rms - 0.2915).abs() < 0.02, "{hz} Hz, {factor} times as long: level {rms}");
             }
         }
     }

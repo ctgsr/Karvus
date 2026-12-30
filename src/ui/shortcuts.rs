@@ -81,6 +81,12 @@ commands! {
     Duplicate, "duplicate", "Duplicate", Daw, ["Ctrl+D"];
     Record, "record", "Record", Daw, ["Ctrl+R"];
     Split, "split", "Split at the playhead", Daw, ["Ctrl+E"];
+    ClipUp, "clip_up", "Audio clip up a semitone", Daw, ["Plus", "Equals"];
+    ClipDown, "clip_down", "Audio clip down a semitone", Daw, ["Minus"];
+    ClipOctUp, "clip_oct_up", "Audio clip up an octave", Daw, ["Shift+Plus", "Shift+Equals"];
+    ClipOctDown, "clip_oct_down", "Audio clip down an octave", Daw, ["Shift+Minus"];
+    ClipCentUp, "clip_cent_up", "Audio clip up a cent", Daw, ["Ctrl+Plus", "Ctrl+Equals"];
+    ClipCentDown, "clip_cent_down", "Audio clip down a cent", Daw, ["Ctrl+Minus"];
     Marker, "marker", "Add a marker", Daw, ["Ctrl+M"];
     Inspector, "inspector", "Show / hide the inspector", Daw, ["Ctrl+I"];
     Browser, "browser", "Show / hide the browser", Daw, ["Ctrl+B"];
@@ -161,6 +167,9 @@ pub fn pretty(k: &KeyboardShortcut) -> String {
     let (mods, key) = s.rsplit_once('+').map(|(a, b)| (format!("{a}+"), b.to_string())).unwrap_or((String::new(), s.clone()));
     let key = match k.logical_key {
         Key::Comma => ",".into(),
+        Key::Plus => "+".into(),
+        Key::Minus => "-".into(),
+        Key::Equals => "=".into(),
         Key::ArrowUp => "Up".into(),
         Key::ArrowDown => "Down".into(),
         Key::ArrowLeft => "Left".into(),

@@ -376,6 +376,11 @@ fn clip(app: &mut App, ui: &mut Ui, cid: u64) {
         d.set_clip_key(cid, k);
     }
 
+    if is_audio {
+        let on = d.project.clip(cid).and_then(|(_, c)| c.shift()).is_some_and(|s| !s.is_plain());
+        CollapsingHeader::new(RichText::new("PITCH AND STRETCH").small().strong().color(if on { pal::accent() } else { pal::text_dim() })).id_salt("clip_shift").open(open.then_some(true)).default_open(true).show(ui, |ui| super::clipshift::section(d, ui, cid));
+    }
+
     // vibrato and scratch, as in the sampler
     if is_audio {
         let on = matches!(d.project.clip(cid), Some((_, c)) if matches!(&c.data, ClipData::Audio(a) if a.moves.active()));

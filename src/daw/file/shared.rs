@@ -215,7 +215,7 @@ pub fn describe(d: &mut DawState, store: &mut Store, mem: &mut Memory, ask: bool
     };
     for c in all_clips(p) {
         if let ClipData::Audio(a) = &c.data {
-            sound(&a.buf, &c.name);
+            sound(a.original(), &c.name);
         }
     }
     for s in p.tracks.iter().flat_map(|t| &t.instruments).filter_map(|i| i.sampler()) {
@@ -816,10 +816,15 @@ impl Cx<'_> {
                     Some(ClipData::Audio(a)) => Some(a),
                     _ => None,
                 };
-                let keep = had.as_ref().filter(|a| self.store.sound(&a.buf, "").as_ref() == Some(file) && self.store.waits_for(&a.buf).is_none());
-                let buf = keep.map_or_else(|| self.store.audio(file, Some(self.sr)), |a| a.buf.clone());
+                let keep = had.as_ref().filter(|a| self.store.sound(a.original(), "").as_ref() == Some(file) && self.store.waits_for(a.original()).is_none());
+                let buf = keep.map_or_else(|| self.store.audio(file, Some(self.sr)), |a| a.original().clone());
                 match audio_data(&cf.kind, buf) {
-                    ClipData::Audio(a) => ClipData::Audio(AudioClip { path: had.and_then(|a| a.path), ..a }),
+                    ClipData::Audio(mut a) => {
+                        if let Some(had) = &had {
+                            a.carry(had);
+                        }
+                        ClipData::Audio(AudioClip { path: had.and_then(|a| a.path), ..a })
+                    }
                     d => d,
                 }
             }
@@ -903,7 +908,11 @@ pub fn place_sounds(d: &mut DawState, store: &mut Store) {
     for t in &mut d.project.tracks {
         for c in t.clips.iter_mut().chain(t.slots.iter_mut().flatten().map(|s| &mut s.clip)) {
             if let ClipData::Audio(a) = &mut c.data {
-                put(&mut a.buf);
+                let mut b = a.original().clone();
+                if put(&mut b) {
+                    a.unshift();
+                    a.buf = b;
+                }
             }
         }
         for s in t.instruments.iter_mut().filter_map(|i| i.sampler_mut()) {
@@ -922,7 +931,7 @@ pub fn place_sounds(d: &mut DawState, store: &mut Store) {
 /// Sounds of the song that aren't here yet.
 pub fn waiting(p: &Project, store: &Store) -> usize {
     let clips = all_clips(p).filter_map(|c| match &c.data {
-        ClipData::Audio(a) => Some(&a.buf),
+        ClipData::Audio(a) => Some(a.original()),
         _ => None,
     });
     let samples = p.tracks.iter().flat_map(|t| &t.instruments).filter_map(|i| i.sampler()).flat_map(|s| (0..=s.subs.len()).filter_map(|i| s.unit(i)?.sample.as_ref()));
@@ -1031,7 +1040,7 @@ pub(crate) mod tests {
         let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
         b.extend([7; 64]);
         std::fs::write(&png, b).unwrap();
-        d.project.tracks[1].clips.push(Clip { id: c3, name: "vox".into(), start: 1.0, len: 0.5, data: ClipData::Audio(AudioClip { buf: tone(440.0, sr), offset: 1001, gain: 0.9, path: None, video: Some(png.clone()), video_at: Default::default(), moves: Default::default(), fade_in: Default::default(), fade_out: Fade { len: 0.1, curve: 0.3 } }), ..Default::default() });
+        d.project.tracks[1].clips.push(Clip { id: c3, name: "vox".into(), start: 1.0, len: 0.5, data: ClipData::Audio(AudioClip { buf: tone(440.0, sr), offset: 1001, gain: 0.9, path: None, video: Some(png.clone()), video_at: Default::default(), moves: Default::default(), shift: super::super::super::clipshift::Shift { cents: 300.0, stretch: 1.25, ..Default::default() }.into(), fade_in: Default::default(), fade_out: Fade { len: 0.1, curve: 0.3 } }), ..Default::default() });
         for desc in [&builtin::comp::DESC, &graph::DESC] {
             d.add_fx(Some(s), &builtin::plugin_ref(&desc));
         }
@@ -1082,6 +1091,19 @@ pub(crate) mod tests {
         // read from its wire form, too
         let wire: Node = serde_json::from_str(&text).unwrap();
         assert_eq!(tree::hash(&wire), tree::hash(&song));
+        // making the pitched sound is nobody's edit, and it stays when the song changes
+        for x in [&mut a, &mut b] {
+            x.d.finish_clips();
+            same(&song, x);
+        }
+        let sound = |b: &Peer| match &b.d.project.tracks[1].clips[0].data {
+            ClipData::Audio(a) => (a.buf.clone(), a.original().len()),
+            _ => panic!(),
+        };
+        let was = sound(&b);
+        assert!((was.0.len() as f64 / was.1 as f64 - 1.25).abs() < 1e-3);
+        b.take(&song, Some(&song));
+        assert!(Arc::ptr_eq(&sound(&b).0, &was.0));
         let p = &b.d.project;
         assert_eq!((p.tracks[0].clips.len(), p.tracks[1].clips.len(), p.markers.len(), p.video.scenes.len()), (2, 1, 1, 1));
         assert_eq!(p.tracks[0].clips[1].played_notes()[1].tune, 13.7);

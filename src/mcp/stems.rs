@@ -100,6 +100,7 @@ pub fn separate_stems(c: &mut Ctx, a: &Value) -> Result<Value> {
         bail!("another clip is being separated (clip {}): wait for it, or cancel it", g.as_ref().map_or(0, |r| r.clip));
     }
     if g.is_none() {
+        c.daw.finish_clips();
         let src = StemSource::of_clip(c.daw, clip).ok_or_else(|| anyhow!("no audio clip {clip}"))?;
         let all = separate::scan();
         let m = separate::pick(&all, str_arg(a, "model"))?.clone();

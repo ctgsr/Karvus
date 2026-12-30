@@ -472,7 +472,7 @@ impl DawState {
                     if bent != 0 || s.bent != 0 {
                         return s.bent == bent;
                     }
-                    let dur = self.audio_clip_mut(s.clip).and_then(|a| if let ClipData::Audio(a) = &a.data { Some(a.buf.duration_secs()) } else { None }).unwrap_or(0.0);
+                    let dur = self.audio_clip_mut(s.clip).and_then(|a| if let ClipData::Audio(a) = &a.data { Some(a.original().duration_secs()) } else { None }).unwrap_or(0.0);
                     let (a, b) = (s.at, s.at + s.rate * dur);
                     s.rate == c.rate() && (s.full || (a.min(b) <= c.src_in + 1e-3 && a.max(b) >= src_out - 1e-3))
                 });
@@ -482,7 +482,7 @@ impl DawState {
                             let id = match c.sound {
                                 Some(o) => {
                                     if let Some(ClipData::Audio(a)) = self.audio_clip_mut(o.clip).map(|x| &mut x.data) {
-                                        a.buf = buf;
+                                        a.set_original(buf, 0);
                                     }
                                     o.clip
                                 }
@@ -496,7 +496,7 @@ impl DawState {
                                         }
                                     };
                                     let id = self.project.new_id();
-                                    let data = ClipData::Audio(AudioClip { buf, offset: 0, gain: 1.0, path: None, video: None, moves: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() });
+                                    let data = ClipData::Audio(AudioClip { buf, offset: 0, gain: 1.0, path: None, video: None, moves: Default::default(), shift: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() });
                                     if let Some(tr) = self.project.track_mut(tid) {
                                         tr.clips.push(Clip { id, name: c.name.clone(), data, ..Default::default() });
                                     }
@@ -528,7 +528,7 @@ impl DawState {
                         tr.clips.push(a);
                     }
                 }
-                let main = self.audio_clip_mut(s.clip).and_then(|a| if let ClipData::Audio(a) = &a.data { Some(a.buf.clone()) } else { None });
+                let main = self.audio_clip_mut(s.clip).and_then(|a| if let ClipData::Audio(a) = &a.data { Some(a.original().clone()) } else { None });
                 let part = |c: &FilmClip, w: Option<&Showing>| w.map(|w| ((c.start + w.by).max(w.from), (c.end() + w.by).min(w.to), w.by)).filter(|p| c.enabled && w.is_some_and(|w| w.on) && p.1 - p.0 > 1e-6);
                 for (k, id) in std::iter::once(s.clip).chain(c.sounds.iter().copied()).enumerate() {
                     used.insert(id);
@@ -544,10 +544,8 @@ impl DawState {
                     if let ClipData::Audio(a) = &mut a.data {
                         let first = first + s.rate * tempo.dur(c.start + by, from);
                         let into = if s.bent != 0 { tempo.dur(c.start + by, from) } else { (first - s.at) / s.rate };
-                        a.offset = (into * sr as f64).round().max(0.0) as usize;
-                        if let Some(m) = &main {
-                            a.buf = m.clone();
-                        }
+                        let from = (into * sr as f64).round().max(0.0) as usize;
+                        a.set_original(main.clone().unwrap_or_else(|| a.original().clone()), from);
                     }
                 }
             }
@@ -1207,6 +1205,19 @@ mod tests {
         };
         let h = heard(&d);
         assert!((h.0 - 440.0).abs() < 8.0 && h.1 < 0.01 && (h.2 - 440.0).abs() < 8.0 && h.3 == 1.0, "{h:?}");
+        // its sound can be pitched, not stretched, and stays so when the film changes
+        let sound = d.project.video.film.clip(c).unwrap().sound.unwrap().clip;
+        d.shift_clips(&[sound], |s| s.with_cents(1200.0).with_stretch(3.0));
+        d.finish_clips();
+        let h = heard(&d);
+        assert!((h.0 - 880.0).abs() < 12.0 && d.project.clip(sound).unwrap().1.shift().unwrap().stretch == 1.0, "{h:?}");
+        key(&mut d, 2.98, 0.41);
+        d.finish_clips();
+        let h = heard(&d);
+        assert!((h.0 - 880.0).abs() < 12.0 && h.3 == 1.0, "{h:?}");
+        d.shift_clips(&[sound], |_| Default::default());
+        key(&mut d, 2.98, 0.4);
+        d.finish_clips();
         go(&mut d, serde_json::json!({ "op": "set", "clip": c, "set": { "bend_sound": "tape" } }));
         let h = heard(&d);
         assert!((h.0 - 880.0).abs() < 8.0 && (h.2 - 663.0).abs() < 12.0, "{h:?}");

@@ -452,8 +452,8 @@ pub fn all() -> &'static [Tool] {
         },
         Tool {
             name: "set_clip",
-            description: "Change a clip: name, key (number key 1-9 that places a copy, 0 = none); audio clips: gain (linear), fade_in / fade_out (beats) and their curves (-1 fast start, 0 straight, 1 slow start), vibrato {on, depth_cents, rate_hz, sync_beats (beats per cycle, 0: rate_hz), shape: Sine | Triangle | SawUp | SawDown | Square, phase, delay_ms} and scratch {on, time: Note (the clip's length) | Seconds | Beats, points: [[time, speed]] (speed 1 = normal, negative = backwards), edge: Silence | Wrap | PingPong}: the clip keeps its length and its picture follows. move_clip changes its place, length and mute.",
-            schema: || obj(json!({ "clip": { "type": "integer" }, "name": { "type": "string" }, "key": { "type": "integer" }, "gain": { "type": "number" }, "fade_in": { "type": "number" }, "fade_out": { "type": "number" }, "fade_in_curve": { "type": "number" }, "fade_out_curve": { "type": "number" }, "vibrato": { "type": "object" }, "scratch": { "type": "object" } }), &["clip"]),
+            description: "Change a clip: name, key (number key 1-9 that places a copy, 0 = none); audio clips: pitch (semitones, -48 to 48, decimals for cents), stretch (how many times as long the sound is, 0.1 to 20: the clip's length and picture follow), engine for both (RubberBand, Voice, World, Psola, Vocoder, Drums, Grains, or Tape, which ties pitch to speed), keep_formants (RubberBand), gain (linear), fade_in / fade_out (beats) and their curves (-1 fast start, 0 straight, 1 slow start), vibrato {on, depth_cents, rate_hz, sync_beats (beats per cycle, 0: rate_hz), shape: Sine | Triangle | SawUp | SawDown | Square, phase, delay_ms} and scratch {on, time: Note (the clip's length) | Seconds | Beats, points: [[time, speed]] (speed 1 = normal, negative = backwards), edge: Silence | Wrap | PingPong}: the clip keeps its length and its picture follows. move_clip changes its place, length and mute.",
+            schema: || obj(json!({ "clip": { "type": "integer" }, "name": { "type": "string" }, "key": { "type": "integer" }, "pitch": { "type": "number" }, "stretch": { "type": "number" }, "engine": { "type": "string" }, "keep_formants": { "type": "boolean" }, "gain": { "type": "number" }, "fade_in": { "type": "number" }, "fade_out": { "type": "number" }, "fade_in_curve": { "type": "number" }, "fade_out_curve": { "type": "number" }, "vibrato": { "type": "object" }, "scratch": { "type": "object" } }), &["clip"]),
             run: song::set_clip,
             edits: true,
         },
@@ -658,22 +658,50 @@ pub(super) fn opt_track(d: &DawState, a: &Value) -> Result<Option<u64>> {
     }
 }
 
-/// Where a tool may write a sound: a .wav (never another kind of file) in a folder that exists
-/// on this computer, and none of the sounds it was made from.
-pub(super) fn wav_path<'a>(p: &Path, from: impl IntoIterator<Item = &'a PathBuf>) -> Result<PathBuf> {
+/// The sounds the song has from files.
+fn sounds_of(p: &crate::daw::project::Project) -> Vec<PathBuf> {
+    use crate::daw::project::ClipData;
+    let mut out: Vec<PathBuf> = p.bin.iter().map(|b| b.path.clone()).collect();
+    for t in &p.tracks {
+        for c in t.clips.iter().chain(t.slots.iter().flatten().map(|s| &s.clip)) {
+            if let ClipData::Audio(a) = &c.data {
+                out.extend(a.path.iter().chain(&a.video).cloned());
+            }
+        }
+        for i in &t.instruments {
+            out.extend(i.video.clone());
+            if let Some(s) = i.sampler() {
+                out.extend((0..=s.subs.len()).filter_map(|n| s.unit(n)).filter_map(|u| u.sample_path.clone()));
+            }
+        }
+    }
+    out.extend(p.video.film.all_clips().filter_map(|c| match &c.kind {
+        crate::video::film::FilmKind::Media(p) => Some(p.clone()),
+        _ => None,
+    }));
+    out
+}
+
+/// Where a tool may write a sound: a .wav (never another kind of file, nor through a link to
+/// one) in a folder that exists on this computer, and none of the sounds it was made from or
+/// the song uses.
+pub(super) fn wav_path(p: &Path, from: &[PathBuf], song: &crate::daw::project::Project) -> Result<PathBuf> {
     let p = std::path::absolute(p)?;
     if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
         bail!("save must be a .wav file");
     }
     crate::video::local_output(&p)?;
-    if let Ok(m) = crate::platform::stat(&p) {
-        if !m.is_file() {
-            bail!("{} is not a file", p.display());
-        }
-        let real = crate::platform::canonicalize(&p)?;
-        if from.into_iter().any(|f| crate::platform::canonicalize(f).is_ok_and(|f| f == real)) {
-            bail!("save would replace {}, which it is made from: give another name", p.display());
-        }
+    // (the link itself: one that leads nowhere yet would be written through too)
+    let Ok(m) = std::fs::symlink_metadata(&p) else { return Ok(p) };
+    if !m.is_file() {
+        bail!("{} is a link or not a file", p.display());
+    }
+    // (`stat` first: it doesn't touch network paths)
+    let real = |f: &Path| crate::platform::stat(f).ok().and_then(|_| crate::platform::canonicalize(f).ok());
+    let to = crate::platform::canonicalize(&p)?;
+    let own = song.path.as_deref().and_then(|s| real(&crate::daw::file::files_dir(s)));
+    if own.is_some_and(|d| to.starts_with(d)) || from.iter().chain(&sounds_of(song)).any(|f| real(f).is_some_and(|f| f == to)) {
+        bail!("save would replace {}, which it is made from or the song uses: give another name", p.display());
     }
     Ok(p)
 }

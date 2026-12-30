@@ -780,7 +780,7 @@ mod tests {
             id: 7,
             start: 2.0,
             len: 4.0,
-            data: ClipData::Audio(AudioClip { buf: buf.clone(), offset: 0, gain: 1.0, path: None, video: Some("a.mp4".into()), moves: Default::default(), video_at: Default::default(), fade_in: Fade { len: fin, curve: 0.0 }, fade_out: Fade { len: fout, curve: 0.0 } }),
+            data: ClipData::Audio(AudioClip { buf: buf.clone(), offset: 0, gain: 1.0, path: None, video: Some("a.mp4".into()), moves: Default::default(), shift: Default::default(), video_at: Default::default(), fade_in: Fade { len: fin, curve: 0.0 }, fade_out: Fade { len: fout, curve: 0.0 } }),
             ..Default::default()
         };
         p.track_mut(t).unwrap().clips.push(clip(0.0, 0.0));

@@ -512,6 +512,7 @@ pub fn trace_pitch(c: &mut Ctx, a: &Value) -> Result<Value> {
         bail!("another clip is being traced (clip {}): wait for it, or cancel it", r.clip);
     }
     if g.is_none() {
+        c.daw.finish_clips();
         let src = Source::of_clip(c.daw, clip).ok_or_else(|| anyhow!("no audio clip {clip}"))?;
         let target = match a.get("track").filter(|v| !v.is_null()) {
             Some(t) => {

@@ -171,7 +171,7 @@ impl DawState {
                 (ClipData::Audio(la), ClipData::Audio(ra)) => {
                     let secs = tempo.secs(at) - tempo.secs(c.start);
                     (la.moves, ra.moves) = if la.moves.active() { la.moves.split(tempo.dur(c.start, c.end()), secs) } else { Default::default() };
-                    ra.offset = la.offset + (secs * la.buf.sample_rate as f64).round() as usize;
+                    ra.offset = la.offset + la.samples(secs).round() as usize;
                     la.fade_out = Default::default();
                     ra.fade_in = Default::default();
                 }
@@ -291,6 +291,7 @@ impl DawState {
     /// Cut audio clip `cid` into one clip per sound, leaving out the silences (short fades
     /// at each cut). Returns the number of clips made.
     pub fn strip_silence(&mut self, cid: u64, s: &StripSilence) -> Result<usize, String> {
+        self.finish_clips();
         let tempo = self.project.tempo();
         let (tid, c) = self.project.tracks.iter().find_map(|t| t.clips.iter().find(|c| c.id == cid).map(|c| (t.id, c.clone()))).ok_or("no such clip")?;
         let ClipData::Audio(a) = &c.data else { return Err("only audio clips have silence to strip".into()) };
@@ -425,7 +426,7 @@ mod tests {
     fn audio_clip(d: &mut DawState, buf: AudioBuf, start: f64, len: f64) -> (u64, u64) {
         let tid = d.add_track(TrackKind::Audio);
         let cid = d.project.new_id();
-        let c = Clip { id: cid, name: "a".into(), start, len, data: ClipData::Audio(AudioClip { buf: Arc::new(buf), offset: 0, gain: 1.0, path: None, video: None, moves: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() }), ..Default::default() };
+        let c = Clip { id: cid, name: "a".into(), start, len, data: ClipData::Audio(AudioClip { buf: Arc::new(buf), offset: 0, gain: 1.0, path: None, video: None, moves: Default::default(), shift: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() }), ..Default::default() };
         d.project.track_mut(tid).unwrap().clips.push(c);
         (tid, cid)
     }

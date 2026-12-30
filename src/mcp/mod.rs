@@ -712,6 +712,15 @@ mod tests {
         // vibrato and scratch on a clip
         ok(call("set_clip", json!({ "clip": clip, "vibrato": { "on": true, "depth_cents": 80.0 }, "scratch": { "on": true } })));
         assert!(call("set_clip", json!({ "clip": clip, "vibrato": { "deep": 1 } })).0);
+        // pitch and stretch
+        let len = |v: &Value| v["tracks"].as_array().unwrap().iter().flat_map(|t| t["clips"].as_array().unwrap()).find(|c| c["id"] == clip).unwrap().clone();
+        let was = len(&ok(call("get_project", json!({}))))["length"].as_f64().unwrap();
+        ok(call("set_clip", json!({ "clip": clip, "pitch": -2.5, "stretch": 1.5, "engine": "Vocoder" })));
+        let c = len(&ok(call("get_project", json!({}))));
+        assert!((c["length"].as_f64().unwrap() / was - 1.5).abs() < 1e-6 && c["pitch"] == -2.5 && c["engine"] == "Vocoder", "{c}");
+        for bad in [json!({ "clip": clip, "stretch": 50 }), json!({ "clip": clip, "engine": "Best" }), json!({ "clip": clip, "engine": "Tape", "pitch": 1, "stretch": 2 })] {
+            assert!(call("set_clip", bad).0);
+        }
         // a live voice with warped notes
         ok(call("add_track", json!({ "kind": "instrument", "name": "V" })));
         let s = ok(call("load_sample", json!({ "track": "V", "path": wav })))["instrument"].clone();
@@ -1119,6 +1128,32 @@ mod tests {
         assert!(!dir.join("x.wav").exists());
         let t = v["track"].as_u64().unwrap();
         let clip = daw.project.track(t).unwrap().clips[0].id;
+        // nor over a sound the song uses, named by its clip alone
+        let used = dir.join("used.wav");
+        std::fs::copy(&wav, &used).unwrap();
+        let at = daw.project.tracks.iter().position(|x| x.id == t).unwrap();
+        if let crate::daw::project::ClipData::Audio(x) = &mut daw.project.tracks[at].clips[0].data {
+            x.path = Some(used.clone());
+        }
+        let before = std::fs::read(&used).unwrap();
+        let (err, v) = tool(&mut daw, &mut db, "audikus", json!({ "clip": clip, "wave": "saw", "place": false, "save": used }));
+        assert!(err && v.to_string().contains("the song uses"), "{v}");
+        assert!(std::fs::read(&used).unwrap() == before);
+        // nor through a link, also one that leads nowhere yet
+        #[cfg(unix)]
+        for to in ["run.sh", "nothing.sh"] {
+            let (link, to) = (dir.join("link.wav"), dir.join(to));
+            if to.ends_with("run.sh") {
+                std::fs::write(&to, "mine").unwrap();
+            }
+            std::os::unix::fs::symlink(&to, &link).unwrap();
+            for name in ["audikus", "improve_sample"] {
+                assert!(tool(&mut daw, &mut db, name, json!({ "path": wav, "wave": "saw", "place": false, "save": link })).0, "{name}");
+            }
+            assert!(std::fs::read(&to).map_or(true, |b| b == b"mine"));
+            std::fs::remove_file(&link).unwrap();
+        }
+        assert!(!dir.join("nothing.sh").exists());
         // the result again, out of the target itself, with half of it replaced
         let (err, v) = tool(&mut daw, &mut db, "audikus", json!({ "clip": clip, "wave_path": wav, "mode": "loop", "from": 0.5, "zones": [{ "wave": "sine", "lo": 20, "hi": 200 }] }));
         assert!(!err && v["spectral_match_percent"].as_f64().is_some_and(|m| m > 20.0), "{v}");

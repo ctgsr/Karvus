@@ -942,7 +942,7 @@ impl DawState {
         let secs = buf.len() as f64 / buf.sample_rate.max(1) as f64;
         let len = self.project.tempo().add_secs(0.0, secs);
         let video = Some(path.to_path_buf()).filter(|p| crate::video::is_video(p));
-        let c = Clip { name, len, data: ClipData::Audio(super::project::AudioClip { buf, offset: 0, gain: 1.0, video, path: Some(path.to_path_buf()), moves: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() }), ..Default::default() };
+        let c = Clip { name, len, data: ClipData::Audio(super::project::AudioClip { buf, offset: 0, gain: 1.0, video, path: Some(path.to_path_buf()), moves: Default::default(), shift: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() }), ..Default::default() };
         self.push_undo();
         self.put_slot(tid, row, &c);
         Ok(())
@@ -1034,7 +1034,7 @@ impl DawState {
                     TrackKind::Audio => clips.iter().filter(|c| !c.is_midi() && c.start <= a + 1e-6 && c.end() > a + 1e-6).chain(clips.iter().filter(|c| !c.is_midi() && (c.start - a).abs() < 1e-6)).next().map(|c| {
                         let mut k = c.clone();
                         if let ClipData::Audio(x) = &mut k.data {
-                            x.offset += (tempo.dur(c.start, a).max(0.0) * x.buf.sample_rate as f64).round() as usize;
+                            x.offset += x.samples(tempo.dur(c.start, a).max(0.0)).round() as usize;
                         }
                         k.len = c.end().min(b) - a;
                         k
@@ -1162,7 +1162,7 @@ impl DawState {
                             if a.moves.active() {
                                 a.moves = a.moves.split(tempo.dur(pos, pos + pass + phase), secs).1;
                             }
-                            a.offset += (secs * a.buf.sample_rate as f64).round() as usize;
+                            a.offset += a.samples(secs).round() as usize;
                         }
                     }
                 }

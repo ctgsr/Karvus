@@ -39,6 +39,7 @@ fn open(app: &mut App, src: Option<StemSource>) {
 
 /// Open the window for an audio clip (the part it plays).
 pub fn open_clip(app: &mut App, clip: u64) {
+    app.daw.finish_clips();
     let src = StemSource::of_clip(&app.daw, clip);
     open(app, src);
 }

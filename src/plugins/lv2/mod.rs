@@ -1477,6 +1477,9 @@ impl Plugin for Lv2Plugin {
         if self.active {
             let (off, on) = (self.d().deactivate, self.d().activate);
             for i in &self.instances {
+                // (its worker may still be at something. What was asked of it stays: it can be
+                // a sample to load, which the plugin would wait for in vain)
+                let _busy = i.work.as_ref().map(|w| w.busy.lock());
                 for f in [off, on].into_iter().flatten() {
                     unsafe { f(i.handle) };
                 }

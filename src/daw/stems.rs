@@ -74,10 +74,11 @@ impl DawState {
             let clip = self.project.new_id();
             let secs = src.start as f64 / src.buf.sample_rate.max(1) as f64;
             let (video, video_at) = match picture.take() {
-                Some((v, at)) => (Some(v), VideoAt { secs: at.time(secs), back: at.back }),
+                Some((v, at)) => (Some(v), VideoAt { secs: at.time(secs), ..at }),
                 None => (None::<PathBuf>, VideoAt::default()),
             };
             let a = AudioClip {
+                shift: Default::default(),
                 buf: Arc::new(buf),
                 offset: 0,
                 gain: from.as_ref().map_or(1.0, |f| f.6.gain),
@@ -132,7 +133,7 @@ mod tests {
         {
             let tr = d.project.track_mut(t).unwrap();
             (tr.parent, tr.volume) = (Some(g), 0.7);
-            let data = ClipData::Audio(AudioClip { buf: buf.clone(), offset: sr as usize, gain: 0.8, path: None, video: Some("v.mp4".into()), moves: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() });
+            let data = ClipData::Audio(AudioClip { buf: buf.clone(), offset: sr as usize, gain: 0.8, path: None, video: Some("v.mp4".into()), moves: Default::default(), shift: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() });
             tr.clips.push(Clip { id: c, name: "Song".into(), start: 4.0, len: 4.0, data, ..Default::default() });
         }
         d.project.bpm = 120.0;

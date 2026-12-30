@@ -217,8 +217,13 @@ pub fn shift_curve(buf: &AudioBuf, ratio_at: &(dyn Fn(usize) -> f64 + Sync), p: 
 
 /// A stretch by pitch-synchronous grains that follow the voice's own pitch.
 pub(super) fn psola_stretch(buf: &AudioBuf, factor: f64) -> AudioBuf {
+    psola_both(buf, factor, 1.0)
+}
+
+/// The same with a shift by `ratio` at once.
+pub fn psola_both(buf: &AudioBuf, factor: f64, ratio: f64) -> AudioBuf {
     let st = DetectSettings { min_hz: 50.0, max_hz: 1200.0, ..Default::default() };
-    psola(buf, &analyze_kept(&buf.mono(), buf.sample_rate, &st), &|_| 1.0, 0.0, factor)
+    psola(buf, &analyze_kept(&buf.mono(), buf.sample_rate, &st), &|_| ratio, 0.0, factor)
 }
 
 /// `factor` times as long, at `ratio_at` (input position) times the pitch.

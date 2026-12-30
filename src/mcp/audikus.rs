@@ -36,9 +36,10 @@ fn choice<T: serde::de::DeserializeOwned>(a: &Value, k: &str) -> Result<Option<T
 }
 
 /// `wave`, or a sound by `wave_clip`, `wave_track` (its sampler) or `wave_path`.
-fn wave_of(c: &Ctx, a: &Value) -> Result<Option<Wave>> {
+fn wave_of(c: &mut Ctx, a: &Value) -> Result<Option<Wave>> {
     let sound = |r: Raw, name: &str| r.sound(name).map(|s| Some(Wave::Sound(Arc::new(s)))).map_err(|e| anyhow!("{e}"));
     if a.get("wave_clip").is_some_and(|v| !v.is_null()) {
+        c.daw.finish_clips();
         let (s, raw) = c.daw.audikus_clip(id_arg(a, "wave_clip")?).map_err(|e| anyhow!("{e}"))?;
         return sound(raw, &s.name);
     }
@@ -60,7 +61,8 @@ fn wave_of(c: &Ctx, a: &Value) -> Result<Option<Wave>> {
     }
 }
 
-fn start(c: &Ctx, a: &Value, of: String) -> Result<Running> {
+fn start(c: &mut Ctx, a: &Value, of: String) -> Result<Running> {
+    c.daw.finish_clips();
     let (src, raw) = if str_arg(a, "path").is_some() { c.daw.audikus_file(&existing_path(a, "path")?) } else { c.daw.audikus_clip(id_arg(a, "clip")?).map_err(|e| anyhow!("{e}"))? };
     let mut setup = Setup::default();
     if let Some(p) = str_arg(a, "preset") {
@@ -107,7 +109,7 @@ fn start(c: &Ctx, a: &Value, of: String) -> Result<Running> {
     let from: Vec<PathBuf> = std::iter::once(a).chain(zones_too).flat_map(|v| ["path", "wave_path"].map(|k| str_arg(v, k))).flatten().map(PathBuf::from).collect();
     // (a name without .wav gets it)
     let named = str_arg(a, "save").map(|p| if p.to_lowercase().ends_with(".wav") { p.to_string() } else { format!("{p}.wav") });
-    let save = named.map(|p| wav_path(Path::new(&p), &from)).transpose()?;
+    let save = named.map(|p| wav_path(Path::new(&p), &from, &c.daw.project)).transpose()?;
     let (place, midi) = (flag(a, "place", true), flag(a, "midi", false));
     if !place && !midi && save.is_none() {
         bail!("nothing to do with the result: place, midi or save");
@@ -158,7 +160,7 @@ pub fn audikus(c: &mut Ctx, a: &Value) -> Result<Value> {
     if let Some(p) = &r.save {
         let k = &r.setup.knobs;
         for f in out.files(p, k.stems) {
-            wav_path(&f, &r.from)?;
+            wav_path(&f, &r.from, &c.daw.project)?;
         }
         v["files"] = json!(out.save(p, k.bits, k.stems).map_err(|e| anyhow!("{e}"))?);
     }

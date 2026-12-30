@@ -324,7 +324,7 @@ pub static LESSONS: &[Lesson] = &[
             todo("Select a part", "Drag over the waveform to select. {play} plays it, {crop} keeps only that part, {undo} takes any change back.", Place::Editor, Spot::EditorWave, Watch::Selection),
             step("Improve it", "The Improve tab cleans your sound and makes it hit harder by itself. Every value it picked can be changed, and nothing happens to the sound until Apply.", Place::Editor, Spot::EditorSide),
             step("Tune it", "The Tune tab finds the pitch of your sound and moves it to a clean note. Preview lets you hear it first, Apply does it.", Place::Editor, Spot::EditorSide),
-            step("Back to the song", "The buttons here send the sound to the DAW as a sampler track or a clip, with its video.", Place::Editor, Spot::EditorSend),
+            step("Back to the song", "The buttons here send the sound to the DAW as a sampler track or a clip, with its video. In the song, {clip_up} and {clip_down} change the pitch of a selected clip, and dragging its edge with Ctrl held stretches it.", Place::Editor, Spot::EditorSend),
         ],
     },
     Lesson {

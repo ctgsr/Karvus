@@ -11,6 +11,7 @@ pub mod chorus;
 pub mod chorusbuild;
 pub mod cleanup;
 pub mod clipmove;
+pub mod clipshift;
 pub mod session;
 pub mod edit;
 pub mod engine;
@@ -396,6 +397,9 @@ pub enum ClipDragKind {
     Move,
     ResizeRight,
     ResizeLeft,
+    /// An edge with Ctrl held: the sound is stretched instead of cut.
+    StretchRight,
+    StretchLeft,
     /// The fade handles at the top corners of audio clips.
     FadeIn,
     FadeOut,
@@ -706,6 +710,8 @@ pub struct DawState {
     pub snapshot_name: String,
     /// Videos being cut for samples sent back from the sample editor.
     pub bakes: Vec<BakeJob>,
+    /// The pitched and stretched sounds of clips.
+    pub shifts: clipshift::Renders,
     /// File > Clean up project: what could go (open while Some).
     pub cleanup: Option<Vec<cleanup::Item>>,
     /// Session clips playing and queued (not saved).
@@ -1019,6 +1025,7 @@ impl DawState {
             template_name: String::new(),
             snapshot_name: String::new(),
             bakes: Vec::new(),
+            shifts: Default::default(),
             cleanup: None,
             launcher: Default::default(),
             collab: None,
@@ -1488,7 +1495,8 @@ impl DawState {
         let cur = self.undo_state();
         let fp = self.edit_fp(&cur);
         match self.undo_base.take() {
-            Some((base, bfp)) if bfp != fp => {
+            Some((mut base, bfp)) if bfp != fp => {
+                base.project.unshift_clips();
                 self.undo.push(base);
                 if self.undo.len() > 100 {
                     self.undo.remove(0);
@@ -1532,6 +1540,8 @@ impl DawState {
 
     /// Go on with another version of the same project: what both have plays on.
     pub(crate) fn put_project(&mut self, mut p: Project) {
+        // (while the clips there are now still hold their shifted sounds)
+        self.shifts.poll(&mut p, false);
         // keep what isn't part of the edit history
         p.path = self.project.path.clone();
         p.name = self.project.name.clone();
@@ -1592,7 +1602,8 @@ impl DawState {
         }
         self.checkpoint();
         if let Some(s) = self.undo.pop() {
-            let cur = self.undo_state();
+            let mut cur = self.undo_state();
+            cur.project.unshift_clips();
             self.redo.push(cur);
             self.restore(s);
         }
@@ -1604,7 +1615,8 @@ impl DawState {
         }
         self.checkpoint();
         if let Some(s) = self.redo.pop() {
-            let cur = self.undo_state();
+            let mut cur = self.undo_state();
+            cur.project.unshift_clips();
             self.undo.push(cur);
             self.restore(s);
         }
@@ -1708,11 +1720,17 @@ impl DawState {
     }
 
     /// `load_audio` for files of a project: no more than `budget`, and only real sample rates.
-    pub fn load_audio_within(path: &Path, sr: u32, mut budget: Option<&mut crate::audio::Budget>) -> Result<(Arc<AudioBuf>, crate::audio::SampleMeta), String> {
+    pub fn load_audio_within(path: &Path, sr: u32, budget: Option<&mut crate::audio::Budget>) -> Result<(Arc<AudioBuf>, crate::audio::SampleMeta), String> {
+        Self::load_audio_from(path, sr, budget).map(|(b, m, _)| (b, m))
+    }
+
+    /// `load_audio_within`, with the rate the file has.
+    pub fn load_audio_from(path: &Path, sr: u32, mut budget: Option<&mut crate::audio::Budget>) -> Result<(Arc<AudioBuf>, crate::audio::SampleMeta, u32), String> {
         let (buf, meta) = crate::audio::load_file_within(path, budget.as_deref_mut()).map_err(|e| format!("{e:#}"))?;
         if budget.is_some() && buf.sample_rate < 1000 {
             return Err(format!("a sample rate of {} Hz", buf.sample_rate));
         }
+        let rate = buf.sample_rate;
         let buf = if buf.sample_rate != sr && buf.sample_rate > 0 {
             let ratio = sr as f64 / buf.sample_rate as f64;
             let n = (buf.len() as f64 * ratio).round() as usize;
@@ -1724,7 +1742,7 @@ impl DawState {
         } else {
             buf
         };
-        Ok((Arc::new(buf), meta))
+        Ok((Arc::new(buf), meta, rate))
     }
 
     /// `buf` at the engine's sample rate (clips play their samples as they are).
@@ -1766,7 +1784,7 @@ impl DawState {
                 name: name.to_string(),
                 start: beat.max(0.0),
                 len,
-                data: ClipData::Audio(AudioClip { buf, offset: 0, gain: 1.0, video: path.clone().filter(|p| crate::video::is_video(p)), path, moves: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() }),
+                data: ClipData::Audio(AudioClip { buf, offset: 0, gain: 1.0, video: path.clone().filter(|p| crate::video::is_video(p)), path, moves: Default::default(), shift: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() }),
                 muted: false,
                 pattern: 0,
                 ..Default::default()
@@ -2908,6 +2926,7 @@ impl DawState {
     /// Wait until every sampler is ready to play as it is set, for renders without a window
     /// (which has them ready long before): a project just opened has none yet.
     pub fn settle(&mut self) {
+        self.finish_clips();
         loop {
             self.update(false);
             let samplers = self.project.tracks.iter().flat_map(|t| &t.instruments).filter_map(|s| s.sampler());
@@ -2925,6 +2944,7 @@ impl DawState {
         if self.export.is_some() {
             return;
         }
+        self.finish_clips();
         let end_beats = self.project.song_end();
         if end_beats <= 0.0 {
             self.status = Some("Nothing to export: the arrangement is empty".into());
@@ -3063,6 +3083,7 @@ impl DawState {
     /// Freeze track `id` now (blocking).
     #[cfg(test)]
     pub fn freeze_track_now(&mut self, id: u64) -> Result<(), String> {
+        self.finish_clips();
         let (f, key) = self.freeze_render(id)?;
         let audio = f(&|_| {});
         self.set_frozen(id, audio, key);
@@ -3071,6 +3092,7 @@ impl DawState {
 
     /// Freeze track `id` in the background (or refreeze it).
     pub fn freeze_track(&mut self, id: u64) {
+        self.finish_clips();
         if self.freeze.is_some() || self.bounce.is_some() || self.render.is_some() || self.export.is_some() {
             self.status = Some("Wait for the render that's running".into());
             return;
@@ -3104,6 +3126,7 @@ impl DawState {
             self.status = Some("Wait for the render that's running".into());
             return;
         }
+        self.finish_clips();
         self.exchange_save = Some(exchange::write::SaveJob::start(self, path));
         self.status = Some(format!("Writing {}…", path.display()));
     }
@@ -3199,7 +3222,7 @@ impl DawState {
                 (t.volume, t.pan) = (1.0, 0.0);
             }
             let buf = Arc::new(audio);
-            t.clips.push(Clip { id: cid, name: name.clone(), start: beat, len, data: ClipData::Audio(AudioClip { buf, offset: 0, gain: 1.0, video: None, path: None, moves: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() }), muted: false, pattern: 0, ..Default::default() });
+            t.clips.push(Clip { id: cid, name: name.clone(), start: beat, len, data: ClipData::Audio(AudioClip { buf, offset: 0, gain: 1.0, video: None, path: None, moves: Default::default(), shift: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() }), muted: false, pattern: 0, ..Default::default() });
         }
         if video_only {
             if let Some(t) = self.project.track_mut(id) {
@@ -3215,6 +3238,7 @@ impl DawState {
     /// Bounce now (blocking).
     #[cfg(test)]
     pub fn bounce_track_now(&mut self, id: u64, from: BounceFrom, video_only: bool) -> Result<u64, String> {
+        self.finish_clips();
         let f = self.bounce_render(id, from)?;
         let audio = f(&|_| {});
         self.apply_bounce(id, from, video_only, audio)
@@ -3222,6 +3246,7 @@ impl DawState {
 
     /// Bounce track `id` to a new audio track, in the background.
     pub fn bounce_track(&mut self, id: u64, from: BounceFrom, video_only: bool) {
+        self.finish_clips();
         if self.freeze.is_some() || self.bounce.is_some() || self.render.is_some() || self.export.is_some() {
             self.status = Some("Wait for the render that's running".into());
             return;
@@ -3271,6 +3296,7 @@ impl DawState {
         if self.render.is_some() || self.export.is_some() {
             return;
         }
+        self.finish_clips();
         let (a, b) = self.render_range();
         if b - a <= 0.0 {
             self.status = Some(match self.project.render.range {
@@ -3444,6 +3470,7 @@ impl DawState {
         let pp = crate::prof::scope("u: sync_samplers");
         self.sync_samplers(pointer_down);
         drop(pp);
+        busy |= self.poll_shifts(!pointer_down);
         let pp = crate::prof::scope("u: rest");
         let units = |s: &Sampler| (0..=s.subs.len()).filter_map(|i| s.unit(i).map(|u| u.building.is_some() || u.rt.as_ref().is_some_and(|r| r.pending() > 0))).collect::<Vec<_>>();
         if self.project.tracks.iter().flat_map(|t| t.instruments.iter()).filter_map(|s| s.sampler()).any(|s| units(s).into_iter().any(|b| b)) {
@@ -5396,7 +5423,7 @@ mod tests {
         assert_eq!((x.buf.len(), x.offset), (sr as usize / 8, 0));
         let mid = &x.buf.channels[0];
         assert!((mid[1000] - (0.625 - 1000.0 / sr as f32)).abs() < 1e-3 && mid[1000] > mid[3000]);
-        assert_eq!(x.video_at, project::VideoAt { secs: 0.625, back: true });
+        assert_eq!(x.video_at, project::VideoAt { secs: 0.625, back: true, ..Default::default() });
         assert_eq!(c.video_fx[0].kind, crate::video::fx::VideoFxType::Flip);
         // the picture runs back from there
         let e = crate::video::snap::VideoSnap::build(&d.project).layer(a).unwrap().events.iter().find(|e| (e.start - 8.0).abs() < 1e-6).cloned().unwrap();
@@ -5413,7 +5440,7 @@ mod tests {
         file::save(&mut d, &f).unwrap();
         let mut d2 = DawState::new();
         file::load(&mut d2, &f).unwrap();
-        let back = d2.project.tracks.iter().flat_map(|t| &t.clips).any(|c| matches!(&c.data, ClipData::Audio(x) if x.video_at == project::VideoAt { secs: 0.625, back: true }));
+        let back = d2.project.tracks.iter().flat_map(|t| &t.clips).any(|c| matches!(&c.data, ClipData::Audio(x) if x.video_at == project::VideoAt { secs: 0.625, back: true, ..Default::default() }));
         assert!(back);
         let _ = std::fs::remove_dir_all(&dir);
         // copies with cut notes aren't linked to the numbered clip, whichever is selected

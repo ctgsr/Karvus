@@ -792,8 +792,9 @@ impl App {
                 let tempo = self.daw.project.tempo();
                 if let Some((t, i)) = self.daw.project.find_clip_mut(cid) {
                     if let crate::daw::project::ClipData::Audio(a) = &mut t.clips[i].data {
-                        a.buf = b.clone();
-                        a.offset = 0;
+                        // (what was edited is what was heard, pitch and stretch included)
+                        a.set_original(b.clone(), 0);
+                        a.shift = Default::default();
                     }
                     let start = t.clips[i].start;
                     t.clips[i].len = tempo.add_secs(start, b.duration_secs()) - start;

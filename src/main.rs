@@ -735,8 +735,8 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "--import" => {
-            // open another DAW's project (.als, .dawproject) and save it as a Karvus project
-            let path = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing FILE.als or FILE.dawproject"))?);
+            // open another DAW's project (.als, .dawproject, an XLETH project.json) and save it as a Karvus project
+            let path = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing FILE.als, FILE.dawproject or project.json (XLETH)"))?);
             let mut db = plugins::db::PluginDb::new();
             db.rescan(Vec::new(), false);
             while db.progress().2 {
@@ -761,6 +761,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             for x in daw::file::load(&mut d, &path)? {
                 println!("warning: {x}");
             }
+            d.finish_clips();
             let pack = daw::exchange::write::package(&d);
             for x in &pack.warnings {
                 println!("note: {x}");

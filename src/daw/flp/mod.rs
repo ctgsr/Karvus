@@ -556,7 +556,7 @@ pub fn import(d: &mut DawState, path: &Path, mut db: Option<&mut PluginDb>) -> R
                     name,
                     start,
                     len,
-                    data: ClipData::Audio(AudioClip { buf, offset: offset.min(usize::MAX / 2), gain, video: None, path: Some(found), moves: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() }),
+                    data: ClipData::Audio(AudioClip { buf, offset: offset.min(usize::MAX / 2), gain, video: None, path: Some(found), moves: Default::default(), shift: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() }),
                     muted: it.muted(),
                     pattern: 0,
                     ..Default::default()

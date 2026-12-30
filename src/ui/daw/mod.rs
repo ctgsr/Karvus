@@ -37,6 +37,7 @@ pub mod transcribe;
 pub mod chains;
 pub mod audikus;
 pub mod chorus;
+mod clipshift;
 pub mod chat;
 pub mod faces;
 pub mod profile;
@@ -753,6 +754,11 @@ pub fn shortcuts(app: &mut App, ui: &mut Ui) {
             app.daw.auto_ui.sel = None;
         }
         clip_keys(app, ui);
+        for (c, cents) in [(Cmd::ClipUp, 100.0), (Cmd::ClipDown, -100.0), (Cmd::ClipOctUp, 1200.0), (Cmd::ClipOctDown, -1200.0), (Cmd::ClipCentUp, 1.0), (Cmd::ClipCentDown, -1.0)] {
+            if on(ui, c) {
+                app.daw.pitch_clips(cents);
+            }
+        }
     }
     let auto = automation::selected(&app.daw).filter(|_| !pr_focus);
     if let Some(c) = auto.filter(|_| on(ui, Cmd::Duplicate)) {
@@ -1392,7 +1398,7 @@ pub fn save_project(app: &mut App, save_as: bool) -> bool {
 }
 
 fn open_project_dialog(app: &mut App) {
-    if let Some(p) = rfd::FileDialog::new().add_filter("Any project", &["karvus", "flp", "als", "dawproject"]).add_filter("Karvus project", &["karvus"]).pick_file() {
+    if let Some(p) = rfd::FileDialog::new().add_filter("Any project", &["karvus", "flp", "als", "dawproject", "json"]).add_filter("Karvus project", &["karvus"]).pick_file() {
         open_project_path(app, &p);
     }
 }
@@ -1417,7 +1423,7 @@ pub fn poll_open(app: &mut App) {
     }
 }
 
-/// Open a .karvus project, or import one of another DAW (.flp, .als, .dawproject) as a new
+/// Open a .karvus project, or import one of another DAW (.flp, .als, .dawproject, XLETH's project.json) as a new
 /// project.
 pub fn open_project_path(app: &mut App, p: &std::path::Path) {
     if crate::daw::exchange::kind(p).is_some() {

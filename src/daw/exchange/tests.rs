@@ -115,7 +115,7 @@ fn dawproject_round_trip() {
         name: "clip".into(),
         start,
         len: 2.0,
-        data: ClipData::Audio(AudioClip { buf: buf.clone(), offset, gain: 0.5, path: None, video: None, moves: Default::default(), video_at: Default::default(), fade_in: Fade { len: 0.5, curve: 0.0 }, fade_out: Default::default() }),
+        data: ClipData::Audio(AudioClip { buf: buf.clone(), offset, gain: 0.5, path: None, video: None, moves: Default::default(), shift: Default::default(), video_at: Default::default(), fade_in: Fade { len: 0.5, curve: 0.0 }, fade_out: Default::default() }),
         ..Default::default()
     };
     let t = p.track_mut(a).unwrap();
@@ -382,5 +382,255 @@ fn live_set() {
     // it plays: both pads and both slices
     let out = render(&d);
     assert!(out.channels[0].iter().any(|v| v.abs() > 0.05) && out.channels[0].iter().all(|v| v.is_finite()));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// An effect of an XLETH project with its settings.
+fn xleth_effect(id: i64, kind: &str, instance: &str, set: &[(&str, f64)]) -> serde_json::Value {
+    use base64::Engine;
+    let xml = format!("<STATE>{}</STATE>", set.iter().map(|(k, v)| format!("<PARAM id=\"{k}\" value=\"{v}\"/>")).collect::<String>());
+    let mut d = b"VC2!".to_vec();
+    d.extend((xml.len() as u32).to_le_bytes());
+    d.extend(xml.as_bytes());
+    d.push(0);
+    serde_json::json!({ "nodeId": id, "pluginId": kind, "effectInstanceId": instance, "bypassed": false, "state": base64::engine::general_purpose::STANDARD.encode(d) })
+}
+
+fn xleth_song() -> serde_json::Value {
+    let slot = |root: i64| serde_json::json!({ "rootNote": root, "pitchEngine": 0, "volume": 1.0 });
+    let look = |a: &str, b: &str| serde_json::json!({ "enabled": true, "states": [{ "orientation": a }, { "orientation": b }], "modifier": { "type": "every-note" }, "startStateIndex": 1 });
+    serde_json::json!({
+        "xleth_version": 11, "project_name": "Small", "bpm": 120, "time_signature": [3, 4], "sample_rate": 48000,
+        "video_width": 1280, "video_height": 720, "video_fps": 30,
+        "sources": [{ "id": 1, "filePath": "C:\\somewhere\\else\\film.wav", "hasVideo": false }],
+        "regions": [
+            // a second of 440 Hz, then a second of 660 Hz
+            { "id": 1, "name": "low", "sourceId": 1, "startTime": 0.0, "endTime": 1.0, "slots": [slot(69)], "crossfadeEnabled": true },
+            { "id": 2, "name": "high", "sourceId": 1, "startTime": 1.0, "endTime": 2.0, "slots": [slot(76), slot(76)] },
+        ],
+        "tracks": [
+            { "id": 1, "name": "cuts", "type": "Clip", "order": 0, "volume": 1.0, "pan": 0.0, "videoFlipConfig": look("none", "horizontal"), "outputRoute": { "targetTrackId": 3 },
+              "sidechainRoutes": [{ "targetTrackId": 2, "targetEffectInstanceId": "comp", "gain": 1.0, "enabled": true }] },
+            { "id": 2, "name": "tune", "type": "Pattern", "order": 1, "volume": 0.5, "pan": -1.0, "stereoSpread": 0.5, "sends": [{ "targetTrackId": 3, "gain": 0.25, "preFader": true }] },
+            { "id": 3, "name": "bus", "type": "Clip", "order": 2, "videoHidden": true },
+            { "id": 4, "name": "tune again", "type": "Pattern", "order": 3, "cloneOf": 2, "cloneKind": "Voice" },
+        ],
+        "clips": [
+            { "trackId": 1, "regionId": 1, "positionTicks": 0, "durationTicks": 960, "velocity": 1.0 },
+            { "trackId": 1, "regionId": 1, "positionTicks": 1920, "durationTicks": 960, "velocity": 0.5, "stretchRatio": 2.0 },
+            { "trackId": 1, "regionId": 2, "positionTicks": 3840, "durationTicks": 960, "velocity": 1.0, "pitchOffset": -12, "reversed": true, "regionOffsetTicks": 480 },
+            { "trackId": 1, "regionId": 99, "positionTicks": 0, "durationTicks": 960 },
+        ],
+        "patterns": [
+            { "id": 1, "name": "a", "regionId": 1, "lengthTicks": 1920, "notes": [
+                { "positionTicks": 0, "durationTicks": 960, "pitch": 69, "velocity": 1.0 },
+                { "positionTicks": 960, "durationTicks": 480, "pitch": 81, "velocity": 0.5 },
+                { "positionTicks": 0, "durationTicks": 960, "pitch": 70, "isSlide": true } ] },
+            { "id": 2, "name": "b", "regionId": 2, "lengthTicks": 960, "notes": [{ "positionTicks": 0, "durationTicks": 960, "pitch": 76, "velocity": 1.0 }] },
+        ],
+        "patternBlocks": [
+            { "trackId": 2, "patternId": 1, "positionTicks": 0, "durationTicks": 3840, "offsetTicks": 0, "loopEnabled": true },
+            { "trackId": 2, "patternId": 2, "positionTicks": 5760, "durationTicks": 960, "offsetTicks": 0 },
+        ],
+        "effectChains": {
+            "1": { "nodes": [xleth_effect(4, "limiter", "lim", &[("ceiling", -3.0)]), xleth_effect(3, "xletheq", "eq", &[("b0_type", 4.0), ("b0_freq", 100.0), ("b0_enabled", 1.0), ("b1_freq", 3000.0), ("b1_gain", 6.0), ("b1_enabled", 1.0), ("b2_freq", 50.0), ("b2_enabled", 0.0)])],
+                   "connections": [{ "source": 1, "dest": 3 }, { "source": 3, "dest": 4 }, { "source": 4, "dest": 2 }] },
+            "2": { "nodes": [xleth_effect(3, "compressor", "comp", &[("threshold", -30.0), ("sc_external", 1.0)]), xleth_effect(4, "no such thing", "x", &[])],
+                   "connections": [{ "source": 1, "dest": 3 }, { "source": 3, "dest": 4 }, { "source": 4, "dest": 2 }] },
+        },
+        "gridLayout": { "activeSnapshotId": "one", "defaultSnapshotId": "one", "snapshots": [
+            { "id": "two", "name": "Other", "columns": 1, "rows": 1, "fullscreenLayers": [{ "trackId": 1, "placement": "front" }] },
+            { "id": "one", "name": "First", "columns": 2, "rows": 2, "gapScale": 0.1, "slots": [{ "trackId": 1, "gridX": 8, "gridY": 0, "spanX": 8, "spanY": 8 }],
+              "fullscreenLayers": [{ "trackId": 4, "placement": "front", "box": [0.0, 0.5, 0.5, 0.5], "opacity": 0.5 }, { "trackId": 2, "placement": "behind" }, { "trackId": 3, "placement": "front" }] },
+        ], "cues": [{ "tick": 2880, "snapshotId": "two", "transition": { "enabled": true, "type": "dissolve", "startOffsetTicks": -480, "endOffsetTicks": 0 } }] },
+    })
+}
+
+fn xleth_open(name: &str, j: &serde_json::Value) -> (PathBuf, DawState, Vec<String>) {
+    let tmp = dir(name);
+    std::fs::create_dir_all(tmp.join("media")).unwrap();
+    let (mut a, b) = (tone(440.0, 1.0, 48_000), tone(660.0, 1.0, 48_000));
+    a.channels[0].extend(&b.channels[0]);
+    wav(&tmp.join("media/film.wav"), &a);
+    let file = tmp.join("project.json");
+    std::fs::write(&file, serde_json::to_string(j).unwrap()).unwrap();
+    assert!(kind(&file).is_some());
+    let mut d = DawState::new();
+    let w = open(&mut d, &file, None).unwrap();
+    (tmp, d, w)
+}
+
+/// A hand-written XLETH project: its sound, routing, effects and picture.
+#[test]
+fn xleth_project() {
+    let (tmp, mut d, w) = xleth_open("xleth", &xleth_song());
+    let w = w.join("; ");
+    for said in ["a clip without its region", "a slide note", "no such thing"] {
+        assert!(w.contains(said), "{said}: {w}");
+    }
+    let p = &d.project;
+    assert_eq!((p.name.as_str(), p.bpm, p.beats_per_bar), ("Small", 120.0, 3));
+    let (cuts, tune, bus) = (track(&d, "cuts"), track(&d, "tune"), track(&d, "bus"));
+    assert_eq!((p.tracks.len(), bus.kind, cuts.parent), (3, TrackKind::Group, Some(bus.id)));
+
+    // ---- clips: each has its own part of the source, stretched, turned round, in its place
+    assert_eq!(cuts.clips.iter().map(|c| (c.start, c.len)).collect::<Vec<_>>(), [(0.0, 1.0), (2.0, 1.0), (4.0, 1.0)]);
+    let heard = |c: &Clip| {
+        let a = audio(c);
+        let n = (d.engine.sample_rate() as f64 * 0.5) as usize;
+        let part = a.buf.channels[0][a.offset..(a.offset + n).min(a.buf.len())].to_vec();
+        hz(&AudioBuf::from_channels(vec![part], a.buf.sample_rate))
+    };
+    let near = |a: f32, b: f32| assert!((a / b).log2().abs() * 1200.0 < 15.0, "{a} {b}");
+    near(heard(&cuts.clips[0]), 440.0);
+    near(heard(&cuts.clips[1]), 440.0);
+    near(heard(&cuts.clips[2]), 330.0);
+    assert!((audio(&cuts.clips[1]).buf.len() as f64 / audio(&cuts.clips[1]).buf.sample_rate as f64 - 2.0).abs() < 0.05);
+    assert_eq!(audio(&cuts.clips[1]).gain, 0.5);
+    // half a beat (0.25 s) of the region cut off, 0.5 s played, backwards: 0.25 s from the end
+    let a = audio(&cuts.clips[2]);
+    assert!((a.offset as f64 / a.buf.sample_rate as f64 - 0.25).abs() < 0.01, "{}", a.offset);
+
+    // ---- patterns: one instrument for two regions, passes of a loop linked
+    let notes: Vec<(f64, u8, u8)> = tune.clips.iter().flat_map(|c| c.played_notes().iter().map(|n| (c.start + n.start, n.key, n.sub)).collect::<Vec<_>>()).collect();
+    assert_eq!(notes, [(0.0, 69, 0), (1.0, 81, 0), (2.0, 69, 0), (3.0, 81, 0), (6.0, 76, 1)]);
+    assert!(tune.clips[0].pattern != 0 && tune.clips[0].pattern == tune.clips[1].pattern);
+
+    // one region stops with its notes, the other plays to its end
+    let main = tune.instruments[0].sampler().unwrap();
+    assert_eq!([0, 1].map(|u| main.unit(u).unwrap().settings.one_shot), [false, true]);
+
+    // ---- routing
+    assert_eq!((tune.sends.len(), tune.sends[0].to, tune.sends[0].amount, tune.sends[0].pre), (1, bus.id, 0.25, true));
+    assert_eq!(tune.pan, -1.0);
+    assert!((cuts.volume - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4 && (tune.volume - 0.5).abs() < 1e-4);
+
+    // ---- effects: in the order they are wired
+    let names = |t: &crate::daw::project::Track| t.fx.iter().map(|f| f.r.sub_id.clone().unwrap_or_default()).collect::<Vec<_>>();
+    assert_eq!(names(cuts), ["karvus.eq", "karvus.limiter"]);
+    assert_eq!(names(tune), ["karvus.compressor", "karvus.utility"]);
+    assert_eq!(tune.fx[0].sidechain, Some(cuts.id));
+    assert!(cuts.fx.iter().all(|f| f.sidechain.is_none()), "a mark is left");
+    let set = |f: &PluginSlot, name: &str| {
+        let s = f.builtin.as_ref().unwrap();
+        s.get(param_index(s.desc, name).unwrap())
+    };
+    assert_eq!([set(&cuts.fx[0], "1 Type"), set(&cuts.fx[0], "1 Freq"), set(&cuts.fx[0], "2 Gain"), set(&cuts.fx[0], "3 On")].map(|v| v.round()), [3.0, 100.0, 6.0, 0.0]);
+    assert_eq!(set(&cuts.fx[1], "Ceiling"), -3.0);
+
+    // ---- picture: the layout in use first, layers from the back to the front
+    let v = &p.video;
+    assert_eq!((v.width, v.height, v.fps), (1280, 720, 30));
+    assert_eq!(v.scenes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["First", "Other"]);
+    let cells = v.scenes[0].cells(1280.0, 720.0);
+    let shown: Vec<(u64, u32)> = cells.iter().map(|c| c.slot.map(|s| (s.track, s.voice)).unwrap()).collect();
+    assert_eq!(shown, [(tune.id, 1), (cuts.id, 0), (tune.id, 2)]);
+    let right = |c: usize, want: [f32; 4]| cells[c].rect.iter().zip(want).for_each(|(a, b)| assert!((a - b).abs() < 0.6, "{:?} {want:?}", cells[c].rect));
+    right(0, [0.0, 0.0, 1280.0, 720.0]);
+    right(1, [672.0, 18.0, 1248.0, 342.0]);
+    right(2, [0.0, 360.0, 640.0, 720.0]);
+    assert_eq!(cells[2].alpha, 0.5);
+    let c = &v.cues[0];
+    assert_eq!((v.cues.len(), c.beat, c.scene, c.len, c.lead), (1, 3.0, v.scenes[1].id, 0.5, true));
+    assert_eq!(c.transition, crate::video::model::Transition::Dissolve);
+    assert!(v.film.tracks.is_empty());
+    assert_eq!(cuts.video.fx.len(), 1);
+
+    // ---- it sounds, the tune on the left
+    let ids = (tune.id, cuts.id);
+    d.settle();
+    let out = render(&d);
+    let sum = |c: usize| out.channels[c].iter().map(|v| v * v).sum::<f32>();
+    assert!(sum(0) > 10.0 && sum(0) > sum(1) * 1.01, "{} {} in {} s", sum(0), sum(1), out.len() as f32 / out.sample_rate as f32);
+    // the tune alone: its own notes, and one of the other region
+    d.project.track_mut(ids.1).unwrap().mute = true;
+    let out = render(&d);
+    let heard = |beat: f64| {
+        let (a, n) = (d.beat_to_sample(beat + 0.05) as usize, d.beat_to_sample(0.4) as usize);
+        hz(&AudioBuf::from_channels(vec![out.channels[0][a..a + n].to_vec()], out.sample_rate))
+    };
+    near(heard(0.0), 440.0);
+    near(heard(1.0), 880.0);
+    near(heard(6.0), 660.0);
+    d.project.track_mut(ids.1).unwrap().mute = false;
+    // and it can be saved and opened
+    let k = tmp.join("small.karvus");
+    crate::daw::file::save(&d, &k).unwrap();
+    let mut e = DawState::new();
+    crate::daw::file::load(&mut e, &k).unwrap();
+    assert_eq!(audio(&track(&e, "cuts").clips[2]).video_at, audio(&track(&d, "cuts").clips[2]).video_at);
+    assert_eq!(e.project.video.scenes.len(), 2);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Layers that move become clips of the film, with their keyframes.
+#[test]
+fn xleth_layers_move() {
+    use crate::video::film::FilmKind;
+    use crate::video::motion::Prop;
+    let mut j = xleth_song();
+    j["tracks"][1]["roam"] = serde_json::json!({ "base": { "offsetX": 0.1, "offsetY": 0.0, "scale": 2.0, "scaleLinked": true, "opacity": 1.0 },
+        "keys": [{ "channel": "offsetX", "pos": 960, "value": 0.25, "interp": "Linear" }, { "channel": "offsetX", "pos": 0, "value": 0.0, "interp": "Hold" }, { "channel": "scale", "pos": 3840, "value": 1.0, "interp": "Bezier", "bez": [0.2, 0.0, 0.8, 1.0] }, { "channel": "cropLeft", "pos": 0, "value": 0.5 }] });
+    let (tmp, d, w) = xleth_open("xleth_moves", &j);
+    assert!(w.join("; ").contains("a keyframe of a crop"), "{w:?}");
+    let tune = track(&d, "tune").id;
+    let film = &d.project.video.film;
+    assert_eq!(film.tracks.len(), 3);
+    let c = &film.tracks[0].clips[0];
+    assert!(matches!(c.kind, FilmKind::Notes { track, voice: 1, .. } if track == tune));
+    // it shows until the other scene comes; its whole width is two screens, its middle a tenth to the right
+    assert_eq!((c.start, c.len, c.place.w, c.place.h), (0.0, 3.0, 2.0, 2.0));
+    assert!((c.x - 0.1).abs() < 1e-5 && c.y.abs() < 1e-5);
+    let x: Vec<(f64, f32)> = c.keys[&Prop::X].iter().map(|k| (k.at, (k.v * 1000.0).round() / 1000.0)).collect();
+    assert_eq!(x, [(0.0, 0.0), (1.0, 0.25)]);
+    // half of the size it has
+    assert_eq!(c.keys[&Prop::Scale][0].v, 0.5);
+    assert_eq!(film.tracks[0].clips[1].start, 3.0);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Damaged projects and wild numbers do no harm; paths lead nowhere they shouldn't.
+#[test]
+fn xleth_bad_files() {
+    use serde_json::{json, Value};
+    let tmp = dir("xleth_bad");
+    let file = tmp.join("project.json");
+    let mut d = DawState::new();
+    let before = crate::daw::file::fingerprint(&d);
+    let good = serde_json::to_string(&xleth_song()).unwrap();
+    for bad in ["{\"xleth_version\"", "{\"xleth_version\": 11}", "[\"xleth_version\"]", "{\"xleth_version\": 11, \"tracks\": 5}", &good[..good.len() / 2]] {
+        std::fs::write(&file, bad).unwrap();
+        assert!(open(&mut d, &file, None).is_err(), "{bad:.40}");
+    }
+    assert_eq!(crate::daw::file::fingerprint(&d), before);
+    std::fs::write(&file, "{\"tracks\": []}").unwrap();
+    assert!(kind(&file).is_none(), "any JSON file is taken");
+    // every number wild in turn, then every value of the wrong kind
+    fn change(v: &mut Value, to: &Value, numbers: bool) {
+        match v {
+            Value::Object(o) => o.iter_mut().filter(|(k, _)| !k.to_lowercase().ends_with("id") && *k != "xleth_version").for_each(|(_, v)| change(v, to, numbers)),
+            Value::Array(a) => a.iter_mut().for_each(|v| change(v, to, numbers)),
+            Value::Number(_) if numbers => *v = to.clone(),
+            Value::String(_) | Value::Bool(_) if !numbers => *v = to.clone(),
+            _ => {}
+        }
+    }
+    for (to, numbers) in [(json!(-1e300), true), (json!(1e300), true), (json!(-1), true), (json!(0), true), (json!(1e9), true), (json!("x"), true), (json!(null), false), (json!([[]]), false), (json!("../../../etc/passwd"), false)] {
+        let mut j = xleth_song();
+        change(&mut j, &to, numbers);
+        std::fs::write(&file, serde_json::to_string(&j).unwrap()).unwrap();
+        let mut d = DawState::new();
+        if open(&mut d, &file, None).is_ok() {
+            assert!(d.project.song_end().is_finite() && d.project.bpm.is_finite(), "{to}");
+            let _ = d.project.snapshot();
+        }
+    }
+    // tracks that play into each other
+    let mut j = xleth_song();
+    j["tracks"][2]["outputRoute"] = json!({ "targetTrackId": 1 });
+    std::fs::write(&file, serde_json::to_string(&j).unwrap()).unwrap();
+    let mut d = DawState::new();
+    let w = open(&mut d, &file, None).unwrap().join("; ");
+    assert!(w.contains("a track's output"), "{w}");
     let _ = std::fs::remove_dir_all(&tmp);
 }

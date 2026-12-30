@@ -234,6 +234,16 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     lp.galley(pos2(fr.left() + 2.0, fr.center().y - g.size().y * 0.5), g, Color32::WHITE);
                     text_x += fr.width() + 2.0;
                 }
+                // its pitch and stretch
+                if let Some(t) = c.shift().map(|s| s.text()).filter(|t| !t.is_empty()) {
+                    // (clear of the fade handle, which would hide its sign)
+                    text_x = text_x.max(r.left() + 13.0);
+                    let g = lp.layout_no_wrap(t, fid(9.0), Color32::WHITE);
+                    let fr = Rect::from_min_size(pos2(text_x - 2.0, r.top() + 1.0), vec2(g.size().x + 4.0, 12.0f32.min(head.height() - 1.0)));
+                    lp.rect_filled(fr, cr(2.0), Color32::from_black_alpha(120));
+                    lp.galley(pos2(fr.left() + 2.0, fr.center().y - g.size().y * 0.5), g, Color32::WHITE);
+                    text_x += fr.width() + 2.0;
+                }
                 if selected {
                     // bold: the name drawn twice, a hair apart
                     lp.text(pos2(text_x + 0.6, r.top() + 1.0), Align2::LEFT_TOP, &c.name, fid(11.0), name_ink);
@@ -272,6 +282,8 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let resp = ui.interact(lanes, ui.scope_id().with("lanes"), Sense::click_and_drag());
     let pointer = resp.interact_pointer_pos().or_else(|| resp.hover_pos());
     let row_at = |y: f32| rows.iter().find(|(_, r)| y >= r.top() && y < r.bottom()).map(|(id, _)| *id);
+    // Ctrl on an edge of an audio clip stretches it
+    let ctrl_held = ui.input(|i| i.modifiers.command);
     let clip_at = |d: &crate::daw::DawState, p: egui::Pos2| -> Option<(u64, u64, ClipDragKind)> {
         let tid = row_at(p.y)?;
         let row = rows.iter().find(|(id, _)| *id == tid)?.1;
@@ -296,10 +308,11 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 if p.x < x0 || p.x > x1 {
                     continue;
                 }
+                let stretch = ctrl_held && !c.is_midi() && !d.project.is_film_sound(c.id);
                 let kind = if p.x > x1 - EDGE && x1 - x0 > EDGE * 2.5 {
-                    ClipDragKind::ResizeRight
+                    if stretch { ClipDragKind::StretchRight } else { ClipDragKind::ResizeRight }
                 } else if p.x < x0 + EDGE && x1 - x0 > EDGE * 2.5 {
-                    ClipDragKind::ResizeLeft
+                    if stretch { ClipDragKind::StretchLeft } else { ClipDragKind::ResizeLeft }
                 } else {
                     ClipDragKind::Move
                 };
@@ -312,6 +325,10 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         if d.clip_drag.is_none() {
             match clip_at(d, p) {
                 Some((_, _, ClipDragKind::ResizeLeft | ClipDragKind::ResizeRight)) => ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal),
+                Some((_, _, ClipDragKind::StretchLeft | ClipDragKind::StretchRight)) => {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    resp.clone().on_hover_text_at_pointer("Drag: stretch the sound and its picture (Shift: no snap)");
+                }
                 Some((_, _, ClipDragKind::FadeIn | ClipDragKind::FadeOut)) => {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
                     resp.clone().on_hover_text_at_pointer("Drag: fade length (Shift: no snap) · Ctrl+drag up/down: curve · double-click: no fade");
@@ -492,6 +509,10 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                         let end = snap_beat(o.end() + delta, snap);
                         c.len = (end - c.start).max(min_len);
                     }
+                    ClipDragKind::StretchRight | ClipDragKind::StretchLeft => {
+                        super::clipshift::drag_edge(c, o, drag.kind == ClipDragKind::StretchLeft, delta, snap, min_len, &tempo);
+                        d.status = c.shift().map(|s| format!("{}: {}% of its length", c.name, (s.stretch * 1000.0).round() / 10.0));
+                    }
                     ClipDragKind::ResizeLeft => {
                         let mut ns = snap_beat(o.start + delta, snap).max(0.0);
                         ns = ns.min(o.end() - min_len);
@@ -499,13 +520,17 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                         match (&o.data, &mut c.data) {
                             (ClipData::Audio(oa), ClipData::Audio(ca)) => {
                                 // the audio under the new start (time between the starts, through the tempo map)
-                                let sr = oa.buf.sample_rate as f64;
-                                let off = oa.offset as f64 + tempo.dur(o.start, ns) * sr;
-                                if off < 0.0 {
-                                    ns = tempo.add_secs(o.start, -(oa.offset as f64) / sr).max(0.0);
+                                // (in the original's samples: a stretch may be finished meanwhile)
+                                let sr = oa.original().sample_rate as f64 / oa.shift.want.stretch;
+                                let from = oa.plain().0 as f64;
+                                if from + tempo.dur(o.start, ns) * sr < 0.0 {
+                                    ns = tempo.add_secs(o.start, -from / sr).max(0.0);
                                     db = ns - o.start;
                                 }
-                                ca.offset = (oa.offset as f64 + tempo.dur(o.start, ns) * sr).max(0.0).round() as usize;
+                                let to = (from + tempo.dur(o.start, ns) * sr).max(0.0).round() as usize;
+                                if to != ca.plain().0 {
+                                    ca.set_plain_offset(to);
+                                }
                             }
                             (ClipData::Midi(_), ClipData::Midi(_)) => {
                                 // the notes stay put in the pattern: the window onto it moves
@@ -783,12 +808,23 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     let tempo = d.project.tempo();
                     if let Some((t, i)) = d.project.find_clip_mut(cid) {
                         if let ClipData::Audio(a) = &t.clips[i].data {
-                            let secs = (a.buf.len().saturating_sub(a.offset)) as f64 / a.buf.sample_rate as f64;
+                            let secs = a.original().len().saturating_sub(a.plain().0) as f64 / a.original().sample_rate as f64 * a.shift.want.stretch;
                             let start = t.clips[i].start;
                             t.clips[i].len = tempo.add_secs(start, secs) - start;
                         }
                     }
                     d.snap_dirty = true;
+                    ui.close();
+                }
+                if ui.button(crate::ui::shortcuts::with_key("Pitch and stretch…", crate::ui::shortcuts::Cmd::ClipUp)).hint("In the inspector's Clip section. On the clip: drag an edge with Ctrl held to stretch it.").clicked() {
+                    d.inspector.open = true;
+                    d.inspector.show_clip = true;
+                    ui.close();
+                }
+                if d.project.clip(cid).and_then(|(_, c)| c.shift()).is_some_and(|s| !s.is_plain()) && ui.button("Reset pitch and stretch").clicked() {
+                    d.push_undo();
+                    let ids: Vec<u64> = d.selected_clips();
+                    super::clipshift::reset(d, if ids.contains(&cid) { &ids } else { std::slice::from_ref(&cid) });
                     ui.close();
                 }
                 fade_menu(d, ui, cid);
@@ -815,6 +851,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     return;
                 }
                 if ui.button("Load into a new sampler track").clicked() {
+                    d.finish_clips();
                     if let Some((_, c)) = d.project.clip(cid) {
                         if let ClipData::Audio(a) = &c.data {
                             let (buf, name, video, a_map) = (a.buf.clone(), c.name.clone(), a.video.clone(), a.video_map());
@@ -1164,8 +1201,8 @@ fn waveform(p: &egui::Painter, inner: Rect, view: Rect, c: &crate::daw::project:
     let cs = tempo.secs(c.start);
     let way = a.way(c.start, c.end(), tempo);
     while x < x_end {
-        let s0 = a.offset as f64 + (tempo.secs(beat_of(x)) - cs) * buf.sample_rate as f64;
-        let s1 = a.offset as f64 + (tempo.secs(beat_of(x + 1.0)) - cs) * buf.sample_rate as f64;
+        let s0 = a.offset as f64 + a.samples(tempo.secs(beat_of(x)) - cs);
+        let s1 = a.offset as f64 + a.samples(tempo.secs(beat_of(x + 1.0)) - cs);
         let (s0, s1) = match &way {
             // vibrato and scratch: what sounds there
             Some(w) => {
@@ -1999,6 +2036,7 @@ pub fn focus_piano_roll(d: &mut crate::daw::DawState, cid: u64) {
 }
 
 pub fn open_clip_in_editor(app: &mut App, cid: u64) {
+    app.daw.finish_clips();
     let Some((_, c)) = app.daw.project.clip(cid) else { return };
     let ClipData::Audio(a) = &c.data else { return };
     let buf = (*a.buf).clone();
@@ -2100,7 +2138,7 @@ mod tests {
     /// drawing it must not panic (it used to clamp with min > max).
     #[test]
     fn narrow_audio_clip_fades_draw() {
-        let a = crate::daw::project::AudioClip { buf: Default::default(), offset: 0, gain: 1.0, path: None, video: None, moves: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() };
+        let a = crate::daw::project::AudioClip { buf: Default::default(), offset: 0, gain: 1.0, path: None, video: None, moves: Default::default(), shift: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() };
         let ctx = egui::Context::default();
         let _ = ctx.run_ui(RawInput::default(), |ui| {
             let p = ui.painter().clone();

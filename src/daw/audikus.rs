@@ -217,7 +217,7 @@ impl DawState {
         }
         let name = format!("{} – {wave}", src.name);
         let gain = if level && r.target.notes.is_none() { r.level.min(4.0) } else { 1.0 };
-        let mut new = AudioClip { buf: r.mix.clone(), offset: 0, gain, path: None, video: None, video_at: VideoAt::default(), moves: Default::default(), fade_in: Default::default(), fade_out: Default::default() };
+        let mut new = AudioClip { buf: r.mix.clone(), offset: 0, gain, path: None, video: None, video_at: VideoAt::default(), moves: Default::default(), shift: Default::default(), fade_in: Default::default(), fade_out: Default::default() };
         let (mut clip, mut picture_stays) = (Clip::default(), false);
         match &found {
             Some((_, c)) => {
@@ -226,7 +226,7 @@ impl DawState {
                     (new.gain, new.fade_in, new.fade_out, new.moves) = (gain * a.gain, a.fade_in, a.fade_out, a.moves.clone());
                     if mute {
                         let secs = a.offset as f64 / a.buf.sample_rate.max(1) as f64;
-                        (new.video, new.video_at) = (a.video.clone(), VideoAt { secs: a.video_at.time(secs), back: a.video_at.back });
+                        (new.video, new.video_at) = (a.video.clone(), VideoAt { secs: a.video_at.time(secs), ..a.video_at });
                     }
                 } else {
                     picture_stays = mute;
@@ -298,7 +298,7 @@ fn cut(c: &Clip, tempo: &super::tempo::Tempo, from: f64, to: f64) -> Clip {
                 a.moves = a.moves.split(tempo.dur(c.start, to), skip).1;
             }
         }
-        a.offset += (skip * a.buf.sample_rate as f64).round() as usize;
+        a.offset += a.samples(skip).round() as usize;
     }
     n
 }
@@ -327,7 +327,7 @@ mod tests {
         let c = d.project.new_id();
         let t = d.project.track_mut(ids[1]).unwrap();
         (t.parent, t.volume) = (Some(ids[0]), 0.7);
-        let data = AudioClip { buf, offset: SR, gain: 0.8, path: None, video: Some("v.mp4".into()), moves: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() };
+        let data = AudioClip { buf, offset: SR, gain: 0.8, path: None, video: Some("v.mp4".into()), moves: Default::default(), shift: Default::default(), video_at: Default::default(), fade_in: Default::default(), fade_out: Default::default() };
         t.clips.push(Clip { id: c, name: "Song".into(), start: 4.0, len: 4.0, data: ClipData::Audio(data), ..Default::default() });
         (d, ids, c)
     }

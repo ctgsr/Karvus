@@ -72,6 +72,7 @@ impl Source {
 /// Open the window for an audio clip (the part of its audio the clip plays).
 pub fn open_clip(app: &mut App, clip: u64) {
     let d = &mut app.daw;
+    d.finish_clips();
     let Some(src) = Source::of_clip(d, clip) else { return };
     d.transcribe.source = Some(src);
     d.transcribe.target = Target::NewTracks;

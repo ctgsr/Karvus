@@ -1,5 +1,5 @@
-//! Projects of other DAWs: DAWproject (`.dawproject`, read and written) and Ableton Live sets
-//! (`.als`, read). The mapping follows DawVert's plugins (plugins/input/r_dawproject.py,
+//! Projects of other DAWs: DAWproject (`.dawproject`, read and written), Ableton Live sets
+//! (`.als`, read) and XLETH projects (`project.json`, read). The mapping of the first two follows DawVert's plugins (plugins/input/r_dawproject.py,
 //! r_ableton.py and objects/file_proj, SPDX-FileCopyrightText: 2024 SatyrDiamond,
 //! GPL-3.0-or-later, https://github.com/DawVert/DawVert).
 //!
@@ -14,6 +14,9 @@ pub mod preset;
 #[cfg(test)]
 mod tests;
 pub mod write;
+pub mod xleth;
+mod xleth_fx;
+mod xleth_picture;
 
 use super::automation::{Lane, Point, Target};
 use super::project::{AudioClip, Clip, ClipData, Fade, InstKind, InstSlot, Note, PluginSlot, TrackKind};
@@ -52,14 +55,16 @@ const MAX_WORK: usize = 40_000_000;
 pub enum Kind {
     DawProject,
     Live,
+    Xleth,
 }
 
-/// The kind of a file this module opens, by its extension.
+/// The kind of a file this module opens, by its extension (a `.json` by what is in it).
 pub fn kind(p: &Path) -> Option<Kind> {
     let e = p.extension()?.to_str()?.to_ascii_lowercase();
     match e.as_str() {
         "dawproject" => Some(Kind::DawProject),
         "als" => Some(Kind::Live),
+        "json" if xleth::is_project(p) => Some(Kind::Xleth),
         _ => None,
     }
 }
@@ -71,6 +76,8 @@ pub struct Media {
     pub name: String,
     /// Where it is on disk (none: inside the archive).
     pub path: Option<PathBuf>,
+    /// The rate the file has (0: only a part of it was read).
+    pub rate: u32,
 }
 
 /// A project file, unpacked and decoded.
@@ -81,11 +88,15 @@ pub struct Loaded {
     pub audio: HashMap<String, Result<Media, String>>,
     /// Plugin states inside the archive, by name.
     pub states: HashMap<String, Vec<u8>>,
+    /// Videos cut to the parts of them that are used, by name.
+    pub videos: HashMap<String, PathBuf>,
 }
 
 /// Where a sound is.
 enum Src {
     File(PathBuf),
+    /// Some seconds of a file: from, and how many.
+    Part(PathBuf, f64, f64),
     Zip(String),
     Missing,
 }
@@ -121,7 +132,7 @@ fn open_zip(path: &Path) -> Result<Zip> {
 
 /// Unpack `path` and decode its sounds for an engine at `sr`; `progress` gets 0..1.
 pub fn load(path: &Path, sr: u32, progress: &(dyn Fn(f32) + Sync)) -> Result<Loaded> {
-    let kind = kind(path).ok_or_else(|| anyhow!("not a .dawproject or .als file"))?;
+    let kind = kind(path).ok_or_else(|| anyhow!("not a .dawproject, .als or XLETH project.json file"))?;
     let mut states = HashMap::new();
     let xml = match kind {
         Kind::DawProject => {
@@ -145,17 +156,28 @@ pub fn load(path: &Path, sr: u32, progress: &(dyn Fn(f32) + Sync)) -> Result<Loa
             let gz = std::io::BufRead::fill_buf(&mut f)?.starts_with(&[0x1f, 0x8b]);
             text(if gz { read_capped(flate2::read::MultiGzDecoder::new(f), MAX_XML, "the Live set") } else { read_capped(f, MAX_XML, "the Live set") }?)
         }
-    };
-    let sources: Vec<(String, Src)> = {
-        let doc = parse(&xml)?;
-        match kind {
-            Kind::DawProject => dawproject::sounds(&doc, path),
-            Kind::Live => als::sounds(&doc, path),
+        Kind::Xleth => {
+            let f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+            text(read_capped(f, xleth::MAX_JSON, "project.json")?)
         }
     };
-    let (done, used, n) = (AtomicUsize::new(0), AtomicU64::new(0), sources.len());
+    let (sources, cuts): (Vec<(String, Src)>, Vec<xleth::Cut>) = match kind {
+        Kind::DawProject => (dawproject::sounds(&parse(&xml)?, path), Vec::new()),
+        Kind::Live => (als::sounds(&parse(&xml)?, path), Vec::new()),
+        Kind::Xleth => xleth::media(&xleth::parse(&xml)?, path),
+    };
+    let (done, used, n) = (AtomicUsize::new(0), AtomicU64::new(0), sources.len() + cuts.len());
     // (a few at a time: each worker holds a whole file)
     let pool = rayon::ThreadPoolBuilder::new().num_threads(std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 6)).build()?;
+    let step = || progress((done.fetch_add(1, Ordering::Relaxed) + 1) as f32 / n as f32);
+    let videos = pool.install(|| {
+        let made = cuts.into_par_iter().filter_map(|c| {
+            let out = c.make(sr);
+            step();
+            Some((c.key, out?))
+        });
+        made.collect()
+    });
     let audio = pool.install(|| {
         sources
             .into_par_iter()
@@ -163,12 +185,12 @@ pub fn load(path: &Path, sr: u32, progress: &(dyn Fn(f32) + Sync)) -> Result<Loa
                 let mut b = Budget::new(&used, MAX_AUDIO);
                 let m = decode(path, src, sr, &mut b);
                 b.keep(m.as_ref().map_or(0, |m| bytes(&m.buf)));
-                progress((done.fetch_add(1, Ordering::Relaxed) + 1) as f32 / n as f32);
+                step();
                 (key, m)
             })
             .collect()
     });
-    Ok(Loaded { kind, path: path.to_path_buf(), xml, audio, states })
+    Ok(Loaded { kind, path: path.to_path_buf(), xml, audio, states, videos })
 }
 
 fn bytes(b: &AudioBuf) -> u64 {
@@ -192,25 +214,57 @@ fn decode(archive: &Path, src: Src, sr: u32, budget: &mut Budget) -> Result<Medi
             }
             (tmp.0.clone(), name, Some(tmp))
         }
+        Src::Part(p, from, secs) => return part(&p, from, secs, sr, budget),
         Src::Missing => return Err("file not found".into()),
     };
-    let (buf, _) = DawState::load_audio_within(&path, sr, Some(budget))?;
-    // the same sound on both sides needs only one
-    let buf = match &buf.channels[..] {
+    let (buf, _, rate) = DawState::load_audio_from(&path, sr, Some(budget))?;
+    Ok(Media { buf: one_side(buf), name, path: if tmp.is_some() { None } else { Some(path) }, rate })
+}
+
+/// The same sound on both sides needs only one.
+fn one_side(buf: Arc<AudioBuf>) -> Arc<AudioBuf> {
+    match &buf.channels[..] {
         [l, r] if l == r => Arc::new(AudioBuf::from_channels(vec![l.clone()], buf.sample_rate)),
         _ => buf,
+    }
+}
+
+/// `secs` of a file's sound, without decoding the rest of it.
+fn part(path: &Path, from: f64, secs: f64, sr: u32, budget: &mut Budget) -> Result<Media, String> {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let bytes_at = |rate: u32| (secs * rate as f64) as u64 * 8;
+    budget.take(bytes_at(48_000) + bytes_at(sr)).map_err(|e| format!("{e:#}"))?;
+    let buf = match crate::video::media::extract_audio_range(path, from, secs) {
+        Ok(b) => b,
+        // (without ffmpeg: the whole file)
+        Err(e) => match DawState::load_audio_within(path, sr, Some(budget)) {
+            Ok((b, _)) => cut(&b, from, from + secs),
+            Err(_) => return Err(format!("{e:#}")),
+        },
     };
-    Ok(Media { buf, name, path: if tmp.is_some() { None } else { Some(path) } })
+    let buf = if buf.sample_rate == sr {
+        buf
+    } else {
+        let n = (buf.len() as f64 * sr as f64 / buf.sample_rate.max(1) as f64).round() as usize;
+        AudioBuf::from_channels(buf.channels.iter().map(|c| crate::dsp::resample::resample_to_len(c, n, crate::dsp::resample::Interp::Sinc)).collect(), sr)
+    };
+    Ok(Media { buf: one_side(Arc::new(buf)), name, path: None, rate: 0 })
 }
 
 /// Build the project as the open one; returns what could not be brought over. The current
 /// project is only replaced once the file has been understood.
 pub fn import(d: &mut DawState, l: Loaded, db: Option<&mut PluginDb>) -> Result<Vec<String>> {
+    /// What is in the file.
+    enum Doc<'a> {
+        Xml(roxmltree::Document<'a>),
+        Json(Box<serde_json::Value>),
+    }
     let xml = l.xml;
-    let doc = parse(&xml)?;
-    match l.kind {
-        Kind::DawProject => dawproject::check(&doc)?,
-        Kind::Live => als::check(&doc)?,
+    let doc = if l.kind == Kind::Xleth { Doc::Json(Box::new(xleth::parse(&xml)?)) } else { Doc::Xml(parse(&xml)?) };
+    match (&doc, l.kind) {
+        (Doc::Xml(x), Kind::DawProject) => dawproject::check(x)?,
+        (Doc::Xml(x), _) => als::check(x)?,
+        (Doc::Json(_), _) => {}
     }
     d.new_project();
     let old = std::mem::take(&mut d.project);
@@ -219,9 +273,10 @@ pub fn import(d: &mut DawState, l: Loaded, db: Option<&mut PluginDb>) -> Result<
     d.project.path = None;
     d.project.session.scenes.clear();
     let mut b = Builder { d, db, audio: l.audio, states: l.states, tempo: Tempo::default(), uses: Vec::new(), clips: 0, notes: 0, warnings: Vec::new(), missing: BTreeMap::new() };
-    match l.kind {
-        Kind::DawProject => dawproject::build(&mut b, &doc),
-        Kind::Live => als::build(&mut b, &doc),
+    match (&doc, l.kind) {
+        (Doc::Xml(x), Kind::DawProject) => dawproject::build(&mut b, x),
+        (Doc::Xml(x), _) => als::build(&mut b, x),
+        (Doc::Json(j), _) => xleth::build(&mut b, j, &l.path, l.videos),
     }
     Ok(b.finish())
 }
@@ -797,7 +852,7 @@ impl Builder<'_> {
                 start,
                 len,
                 muted: u.muted,
-                data: ClipData::Audio(AudioClip { buf, offset: (at * sr).round() as usize, gain: if u.gain.is_finite() { u.gain.clamp(0.0, 16.0) } else { 1.0 }, video, path, moves: Default::default(), video_at: Default::default(), fade_in: fade(u.fade_in), fade_out: fade(u.fade_out) }),
+                data: ClipData::Audio(AudioClip { shift: Default::default(), buf, offset: (at * sr).round() as usize, gain: if u.gain.is_finite() { u.gain.clamp(0.0, 16.0) } else { 1.0 }, video, path, moves: Default::default(), video_at: Default::default(), fade_in: fade(u.fade_in), fade_out: fade(u.fade_out) }),
                 ..Default::default()
             };
             self.put(u.track, u.slot, clip);

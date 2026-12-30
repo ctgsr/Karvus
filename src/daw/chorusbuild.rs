@@ -66,9 +66,9 @@ fn worked(a: &AudioClip, len: usize, back: bool, pitch: i8) -> AudioClip {
         }
     }
     let secs = |s: usize| s as f64 / sr as f64;
-    let video_at = if back { VideoAt { secs: a.video_at.time(secs(to)), back: !a.video_at.back } } else { VideoAt { secs: a.video_at.time(secs(from)), back: a.video_at.back } };
+    let video_at = if back { VideoAt { secs: a.video_at.time(secs(to)), back: !a.video_at.back, ..a.video_at } } else { VideoAt { secs: a.video_at.time(secs(from)), ..a.video_at } };
     let (fade_in, fade_out) = if back { (a.fade_out, a.fade_in) } else { (a.fade_in, a.fade_out) };
-    AudioClip { buf: Arc::new(buf), offset: 0, gain: a.gain, path: None, video: a.video.clone(), video_at, moves: a.moves.clone(), fade_in, fade_out }
+    AudioClip { buf: Arc::new(buf), offset: 0, gain: a.gain, path: None, video: a.video.clone(), video_at, moves: a.moves.clone(), shift: Default::default(), fade_in, fade_out }
 }
 
 impl DawState {
@@ -179,6 +179,7 @@ impl DawState {
     /// earlier copies of the same clips that start inside the new chorus go first. One undo
     /// step. Returns how many clips went in and where the chorus ends.
     pub fn build_chorus(&mut self, parts: &[Vec<Token>], rhythm: Rhythm, at: f64, replace: bool) -> Result<(usize, f64), String> {
+        self.finish_clips();
         // before the undo step: a refused pattern changes nothing
         let laid = self.lay_chorus(parts, rhythm, at)?;
         self.push_undo();
@@ -225,6 +226,7 @@ impl DawState {
     /// The chorus on its own through its tracks and the master, as a loop to listen to.
     /// Stops the song; the project stays as it is.
     pub fn chorus_loop(&mut self, parts: &[Vec<Token>], rhythm: Rhythm, at: f64) -> Result<ChorusLoop, String> {
+        self.finish_clips();
         if self.freeze.is_some() || self.bounce.is_some() || self.render.is_some() || self.export.is_some() {
             return Err("Wait for the render that's running".into());
         }

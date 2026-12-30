@@ -83,6 +83,11 @@ fn work(path: &Path, mut s: Settings, reference: Option<PathBuf>, search: bool, 
     Ok(Done { buf, plan, settings: s, found })
 }
 
+/// The files the result comes from, which it must not replace.
+fn made_from(path: &Path, a: &Value) -> Vec<PathBuf> {
+    std::iter::once(path.to_path_buf()).chain(str_arg(a, "reference").map(PathBuf::from)).collect()
+}
+
 pub fn improve_sample(c: &mut Ctx, a: &Value) -> Result<Value> {
     let mut g = JOB.lock().unwrap_or_else(|e| e.into_inner());
     let flag = |k: &str| a.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
@@ -97,8 +102,7 @@ pub fn improve_sample(c: &mut Ctx, a: &Value) -> Result<Value> {
         if !matches!(a.get("as"), None | Some(Value::Null)) && !matches!(str_arg(a, "as"), Some("sampler" | "clip")) {
             bail!("as is sampler or clip");
         }
-        let sounds = [Some(path.clone()), str_arg(a, "reference").map(PathBuf::from)];
-        str_arg(a, "save").map(|p| wav_path(Path::new(p), sounds.iter().flatten())).transpose()?;
+        str_arg(a, "save").map(|p| wav_path(Path::new(p), &made_from(&path, a), &c.daw.project)).transpose()?;
         let s = settings(a)?;
         let to = str_arg(a, "reference").map(|_| existing_path(a, "reference")).transpose()?;
         let (stop, (tx, rx)) = (Arc::new(AtomicBool::new(false)), std::sync::mpsc::channel());
@@ -127,7 +131,7 @@ pub fn improve_sample(c: &mut Ctx, a: &Value) -> Result<Value> {
     }
     if let Some(out) = str_arg(a, "save") {
         // (again: a while has passed)
-        let out = wav_path(Path::new(out), [&path])?;
+        let out = wav_path(Path::new(out), &made_from(&path, a), &c.daw.project)?;
         crate::audio::save_wav(&out, &d.buf, crate::audio::WavFormat::Pcm24, &Default::default())?;
         v["file"] = json!(out);
     }

@@ -119,12 +119,18 @@ enum ClipKind {
         fade_out: super::project::Fade,
         #[serde(default, skip_serializing_if = "is_still")]
         moves: super::clipmove::ClipMoves,
+        #[serde(default, skip_serializing_if = "is_unshifted")]
+        shift: super::clipshift::Shift,
     },
     Midi { notes: Vec<Note> },
 }
 
 fn is_video_start(v: &super::project::VideoAt) -> bool {
     *v == Default::default()
+}
+
+fn is_unshifted(s: &super::clipshift::Shift) -> bool {
+    *s == Default::default()
 }
 
 fn is_still(m: &super::clipmove::ClipMoves) -> bool {
@@ -238,7 +244,23 @@ struct SlotClipFile {
 
 fn clip_file(w: &mut Writer, c: &Clip) -> Result<ClipFile> {
     let kind = match &c.data {
-        ClipData::Audio(a) => ClipKind::Audio { file: w.audio(&a.buf, &c.name)?, offset: if w.share.is_some() { 0 } else { a.offset }, secs: w.share.is_some().then(|| a.offset as f64 / a.buf.sample_rate.max(1) as f64), gain: a.gain, video: a.video.clone(), video_at: a.video_at, fade_in: a.fade_in, fade_out: a.fade_out, moves: a.moves.clone() },
+        ClipData::Audio(a) => {
+            // the sound it was made from: the shifted one is made again
+            let (offset, video_at) = a.plain();
+            let share = w.share.is_some();
+            ClipKind::Audio {
+                file: w.audio(a.original(), &c.name)?,
+                offset: if share { 0 } else { offset },
+                secs: share.then(|| offset as f64 / a.original().sample_rate.max(1) as f64),
+                gain: a.gain,
+                video: a.video.clone(),
+                video_at,
+                fade_in: a.fade_in,
+                fade_out: a.fade_out,
+                moves: a.moves.clone(),
+                shift: a.shift.want,
+            }
+        }
         // (a shared song has each pattern's notes once)
         ClipData::Midi(n) => ClipKind::Midi { notes: if w.share.is_some() { Vec::new() } else { n.clone() } },
     };
@@ -294,9 +316,9 @@ fn load_clip(d: &mut DawState, cf: &ClipFile, l: &mut ClipLoad) -> (Option<Clip>
 /// The sound of an audio clip, with its settings as saved.
 fn audio_data(k: &ClipKind, buf: Arc<AudioBuf>) -> ClipData {
     match k {
-        ClipKind::Audio { offset, secs, gain, video, video_at, fade_in, fade_out, moves, .. } => {
+        ClipKind::Audio { offset, secs, gain, video, video_at, fade_in, fade_out, moves, shift, .. } => {
             let offset = secs.map_or(*offset, |s| (s.max(0.0) * buf.sample_rate as f64).round() as usize);
-            ClipData::Audio(AudioClip { buf, offset, gain: *gain, path: None, video: video.clone(), video_at: if video_at.secs.is_finite() { *video_at } else { Default::default() }, moves: moves.clone(), fade_in: *fade_in, fade_out: *fade_out })
+            ClipData::Audio(AudioClip { buf, offset, gain: *gain, path: None, video: video.clone(), video_at: video_at.checked(), moves: moves.clone(), shift: shift.checked().into(), fade_in: *fade_in, fade_out: *fade_out })
         }
         ClipKind::Midi { .. } => ClipData::default(),
     }
