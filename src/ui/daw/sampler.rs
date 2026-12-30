@@ -20,15 +20,23 @@ use egui::{pos2, vec2, Color32, Rect, RichText, Sense, Stroke, Ui};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// What was dropped on the waveform.
+enum Dropped {
+    File(PathBuf),
+    /// A sample of the project bin.
+    Sample(u64),
+}
+
 #[derive(Default)]
 struct Deferred {
     /// The sub-sampler the panel shows (0: the main sample).
     sub: usize,
-    load_path: Option<PathBuf>,
+    load: Option<Dropped>,
     from_editor: bool,
     to_editor: bool,
     to_midi: bool,
     to_clip: bool,
+    to_bin: bool,
     detect: bool,
     audition: Option<u8>,
     /// The volume envelope's graph is in view with its knobs.
@@ -451,7 +459,7 @@ fn narrow(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention, si
             let page = page_bar(ui, &s.settings, &Page::NARROW);
             if page == Page::Wave {
                 if let Some(p) = waveform(ui, s, col, conv, wave_id, 110.0) {
-                    df.load_path = Some(p);
+                    df.load = Some(p);
                 }
             } else {
                 columns(ui, cards_of(page, df), |ui, c| draw_card(ui, c, s, conv, sid, df));
@@ -464,7 +472,7 @@ fn narrow(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention, si
         // the height for both: the waveform stays above the tabs
         let h = (rest - 210.0).min(280.0);
         if let Some(p) = waveform(ui, s, col, conv, wave_id, h) {
-            df.load_path = Some(p);
+            df.load = Some(p);
         }
         column_of(ui, ui.available_width(), rest - h - 4.0, |ui| finer(ui, s, col, conv, sid, wave_id, df, &Page::NARROW[1..]));
     } else {
@@ -536,7 +544,7 @@ fn wide(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention, sid:
             df.volume_graph = !low;
             if full {
                 if let Some(p) = waveform(ui, s, col, conv, wave_id, (h * 0.26).clamp(130.0, 260.0) + 26.0) {
-                    df.load_path = Some(p);
+                    df.load = Some(p);
                 }
             } else if right >= 1000.0 {
                 // room for the finer settings beside the waveform
@@ -544,7 +552,7 @@ fn wide(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention, sid:
                 ui.allocate_ui_with_layout(vec2(right, top), egui::Layout::left_to_right(egui::Align::Min), |ui| {
                     column_of(ui, right - side - 6.0, top, |ui| {
                         if let Some(p) = waveform(ui, s, col, conv, wave_id, top) {
-                            df.load_path = Some(p);
+                            df.load = Some(p);
                         }
                     });
                     column_of(ui, side, top, |ui| finer(ui, s, col, conv, sid, wave_id, df, &Page::WIDE[1..]));
@@ -581,7 +589,7 @@ fn finer(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention, sid
     let h = ui.available_height();
     if page == Page::Wave {
         if let Some(p) = waveform(ui, s, col, conv, wave_id, h) {
-            df.load_path = Some(p);
+            df.load = Some(p);
         }
         return;
     }
@@ -1174,7 +1182,7 @@ fn header(ui: &mut Ui, s: &mut Sampler, col: Color32, df: &mut Deferred, sub: us
         }
         if ui.button("Load…").clicked() {
             if let Some(p) = rfd::FileDialog::new().add_filter("Audio or video", &super::MEDIA_EXT).pick_file() {
-                df.load_path = Some(p);
+                df.load = Some(Dropped::File(p));
             }
         }
         presets_menu(ui, &mut s.settings);
@@ -1186,6 +1194,9 @@ fn header(ui: &mut Ui, s: &mut Sampler, col: Color32, df: &mut Deferred, sub: us
             if loaded {
                 if sub == 0 && ui.button("Edit in editor").hint("Open the sample in the sample editor; 'Send back to DAW' when done").clicked() {
                     df.to_editor = true;
+                }
+                if ui.button("To the bin").hint("Keep the sample in the project bin. Edit it there (Edit everywhere) and all that plays it changes: clips and samplers").clicked() {
+                    df.to_bin = true;
                 }
                 if ui.button("To MIDI…").hint("Write the sample's notes out as MIDI (a melody, or a whole mix with MuScriptor)").clicked() {
                     df.to_midi = true;
@@ -1315,8 +1326,8 @@ fn zero_crossing(b: &crate::audio::AudioBuf, at: f64) -> f64 {
 const SYLLABLE_Y: f32 = 22.0;
 
 /// The waveform with its handles: region, loop, fades and syllables. Ctrl+wheel zooms at the
-/// pointer, the wheel moves along. Returns a dropped file.
-fn waveform(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention, id: egui::Id, room: f32) -> Option<PathBuf> {
+/// pointer, the wheel moves along. Returns what is dropped on it.
+fn waveform(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention, id: egui::Id, room: f32) -> Option<Dropped> {
     let top = ui.cursor().top();
     let of = s.sample.as_ref().map(|b| Arc::as_ptr(b) as usize).unwrap_or(0);
     let mut view: View = ui.data(|d| d.get_temp(id)).filter(|v: &View| v.of == of).unwrap_or_else(|| {
@@ -1369,13 +1380,16 @@ fn waveform(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention, 
     let p = ui.painter_at(wr);
     p.rect_filled(wr, cr(6.0), pal::wave_back());
     let mut dropped = None;
-    if let Some(path) = resp.dnd_release_payload::<PathBuf>() {
-        dropped = Some((*path).clone());
+    if let Some(path) = crate::ui::widgets::dropped::<PathBuf>(&resp) {
+        dropped = Some(Dropped::File((*path).clone()));
     }
     if let Some(f) = ui.input(|i| if wr.contains(i.pointer.hover_pos().unwrap_or_default()) { i.raw.dropped_files.first().map(|f| f.path().to_path_buf()) } else { None }) {
-        dropped = Some(f);
+        dropped = Some(Dropped::File(f));
     }
-    if resp.dnd_hover_payload::<PathBuf>().is_some() {
+    if let Some(x) = crate::ui::widgets::dropped::<crate::daw::samples::SampleDrag>(&resp) {
+        dropped = Some(Dropped::Sample(x.0));
+    }
+    if resp.dnd_hover_payload::<PathBuf>().is_some() || resp.dnd_hover_payload::<crate::daw::samples::SampleDrag>().is_some() {
         p.rect_stroke(wr, cr(6.0), Stroke::new(lw(2.0), pal::accent()), egui::StrokeKind::Inside);
     }
     let Some(b) = s.sample.clone().filter(|b| !b.is_empty()) else {
@@ -2284,7 +2298,10 @@ fn key_strip(ui: &mut Ui, st: &mut SamplerSettings, cached: &[u8], held: &[u8], 
 
 fn apply_deferred(app: &mut App, ui: &mut Ui, tid: u64, sid: u64, df: Deferred) {
     let conv = app.convention;
-    if let Some(p) = df.load_path {
+    if let Some(Dropped::Sample(id)) = df.load {
+        app.daw.sample_to_sampler(id, tid, Some(sid), df.sub);
+    }
+    if let Some(Dropped::File(p)) = df.load {
         match crate::audio::load_file(&p) {
             Ok((buf, meta)) => {
                 let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -2314,6 +2331,11 @@ fn apply_deferred(app: &mut App, ui: &mut Ui, tid: u64, sid: u64, df: Deferred) 
         let found = app.daw.project.track(tid).and_then(|t| t.instruments.iter().find(|s| s.id == sid)).and_then(|s| s.sampler()).and_then(|s| s.unit(df.sub)).and_then(|s| s.sample.clone().map(|b| (b, s.sample_name.clone())));
         if let Some((b, name)) = found {
             super::transcribe::open_buffer(app, &name, b);
+        }
+    }
+    if df.to_bin {
+        if let Some(s) = app.daw.sample_from_sampler(tid, sid, df.sub, "").and_then(|id| app.daw.project.sample(id)) {
+            app.daw.status = Some(format!("{} is in the project bin", s.name));
         }
     }
     if df.to_clip {

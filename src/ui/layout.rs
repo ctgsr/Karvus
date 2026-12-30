@@ -56,6 +56,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     super::about::window(app, ui);
     super::jsfx::windows(ui.ctx());
     super::finder::window(app, ui);
+    super::picker::window(app, ui);
     super::rawimport::window(app, ui);
     if app.mode == Mode::Daw {
         super::daw::draw(app, ui);

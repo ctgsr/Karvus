@@ -329,6 +329,41 @@ pub fn all() -> &'static [Tool] {
             edits: true,
         },
         Tool {
+            name: "list_samples",
+            description: "The project bin's samples, by category (Kick, Snare, Hi-hat, Crash, Pitch, Quote, own ones): id, name, label, length in seconds, how many clips and samplers play it (uses), and the part of the file it came from. Everything that plays a sample changes with it (change_sample).",
+            schema: || obj(json!({}), &[]),
+            run: list_samples,
+            edits: false,
+        },
+        Tool {
+            name: "add_sample",
+            description: "Put a sample in the project bin under a category (label: Kick, Snare, Hi-hat, Crash, Pitch, Quote, or any other word): a part of a video or recording (path, start and length in seconds, up to 120), or the sound of an audio clip in the song (clip; its copies stay with the sample). Silence at both ends is cut off unless trim is false; a silent part is refused.",
+            schema: || obj(json!({ "label": { "type": "string" }, "name": { "type": "string" }, "path": { "type": "string" }, "start": { "type": "number" }, "length": { "type": "number" }, "trim": { "type": "boolean" }, "clip": { "type": "integer" } }), &["label"]),
+            run: add_sample,
+            edits: true,
+        },
+        Tool {
+            name: "change_sample",
+            description: "Change a sample of the bin (sample: its id). name, label; path / start / length: another sound, for every clip and sampler that plays it (without path: another part of the file it came from). remove: true takes it out of the bin (what plays it keeps its sound).",
+            schema: || obj(json!({ "sample": { "type": "integer" }, "name": { "type": "string" }, "label": { "type": "string" }, "path": { "type": "string" }, "start": { "type": "number" }, "length": { "type": "number" }, "trim": { "type": "boolean" }, "remove": { "type": "boolean" } }), &["sample"]),
+            run: change_sample,
+            edits: true,
+        },
+        Tool {
+            name: "use_sample",
+            description: "Put a sample of the bin on a track: into the sampler of an instrument track, else as an audio clip at beat (without track: on a new audio track). It stays with the sample.",
+            schema: || obj(json!({ "sample": { "type": "integer" }, "track": track_arg(), "beat": { "type": "number" } }), &["sample"]),
+            run: use_sample,
+            edits: true,
+        },
+        Tool {
+            name: "download_sounds",
+            description: "Save sounds of a video or recording as WAV files with their root notes. path: the source; sounds: what to cut, e.g. from find_sounds (start / length in seconds, root: MIDI key, name). to: an existing folder (nothing in it is written over), a .zip or .tar.gz file, or a .wav for a single sound. video: true also saves the video of each sound (path must be a video): an .mp4 with picture and sound, named like its WAV.",
+            schema: || obj(json!({ "path": { "type": "string" }, "to": { "type": "string" }, "video": { "type": "boolean", "description": "The videos, too (default false)" }, "sounds": { "type": "array", "items": { "type": "object", "properties": { "start": { "type": "number" }, "length": { "type": "number" }, "root": { "type": "number" }, "name": { "type": "string" } }, "required": ["start", "length"] } } }), &["path", "to", "sounds"]),
+            run: download_sounds,
+            edits: false,
+        },
+        Tool {
             name: "list_plugins",
             description: "Instruments and effects that can be added: Karvus's own devices (id builtin:...) and the installed VST2 / VST3 / CLAP plugins. Filter by a word in the name, vendor or category.",
             schema: || obj(json!({ "query": { "type": "string" }, "instruments": { "type": "boolean", "description": "Only instruments (true) or only effects (false)" } }), &[]),
@@ -410,7 +445,7 @@ pub fn all() -> &'static [Tool] {
         }, edits: false },
         Tool {
             name: "save",
-            description: "Save the project (to path, a .karvus file, or where it was saved before).",
+            description: "Save the project (to path, a .karvus file, or where it was saved before). A path ending in .zip or .tar.gz packs a copy instead, with every sound, video, picture and SoundFont the song uses: the open project and its own file stay as they are.",
             schema: || obj(json!({ "path": { "type": "string" } }), &[]),
             run: save,
             edits: false,
@@ -452,9 +487,16 @@ pub fn all() -> &'static [Tool] {
         },
         Tool {
             name: "set_clip",
-            description: "Change a clip: name, key (number key 1-9 that places a copy, 0 = none); audio clips: pitch (semitones, -48 to 48, decimals for cents), stretch (how many times as long the sound is, 0.1 to 20: the clip's length and picture follow), engine for both (RubberBand, Signalsmith, Bungee, Voice, World, Psola, Vocoder, Drums, Grains, or Tape, which ties pitch to speed), keep_formants (RubberBand, Signalsmith), gain (linear), fade_in / fade_out (beats) and their curves (-1 fast start, 0 straight, 1 slow start), vibrato {on, depth_cents, rate_hz, sync_beats (beats per cycle, 0: rate_hz), shape: Sine | Triangle | SawUp | SawDown | Square, phase, delay_ms} and scratch {on, time: Note (the clip's length) | Seconds | Beats, points: [[time, speed]] (speed 1 = normal, negative = backwards), edge: Silence | Wrap | PingPong}: the clip keeps its length and its picture follows. move_clip changes its place, length and mute.",
-            schema: || obj(json!({ "clip": { "type": "integer" }, "name": { "type": "string" }, "key": { "type": "integer" }, "pitch": { "type": "number" }, "stretch": { "type": "number" }, "engine": { "type": "string" }, "keep_formants": { "type": "boolean" }, "gain": { "type": "number" }, "fade_in": { "type": "number" }, "fade_out": { "type": "number" }, "fade_in_curve": { "type": "number" }, "fade_out_curve": { "type": "number" }, "vibrato": { "type": "object" }, "scratch": { "type": "object" } }), &["clip"]),
+            description: "Change a clip: name, key (number key 1-9 that places a copy, 0 = none), flip (how its picture flips: Track, as its track does; Off, AlwaysH, AlwaysV, AlwaysBoth; for notes also AlternateH, AlternateV, Cycle, ByPitch, ByBeat, ByBar); audio clips: pitch (semitones, -48 to 48, decimals for cents), stretch (how many times as long the sound is, 0.1 to 20: the clip's length and picture follow), engine for both (RubberBand, Signalsmith, Bungee, Voice, World, Psola, Vocoder, Drums, Grains, or Tape, which ties pitch to speed), keep_formants (RubberBand, Signalsmith), reverse (play the same part backwards, picture too), gain (linear), fade_in / fade_out (beats) and their curves (-1 fast start, 0 straight, 1 slow start), vibrato {on, depth_cents, rate_hz, sync_beats (beats per cycle, 0: rate_hz), shape: Sine | Triangle | SawUp | SawDown | Square, phase, delay_ms} and scratch {on, time: Note (the clip's length) | Seconds | Beats, points: [[time, speed]] (speed 1 = normal, negative = backwards), edge: Silence | Wrap | PingPong}: the clip keeps its length and its picture follows. move_clip changes its place, length and mute.",
+            schema: || obj(json!({ "clip": { "type": "integer" }, "name": { "type": "string" }, "key": { "type": "integer" }, "pitch": { "type": "number" }, "stretch": { "type": "number" }, "engine": { "type": "string" }, "keep_formants": { "type": "boolean" }, "reverse": { "type": "boolean" }, "flip": { "type": "string" }, "gain": { "type": "number" }, "fade_in": { "type": "number" }, "fade_out": { "type": "number" }, "fade_in_curve": { "type": "number" }, "fade_out_curve": { "type": "number" }, "vibrato": { "type": "object" }, "scratch": { "type": "object" } }), &["clip"]),
             run: song::set_clip,
+            edits: true,
+        },
+        Tool {
+            name: "make_unique",
+            description: "Unlink clips from the other places that play the same sample of the bin (audio clips: they get a copy of it in the bin) or the same pattern (MIDI clips), so that changes stay apart. Clips of one sample or pattern stay together; if they are all there is, only the first is unlinked.",
+            schema: || obj(json!({ "clips": { "type": "array", "items": { "type": "integer" } } }), &["clips"]),
+            run: song::make_unique,
             edits: true,
         },
         Tool {
@@ -601,7 +643,7 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Value> {
     if tool.edits {
         ctx.daw.checkpoint();
     }
-    if ctx.headless && matches!(name, "render" | "video_frame" | "freeze_track" | "bounce_track") {
+    if ctx.headless && matches!(name, "render" | "video_frame" | "freeze_track" | "bounce_track" | "save") {
         ctx.daw.settle();
     }
     crate::log::detail!("mcp", "{name}");
@@ -1908,6 +1950,111 @@ fn find_sounds(c: &mut Ctx, a: &Value) -> Result<Value> {
     Ok(json!({ "status": "done", "duration": scan.duration, "video": scan.has_video, "sounds": cats }))
 }
 
+fn download_sounds(c: &mut Ctx, a: &Value) -> Result<Value> {
+    use crate::ui::finder::{download, Found, To};
+    let path = existing_path(a, "path")?;
+    let f = crate::settings::get().finder_filter;
+    let video = a.get("video").and_then(Value::as_bool).unwrap_or(false);
+    if video && !crate::video::media::probe(&path)?.has_video {
+        bail!("{} has no picture: leave video out", path.display());
+    }
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let list = a.get("sounds").and_then(|v| v.as_array()).filter(|v| !v.is_empty()).ok_or_else(|| anyhow!("sounds (a list of {{start, length}}) is missing"))?;
+    if list.len() > 200 {
+        bail!("200 sounds at a time at most");
+    }
+    let list: Vec<Found> = list.iter().map(|s| {
+        let (start, dur) = (need_num(s, "start")?.max(0.0), need_num(s, "length")?);
+        if !(dur > 0.0 && dur <= 60.0) {
+            bail!("length is in seconds, above 0 and up to 60");
+        }
+        let root = num(s, "root").map(|r| r.clamp(0.0, 127.0)).map(|r| (r.round() as u8, ((r - r.round()) * 100.0) as f32));
+        let name = str_arg(s, "name").map(str::to_string).unwrap_or_else(|| format!("{stem} {}", crate::finder::clock(start)));
+        Ok(Found { path: path.clone(), start, dur, name, root, video, fade_in_ms: f.pre_ms.clamp(0.5, 4.0), fade_out_ms: f.tail_ms, normalize: f.normalize, label: "" })
+    }).collect::<Result<_>>()?;
+    let to = str_arg(a, "to").ok_or_else(|| anyhow!("to is missing"))?;
+    let dir = std::path::absolute(to)?;
+    let to = if crate::archive::Format::of(&dir).is_some() {
+        To::Archive(archive_path(to)?)
+    } else if dir.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
+        if list.len() != 1 {
+            bail!("a .wav is for one sound: give a folder, a .zip or a .tar.gz");
+        }
+        To::File(wav_path(&dir, &[path.clone()], &c.daw.project)?)
+    } else {
+        if crate::platform::is_network_path(&dir) || !dir.is_dir() {
+            bail!("{} is not a folder on this computer", dir.display());
+        }
+        To::Folder(dir)
+    };
+    let n = download(&list, &to, video, &Default::default())?;
+    Ok(json!({ "sounds": n, "to": to.path() }))
+}
+
+fn sample_json(d: &DawState, s: &crate::daw::samples::Sample) -> Value {
+    json!({ "id": s.id, "name": s.name, "label": s.label, "length": s.buf.duration_secs(), "uses": d.project.uses_of(&s.buf), "root": s.root.map(|r| r.0 as f64 + r.1 as f64 / 100.0), "video": s.video.is_some(), "from": s.from.as_ref().map(|f| json!({ "path": f.path, "start": f.start, "length": f.len })) })
+}
+
+fn list_samples(c: &mut Ctx, _: &Value) -> Result<Value> {
+    Ok(json!({ "samples": c.daw.project.samples.iter().map(|s| sample_json(c.daw, s)).collect::<Vec<_>>() }))
+}
+
+fn sample_arg(d: &DawState, a: &Value) -> Result<u64> {
+    let id = a.get("sample").and_then(Value::as_u64).ok_or_else(|| anyhow!("sample (its id) is missing"))?;
+    d.project.sample(id).map(|s| s.id).ok_or_else(|| anyhow!("no sample {id} in the bin (list_samples lists them)"))
+}
+
+fn add_sample(c: &mut Ctx, a: &Value) -> Result<Value> {
+    let label = str_arg(a, "label").ok_or_else(|| anyhow!("label is missing"))?;
+    let name = str_arg(a, "name").unwrap_or("");
+    let id = if let Some(clip) = a.get("clip") {
+        let id = clip.as_u64().and_then(|k| c.daw.sample_from_clip(k, label)).ok_or_else(|| anyhow!("clip is not an audio clip with sound"))?;
+        if let (Some(s), false) = (c.daw.project.sample_mut(id), name.trim().is_empty()) {
+            s.name = name.trim().chars().take(120).collect();
+        }
+        id
+    } else {
+        let from = crate::daw::samples::Source { path: existing_path(a, "path")?, start: need_num(a, "start")?, len: need_num(a, "length")? };
+        crate::ui::picker::put(c.daw, from, None, label, name, a.get("trim").and_then(Value::as_bool).unwrap_or(true))?
+    };
+    let s = c.daw.project.sample(id).ok_or_else(|| anyhow!("it is gone"))?;
+    Ok(sample_json(c.daw, s))
+}
+
+fn change_sample(c: &mut Ctx, a: &Value) -> Result<Value> {
+    let id = sample_arg(c.daw, a)?;
+    if a.get("remove").and_then(Value::as_bool) == Some(true) {
+        c.daw.project.samples.retain(|s| s.id != id);
+        return Ok(json!({ "removed": id }));
+    }
+    let s = c.daw.project.sample(id).cloned().ok_or_else(|| anyhow!("it is gone"))?;
+    let (name, label) = (str_arg(a, "name").unwrap_or(&s.name).trim(), str_arg(a, "label").unwrap_or(&s.label).trim());
+    if ["path", "start", "length"].iter().any(|k| a.get(*k).is_some()) {
+        let path = match (a.get("path"), &s.from) {
+            (Some(_), _) => existing_path(a, "path")?,
+            (None, Some(f)) => f.path.clone(),
+            _ => bail!("the sample came from no file: give a path"),
+        };
+        let from = crate::daw::samples::Source { path, start: need_num(a, "start")?, len: need_num(a, "length")? };
+        crate::ui::picker::put(c.daw, from, Some(id), label, name, a.get("trim").and_then(Value::as_bool).unwrap_or(true))?;
+    } else if let Some(s) = c.daw.project.sample_mut(id) {
+        if !name.is_empty() {
+            s.name = name.chars().take(120).collect();
+        }
+        s.label = label.chars().take(40).collect();
+    }
+    let s = c.daw.project.sample(id).ok_or_else(|| anyhow!("it is gone"))?;
+    Ok(sample_json(c.daw, s))
+}
+
+fn use_sample(c: &mut Ctx, a: &Value) -> Result<Value> {
+    let id = sample_arg(c.daw, a)?;
+    let track = opt_track(c.daw, a)?;
+    c.daw.use_sample(id, track, num(a, "beat").unwrap_or(0.0).max(0.0));
+    let s = c.daw.project.sample(id).ok_or_else(|| anyhow!("it is gone"))?;
+    Ok(json!({ "track": c.daw.selected_track, "uses": c.daw.project.uses_of(&s.buf) }))
+}
+
 fn use_sound(c: &mut Ctx, a: &Value) -> Result<Value> {
     let path = existing_path(a, "path")?;
     let start = need_num(a, "start")?.max(0.0);
@@ -2195,7 +2342,27 @@ fn transport(c: &mut Ctx, a: &Value) -> Result<Value> {
     Ok(json!({ "beat": c.daw.position_beats(), "playing": c.daw.engine.shared.is_playing() }))
 }
 
+/// An archive a tool may write: in a folder that exists, never through a link or over anything
+/// but a file.
+fn archive_path(p: &str) -> Result<PathBuf> {
+    let p = std::path::absolute(p)?;
+    crate::video::local_output(&p)?;
+    if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.is_file()) {
+        bail!("{} is a link or not a file", p.display());
+    }
+    Ok(p)
+}
+
 fn save(c: &mut Ctx, a: &Value) -> Result<Value> {
+    if let Some(p) = str_arg(a, "path").filter(|p| crate::archive::Format::of(Path::new(p)).is_some()) {
+        let p = archive_path(p)?;
+        if c.headless {
+            let left = crate::daw::file::pack::write(crate::daw::file::pack::prepare(c.daw)?, &p, &Default::default())?;
+            return Ok(json!({ "packed": p, "notes": left }));
+        }
+        crate::ui::daw::archive::start(c.daw, &p)?;
+        return Ok(json!({ "packing": p, "note": "it is written in the background: the file is there once it is whole" }));
+    }
     let path = match str_arg(a, "path") {
         Some(p) => {
             let p = PathBuf::from(p);

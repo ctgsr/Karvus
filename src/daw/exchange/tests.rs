@@ -591,6 +591,31 @@ fn xleth_project() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// Its regions are samples in the project bin, by category, and what plays one stays with it.
+#[test]
+fn xleth_samples_in_the_bin() {
+    let mut j = xleth_song();
+    let r = j["regions"].as_array_mut().unwrap();
+    r[0]["label"] = "HiHat".into();
+    r[1]["label"] = "Pitch".into();
+    let extra = |id: i64, name: &str, from: f64, to: f64, own: &str| serde_json::json!({ "id": id, "name": name, "sourceId": 1, "startTime": from, "endTime": to, "label": "Custom", "customLabelName": own });
+    // nothing plays these: one is there all the same, one is gone, one is the first again
+    r.push(extra(3, "", 0.5, 0.9, "Horn"));
+    r.push(serde_json::json!({ "id": 4, "name": "lost", "label": "Kick", "sourceId": 9, "startTime": 0.0, "endTime": 1.0 }));
+    r.push(extra(5, "again", 0.0, 1.0, "Horn"));
+    let (tmp, mut d, w) = xleth_open("xleth_bin", &j);
+    assert!(!w.join("; ").contains("lost"), "{w:?}");
+    let s = d.project.samples.clone();
+    assert_eq!(s.iter().map(|s| (s.name.as_str(), s.label.as_str(), s.root.map(|r| r.0))).collect::<Vec<_>>(), [("low", "Hi-hat", None), ("high", "Pitch", Some(76)), ("Horn 1", "Horn", None)]);
+    assert_eq!(s[1].from.as_ref().map(|f| (f.start, f.len)), Some((1.0, 1.0)));
+    // the clip and the sampler that play the first one change with it
+    assert_eq!(d.project.uses_of(&s[0].buf), 2);
+    let new = std::sync::Arc::new(tone(200.0, 1.0, d.engine.sample_rate()));
+    assert_eq!(d.change_sample(s[0].id, new.clone(), None), Some(2));
+    assert!((hz(&audio(&track(&d, "cuts").clips[0]).buf) - 200.0).abs() < 3.0);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// Layers that move become clips of the film, with their keyframes.
 #[test]
 fn xleth_layers_move() {

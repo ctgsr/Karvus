@@ -860,7 +860,7 @@ impl Live {
                     self.knocks.push(k);
                 }
             }
-            Ev::FromGuest(conn, m) => {
+            Ev::FromGuest(conn, m, _held) => {
                 let (Some(h), Some(who)) = (&mut self.host, self.conns.get(&conn).copied()) else { return Ok(()) };
                 if let Err(e) = h.hear(who, m, nostr::now()) {
                     self.net.close(conn, &format!("{e:#}"));
@@ -868,7 +868,7 @@ impl Live {
                     h.leave(who);
                 }
             }
-            Ev::FromHost(m) => self.hear(d, m)?,
+            Ev::FromHost(m, _held) => self.hear(d, m)?,
             Ev::Up => {
                 self.up = true;
                 self.state = if self.sync.is_some() { String::new() } else { "Waiting for the host to let you in…".into() };

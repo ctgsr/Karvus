@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::collab::blobs::{self, Store};
+use crate::daw::samples::{self, Sample};
 use crate::collab::tree::{self, Node};
 use crate::plugins::builtin::{self, graph, sfplayer};
 use crate::plugins::missing::Missing as NotHere;
@@ -73,8 +74,8 @@ pub struct Memory {
     pub asks: BTreeMap<String, String>,
     /// Slots with settings that weren't put in.
     held: HashSet<u64>,
-    /// Settings that come from the plugins here (hashes): going back to them needs no yes.
-    own: HashSet<u64>,
+    /// Settings that come from the plugins here (`own_state`): going back to them needs no yes.
+    own: HashSet<[u8; 32]>,
     /// Muted or not in the shared song, by track: as it was when the session began or the
     /// track was made. What each person mutes after that is theirs.
     muted: HashMap<u64, bool>,
@@ -90,8 +91,21 @@ fn is_stand_in(s: &PluginSlot) -> bool {
     [SUFFIX, WAITS].iter().any(|x| s.name.ends_with(x))
 }
 
-fn state_hash(d: &Dev) -> u64 {
-    hash_of(&d.state)
+/// Names settings of one plugin (`key`: `plugin_key` of it as it is installed here). What came
+/// out of one plugin says nothing about another, and nobody can make others that count as the
+/// same.
+fn own_state(key: &str, d: &Dev) -> [u8; 32] {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update((key.len() as u64).to_le_bytes());
+    h.update(key);
+    h.update(d.state.as_deref().unwrap_or(""));
+    h.finalize().into()
+}
+
+/// `plugin_key` of the plugin as it is installed here, else of `r`.
+fn key_here(r: &PluginRef) -> String {
+    plugin_key(installed(r.format, r.sub_id.as_deref(), &r.name).as_ref().unwrap_or(r))
 }
 
 impl Memory {
@@ -221,6 +235,7 @@ pub fn describe(d: &mut DawState, store: &mut Store, mem: &mut Memory, ask: bool
     for s in p.tracks.iter().flat_map(|t| &t.instruments).filter_map(|i| i.sampler()) {
         (0..=s.subs.len()).filter_map(|i| s.unit(i)).filter_map(|u| Some((u.sample.as_ref()?, &u.sample_name))).for_each(|(b, n)| sound(b, n));
     }
+    p.samples.iter().for_each(|s| sound(&s.buf, &s.name));
     let ask = ask && mem.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
     if ask {
         mem.asked = Some(Instant::now());
@@ -252,7 +267,7 @@ pub fn describe(d: &mut DawState, store: &mut Store, mem: &mut Memory, ask: bool
                 }
                 // (a stand-in only holds what someone else sent)
                 if !is_stand_in(s) {
-                    mem.own.insert(state_hash(&d));
+                    mem.own.insert(own_state(&key_here(&s.r), &d));
                 }
                 // (some write the same settings differently each time)
                 match (had, mem.seen.entry(s.id).or_default().is_new(&d)) {
@@ -515,6 +530,9 @@ fn parse(new: &Arc<Node>, old: Option<&Arc<Node>>) -> Result<Parsed> {
         if had.and_then(|h| h.get(&id)).is_some_and(|o| tree::same(&o.node, &i.node)) {
             continue;
         }
+        if !matches!(i.node.as_ref(), Node::Map(_)) {
+            bail!("a track that isn't one");
+        }
         let mut t = i.node.to_json();
         t["id"] = id.into();
         listed(t.get_mut("slots"))?;
@@ -557,8 +575,12 @@ fn parse(new: &Arc<Node>, old: Option<&Arc<Node>>) -> Result<Parsed> {
             }
         }
     });
-    if bad || !file.bin.is_empty() || !file.midi_map.is_empty() {
+    if bad || !file.bin.is_empty() || file.samples.iter().any(|s| s.from.is_some()) || !file.midi_map.is_empty() {
         bail!("it names files on a computer");
+    }
+    let ids: HashSet<Option<u64>> = file.samples.iter().map(|s| s.id).collect();
+    if ids.len() != file.samples.len() || ids.contains(&None) || ids.len() > samples::MOST {
+        bail!("samples that aren't whole");
     }
     let used: HashSet<u64> = file.tracks.iter().flat_map(clips_of).filter(|c| matches!(c.kind, ClipKind::Midi { .. })).map(|c| c.pattern).collect();
     let pats = new.list("patterns").context("no patterns")?;
@@ -660,9 +682,17 @@ pub fn adopt(d: &mut DawState, store: &mut Store, mem: &mut Memory, new: &Arc<No
     if song {
         p.bpm = file.bpm.clamp(1.0, 2000.0);
         p.beats_per_bar = file.beats_per_bar.clamp(1, 64);
-        p.master_volume = file.master_volume;
+        p.master_volume = level(file.master_volume);
         p.master_fx = file.master_fx.iter().map(|f| cx.plugin(f, false)).collect();
         fill_song(&mut p, &file);
+        let mut had: HashMap<u64, Sample> = p.samples.drain(..).map(|s| (s.id, s)).collect();
+        for s in std::mem::take(&mut file.samples) {
+            let id = s.id.unwrap_or(0);
+            let keep = had.remove(&id).filter(|h| cx.store.sound(&h.buf, "").as_ref() == Some(&s.file) && cx.store.waits_for(&h.buf).is_none());
+            let (buf, from) = keep.map_or_else(|| (cx.store.audio(&s.file, Some(sr)), None), |h| (h.buf, h.from));
+            let plain = |s: &str, n: usize| s.chars().filter(|c| !c.is_control()).take(n).collect();
+            p.samples.push(Sample { id, name: plain(&s.name, 120), label: plain(&s.label, 40), buf, video: s.video, root: s.root.filter(|r| r.0 < 128 && r.1.is_finite()), from });
+        }
         let (inside, next) = (p.video.film.inside, p.video.next_id);
         p.video = file.video;
         p.video.film.sanitize();
@@ -710,6 +740,7 @@ pub fn adopt(d: &mut DawState, store: &mut Store, mem: &mut Memory, new: &Arc<No
     for (id, pt) in patterns {
         mem.notes.insert(id, pt.notes.into_iter().map(|(i, n)| (i, serde_json::to_value(n).unwrap_or_default())).collect());
     }
+    link(&mut p, store);
     d.put_project(p);
     d.fit_slots();
     d.sync_copies();
@@ -742,9 +773,12 @@ impl Cx<'_> {
         let dev = f.dev.clone().unwrap_or_default();
         let had = self.plugins.get(&id).filter(|s| s.r.format == format && s.r.sub_id == f.sub_id && s.r.name == f.name).cloned();
         let waits = |s: &PluginSlot| s.name.ends_with(crate::plugins::missing::WAITS);
-        let foreign = format != Format::Builtin && dev.state.is_some() && !self.mem.own.contains(&state_hash(&dev));
-        // (one that waited for a yes is loaded once there is one)
         let here = installed(format, f.sub_id.as_deref(), &f.name);
+        let foreign = format != Format::Builtin && dev.state.is_some() && {
+            let r = here.clone().unwrap_or_else(|| PluginRef { format, path: PathBuf::new(), sub_id: f.sub_id.clone(), name: f.name.clone() });
+            !self.mem.own.contains(&own_state(&plugin_key(&r), &dev))
+        };
+        // (one that waited for a yes is loaded once there is one)
         let had = had.filter(|s| !waits(s) || !here.as_ref().is_some_and(|h| self.mem.may_load(h)));
         let same = had.is_some();
         let mut s = had.unwrap_or_else(|| {
@@ -782,7 +816,7 @@ impl Cx<'_> {
         }
         self.mem.devs.insert(id, dev);
         s.enabled = f.enabled;
-        s.mix = f.mix;
+        s.mix = share_of(f.mix);
         s.sidechain = f.sidechain.map(|i| i as u64);
         self.plugins.insert(id, s.clone());
         s
@@ -792,7 +826,8 @@ impl Cx<'_> {
         let mut s = was.unwrap_or_default();
         let buf = sample.as_ref().map(|n| self.store.audio(n, None));
         let same = match (&buf, &s.sample) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || (self.store.waits_for(a).is_some() && self.store.sound(b, "").as_ref() == sample.as_ref()),
+            // (the same file read at another rate is the same sound: it stays with its sample)
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || ((self.store.waits_for(a).is_some() || self.store.waits_for(b).is_none()) && self.store.sound(b, "").as_ref() == sample.as_ref()),
             (None, None) => true,
             _ => false,
         };
@@ -892,6 +927,28 @@ impl Cx<'_> {
     }
 }
 
+/// Samplers read a sound at its own rate, the bin's samples are at the engine's: one that plays a
+/// sample gets the sample's very sound, so that it stays with it.
+fn link(p: &mut Project, store: &mut Store) {
+    let mut of: HashMap<String, Arc<AudioBuf>> = HashMap::new();
+    for s in &p.samples {
+        if store.waits_for(&s.buf).is_none() {
+            of.extend(store.sound(&s.buf, &s.name).map(|n| (n, s.buf.clone())));
+        }
+    }
+    if of.is_empty() {
+        return;
+    }
+    for s in p.tracks.iter_mut().flat_map(|t| &mut t.instruments).filter_map(|i| i.sampler_mut()) {
+        for i in 0..=s.subs.len() {
+            let Some(u) = s.unit_mut(i) else { continue };
+            let Some(b) = u.sample.as_ref().filter(|b| store.waits_for(b).is_none()) else { continue };
+            let Some(new) = store.sound(b, "").and_then(|n| of.get(&n)).filter(|new| new.sample_rate != b.sample_rate) else { continue };
+            (u.sample, u.rt, u.building, u.detected_hz) = (Some(new.clone()), None, None, None);
+        }
+    }
+}
+
 /// Put sounds that have arrived in the place of their silence.
 pub fn place_sounds(d: &mut DawState, store: &mut Store) {
     let mut any = false;
@@ -924,6 +981,12 @@ pub fn place_sounds(d: &mut DawState, store: &mut Store) {
             }
         }
     }
+    for s in &mut d.project.samples {
+        put(&mut s.buf);
+    }
+    if any {
+        link(&mut d.project, store);
+    }
     store.placed();
     d.snap_dirty |= any;
 }
@@ -935,7 +998,8 @@ pub fn waiting(p: &Project, store: &Store) -> usize {
         _ => None,
     });
     let samples = p.tracks.iter().flat_map(|t| &t.instruments).filter_map(|i| i.sampler()).flat_map(|s| (0..=s.subs.len()).filter_map(|i| s.unit(i)?.sample.as_ref()));
-    clips.chain(samples).filter(|b| store.waits_for(b).is_some()).count()
+    let all = clips.chain(samples).chain(p.samples.iter().map(|s| &s.buf));
+    all.filter(|b| store.waits_for(b).is_some()).map(Arc::as_ptr).collect::<HashSet<_>>().len()
 }
 
 /// The plugins of a track that aren't installed here, or not loaded yet.
@@ -1056,6 +1120,11 @@ pub(crate) mod tests {
             d.project.automation.lanes.push(Lane { id, target: t, enabled: true, clips: Vec::new(), points: vec![crate::daw::automation::Point { beat: 1.0, value: 0.3, curve: 0.0, ease: Default::default() }] });
         }
         d.add_marker(8.0);
+        // (a sample a clip plays, cut out of a film that is nobody else's business)
+        let ClipData::Audio(vox) = &d.project.tracks[1].clips[0].data else { panic!() };
+        let (buf, video) = (vox.original().clone(), vox.video.clone());
+        let id = d.project.new_id();
+        d.project.samples.push(Sample { id, name: "vox".into(), label: "Quote".into(), buf, video, root: Some((69, 0.0)), from: Some(samples::Source { path: dir.join("my film.mp4"), start: 1.0, len: 0.5 }) });
         d.project.tracks[0].video.add_fx(crate::video::fx::VideoFx::new(crate::video::fx::VideoFxType::Transform));
         let id = d.project.video.new_id();
         d.project.video.scenes.push(crate::video::model::Scene::auto(id, "S", &[s]));
@@ -1112,6 +1181,65 @@ pub(crate) mod tests {
         let f = dir.join("b.karvus");
         save(&b.d, &f).unwrap();
         assert_eq!(load(&mut b.d, &f).unwrap(), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bin's samples are everybody's: a change by one reaches all clips and samplers of all,
+    /// at whatever rate their computers play.
+    #[test]
+    fn samples_are_shared() {
+        let dir = scratch("samples");
+        let (mut a, mut b) = (Peer::new(&dir, "a"), Peer::new(&dir, "b"));
+        rich(&mut a, &dir);
+        // a sound at a rate the other one doesn't play at, in a sampler and in the bin
+        let odd = tone(300.0, if b.d.engine.sample_rate() == 44100 { 48000 } else { 44100 });
+        let id = a.d.project.new_id();
+        a.d.project.samples.push(Sample { id, name: "kick".into(), label: "Kick".into(), buf: odd.clone(), video: None, root: None, from: None });
+        a.d.project.tracks[0].instruments[0].sampler_mut().unwrap().sample = Some(odd);
+        let one = a.look();
+        check(&one, None).unwrap();
+        b.take(&one, None);
+        // (nothing has arrived: sounds on their way aren't all the same one)
+        let vox = a.d.project.samples[0].id;
+        let uses = |p: &Peer, id: u64| p.d.project.uses_of(&p.d.project.sample(id).unwrap().buf);
+        assert_eq!(uses(&b, vox), 1);
+        assert!(b.d.change_sample(vox, tone(500.0, 48000), None).is_none());
+        b.fetch(&a, &one);
+        same(&one, &mut b);
+        let s: Vec<_> = b.d.project.samples.iter().map(|s| (s.id, s.name.as_str(), s.label.as_str(), s.from.is_some())).collect();
+        assert_eq!(s, [(vox, "vox", "Quote", false), (id, "kick", "Kick", false)]);
+        assert_eq!((uses(&b, vox), uses(&b, id)), (1, 1));
+        // the second person changes both; the first one's clip, sampler and bin follow
+        let new = tone(700.0, b.d.engine.sample_rate());
+        assert_eq!((b.d.change_sample(vox, new.clone(), None), b.d.change_sample(id, tone(800.0, 48000), None)), (Some(1), Some(1)));
+        b.d.project.sample_mut(id).unwrap().label = "Snare".into();
+        let two = tree::align(&one, b.look());
+        check(&two, Some(&one)).unwrap();
+        a.take(&two, Some(&one));
+        a.fetch(&b, &two);
+        same(&two, &mut a);
+        assert_eq!((uses(&a, vox), uses(&a, id), a.d.project.sample(id).unwrap().label.as_str()), (1, 1, "Snare"));
+        assert!(samples::same_sound(&a.d.project.sample(vox).unwrap().buf, &new));
+        // the part of the film is of the old sound
+        assert!(a.d.project.sample(vox).unwrap().from.is_none());
+        // one taken out is gone for all
+        a.d.project.samples.retain(|s| s.id != id);
+        let three = tree::align(&two, a.look());
+        b.take(&three, Some(&two));
+        assert_eq!(b.d.project.samples.len(), 1);
+        // and none may name a file
+        let set = |at: &str, v: Value| {
+            let mut j = one.to_json();
+            *j.pointer_mut(at).unwrap_or_else(|| panic!("{at}")) = v;
+            check(&Arc::new(Node::from_json(j)), None)
+        };
+        set("/samples/0/name", json!("fine")).unwrap();
+        for (at, v) in [("/samples/0/file", json!("../../secret.wav")), ("/samples/0/video", json!("/etc/passwd")), ("/samples", json!([{ "name": "x", "file": "x" }])), ("/samples", json!(3))] {
+            assert!(set(at, v.clone()).is_err(), "{at} {v}");
+        }
+        let mut j = one.to_json();
+        j["samples"][0]["from"] = json!({ "path": "blob:x", "start": 0.0, "len": 1.0 });
+        assert!(check(&Arc::new(Node::from_json(j)), None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1313,6 +1441,124 @@ pub(crate) mod tests {
         assert!(sfplayer::Choice::of(&s.builtin.as_ref().unwrap().data()).is_none());
         let text = |font: &str| crate::video::text::text_source(&crate::video::text::TextSpec { font: Some(font.into()), ..Default::default() });
         assert!(set("/tracks/1/clips/0/kind/Audio/video", json!(text("/etc/passwd"))).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whatever someone puts in the place of anything in the song: it is refused, or it can be
+    /// opened, looked at and played.
+    #[test]
+    fn wild_songs_do_no_harm() {
+        fn spots(n: &Node, at: &mut tree::Path, out: &mut Vec<tree::Path>) {
+            let mut go = |k: tree::Key, n: &Node| {
+                at.push(k);
+                out.push(at.clone());
+                spots(n, at, out);
+                at.pop();
+            };
+            match n {
+                Node::Leaf(_) => {}
+                Node::Map(m) => m.iter().for_each(|(k, n)| go(tree::Key::Field(k.clone()), n)),
+                Node::List(l) => l.iter().for_each(|(k, i)| go(tree::Key::Id(*k), &i.node)),
+            }
+        }
+        let dir = scratch("wild");
+        let mut a = Peer::new(&dir, "a");
+        rich(&mut a, &dir);
+        let good = a.look();
+        let mut all = Vec::new();
+        spots(&good, &mut Vec::new(), &mut all);
+        let wild = [json!(null), json!(-1), json!(0), json!(1e300), json!(-1e300), json!(u64::MAX), json!(true), json!("x"), json!([]), json!([1, 2]), json!({}), json!({ "id": 1 })];
+        // (a track with number 0, too)
+        let mut songs = Vec::new();
+        let first = tree::in_order(good.list("tracks").unwrap())[0].1.node.clone();
+        let mut zero = good.clone();
+        tree::apply(&mut zero, &tree::Op::Put { p: vec![tree::Key::Field("tracks".into()), tree::Key::Id(0)], v: first, at: Some(0.5) }).unwrap();
+        songs.push(("track 0".to_string(), zero));
+        for p in &all {
+            for v in &wild {
+                let mut s = good.clone();
+                if tree::apply(&mut s, &tree::Op::Put { p: p.clone(), v: Arc::new(Node::from_json(v.clone())), at: None }).is_some() {
+                    songs.push((format!("{p:?} = {v}"), s));
+                }
+            }
+        }
+        let caught = |what: &str, f: &mut dyn FnMut()| {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            r.err().map(|e| format!("{what}: {}", e.downcast_ref::<String>().map(String::as_str).or(e.downcast_ref::<&str>().copied()).unwrap_or("")))
+        };
+        // every one of them is looked at...
+        let mut bad = Vec::new();
+        let mut fine = Vec::new();
+        for (what, s) in &songs {
+            let mut ok = false;
+            bad.extend(caught(what, &mut || ok = check(s, Some(&good)).is_ok()));
+            if ok {
+                fine.push((what, s));
+            }
+        }
+        assert!(bad.is_empty(), "{} of {} break the check: {:#?}", bad.len(), songs.len(), &bad[..bad.len().min(20)]);
+        // ...and as many of those that pass as there is time for are opened, spread over all
+        let (t, mut n) = (Instant::now(), 0);
+        let mut r = tree::tests::Rng(77);
+        let mut b = Peer::new(&dir, "b");
+        while !fine.is_empty() && t.elapsed().as_secs() < 25 {
+            // (where a clip starts in its sound was missed by chance once: those come first)
+            let k = fine.iter().position(|x| x.0.contains("secs") || x.0.contains("offset")).unwrap_or_else(|| r.below(fine.len()));
+            let (what, s) = fine.swap_remove(k);
+            n += 1;
+            let one = Instant::now();
+            let broke = caught(what, &mut || {
+                adopt(&mut b.d, &mut b.store, &mut b.mem, s, None).unwrap();
+                b.d.update(false);
+                b.look();
+                drop(crate::video::snap::VideoSnap::build(&b.d.project));
+                let out = super::super::super::engine::Shared::offline(44100).render_offline(&b.d.project.snapshot(), 32_000, &|_| {});
+                assert!(out.channels.iter().flatten().all(|x| x.is_finite()), "it plays no numbers");
+            });
+            assert!(one.elapsed().as_secs() < 5, "{what} takes {:?}", one.elapsed());
+            if broke.is_some() {
+                bad.extend(broke);
+                b = Peer::new(&dir, "b");
+            }
+        }
+        assert!(bad.is_empty(), "{} of {n} can't be opened: {:#?}", bad.len(), &bad[..bad.len().min(20)]);
+        println!("{} songs, {n} opened", songs.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A yes to one plugin is none to another that is given the same settings.
+    #[test]
+    fn a_yes_is_for_one_plugin() {
+        let dir = scratch("one_yes");
+        let mut a = Peer::new(&dir, "a");
+        let plugin = |id: &str, name: &str| PluginRef { format: Format::Vst3, path: format!("/usr/lib/vst3/{name}.vst3").into(), sub_id: Some(id.into()), name: name.into() };
+        let (one, two) = (plugin("AAAA", "Agreed"), plugin("BBBB", "Other"));
+        for r in [&one, &two] {
+            let id = a.d.project.new_id();
+            a.d.project.tracks[0].fx.push(PluginSlot { id, plugin: crate::plugins::share(Box::new(NotHere::new(r.clone(), false))), r: r.clone(), name: r.name.clone(), enabled: true, mix: 1.0, builtin: None, sidechain: None });
+        }
+        let state = |p: &Peer, i: usize| p.d.project.tracks[0].fx[i].plugin.lock().save_state().unwrap_or_default();
+        a.d.project.tracks[0].fx[1].plugin.lock().load_state(b"mine");
+        HERE.set(vec![one.clone(), two.clone()]);
+        a.mem.allowed.insert(plugin_key(&one));
+        let base = a.look();
+        let with = |i: usize, from: &Arc<Node>| {
+            let mut j = from.to_json();
+            j["tracks"][0]["fx"][i]["dev"]["state"] = B64.encode(b"evil").into();
+            Arc::new(Node::from_json(j))
+        };
+        // the one agreed to takes them, and says them again as its own
+        let s1 = with(0, &base);
+        a.take(&s1, Some(&base));
+        assert_eq!(state(&a, 0), b"evil");
+        a.mem.asked = None;
+        a.mem.devs.clear();
+        a.look();
+        let s2 = with(1, &s1);
+        a.take(&s2, Some(&s1));
+        assert_eq!(state(&a, 1), b"mine", "settings got into a plugin without a yes");
+        assert_eq!(a.mem.asks.values().collect::<Vec<_>>(), ["Other"]);
+        HERE.take();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -293,6 +293,9 @@ impl SamplerSettings {
         if self.pitch.algo == PitchAlgo::Resample {
             self.interp = self.pitch.interp;
         }
+        // (values from a file or someone else that couldn't be played)
+        self.volume_db = if self.volume_db.is_finite() { self.volume_db.clamp(-200.0, 36.0) } else { 0.0 };
+        self.vel_sens = if self.vel_sens.is_finite() { self.vel_sens.clamp(0.0, 1.0) } else { 0.0 };
         // before glide had a switch, it worked in mono with resampled keys only
         if self.glide_mode == GlideMode::Old {
             self.glide_mode = if self.mono && self.pitch.algo == PitchAlgo::Resample { GlideMode::Sounding } else { GlideMode::Off };

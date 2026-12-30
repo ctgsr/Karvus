@@ -16,6 +16,8 @@ pub const MAX_ID: u64 = 1 << 60;
 const MAX_NODES: usize = 4_000_000;
 /// How deep it goes.
 const MAX_DEPTH: usize = 60;
+/// How deep its JSON goes: what reads it stops at 128, with the message around it.
+const MAX_LEVELS: usize = 116;
 /// Marks a list in the JSON form.
 const LIST: &str = "#";
 
@@ -224,12 +226,30 @@ fn depth(n: &Node) -> usize {
     }
 }
 
+/// How deep a node's JSON goes (a list is an object around a list of lists).
+fn levels(n: &Node) -> usize {
+    fn json(v: &Value) -> usize {
+        match v {
+            Value::Array(a) => 1 + a.iter().map(json).max().unwrap_or(0),
+            Value::Object(o) => 1 + o.values().map(json).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+    match n {
+        Node::Leaf(v) => json(v),
+        Node::Map(m) => 1 + m.values().map(|n| levels(n)).max().unwrap_or(0),
+        Node::List(l) => 3 + l.values().map(|i| levels(&i.node)).max().unwrap_or(0),
+    }
+}
+
 /// Does the song stay as shallow as `Node::from_wire` wants it, with this from someone else?
-/// (Many small edits could dig deeper than any one of them may.)
+/// (Many small edits could dig deeper than any one of them may, until nobody could read the
+/// song any more.)
 pub fn fits(op: &Op) -> bool {
+    let above = |p: &Path| p.iter().map(|k| if matches!(k, Key::Id(_)) { 3 } else { 1 }).sum::<usize>();
     op.path().len() <= MAX_DEPTH
         && match op {
-            Op::Put { p, v, .. } => p.len() + depth(v) <= MAX_DEPTH,
+            Op::Put { p, v, .. } => p.len() + depth(v) <= MAX_DEPTH && above(p) + levels(v) <= MAX_LEVELS,
             _ => true,
         }
 }
@@ -591,6 +611,35 @@ pub mod tests {
         let l = |k: Key| vec![Key::Field("l".into()), k];
         for op in [Op::Move { p: l(Key::Id(1)), at: f64::NAN }, Op::Put { p: l(Key::Id(2)), v: tree(json!(1)), at: None }, Op::Put { p: l(Key::Field("x".into())), v: tree(json!(1)), at: None }, Op::Del { p: vec![] }] {
             assert!(apply(&mut t, &op).is_none(), "{op:?}");
+        }
+    }
+
+    /// Many edits, each of them fine, can't make a song that nobody can read any more.
+    #[test]
+    fn what_fits_can_be_read() {
+        let mut t = tree(json!({}));
+        let mut p = Path::new();
+        for i in 0..200u64 {
+            let k = if i % 2 == 0 { Key::Field("a".into()) } else { Key::Id(1) };
+            let v = if i % 2 == 0 { Node::List(BTreeMap::new()) } else { Node::Map(BTreeMap::new()) };
+            p.push(k);
+            let at = (i % 2 == 1).then_some(1.0);
+            for v in [v, Node::Leaf((0..40).fold(json!(1), |v, _| json!([v])))] {
+                let op = Op::Put { p: p.clone(), v: Arc::new(v), at };
+                if !fits(&op) {
+                    continue;
+                }
+                let mut with = t.clone();
+                if apply(&mut with, &op).is_none() {
+                    continue;
+                }
+                let m = super::super::proto::ToGuest::Welcome { you: 1, range: 1, title: String::new(), seq: 1, song: with.clone(), chat: Vec::new(), max_file: 1, last: 0 };
+                let r = serde_json::from_slice::<super::super::proto::ToGuest>(&serde_json::to_vec(&m).unwrap());
+                assert!(r.is_ok(), "{} steps down: {:?}", p.len(), r.err());
+                if !matches!(op, Op::Put { ref v, .. } if matches!(**v, Node::Leaf(_))) {
+                    t = with;
+                }
+            }
         }
     }
 

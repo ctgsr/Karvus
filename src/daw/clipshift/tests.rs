@@ -147,6 +147,13 @@ fn saved_with_the_original() {
     let (mut d, id) = song();
     d.shift_clips(&[id], |s| s.with_stretch(0.7).with_cents(-250.0));
     d.finish_clips();
+    d.checkpoint();
+    d.set_clip_flip(&[id], Some(crate::video::model::FlipMode::AlwaysH));
+    d.checkpoint();
+    d.undo();
+    assert!(d.project.clip(id).unwrap().1.flip.is_none(), "one step");
+    d.redo();
+    d.finish_clips();
     let (t, c) = d.project.clip(id).map(|(t, c)| (t.id, c.clone())).unwrap();
     d.split_one(t, &c, 3.0);
     let dir = std::env::temp_dir().join(format!("karvus_shift_{}", std::process::id()));
@@ -158,7 +165,7 @@ fn saved_with_the_original() {
     e.mark_saved();
     e.settle();
     assert!(!e.unsaved(), "making the sounds is not an edit");
-    let find = |d: &DawState| d.project.tracks.iter().flat_map(|t| &t.clips).filter_map(|c| if let ClipData::Audio(a) = &c.data { Some((c.start, c.len, a.plain(), a.shift.want, a.original().len(), a.buf.len())) } else { None }).collect::<Vec<_>>();
+    let find = |d: &DawState| d.project.tracks.iter().flat_map(|t| &t.clips).filter_map(|c| if let ClipData::Audio(a) = &c.data { Some((c.start, c.len, c.flip.unwrap(), a.plain(), a.shift.want, a.original().len(), a.buf.len())) } else { None }).collect::<Vec<_>>();
     assert_eq!(find(&d), find(&e));
     assert_eq!(find(&e).len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
@@ -220,4 +227,81 @@ fn keys_pitch_the_selection() {
     d.checkpoint();
     d.undo();
     assert_eq!(audio(&d, id).shift.want.cents, 1300.0);
+}
+
+/// Backwards: the part a clip plays turns round where it is, with its picture, a pitch and a
+/// stretch; edits and files keep it, and turning it round again is exact.
+#[test]
+fn backwards() {
+    let (mut d, id) = song();
+    let sr = d.engine.sample_rate() as usize;
+    if let Some(c) = d.project.clip_mut(id) {
+        c.len = 2.0;
+        let ClipData::Audio(a) = &mut c.data else { panic!() };
+        a.offset = sr;
+        a.fade_in = Default::default();
+    }
+    let was = audio(&d, id).clone();
+    assert_eq!(d.reverse_clips(&[id]), 1);
+    d.finish_clips();
+    assert!(Arc::ptr_eq(audio(&d, id).original(), &was.buf), "still the same sample");
+    near(heard(&d, 2.05, 2.95), 600.0, 3.0);
+    near(heard(&d, 3.05, 3.95), 300.0, 3.0);
+    near(shown(&d, 2.0), 13.0, 1e-3);
+    near(shown(&d, 3.5), 11.5, 1e-3);
+    // stretched and pitched as well
+    d.shift_clips(&[id], |s| s.with_stretch(2.0).with_cents(1200.0));
+    d.finish_clips();
+    near(heard(&d, 2.2, 3.8), 1200.0, 15.0);
+    near(heard(&d, 4.2, 5.8), 600.0, 10.0);
+    near(shown(&d, 4.0), 12.0, 1e-3);
+    d.shift_clips(&[id], |s| s.with_stretch(1.0).with_cents(0.0));
+    // cut in two: the second half goes on
+    let (t, c) = d.project.clip(id).map(|(t, c)| (t.id, c.clone())).unwrap();
+    let right = d.split_one(t, &c, 3.5);
+    d.finish_clips();
+    near(heard(&d, 3.55, 3.95), 300.0, 5.0);
+    near(shown(&d, 3.75), 11.25, 1e-3);
+    // turned round by itself, the second half is the sound's 1 to 1.5 s
+    d.reverse_clips(&[right]);
+    d.finish_clips();
+    let a = audio(&d, right);
+    assert!(a.shift.want.is_plain() && a.plain().0.abs_diff(sr) <= 1);
+    near(shown(&d, 3.5), 11.0, 1e-3);
+    let dir = std::env::temp_dir().join(format!("karvus_back_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("s.karvus");
+    file::save(&mut d, &p).unwrap();
+    let mut e = DawState::new();
+    file::load(&mut e, &p).unwrap();
+    e.finish_clips();
+    near(heard(&e, 2.05, 2.95), 600.0, 3.0);
+    near(shown(&e, 2.5), 12.5, 1e-3);
+    let _ = std::fs::remove_dir_all(&dir);
+    // there and back
+    let (mut d, id) = song();
+    let was = audio(&d, id).plain();
+    d.reverse_clips(&[id]);
+    d.finish_clips();
+    d.reverse_clips(&[id]);
+    d.finish_clips();
+    let now = audio(&d, id).plain();
+    assert!(now.0 == was.0 && !now.1.back && (now.1.secs - was.1.secs).abs() < 1e-9);
+}
+
+/// Of a long recording only the part around the clip is turned round: the right one.
+#[test]
+fn backwards_in_a_long_recording() {
+    let (mut d, id) = song();
+    let sr = d.engine.sample_rate();
+    if let Some(c) = d.project.clip_mut(id) {
+        c.len = 2.0;
+        let ClipData::Audio(a) = &mut c.data else { panic!() };
+        (a.buf, a.offset, a.fade_in) = (two_tones(sr, 300.0, 300.0, 600.0), 149 * sr as usize, Default::default());
+    }
+    d.reverse_clips(&[id]);
+    d.finish_clips();
+    assert!(audio(&d, id).buf.duration_secs() < 100.0);
+    near(heard(&d, 2.05, 2.95), 600.0, 3.0);
+    near(heard(&d, 3.05, 3.95), 300.0, 3.0);
 }

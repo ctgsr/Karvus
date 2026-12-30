@@ -31,6 +31,10 @@ const PROOF: u16 = 22243;
 pub const INVITE: u16 = 24244;
 /// Messages waiting for one person before they count as gone.
 const MAX_QUEUE: usize = 4096;
+/// What one person has sent may take up so much (in KB) until it is looked at: from a guest,
+/// and from the host. Then they have to wait.
+const WAITING_UP: usize = 32 << 10;
+const WAITING_DOWN: usize = 128 << 10;
 /// People at the door at once.
 const MAX_KNOCKS: usize = 16;
 const CHUNK: usize = 1 << 16;
@@ -118,8 +122,8 @@ pub enum Ev {
     Addr(EndpointAddr),
     /// Someone invited is at the door.
     Knock { conn: u64, npub: String, name: String },
-    FromGuest(u64, ToHost),
-    FromHost(ToGuest),
+    FromGuest(u64, ToHost, Held),
+    FromHost(ToGuest, Held),
     /// Guest: connected. Host: (never)
     Up,
     /// A guest is gone; or (0) the host is, for good or until it is reached again.
@@ -132,6 +136,14 @@ pub enum Ev {
     /// An answer to `look` or `fetch`.
     Entries { id: u64, r: Result<Vec<Entry>, String> },
     Fetched { id: u64, r: Result<(String, u64), String> },
+}
+
+/// Room that a message takes up until it was looked at (`WAITING_UP`).
+pub struct Held(#[allow(dead_code)] tokio::sync::OwnedSemaphorePermit);
+
+/// What a message of so many bytes takes of `all` (one that is larger can still come by itself).
+fn weight(bytes: usize, all: usize) -> u32 {
+    (bytes / 1024 + 1).min(all) as u32
 }
 
 /// How someone is reached.
@@ -248,6 +260,11 @@ fn frame<T: Serialize>(m: &T) -> Result<Arc<[u8]>> {
 
 /// The next message. None: the other side has finished.
 async fn message<T: serde::de::DeserializeOwned>(r: &mut RecvStream, max: usize) -> Result<Option<T>> {
+    Ok(sized_message(r, max).await?.map(|m| m.0))
+}
+
+/// The same, with its size.
+async fn sized_message<T: serde::de::DeserializeOwned>(r: &mut RecvStream, max: usize) -> Result<Option<(T, usize)>> {
     let mut n = [0u8; 4];
     match r.read(&mut n[..1]).await? {
         None | Some(0) => return Ok(None),
@@ -263,18 +280,18 @@ async fn message<T: serde::de::DeserializeOwned>(r: &mut RecvStream, max: usize)
         let c = r.read_chunk((n - v.len()).min(CHUNK)).await?.context("cut off")?;
         v.extend_from_slice(&c);
     }
-    Ok(Some(serde_json::from_slice(&v)?))
+    Ok(Some((serde_json::from_slice(&v)?, n)))
 }
 
-/// The messages in some bytes, at most `most`.
-fn unpack<T: serde::de::DeserializeOwned>(mut b: &[u8], most: usize) -> Result<Vec<T>> {
+/// The messages in some bytes with their sizes, at most `most`.
+fn unpack<T: serde::de::DeserializeOwned>(mut b: &[u8], most: usize) -> Result<Vec<(T, usize)>> {
     let mut out = Vec::new();
     while let Some((n, rest)) = b.split_first_chunk::<4>() {
         let n = u32::from_le_bytes(*n) as usize;
         if n > rest.len() || out.len() >= most {
             bail!("damaged");
         }
-        out.push(serde_json::from_slice(&rest[..n])?);
+        out.push((serde_json::from_slice(&rest[..n])?, n));
         b = &rest[n..];
     }
     Ok(out)
@@ -703,8 +720,10 @@ impl Inner {
                 }
             };
             let listen = async {
-                while let Some(m) = message::<ToHost>(&mut rx, MAX_UP).await? {
-                    self.tell(Ev::FromGuest(id, m));
+                let room = Arc::new(tokio::sync::Semaphore::new(WAITING_UP));
+                while let Some((m, n)) = sized_message::<ToHost>(&mut rx, MAX_UP).await? {
+                    let held = room.clone().acquire_many_owned(weight(n, WAITING_UP)).await?;
+                    self.tell(Ev::FromGuest(id, m, Held(held)));
                 }
                 anyhow::Ok(())
             };
@@ -764,11 +783,13 @@ impl Inner {
             anyhow::Ok(())
         };
         let listen = async {
-            while let Some(m) = message::<ToGuest>(&mut rx, MAX_DOWN).await? {
+            let room = Arc::new(tokio::sync::Semaphore::new(WAITING_DOWN));
+            while let Some((m, n)) = sized_message::<ToGuest>(&mut rx, MAX_DOWN).await? {
+                let held = room.clone().acquire_many_owned(weight(n, WAITING_DOWN)).await?;
                 if matches!(m, ToGuest::Welcome { .. }) {
                     was_up.store(true, Ordering::Relaxed);
                 }
-                self.tell(Ev::FromHost(m));
+                self.tell(Ev::FromHost(m, Held(held)));
             }
             anyhow::Ok(())
         };
@@ -838,7 +859,7 @@ impl Inner {
         };
         let Ok(Ok(b)) = timeout(Duration::from_secs(20), hello).await else { return };
         let Ok(mut l) = unpack::<ToHost>(&b, 1) else { return };
-        let Some(ToHost::Hello { version, name, proof }) = l.pop() else { return };
+        let Some((ToHost::Hello { version, name, proof }, _)) = l.pop() else { return };
         if self.check(host, guest, &proof).is_err() {
             return;
         }
@@ -853,6 +874,7 @@ impl Inner {
         let (end, ended) = chan::unbounded_channel();
         let (id, queue) = self.arrive(Line::Post(end), proof.pubkey, clean_name(&name));
         let mut early = Vec::new();
+        let room = Arc::new(tokio::sync::Semaphore::new(WAITING_UP));
         let r = self.correspond(&mut wire, &mut rx, ex, queue, ended, MAX_UP, |b| {
             // (nothing is heard before the host says yes)
             match b {
@@ -861,8 +883,10 @@ impl Inner {
                 None => {}
             }
             if !early.is_empty() && self.who(id).is_some() {
-                for m in unpack::<ToHost>(&std::mem::take(&mut early), 10_000)? {
-                    self.tell(Ev::FromGuest(id, m));
+                for (m, n) in unpack::<ToHost>(&std::mem::take(&mut early), 10_000)? {
+                    // (little fits into letters: who sends that much means no good)
+                    let held = room.clone().try_acquire_many_owned(weight(n, WAITING_UP)).ok().context("too much at once")?;
+                    self.tell(Ev::FromGuest(id, m, Held(held)));
                 }
             }
             Ok(())
@@ -915,12 +939,14 @@ impl Inner {
         let (end, ended) = chan::unbounded_channel();
         self.links.lock().insert(0, Link { line: Line::Post(end), out, npub: String::new(), who: Some(0) });
         self.tell(Ev::Up);
+        let room = Arc::new(tokio::sync::Semaphore::new(WAITING_DOWN));
         let r = self.correspond(&mut wire, &mut rx, &ex, queue, ended, MAX_DOWN, |b| {
-            for m in b.map(|b| unpack::<ToGuest>(&b, 100_000)).transpose()?.unwrap_or_default() {
+            for (m, n) in b.map(|b| unpack::<ToGuest>(&b, 100_000)).transpose()?.unwrap_or_default() {
+                let held = room.clone().try_acquire_many_owned(weight(n, WAITING_DOWN)).ok().context("too much at once")?;
                 if matches!(m, ToGuest::Welcome { .. }) {
                     was_up.store(true, Ordering::Relaxed);
                 }
-                self.tell(Ev::FromHost(m));
+                self.tell(Ev::FromHost(m, Held(held)));
             }
             Ok(())
         }).await;
@@ -1123,8 +1149,8 @@ impl Inner {
             Some(Answer::File { size }) => size,
             Some(Answer::No(w)) => {
                 // (more of it than there is: it can't be the start of this one)
-                if had > 0 && w.contains("isn't that much") {
-                    let _ = std::fs::remove_file(&path);
+                if had > 0 && w.contains("isn't that much") && std::fs::remove_file(&path).is_ok() {
+                    shelf.room.fetch_add(had, Ordering::Relaxed);
                 }
                 bail!(clean_text(&w, 200))
             }
@@ -1137,12 +1163,16 @@ impl Inner {
             let _ = r.stop(0u32.into());
             return Ok(Got::Big(size));
         }
-        if shelf.room.try_update(Ordering::Relaxed, Ordering::Relaxed, |x| x.checked_sub(size)).is_err() {
+        // (what is here of it took its room when it came)
+        let more = size.saturating_sub(had);
+        if shelf.room.try_update(Ordering::Relaxed, Ordering::Relaxed, |x| x.checked_sub(more)).is_err() {
             bail!("the session's files take too much room");
         }
-        let r = self.take_in(r, path, had, size, called, want).await;
+        let r = self.take_in(r, path.clone(), had, size, called, want).await;
         if r.is_err() {
-            shelf.room.fetch_add(size, Ordering::Relaxed);
+            // what is kept for the next try stays counted: else files that never end fill the disk
+            let kept = std::fs::symlink_metadata(&path).map_or(0, |m| m.len());
+            shelf.room.fetch_add((had + more).saturating_sub(kept), Ordering::Relaxed);
         }
         Ok(Got::File(r?, size))
     }
@@ -1311,10 +1341,10 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         assert!(!host.rx.try_iter().any(|e| matches!(e, Ev::FromGuest(..))));
         host.accept(conn, 1);
-        wait(&host, |e| matches!(e, Ev::FromGuest(c, ToHost::Say(t)) if c == conn && t == "hello?").then_some(()));
+        wait(&host, |e| matches!(e, Ev::FromGuest(c, ToHost::Say(t), _) if c == conn && t == "hello?").then_some(()));
         assert_eq!(host.way(conn), Some(Way::Direct));
         host.send(&[conn], &ToGuest::Refused { n: 3, why: "x".into() });
-        wait(&g, |e| matches!(e, Ev::FromHost(ToGuest::Refused { n: 3, .. })).then_some(()));
+        wait(&g, |e| matches!(e, Ev::FromHost(ToGuest::Refused { n: 3, .. }, _)).then_some(()));
         // put out: they are told, and don't come back
         host.ban(&mika.pubkey_hex());
         let why = wait(&g, |e| if let Ev::Gone { why, over, .. } = e { over.then_some(why) } else { None });
@@ -1456,6 +1486,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What is kept of files that were cut off takes up room, too.
+    #[test]
+    fn halves_count_as_well() {
+        let dir = scratch("net_halves");
+        let door = Arc::new(Mutex::new(Door::default()));
+        let hs = shelf(&dir.join("h"));
+        let host = Net::host(door.clone(), hs.clone(), Relays::None, Arc::new(|| {}), None).unwrap();
+        let k = Arc::new(Keys::generate().unwrap());
+        let sh = shelf(&dir.join("g"));
+        let g = Net::join(invite(&host, &door, &k, nostr::now() + 100), k, "g".into(), sh.clone(), Relays::None, Arc::new(|| {})).unwrap();
+        let conn = wait(&host, |e| if let Ev::Knock { conn, .. } = e { Some(conn) } else { None });
+        host.accept(conn, 1);
+        let room = 200_000;
+        sh.room.store(room, Ordering::Relaxed);
+        let get = |f: &str| {
+            g.get(f, vec![0]);
+            wait(&g, |e| if let Ev::File { file, r } = e { (file == f).then_some(r) } else { None })
+        };
+        // files that always stop before their end
+        let src = dir.join("src");
+        std::fs::write(&src, [&b"RIFF\0\0\0\0WAVEfmt "[..], &vec![5; 80_000]].concat()).unwrap();
+        for i in 0..6 {
+            let f = format!("{i:064x}.wav");
+            for _ in 0..2 {
+                let growing = Arc::new(Growing { path: src.clone(), size: 90_000, done: AtomicU64::new(80_000), dead: AtomicBool::new(false) });
+                hs.parts.lock().insert(f.clone(), growing.clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(250));
+                    growing.dead.store(true, Ordering::Release);
+                });
+                assert!(get(&f).is_err());
+            }
+        }
+        let on_disk = || std::fs::read_dir(dir.join("g/s")).unwrap().flatten().map(|e| e.metadata().unwrap().len()).sum::<u64>();
+        assert!(on_disk() > 0 && on_disk() <= room, "{} bytes in a room of {room}", on_disk());
+        assert_eq!(sh.room.load(Ordering::Relaxed), room - on_disk());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Someone who sends without end can't fill the memory of one who is busy.
+    #[test]
+    fn a_flood_waits_outside() {
+        let dir = scratch("net_flood");
+        let door = Arc::new(Mutex::new(Door::default()));
+        let host = Net::host(door.clone(), shelf(&dir.join("h")), Relays::None, Arc::new(|| {}), None).unwrap();
+        let k = Arc::new(Keys::generate().unwrap());
+        let g = Net::join(invite(&host, &door, &k, nostr::now() + 100), k, "g".into(), shelf(&dir.join("g")), Relays::None, Arc::new(|| {})).unwrap();
+        let conn = wait(&host, |e| if let Ev::Knock { conn, .. } = e { Some(conn) } else { None });
+        host.accept(conn, 1);
+        let big = "x".repeat(8 << 20);
+        for _ in 0..30 {
+            g.send(&[0], &ToHost::Say(big.clone()));
+        }
+        // (the host's window is held up)
+        std::thread::sleep(Duration::from_secs(3));
+        let held = host.rx.try_iter().filter(|e| matches!(e, Ev::FromGuest(..))).count();
+        assert!(held > 0 && held * big.len() <= 100 << 20, "{held} messages of 8 MB");
+        // nothing is lost once it has time again
+        let mut n = held;
+        wait(&host, |e| {
+            n += usize::from(matches!(e, Ev::FromGuest(..)));
+            (n == 30).then_some(())
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A lost connection comes back by itself.
     #[test]
     fn back_after_a_dropout() {
@@ -1473,7 +1569,7 @@ mod tests {
         assert!(two != one);
         host.accept(two, 2);
         g.send(&[0], &ToHost::Again);
-        wait(&host, |e| matches!(e, Ev::FromGuest(c, ToHost::Again) if c == two).then_some(()));
+        wait(&host, |e| matches!(e, Ev::FromGuest(c, ToHost::Again, _) if c == two).then_some(()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1499,12 +1595,12 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1200));
         assert!(!host.rx.try_iter().any(|e| matches!(e, Ev::FromGuest(..))), "not before the yes");
         host.accept(conn, 1);
-        wait(&host, |e| matches!(e, Ev::FromGuest(c, ToHost::Say(t)) if c == conn && t == "hello?").then_some(()));
+        wait(&host, |e| matches!(e, Ev::FromGuest(c, ToHost::Say(t), _) if c == conn && t == "hello?").then_some(()));
         assert_eq!((host.way(conn), g.way(0)), (Some(Way::Nostr), Some(Way::Nostr)));
         // something long, in pieces
         let long = blobs::hash_hex((0..50_000u32).flat_map(|i| Sha256::digest(i.to_le_bytes())[..4].to_vec()).collect::<Vec<u8>>());
         host.send(&[conn], &ToGuest::No(long.clone()));
-        wait(&g, |e| matches!(e, Ev::FromHost(ToGuest::No(t)) if t == long).then_some(()));
+        wait(&g, |e| matches!(e, Ev::FromHost(ToGuest::No(t), _) if t == long).then_some(()));
         g.get(&format!("{}.wav", "a".repeat(64)), vec![0]);
         assert!(wait(&g, |e| if let Ev::File { r, .. } = e { r.err() } else { None }).contains("Nostr"));
         host.ban(&mika.pubkey_hex());

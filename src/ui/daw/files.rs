@@ -159,6 +159,7 @@ enum Act {
     NewSamplerTrack(PathBuf),
     ToEditor(PathBuf),
     ToBin(PathBuf),
+    Mark(PathBuf),
     /// With the people in the multiplayer session.
     Share(PathBuf),
     Find(PathBuf),
@@ -540,6 +541,9 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                             chosen = Some(Act::ToEditor(path.clone()));
                         }
                     }
+                    if !picture && ui.button("Mark samples…").hint("Take parts of it into the project bin as a Kick, Pitch, Quote…").clicked() {
+                        chosen = Some(Act::Mark(path.clone()));
+                    }
                     if ui.button("Add to the project bin").clicked() {
                         chosen = Some(Act::ToBin(path.clone()));
                     }
@@ -708,6 +712,7 @@ fn run(app: &mut App, ui: &mut Ui, a: Act) {
                 app.mode = crate::app::Mode::Editor;
             }
         }
+        Act::Mark(p) => app.picker.show(p, None),
         Act::ToBin(p) => {
             if bin::add(app, &[p], "") > 0 {
                 app.daw.status = Some("Added to the project bin".into());

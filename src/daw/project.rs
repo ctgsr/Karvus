@@ -295,6 +295,8 @@ pub struct Clip {
     pub extra: Option<Arc<super::pattern::Extras>>,
     /// This copy plays a save point of its pattern (1 = A), not the pattern as it is (0).
     pub plays: u8,
+    /// How its picture flips (None: as its track does).
+    pub flip: Option<crate::video::model::FlipMode>,
 }
 
 impl Clip {
@@ -565,6 +567,8 @@ pub struct Project {
     pub tempo_map: super::tempo::TempoMap,
     /// The project bin: media and samples gathered for the project, in folders.
     pub bin: Vec<BinItem>,
+    /// Its samples by category: what plays one changes with it.
+    pub samples: Vec<super::samples::Sample>,
     /// Named places on the timeline.
     pub markers: Vec<Marker>,
     /// The Session page: scene rows, launch quantum, follow on / off (slots are on the tracks).
@@ -723,6 +727,7 @@ impl Default for Project {
             behind: Default::default(),
             tempo_map: Default::default(),
             bin: Vec::new(),
+            samples: Vec::new(),
             markers: Vec::new(),
             session: Default::default(),
             midi_map: Vec::new(),
@@ -760,7 +765,7 @@ impl Project {
             solo: false,
             color,
             height: 64.0,
-            video: Default::default(),
+            video: crate::settings::get().new_track.video(),
             parent: None,
             folded: false,
             show_auto: false,

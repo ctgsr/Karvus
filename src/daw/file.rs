@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub mod pack;
 pub mod shared;
 
 #[derive(Serialize, Deserialize)]
@@ -169,6 +170,9 @@ struct ClipFile {
     extra: Option<super::pattern::Extras>,
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     plays: u8,
+    /// How its picture flips, if not as its track does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    flip: Option<crate::video::model::FlipMode>,
 }
 
 fn is_zero_f64(x: &f64) -> bool {
@@ -265,7 +269,7 @@ fn clip_file(w: &mut Writer, c: &Clip) -> Result<ClipFile> {
         ClipData::Midi(n) => ClipKind::Midi { notes: if w.share.is_some() { Vec::new() } else { n.clone() } },
     };
     let fx = c.fx.iter().map(|s| w.plugin(s)).collect::<Result<Vec<_>>>()?;
-    Ok(ClipFile { id: w.id(c.id), pattern: c.pattern, name: c.name.clone(), start: c.start, len: c.len, muted: c.muted, kind, key: c.key, fx, video_fx: c.video_fx.clone(), offset: c.offset, extra: if w.share.is_some() { None } else { c.extra.as_deref().cloned() }, plays: c.plays })
+    Ok(ClipFile { id: w.id(c.id), pattern: c.pattern, name: c.name.clone(), start: c.start, len: c.len, muted: c.muted, kind, key: c.key, fx, video_fx: c.video_fx.clone(), offset: c.offset, extra: if w.share.is_some() { None } else { c.extra.as_deref().cloned() }, plays: c.plays, flip: c.flip })
 }
 
 /// Everything loading a clip needs besides the clip.
@@ -314,24 +318,35 @@ fn load_clip(d: &mut DawState, cf: &ClipFile, l: &mut ClipLoad) -> (Option<Clip>
 }
 
 /// The sound of an audio clip, with its settings as saved.
+/// A volume out of a file or from someone else: one that can be played (up to +36 dB).
+fn level(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(-64.0, 64.0) } else { 1.0 }
+}
+
+/// The same for the share of an effect.
+fn share_of(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 }
+}
+
 fn audio_data(k: &ClipKind, buf: Arc<AudioBuf>) -> ClipData {
     match k {
         ClipKind::Audio { offset, secs, gain, video, video_at, fade_in, fade_out, moves, shift, .. } => {
-            let offset = secs.map_or(*offset, |s| (s.max(0.0) * buf.sample_rate as f64).round() as usize);
-            ClipData::Audio(AudioClip { buf, offset, gain: *gain, path: None, video: video.clone(), video_at: video_at.checked(), moves: moves.clone(), shift: shift.checked().into(), fade_in: *fade_in, fade_out: *fade_out })
+            // (one far past any sound is silent: it must still add up)
+            let offset = secs.map_or(*offset, |s| (s.max(0.0) * buf.sample_rate as f64).round() as usize).min(usize::MAX / 4);
+            ClipData::Audio(AudioClip { buf, offset, gain: level(*gain), path: None, video: video.clone(), video_at: video_at.checked(), moves: moves.clone(), shift: shift.checked().into(), fade_in: *fade_in, fade_out: *fade_out })
         }
         ClipKind::Midi { .. } => ClipData::default(),
     }
 }
 
 fn clip_of(cf: &ClipFile, id: u64, pattern: u64, data: ClipData, fx: Vec<PluginSlot>) -> Clip {
-    Clip { id, name: cf.name.clone(), start: cf.start, len: cf.len, data, muted: cf.muted, pattern, key: cf.key.min(9), fx, video_fx: cf.video_fx.clone(), offset: if cf.offset.is_finite() { cf.offset } else { 0.0 }, extra: cf.extra.clone().and_then(super::pattern::Extras::clean), plays: cf.plays.min(super::pattern::SAVES as u8) }
+    Clip { id, name: cf.name.clone(), start: cf.start, len: cf.len, data, muted: cf.muted, pattern, key: cf.key.min(9), fx, video_fx: cf.video_fx.clone(), offset: if cf.offset.is_finite() { cf.offset } else { 0.0 }, extra: cf.extra.clone().and_then(super::pattern::Extras::clean), plays: cf.plays.min(super::pattern::SAVES as u8), flip: cf.flip }
 }
 
 /// A rack slot's settings, but for its instrument and video.
 fn fill_slot(sl: &mut InstSlot, sf: &SlotFile) {
     sl.enabled = sf.enabled;
-    sl.volume = sf.volume;
+    sl.volume = level(sf.volume);
     sl.pan = sf.pan;
     sl.transpose = sf.transpose;
     sl.key_lo = sf.key_lo;
@@ -345,7 +360,7 @@ fn fill_slot(sl: &mut InstSlot, sf: &SlotFile) {
 
 /// A track's own settings (what it holds and what it is connected to come after).
 fn fill_track(t: &mut Track, tf: &TrackFile) {
-    t.volume = tf.volume;
+    t.volume = level(tf.volume);
     t.pan = tf.pan;
     t.mute = tf.mute;
     t.solo = tf.solo;
@@ -425,6 +440,8 @@ struct ProjectFile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     bin: Vec<super::project::BinItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    samples: Vec<SampleFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     markers: Vec<super::project::Marker>,
     /// MIDI learn: controllers mapped to knobs (targets stored like automation's).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -440,6 +457,25 @@ fn is_default<T: Default + PartialEq>(t: &T) -> bool {
 
 fn is_default_session(s: &super::session::Session) -> bool {
     *s == super::session::Session::default()
+}
+
+/// A sample of the project bin.
+#[derive(Serialize, Deserialize)]
+struct SampleFile {
+    /// Only in a shared song.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<u64>,
+    name: String,
+    #[serde(default)]
+    label: String,
+    /// In `NAME_files/`, the one its clips and samplers play.
+    file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    video: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root: Option<(u8, f32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from: Option<super::samples::Source>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -569,6 +605,11 @@ fn each_file(f: &mut ProjectFile, go: &mut dyn FnMut(Place, &str)) {
     }
     f.behind.picture.iter_mut().for_each(|p| path(&mut p.path, "Piano roll picture", go));
     f.bin.iter_mut().for_each(|b| path(&mut b.path, "Project bin", go));
+    for s in &mut f.samples {
+        let at = format!("Project bin: {}", s.name);
+        go(Place::Audio(&s.file), &at);
+        s.video.iter_mut().chain(s.from.iter_mut().map(|x| &mut x.path)).for_each(|p| path(p, &at, go));
+    }
 }
 
 /// The files the project at `path` names that aren't there. Nothing is loaded.
@@ -582,7 +623,7 @@ pub fn missing_with(path: &Path, found: &Found) -> Result<Vec<Missing>> {
     let mut f = parse(path)?;
     let dir = files_dir(path);
     let own = Own { dir: &dir, found };
-    let gone_path = |p: &Path| !crate::platform::is_project_file(found.paths.get(p).map_or(p, |x| x));
+    let gone_path = |p: &Path| !crate::platform::is_project_file(found.paths.get(p).map_or(p, |x| x)) && here(&dir, p).is_none();
     let mut out: std::collections::BTreeMap<Named, Vec<String>> = Default::default();
     let mut gone = |n: Named, at: &str| {
         let v = out.entry(n).or_default();
@@ -613,11 +654,39 @@ pub fn missing_with(path: &Path, found: &Found) -> Result<Vec<Missing>> {
 
 /// The SoundFont a plugin in a project plays, if it is that device.
 fn soundfont(p: &PluginFile, file: &dyn Fn(&str) -> Result<PathBuf>) -> Option<crate::plugins::builtin::sfplayer::Choice> {
-    use crate::plugins::builtin::{saved_data, sfplayer};
-    if parse_format(&p.format) != Format::Builtin || p.sub_id.as_deref() != Some(sfplayer::ID) {
+    if !is_sfplayer(p) {
         return None;
     }
-    sfplayer::Choice::of(&saved_data(&std::fs::read(file(p.state_file.as_ref()?).ok()?).ok()?)?)
+    soundfont_in(p, &std::fs::read(file(p.state_file.as_ref()?).ok()?).ok()?)
+}
+
+fn is_sfplayer(p: &PluginFile) -> bool {
+    parse_format(&p.format) == Format::Builtin && p.sub_id.as_deref() == Some(crate::plugins::builtin::sfplayer::ID)
+}
+
+/// The same with the plugin's state at hand.
+fn soundfont_in(p: &PluginFile, state: &[u8]) -> Option<crate::plugins::builtin::sfplayer::Choice> {
+    use crate::plugins::builtin::{saved_data, sfplayer};
+    is_sfplayer(p).then(|| sfplayer::Choice::of(&saved_data(state)?))?
+}
+
+/// A file the song has in its own folder (`dir`), which may have moved since: where it is now.
+fn here(dir: &Path, p: &Path) -> Option<PathBuf> {
+    crate::collab::kept::beside(p).map(|rest| dir.join(rest)).filter(|h| crate::platform::is_project_file(h))
+}
+
+/// Does the project use files it brought along (`NAME_files/shared`)?
+pub fn names_own_media(path: &Path) -> bool {
+    let (Ok(mut f), dir) = (parse(path), files_dir(path)) else { return true };
+    let mut any = false;
+    each_file(&mut f, &mut |p, _| {
+        any |= match p {
+            Place::Path(p) => crate::collab::kept::beside(p).is_some(),
+            Place::Audio(_) => false,
+            Place::Plugin(p) => soundfont(p, &|n| project_file(&dir, n)).is_some_and(|c| crate::collab::kept::beside(&c.path).is_some()),
+        };
+    });
+    any
 }
 
 pub fn files_dir(path: &Path) -> PathBuf {
@@ -632,6 +701,8 @@ struct Writer {
     light: bool,
     /// Autosave: audio to write later (on a background thread) instead of now.
     defer: Option<Vec<(PathBuf, Arc<AudioBuf>)>>,
+    /// An archive: plugin states are kept here instead of written.
+    mem: Option<Vec<(String, Vec<u8>)>>,
     /// Buffers this build used, with their file names.
     used: HashMap<usize, (String, Arc<AudioBuf>)>,
     /// Plugin state files this build wrote.
@@ -646,7 +717,7 @@ struct Writer {
 
 impl Writer {
     fn new(dir: Option<PathBuf>, light: bool) -> Self {
-        Self { dir, light, defer: None, used: HashMap::new(), states: Vec::new(), tracks: HashMap::new(), written: HashMap::new(), n: 0, share: None }
+        Self { dir, light, defer: None, mem: None, used: HashMap::new(), states: Vec::new(), tracks: HashMap::new(), written: HashMap::new(), n: 0, share: None }
     }
 
     fn id(&self, id: u64) -> Option<u64> {
@@ -696,7 +767,10 @@ impl Writer {
                 match &self.dir {
                     Some(dir) => {
                         let name = format!("{:03}_plugin.bin", self.n);
-                        std::fs::write(dir.join(&name), data)?;
+                        match &mut self.mem {
+                            Some(v) => v.push((name.clone(), data)),
+                            None => std::fs::write(dir.join(&name), data)?,
+                        }
                         self.states.push(name.clone());
                         Some(name)
                     }
@@ -730,11 +804,17 @@ fn hash(b: &[u8]) -> u64 {
     h.finish()
 }
 
-pub fn save(d: &DawState, path: &Path) -> Result<()> {
+/// Are all sounds of a session here?
+fn all_here(d: &DawState) -> Result<()> {
     if let Some(n) = d.collab.as_ref().map(|c| c.waiting(d)).filter(|n| *n > 0) {
         // (they would be saved as silence)
         anyhow::bail!("{n} sound{} of the session {} still on the way: save again in a moment", if n == 1 { "" } else { "s" }, if n == 1 { "is" } else { "are" });
     }
+    Ok(())
+}
+
+pub fn save(d: &DawState, path: &Path) -> Result<()> {
+    all_here(d)?;
     let dir = files_dir(path);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     // clear old generated files
@@ -865,6 +945,8 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
             slots,
         });
     }
+    // (where a sample was cut out of is nobody else's business)
+    let samples = p.samples.iter().map(|s| Ok(SampleFile { id: by_id.then_some(s.id), name: s.name.clone(), label: s.label.clone(), file: w.audio(&s.buf, &s.name)?, video: s.video.clone(), root: s.root, from: s.from.clone().filter(|_| !by_id) })).collect::<Result<Vec<_>>>()?;
     let master_fx = p.master_fx.iter().map(|s| w.plugin(s)).collect::<Result<Vec<_>>>()?;
     let mut video = p.video.clone();
     video.film.enter(None);
@@ -918,6 +1000,7 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
         behind,
         tempo_map: p.tempo_map.clone(),
         bin: p.bin.clone(),
+        samples,
         markers: p.markers.clone(),
         midi_map,
         session: p.session.clone(),
@@ -951,8 +1034,8 @@ fn parse(path: &Path) -> Result<ProjectFile> {
     let dir = files_dir(path);
     each_file(&mut f, &mut |p, _| {
         if let Place::Path(p) = p {
-            if let Some(here) = crate::collab::kept::beside(p).map(|rest| dir.join(rest)).filter(|h| crate::platform::is_project_file(h)) {
-                *p = here;
+            if let Some(h) = here(&dir, p) {
+                *p = h;
             }
         }
     });
@@ -991,10 +1074,24 @@ fn read(d: &mut DawState, path: &Path, append: bool, found: &Found) -> Result<Ve
         d.new_project();
         let old = std::mem::take(&mut d.project);
         d.bury_project(old);
-        let mut p = Project { bpm: f.bpm, beats_per_bar: f.beats_per_bar, master_volume: f.master_volume, loop_on: f.loop_on, loop_start: f.loop_start, loop_end: f.loop_end, metronome: f.metronome, ..Default::default() };
+        let mut p = Project { bpm: f.bpm, beats_per_bar: f.beats_per_bar, master_volume: level(f.master_volume), loop_on: f.loop_on, loop_start: f.loop_start, loop_end: f.loop_end, metronome: f.metronome, ..Default::default() };
         p.path = Some(path.to_path_buf());
         p.name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         d.project = p;
+        // samples first: clips and samplers that play one get that very sound
+        for s in &f.samples {
+            match own.file(&s.file).and_then(|f| DawState::load_audio(&f, sr).map_err(|e| anyhow!("{e}"))) {
+                Ok((buf, _)) => {
+                    audio_cache.insert(s.file.clone(), buf.clone());
+                    native_cache.insert(s.file.clone(), buf.clone());
+                    let id = d.project.new_id();
+                    let root = s.root.filter(|r| r.0 < 128 && r.1.is_finite());
+                    let from = s.from.clone().filter(|f| f.start.is_finite() && f.len.is_finite());
+                    d.project.samples.push(super::samples::Sample { id, name: s.name.clone(), label: s.label.clone(), buf, video: s.video.clone(), root, from });
+                }
+                Err(e) => warnings.push(format!("sample {}: {e}", s.name)),
+            }
+        }
     }
     // the file's tracks, in order
     let mut ids: Vec<u64> = Vec::new();
@@ -1008,7 +1105,7 @@ fn read(d: &mut DawState, path: &Path, append: bool, found: &Found) -> Result<Ve
         match d.load_plugin(&r) {
             Ok(mut slot) => {
                 slot.enabled = pf.enabled;
-                slot.mix = pf.mix;
+                slot.mix = share_of(pf.mix);
                 // (a track index until every track exists, mapped below)
                 slot.sidechain = pf.sidechain.map(|i| i as u64);
                 let mut restored = false;
@@ -1023,8 +1120,8 @@ fn read(d: &mut DawState, path: &Path, append: bool, found: &Found) -> Result<Ve
                         pl.set_param(i, *v);
                     }
                 }
-                if let (Some(b), false) = (&slot.builtin, found.paths.is_empty()) {
-                    if let Some((c, new)) = soundfont(pf, &|n| own.file(n)).and_then(|c| Some((c.clone(), found.paths.get(&c.path)?.clone()))) {
+                if let Some(b) = &slot.builtin {
+                    if let Some((c, new)) = soundfont(pf, &|n| own.file(n)).and_then(|c| Some((c.clone(), found.paths.get(&c.path).cloned().or_else(|| here(&dir, &c.path))?))) {
                         b.set_data(crate::plugins::builtin::sfplayer::Choice { path: new, ..c }.data());
                     }
                 }

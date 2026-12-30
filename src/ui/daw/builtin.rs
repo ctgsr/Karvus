@@ -16,7 +16,7 @@ use egui::{pos2, vec2, Color32, Pos2, Rect, RichText, Sense, Stroke, Ui};
 pub fn preset_bar(ui: &mut Ui, sh: &Shared, id: &str) {
     let key = ui.scope_id().with(("preset_name", id));
     let mut name: String = ui.data(|d| d.get_temp(key)).unwrap_or_default();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Preset").small().color(pal::text_dim()));
         let current: Option<String> = ui.data(|d| d.get_temp(key.with("cur")));
         egui::ComboBox::from_id_salt(key.with("combo")).width(170.0).selected_text(current.clone().unwrap_or("Choose…".into())).show_ui(ui, |ui| {

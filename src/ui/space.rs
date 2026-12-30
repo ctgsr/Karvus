@@ -573,7 +573,7 @@ pub fn outliner(d: &mut DawState, ui: &mut Ui, clip: u64) {
             i.paint(ui.painter(), Rect::from_min_size(r.min + vec2(16.0, 0.0), vec2(18.0, ROW)), 13.0, pal::accent());
             ui.painter().text(pos2(r.left() + 38.0, r.center().y), Align2::LEFT_CENTER, name, fid(12.0), pal::text());
             // (an object can be dropped here to belong to nothing)
-            if let (Tab::World, Some(p)) = (t, resp.dnd_release_payload::<u64>()) {
+            if let (Tab::World, Some(p)) = (t, crate::ui::widgets::dropped::<u64>(&resp)) {
                 s.nodes.iter_mut().filter(|n| n.id == *p).for_each(|n| n.parent = None);
             }
             if resp.hint(help).clicked() {
@@ -718,7 +718,7 @@ fn object_row(d: &mut DawState, ui: &mut Ui, s: &mut Space, i: usize, depth: usi
     if resp.dnd_hover_payload::<u64>().is_some_and(|p| *p != id) {
         ui.painter().rect_stroke(r, cr(3.0), Stroke::new(lw(1.5), pal::accent()), egui::StrokeKind::Inside);
     }
-    if let Some(p) = resp.dnd_release_payload::<u64>().filter(|p| **p != id) {
+    if let Some(p) = crate::ui::widgets::dropped::<u64>(&resp).filter(|p| **p != id) {
         if let Some(k) = s.nodes.iter().position(|n| n.id == *p) {
             let before = s.nodes[k].parent;
             s.nodes[k].parent = Some(id);

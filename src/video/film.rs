@@ -2557,7 +2557,7 @@ impl Builder<'_> {
                 let own = |sources: Vec<PathBuf>| {
                     let hi = c.media_len.unwrap_or(f64::MAX);
                     // backwards, the first frame shown is the one that ends where the part ends
-                    let ev = Event { start, end, index: 0, steps: [0, 0], key: 60, vel: 100, source: 0, src_start: c.src_first(t), rate: c.rate(), src_lo: 0.0, src_hi: hi, flip: (false, false), voice: 1, mods: None, fx: None, shade: Default::default() };
+                    let ev = Event { start, end, index: 0, steps: [0, 0], key: 60, vel: 100, source: 0, src_start: c.src_first(t), rate: c.rate(), src_lo: 0.0, src_hi: hi, flip: (false, false), own_flip: None, voice: 1, mods: None, fx: None, shade: Default::default() };
                     Layer { track: 0, fit: c.fit, end: NoteEnd::Hide, fx: Vec::new(), sources, events: Arc::new(vec![ev]), voices: Arc::new(vec![vec![0]]), hold_gap: 0.0 }
                 };
                 let pic = match &c.kind {

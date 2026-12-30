@@ -49,6 +49,8 @@ pub enum EditorLink {
     Clip(u64),
     /// (track, rack slot)
     Sampler(u64, u64),
+    /// A sample of the project bin: goes to every place that plays it.
+    Sample(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -260,6 +262,9 @@ pub struct App {
     pub models_moving: Option<(PathBuf, Arc<parking_lot::Mutex<Option<Result<usize, String>>>>)>,
     /// The Find sounds window.
     pub finder: ui::finder::FinderUi,
+    pub picker: ui::picker::Picker,
+    /// Which files of the bin have nothing to hear in them.
+    pub bin_silence: ui::daw::bin::Silence,
     /// The Import raw / ROM window.
     pub raw: ui::rawimport::RawUi,
     /// The project bin's Import… dialog while it is open.
@@ -423,6 +428,8 @@ impl App {
             models_change: None,
             models_moving: None,
             finder: Default::default(),
+            picker: Default::default(),
+            bin_silence: Default::default(),
             raw: Default::default(),
             bin_import: None,
         };
@@ -464,6 +471,12 @@ impl App {
             app.finder.open = true;
             if let Some(p) = std::env::var_os("KARVUS_FINDER") {
                 ui::finder::open_file(&mut app, PathBuf::from(p));
+            }
+        }
+        // ... with "Picker", Mark samples (on KARVUS_PICKER, a file)
+        if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("picker")).unwrap_or(false) {
+            if let Some(p) = std::env::var_os("KARVUS_PICKER") {
+                app.picker.show(PathBuf::from(p), None);
             }
         }
         // ... with "Raw", the Import raw / ROM window (on KARVUS_RAW, a file, and KARVUS_RAW2, a
@@ -515,7 +528,7 @@ impl App {
             }
         }
         if let Some(f) = file {
-            if ui::daw::is_project(&f) {
+            if ui::daw::is_project(&f) || ui::daw::archive::is_archive(&f) {
                 app.mode = Mode::Daw;
                 ui::daw::open_project_path(&mut app, &f);
                 // GUI checks: KARVUS_WINDOWS with "Film" opens the Video mode, its first clip selected
@@ -776,10 +789,20 @@ impl App {
         self.status = format!("Editing '{name}' from the DAW: use 'Send back to DAW' when done.");
     }
 
+    /// Edit a sample of the project bin: Send back changes it everywhere.
+    pub fn editor_open_sample(&mut self, id: u64) {
+        let Some(s) = self.daw.project.sample(id).cloned() else { return };
+        self.editor_open_buffer((*s.buf).clone(), &s.name, EditorLink::Sample(id), s.video);
+        if let Some((n, c)) = s.root {
+            (self.meta.root_note, self.meta.fine_cents) = (Some(n), c);
+        }
+    }
+
     pub fn link_label(&self) -> Option<String> {
         match self.editor_link? {
             EditorLink::Clip(c) => self.daw.project.clip(c).map(|(_, c)| format!("clip '{}'", c.name)),
             EditorLink::Sampler(t, _) => self.daw.project.track(t).map(|t| format!("sampler on '{}'", t.name)),
+            EditorLink::Sample(id) => self.daw.project.sample(id).map(|s| format!("sample '{}' everywhere it plays", s.name)),
         }
     }
 
@@ -787,7 +810,16 @@ impl App {
     pub fn send_back_to_daw(&mut self) {
         let Some(link) = self.editor_link else { return };
         let buf = self.buf.clone();
+        let mut places = None;
         match link {
+            EditorLink::Sample(id) => {
+                let root = self.meta.root_note.map(|n| (n, self.meta.fine_cents));
+                places = self.daw.change_sample(id, buf, root);
+                if places.is_none() {
+                    self.status = "The sample isn't in the project bin any more (or there is no sound left)".into();
+                    return;
+                }
+            }
             EditorLink::Clip(cid) => {
                 let sr = self.daw.engine.sample_rate();
                 let b = if buf.sample_rate != sr {
@@ -827,6 +859,7 @@ impl App {
             let target = match link {
                 EditorLink::Clip(c) => crate::daw::VideoTarget::Clip(c),
                 EditorLink::Sampler(t, s) => crate::daw::VideoTarget::Slot(t, s),
+                EditorLink::Sample(id) => crate::daw::VideoTarget::Sample(id),
             };
             self.daw.set_edited_video(target, src, self.video_map.clone(), self.buf.sample_rate);
         }
@@ -834,6 +867,9 @@ impl App {
         self.dirty = false;
         self.mode = Mode::Daw;
         self.status = if with_video { "Sent back to the DAW with the video".into() } else { "Sent back to the DAW".into() };
+        if let Some(n) = places {
+            self.daw.status = Some(format!("Changed the sample in {n} place{}", if n == 1 { "" } else { "s" }));
+        }
     }
 
     /// The part of the sample that goes to the DAW: the selection, else all of it (with its video map).
@@ -1684,6 +1720,7 @@ impl eframe::App for App {
             ui::daw::confirm_dialog(self, ui);
             ui::daw::recover_dialog(self, ui);
             ui::daw::relink::dialog(self, ui);
+            ui::daw::archive::window(self, ui);
             ui::tutorial::show(self, ui.ctx());
             ui::debug::times(ui);
             ui::theme::backdrop::finish(ui.ctx());

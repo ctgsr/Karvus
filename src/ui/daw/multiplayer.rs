@@ -676,7 +676,7 @@ fn drops(m: &mut MultiUi, c: &mut Live, ui: &mut Ui, all: egui::Rect) {
     if ready && r.dnd_hover_payload::<PathBuf>().is_some_and(|p| !c.is_shared(&p)) {
         ui.painter().rect_stroke(all, cr(6.0), egui::Stroke::new(lw(2.0), pal::accent()), egui::StrokeKind::Inside);
     }
-    files.extend(r.dnd_release_payload::<PathBuf>().filter(|p| !p.as_os_str().is_empty()).map(|p| (*p).clone()));
+    files.extend(crate::ui::widgets::dropped::<PathBuf>(&r).filter(|p| !p.as_os_str().is_empty()).map(|p| (*p).clone()));
     if !files.is_empty() {
         if let Err(e) = give(m, c, &files, ui.ctx()) {
             m.error = Some(format!("{e:#}"));

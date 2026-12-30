@@ -1,5 +1,6 @@
 //! DAW mode: transport, file browser, arrangement, piano roll, instrument & mixer panels.
 
+pub mod archive;
 pub mod arrange;
 pub mod audition;
 pub mod bin;
@@ -395,6 +396,10 @@ pub fn project_menu(app: &mut App, ui: &mut Ui) {
         if ui.button(crate::ui::shortcuts::with_key("Save project as…", crate::ui::shortcuts::Cmd::SaveAs)).clicked() {
             let _ = save_project(app, true);
         }
+        if ui.add_enabled(app.daw.archive.is_none(), egui::Button::new("Save as archive…")).hint("Pack a copy of the song into one .zip or .tar.gz file, with every sound, video, picture and SoundFont it uses, to send or keep. The open project stays where it is. Settings > General has the format").clicked() {
+            archive::save(app);
+            ui.close();
+        }
         snapshot_menu(app, ui);
         if ui.button("Clean up project…").hint("Files the saved project no longer uses, edited videos it doesn't point at, and caches: listed to tick before anything is deleted").clicked() {
             if app.daw.unsaved() && app.daw.project.path.is_some() {
@@ -482,7 +487,7 @@ pub fn menus(app: &mut App, ui: &mut Ui) {
         }
         let m = app.daw.clip_clipboard.len();
         if ui.add_enabled(m > 0, egui::Button::new(if m > 1 { crate::ui::shortcuts::with_key(&format!("Paste {m} clips"), crate::ui::shortcuts::Cmd::Paste) } else { crate::ui::shortcuts::with_key("Paste", crate::ui::shortcuts::Cmd::Paste).into() })).hint("At the playhead, on the selected track (Ctrl+V pastes where the pointer is)").clicked() {
-            app.daw.paste_clips(None);
+            app.daw.paste_clips();
             ui.close();
         }
         if ui.add_enabled(n > 0, egui::Button::new(crate::ui::shortcuts::with_key(&format!("Duplicate {what}"), crate::ui::shortcuts::Cmd::Duplicate))).clicked() {
@@ -744,8 +749,7 @@ pub fn shortcuts(app: &mut App, ui: &mut Ui) {
         if paste && app.daw.auto_ui.clipboard.is_some() {
             automation::paste(&mut app.daw, None);
         } else if paste {
-            let at = app.daw.arrange_hover;
-            app.daw.paste_clips(at);
+            app.daw.paste_clips();
         }
         if on(ui, Cmd::SelectAll) {
             app.daw.select_all_clips();
@@ -759,6 +763,12 @@ pub fn shortcuts(app: &mut App, ui: &mut Ui) {
             if on(ui, c) {
                 app.daw.pitch_clips(cents);
             }
+        }
+        if on(ui, Cmd::ClipReverse) {
+            app.daw.reverse_selected();
+        }
+        if on(ui, Cmd::ClipUnique) {
+            super::daw::clipshift::make_unique(&mut app.daw);
         }
     }
     let auto = automation::selected(&app.daw).filter(|_| !pr_focus);
@@ -1399,7 +1409,7 @@ pub fn save_project(app: &mut App, save_as: bool) -> bool {
 }
 
 fn open_project_dialog(app: &mut App) {
-    if let Some(p) = rfd::FileDialog::new().add_filter("Any project", &["karvus", "flp", "als", "dawproject", "json"]).add_filter("Karvus project", &["karvus"]).pick_file() {
+    if let Some(p) = rfd::FileDialog::new().add_filter("Any project", &["karvus", "zip", "tar.gz", "tgz", "flp", "als", "dawproject", "json"]).add_filter("Karvus project", &["karvus", "zip", "tar.gz", "tgz"]).pick_file() {
         open_project_path(app, &p);
     }
 }
@@ -1427,6 +1437,10 @@ pub fn poll_open(app: &mut App) {
 /// Open a .karvus project, or import one of another DAW (.flp, .als, .dawproject, XLETH's project.json) as a new
 /// project.
 pub fn open_project_path(app: &mut App, p: &std::path::Path) {
+    if archive::is_archive(p) {
+        archive::open(app, p);
+        return;
+    }
     if crate::daw::exchange::kind(p).is_some() {
         app.daw.exchange_open = Some(crate::daw::exchange::OpenJob::start(p, app.daw.engine.sample_rate()));
         return;

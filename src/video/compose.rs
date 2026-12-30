@@ -228,7 +228,7 @@ impl<'a> Placement<'a> {
 fn still_layer() -> &'static Layer {
     static L: std::sync::OnceLock<Layer> = std::sync::OnceLock::new();
     L.get_or_init(|| {
-        let ev = Event { start: -1e9, end: 1e9, index: 0, steps: [0, 0], key: 60, vel: 127, source: 0, src_start: 0.0, rate: 0.0, src_lo: 0.0, src_hi: 0.0, flip: (false, false), voice: 1, mods: None, fx: None, shade: Default::default() };
+        let ev = Event { start: -1e9, end: 1e9, index: 0, steps: [0, 0], key: 60, vel: 127, source: 0, src_start: 0.0, rate: 0.0, src_lo: 0.0, src_hi: 0.0, flip: (false, false), own_flip: None, voice: 1, mods: None, fx: None, shade: Default::default() };
         Layer { track: 0, fit: Fit::Stretch, end: super::model::NoteEnd::Hide, fx: vec![], sources: vec![], events: Arc::new(vec![ev]), voices: Arc::new(vec![vec![0]]), hold_gap: 0.0 }
     })
 }
@@ -2580,7 +2580,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn ev(start: f64, end: f64, key: u8) -> Event {
-        Event { start, end, index: 0, steps: [0, 0], key, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 1.0, flip: (false, false), voice: 1, mods: None, fx: None, shade: Default::default() }
+        Event { start, end, index: 0, steps: [0, 0], key, vel: 100, source: 0, src_start: 0.0, rate: 1.0, src_lo: 0.0, src_hi: 1.0, flip: (false, false), own_flip: None, voice: 1, mods: None, fx: None, shade: Default::default() }
     }
 
     /// A layer showing the file `name` (a solid colour in the tests) during `events`.

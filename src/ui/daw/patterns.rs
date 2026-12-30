@@ -211,7 +211,7 @@ mod tests {
         // paste in the arrangement keeps the link
         d.selected_clip = Some(c);
         d.copy_clips();
-        d.paste_clips(None);
+        d.paste_clips();
         let pasted = d.selected_clip.unwrap();
         assert_ne!(pasted, c);
         assert_eq!(d.project.clip(pasted).unwrap().1.pattern, d.project.clip(c).unwrap().1.pattern);

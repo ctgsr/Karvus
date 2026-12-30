@@ -902,6 +902,20 @@ mod tests {
         assert_eq!((muted(&d), audio(&d)[0].0), (vec![false], 4.0));
     }
 
+    /// Reversing a film clip's sound in the arrangement turns the film clip, picture and all.
+    #[test]
+    fn reversed_in_the_arrangement() {
+        let Some(f) = footage() else { return };
+        let mut d = DawState::new();
+        let id = d.film_edit(&[add(&f.0, 0.0)]).unwrap()[0][0];
+        let film = |d: &DawState| d.project.video.film.clips().find(|c| c.id == id).unwrap().clone();
+        let heard = film(&d).sound.unwrap().clip;
+        for back in [true, false] {
+            assert_eq!(d.reverse_clips(&[heard]), 1);
+            assert!(film(&d).reverse == back && !d.project.clip(heard).unwrap().1.shift().unwrap().back);
+        }
+    }
+
     #[test]
     fn sound_follows_the_picture() {
         let Some(f) = footage() else { return };

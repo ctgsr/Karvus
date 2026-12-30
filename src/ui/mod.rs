@@ -13,6 +13,7 @@ pub mod layout;
 pub mod debug;
 pub mod layouts;
 pub mod parts;
+pub mod picker;
 pub mod plugins;
 pub mod rawimport;
 pub mod improve;

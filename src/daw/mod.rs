@@ -40,6 +40,7 @@ pub mod render;
 pub mod retune;
 pub mod renderpool;
 pub mod sampler;
+pub mod samples;
 pub mod voicemod;
 pub mod voicing;
 
@@ -361,9 +362,8 @@ pub struct PianoRoll {
     pub clipboard: Vec<Note>,
     /// Release time of a note auditioned with the arrow keys.
     pub key_release_at: Option<f64>,
-    /// The pointer's beat in the clip, while it's over the grid (Ctrl+V pastes there).
-    pub hover_beat: Option<f64>,
-    /// The last note paste: (where it was asked for, where the next one goes).
+    /// The last note paste with the playhead outside the clip: (after which beat, where the next
+    /// one goes).
     pub last_paste: Option<(f64, f64)>,
     /// The note tool being tried (previewed live), if any.
     pub tool: Option<NoteTool>,
@@ -445,6 +445,8 @@ pub enum VideoTarget {
     /// (track, rack slot, sub-sampler from 1)
     Sub(u64, u64, usize),
     Clip(u64),
+    /// A sample of the bin, and all that plays it.
+    Sample(u64),
 }
 
 /// A video being cut to match a sample edited in the sample editor.
@@ -656,6 +658,9 @@ pub struct DawState {
     /// A project of another DAW being opened (by the app, which has the plugin list) or written.
     pub exchange_open: Option<exchange::OpenJob>,
     pub exchange_save: Option<exchange::write::SaveJob>,
+    /// The project being written as an archive, or one being unpacked (window: ui/daw/archive.rs).
+    pub archive: Option<crate::archive::Job<crate::ui::daw::archive::Done>>,
+    pub unpacking: bool,
     pub freeze: Option<FreezeJob>,
     pub bounce: Option<BounceJob>,
     /// The bounce menu's choices: where from, and make the source video only.
@@ -744,12 +749,10 @@ pub struct DawState {
     /// More selected clips (Shift+click, Ctrl+drag a box, Ctrl+A); `selected_clip` is the one
     /// the piano roll and menus act on.
     pub clip_sel: Vec<u64>,
-    /// Where the pointer is over the arrangement (beat, track), for pasting there.
-    pub arrange_hover: Option<(f64, Option<u64>)>,
     /// The arrangement scrolls so that this beat is in view.
     pub show_beat: Option<f64>,
-    /// The last paste: (where it was asked for, its track, where the next one goes).
-    pub last_paste: Option<(f64, Option<u64>, f64)>,
+    /// The track that was selected when clips were copied (another one since: they go there).
+    copied_with: Option<u64>,
     /// A Ctrl+drag box in the arrangement: (start, now, add to the selection).
     pub clip_box: Option<(egui::Pos2, egui::Pos2, bool)>,
     pub pattern_filter: String,
@@ -974,7 +977,6 @@ impl DawState {
                 sounding: None,
                 clipboard: Vec::new(),
                 key_release_at: None,
-                hover_beat: None,
                 last_paste: None,
                 tool: None,
                 tool_params: HashMap::new(),
@@ -992,6 +994,8 @@ impl DawState {
             export: None,
             exchange_open: None,
             exchange_save: None,
+            archive: None,
+            unpacking: false,
             freeze: None,
             bounce: None,
             bounce_opts: (BounceFrom::Inserts, true),
@@ -1043,9 +1047,8 @@ impl DawState {
             pattern_clipboard: None,
             clip_clipboard: Vec::new(),
             clip_sel: Vec::new(),
-            arrange_hover: None,
             show_beat: None,
-            last_paste: None,
+            copied_with: None,
             clip_box: None,
             pattern_filter: String::new(),
             pattern_rename: None,
@@ -1875,8 +1878,7 @@ impl DawState {
     pub fn make_unique(&mut self, clip: u64) {
         let names: Vec<String> = self.patterns().into_iter().map(|p| p.name).collect();
         let np = self.project.new_id();
-        if let Some((t, i)) = self.project.find_clip_mut(clip) {
-            let c = &mut t.clips[i];
+        if let Some(c) = self.project.clip_mut(clip) {
             if !c.is_midi() {
                 return;
             }
@@ -2095,7 +2097,7 @@ impl DawState {
             .collect();
         let (Some(top), Some(first)) = (rows.iter().map(|r| r.0).min(), rows.iter().map(|r| r.2.start).reduce(f64::min)) else { return 0 };
         self.clip_clipboard = rows.into_iter().map(|(r, track, clip)| ClipCopy { offset: clip.start - first, row: r - top, track, clip }).collect();
-        self.last_paste = None;
+        self.copied_with = self.selected_track;
         if let [c] = self.clip_clipboard.as_slice() {
             if c.clip.pattern != 0 {
                 self.pattern_clipboard = Some(c.clip.pattern);
@@ -2111,31 +2113,29 @@ impl DawState {
         }
     }
 
-    /// Ctrl+V: the copied clips at `at` (beat, track: where the pointer is) or at the
-    /// playhead on the selected track, keeping their spacing in time and across tracks.
-    /// Pasting again at the same spot puts the next copy right after the last. MIDI copies
+    /// Where things are pasted: the playhead, on the grid if there is one.
+    pub fn paste_beat(&self) -> f64 {
+        crate::ui::daw::snap_beat(self.position_beats().max(0.0), self.snap.max(0.0))
+    }
+
+    /// Ctrl+V: the copied clips at the playhead, keeping their spacing in time and across
+    /// tracks: on the tracks they come from, or from the selected one down if another was
+    /// selected since. The playhead moves to their end, so the next paste follows. MIDI copies
     /// stay linked to their patterns. Returns the new clips.
-    pub fn paste_clips(&mut self, at: Option<(f64, Option<u64>)>) -> Vec<u64> {
+    pub fn paste_clips(&mut self) -> Vec<u64> {
         let cb = self.clip_clipboard.clone();
         if cb.is_empty() {
             return Vec::new();
         }
-        let grid = if self.snap > 0.0 { self.snap } else { 1.0 };
-        let (asked, hint) = match at {
-            Some((b, t)) => (crate::ui::daw::snap_floor(b.max(0.0), grid), t),
-            None => (crate::ui::daw::snap_floor(self.position_beats(), grid), None),
-        };
-        let base_track = hint.or(self.selected_track);
-        let mut beat = asked;
-        if let Some((lb, lt, next)) = self.last_paste {
-            if (lb - asked).abs() < 1e-9 && lt == base_track {
-                beat = next;
-            }
+        let beat = self.paste_beat();
+        let mut span = cb.iter().map(|c| c.offset + c.clip.len).fold(0.0, f64::max);
+        if self.snap > 0.0 {
+            span = (span / self.snap - 1e-9).ceil().max(1.0) * self.snap;
         }
-        let span = cb.iter().map(|c| c.offset + c.clip.len).fold(0.0, f64::max);
-        let span = (span / grid - 1e-9).ceil().max(1.0) * grid;
-        // the top copied clip goes on the base track's row (else its own track's)
-        let base_row = base_track.and_then(|t| self.project.tracks.iter().position(|x| x.id == t)).or_else(|| self.project.tracks.iter().position(|x| x.id == cb[0].track)).unwrap_or(0);
+        // the top copied clip goes on this row
+        let row = |id: u64| self.project.tracks.iter().position(|x| x.id == id);
+        let chosen = self.selected_track.filter(|t| self.copied_with != Some(*t)).and_then(row);
+        let base_row = chosen.or_else(|| cb.iter().find(|c| c.row == 0).and_then(|c| row(c.track))).unwrap_or(0);
         self.push_undo();
         let mut new = Vec::new();
         for c in cb {
@@ -2158,12 +2158,22 @@ impl DawState {
                 t.clips.push(clip);
             }
         }
-        self.last_paste = Some((asked, base_track, beat + span));
         self.select_clips(new.clone());
         self.snap_dirty = true;
         // the playhead goes to the end of what was pasted, ready for the next one
         self.playhead_after(beat + span);
         new
+    }
+
+    /// How clips' pictures flip (None: as their tracks do).
+    pub fn set_clip_flip(&mut self, ids: &[u64], flip: Option<crate::video::model::FlipMode>) {
+        self.push_undo();
+        for id in ids {
+            if let Some(c) = self.project.clip_mut(*id) {
+                c.flip = flip;
+            }
+        }
+        self.invalidate_video();
     }
 
     /// After a paste or duplicate: the playhead moves to `beat` (the end of the new clips),
@@ -2923,14 +2933,15 @@ impl DawState {
         }
     }
 
-    /// Wait until every sampler is ready to play as it is set, for renders without a window
+    /// Wait until every sampler is ready to play as it is set and every video is cut, for renders
+    /// and saving without a window
     /// (which has them ready long before): a project just opened has none yet.
     pub fn settle(&mut self) {
         self.finish_clips();
         loop {
             self.update(false);
             let samplers = self.project.tracks.iter().flat_map(|t| &t.instruments).filter_map(|s| s.sampler());
-            if !samplers.flat_map(|s| (0..=s.subs.len()).filter_map(|i| s.unit(i))).any(|u| u.building.is_some()) {
+            if !samplers.flat_map(|s| (0..=s.subs.len()).filter_map(|i| s.unit(i))).any(|u| u.building.is_some()) && self.bakes.is_empty() {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -3342,7 +3353,10 @@ impl DawState {
     pub fn set_edited_video(&mut self, target: VideoTarget, src: PathBuf, map: crate::video::timemap::TimeMap, sr: u32) {
         use crate::video::timemap;
         self.bakes.retain(|b| b.target != target);
-        if map.is_identity(sr) {
+        // (a sample from the start of a film doesn't bring the whole film along: a session would
+        // send it to everyone)
+        let more = || matches!(target, VideoTarget::Sample(_)) && crate::video::media::probe(&src).is_ok_and(|i| i.duration > map.segs.iter().filter_map(|s| s.src).map(|s| s.1).fold(0.0, f64::max) + 0.5);
+        if map.is_identity(sr) && !more() {
             self.set_target_video(target, Some(src));
             return;
         }
@@ -3364,6 +3378,7 @@ impl DawState {
     pub fn set_target_video(&mut self, target: VideoTarget, video: Option<PathBuf>) {
         match target {
             VideoTarget::Slot(t, s) => self.set_slot_video(t, s, video),
+            VideoTarget::Sample(id) => self.set_sample_video(id, video),
             VideoTarget::Sub(t, s, sub) => {
                 let u = self.project.track_mut(t).and_then(|t| t.instruments.iter_mut().find(|i| i.id == s)).and_then(|i| i.sampler_mut()).and_then(|i| i.subs.get_mut(sub.wrapping_sub(1)));
                 if let Some(u) = u {
@@ -4822,18 +4837,31 @@ mod tests {
         assert_eq!(d.copy_clips(), 2);
         // (tracks: i1, Audio 1, i2, i3: the copied clips are two rows apart)
         let place = |d: &DawState, id: u64| (d.project.tracks.iter().find(|t| t.clips.iter().any(|c| c.id == id)).unwrap().id, d.project.clip(id).unwrap().1.start);
-        // the pointer at beat 8 on track Two: the top clip lands there, the other two rows
-        // below (Three is only one below, so that one goes back to its own track)
-        let new = d.paste_clips(Some((8.3, Some(i2))));
-        assert_eq!((place(&d, new[0]), place(&d, new[1])), ((i2, 8.0), (i2, 10.0)));
-        // on the first track the rows line up as copied
-        let new = d.paste_clips(Some((16.0, Some(i1))));
+        // at the playhead (on the grid), wherever the pointer is, on the tracks they come from
+        d.snap = 1.0;
+        d.seek_beat(16.2);
+        let new = d.paste_clips();
         assert_eq!((place(&d, new[0]), place(&d, new[1])), ((i1, 16.0), (i2, 18.0)));
         assert_eq!(d.selected_clips().len(), 2);
-        let _ = i3;
-        // again at the same spot: after the last paste (4 beats long)
-        let again = d.paste_clips(Some((16.0, Some(i1))));
+        // again: the playhead went to the end of those (4 beats long)
+        let again = d.paste_clips();
         assert_eq!(place(&d, again[0]), (i1, 20.0));
+        // back to the same place: there, not after them
+        d.seek_beat(16.0);
+        let same = d.paste_clips();
+        assert_eq!(place(&d, same[0]), (i1, 16.0));
+        // another track chosen since: the top clip lands there, the other two rows below (Three
+        // is only one below, so that one goes back to its own track)
+        d.selected_track = Some(i2);
+        d.seek_beat(8.0);
+        let new = d.paste_clips();
+        assert_eq!((place(&d, new[0]), place(&d, new[1])), ((i2, 8.0), (i2, 10.0)));
+        let _ = i3;
+        // without a grid: exactly there
+        d.snap = 0.0;
+        d.seek_beat(30.3);
+        let new = d.paste_clips();
+        assert!((place(&d, new[0]).1 - 30.3).abs() < 1e-3);
         // copies of patterns stay linked
         assert_eq!(d.project.clip(again[0]).unwrap().1.pattern, d.project.clip(a).unwrap().1.pattern);
         // duplicate the selection: right after it
@@ -5552,7 +5580,8 @@ mod tests {
         // paste at 40: playhead after it
         d.select_clips(vec![c2]);
         d.copy_clips();
-        d.paste_clips(Some((40.0, Some(a))));
+        d.seek_beat(40.0);
+        d.paste_clips();
         let len = d.project.clip(c2).unwrap().1.len;
         assert!((d.position_beats() - (40.0 + len)).abs() < 1e-3, "{}", d.position_beats());
     }

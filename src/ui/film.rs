@@ -277,7 +277,7 @@ fn page(app: &mut App, ui: &mut Ui) {
     super::daw::cleanup_window(app, ui);
     // files dropped from outside go in at the playhead (or where they fall on the timeline)
     let files: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
-    if let Some(p) = files.iter().find(|p| super::daw::is_project(p)) {
+    if let Some(p) = files.iter().find(|p| super::daw::is_project(p) || super::daw::archive::is_archive(p)) {
         super::daw::replace_project(app, Pending::Open(p.clone()));
     } else if !files.is_empty() {
         let at = app.daw.position_beats();
@@ -1625,6 +1625,9 @@ fn clip_menu(d: &mut DawState, ui: &mut Ui, c: &FilmClip, beat: f64) {
     act(ui, "Delete", vec![Op::Delete { clips: sel.clone(), ripple: false }]);
     act(ui, "Ripple delete", vec![Op::Delete { clips: sel.clone(), ripple: true }]);
     act(ui, if c.enabled { "Turn off" } else { "Turn on" }, sel.iter().map(|id| Op::Set { clip: *id, set: Patch { enabled: Some(!c.enabled), ..Default::default() } }).collect());
+    for (name, set) in [("Flip left/right", Patch { flip_h: Some(!c.flip_h), ..Default::default() }), ("Flip up/down", Patch { flip_v: Some(!c.flip_v), ..Default::default() })] {
+        act(ui, name, sel.iter().map(|id| Op::Set { clip: *id, set: set.clone() }).collect());
+    }
     if c.media_len.is_some() {
         act(ui, if c.reverse { "Play forwards" } else { "Play backwards" }, vec![Op::Speed { clip: c.id, speed: None, reverse: Some(!c.reverse), ripple: false }]);
         ui.menu_button("Speed", |ui| {
@@ -1901,7 +1904,7 @@ fn drop_media(d: &mut DawState, ui: &Ui, resp: &egui::Response, v: &View, p: &eg
             }
         }
     }
-    if let Some(f) = resp.dnd_release_payload::<FxDrag>() {
+    if let Some(f) = crate::ui::widgets::dropped::<FxDrag>(&resp) {
         match hit(d, v, at) {
             Some((id, _, _)) => add_effect(d, &[id], &f),
             None => {
@@ -1910,7 +1913,7 @@ fn drop_media(d: &mut DawState, ui: &Ui, resp: &egui::Response, v: &View, p: &eg
             }
         }
     }
-    if let Some(f) = resp.dnd_release_payload::<PathBuf>() {
+    if let Some(f) = crate::ui::widgets::dropped::<PathBuf>(&resp) {
         let insert = ui.input(|i| i.modifiers.command);
         add_files(d, &[f.to_path_buf()], track, beat, insert);
     }

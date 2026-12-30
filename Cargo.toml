@@ -26,6 +26,8 @@ miniz_oxide = "0.9.1"
 flate2 = "1"
 roxmltree = "0.21"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+# .tar.gz archives of projects and sounds
+tar = { version = "0.4", default-features = false }
 parking_lot = "0.13.0"
 realfft = "3.5.1"
 raw-window-handle = "0.6.2"

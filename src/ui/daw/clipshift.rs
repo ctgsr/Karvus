@@ -4,6 +4,7 @@ use crate::daw::clipshift::{Engine, MOST_CENTS, STRETCH};
 use crate::daw::project::{Clip, ClipData};
 use crate::daw::tempo::Tempo;
 use crate::daw::DawState;
+use crate::video::model::FlipMode;
 use crate::ui::theme::*;
 use crate::ui::HintExt;
 use egui::{RichText, Ui};
@@ -82,13 +83,85 @@ pub fn section(d: &mut DawState, ui: &mut Ui, cid: u64) {
         if !film && ui.button("Fit to beats").hint("Stretch to the nearest whole number of beats").clicked() {
             fit_to_beats(d, &ids);
         }
-        if ui.add_enabled(!now.is_plain(), egui::Button::new("Reset")).hint("The sound's own pitch and length").clicked() {
+        if ui.selectable_label(now.back, "Reverse").hint(crate::ui::shortcuts::with_key("Play the same part backwards, with its picture", crate::ui::shortcuts::Cmd::ClipReverse)).clicked() {
+            d.reverse_clips(&ids);
+        }
+        if ui.add_enabled(!now.in_tune(), egui::Button::new("Reset")).hint("The sound's own pitch and length").clicked() {
             reset(d, &ids);
         }
     });
     if film {
         ui.label(dim("This sound belongs to a clip of the Video mode: its speed is set there."));
     }
+}
+
+/// The ways a clip can flip, "As the track" first (None: it has no picture).
+fn flips(d: &DawState, cid: u64) -> Option<(Option<FlipMode>, Vec<(Option<FlipMode>, String)>)> {
+    let (t, c) = d.project.clip(cid)?;
+    if matches!(&c.data, ClipData::Audio(a) if a.video.is_none()) {
+        return None;
+    }
+    let own = FlipMode::for_clip(c.is_midi()).iter().map(|f| (Some(*f), if *f == FlipMode::Off { "Not flipped".to_string() } else { f.label().to_string() }));
+    Some((c.flip, std::iter::once((None, format!("As the track ({})", t.video.flip.label()))).chain(own).collect()))
+}
+
+/// A clip's flip in its right-click menu, for all of `ids`.
+pub fn flip_menu(d: &mut DawState, ids: &[u64], cid: u64, ui: &mut Ui) {
+    let Some((now, all)) = flips(d, cid) else { return };
+    ui.menu_button("Flip picture", |ui| {
+        for (f, name) in all {
+            if ui.selectable_label(now == f, name).clicked() {
+                d.set_clip_flip(ids, f);
+                ui.close();
+            }
+        }
+    });
+}
+
+/// The same in the inspector.
+pub fn flip_row(d: &mut DawState, ui: &mut Ui, cid: u64) {
+    let Some((now, all)) = flips(d, cid) else { return };
+    let name = all.iter().find(|x| x.0 == now).map_or("", |x| x.1.as_str());
+    let mut to = now;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Flip").small().color(pal::text_dim())).hint("How this clip's picture is flipped. The track's own setting is in the Video panel");
+        egui::ComboBox::from_id_salt(("clip_flip", cid)).selected_text(name).width((ui.available_width() - 8.0).clamp(80.0, 220.0)).truncate().show_ui(ui, |ui| {
+            for (f, name) in &all {
+                ui.selectable_value(&mut to, *f, name);
+            }
+        });
+    });
+    if to != now {
+        let ids = d.selected_clips();
+        d.set_clip_flip(if ids.contains(&cid) { &ids } else { std::slice::from_ref(&cid) }, to);
+    }
+}
+
+/// Unlink the selected clips from the other places that play their sample or pattern.
+pub fn make_unique(d: &mut DawState) {
+    let ids = d.selected_clips();
+    match d.selected_clip.or(ids.first().copied()) {
+        Some(main) => drop(d.make_clips_unique(&ids, main)),
+        None => d.status = Some("Select a clip to make unique".into()),
+    }
+}
+
+/// For a clip's menu: reverse it (audio), and make it unique. True once one was chosen.
+pub fn menu(d: &mut DawState, ids: &[u64], cid: u64, ui: &mut Ui) -> bool {
+    use crate::ui::shortcuts::{with_key, Cmd};
+    let Some(c) = d.project.clip(cid).map(|c| c.1) else { return false };
+    let (midi, back) = (c.is_midi(), c.shift().is_some_and(|s| s.back));
+    if !midi && ui.button(with_key(if back { "Play forwards" } else { "Reverse" }, Cmd::ClipReverse)).hint("Play the same part of the sound backwards, with its picture. The sample itself stays as it is.").clicked() {
+        d.reverse_clips(ids);
+        return true;
+    }
+    let n = d.linked_places(cid);
+    let what = if midi { "Unlink it from the other copies of its pattern: changes stay with it" } else { "Give it a sample of its own in the bin: changes no longer reach it from the other places, nor the other way" };
+    if n > 0 && ui.button(with_key(&format!("Make unique (unlink from {n} place{})", if n == 1 { "" } else { "s" }), Cmd::ClipUnique)).hint(what).clicked() {
+        d.make_clips_unique(ids, cid);
+        return true;
+    }
+    false
 }
 
 pub fn reset(d: &mut DawState, ids: &[u64]) {
@@ -192,6 +265,9 @@ mod tests {
         assert!((c.len - 4.0).abs() < 1e-9 && (c.shift().unwrap().stretch - 4.0 / 3.6).abs() < 1e-9);
         click(&mut d, "Keep formants");
         assert!(d.project.clip(id).unwrap().1.shift().unwrap().formants);
+        click(&mut d, "Reverse");
+        assert!(d.project.clip(id).unwrap().1.shift().unwrap().back);
+        click(&mut d, "Reverse");
         click(&mut d, "Reset");
         let c = d.project.clip(id).unwrap().1;
         assert!((c.len - 3.6).abs() < 1e-9 && c.shift().unwrap().is_plain());

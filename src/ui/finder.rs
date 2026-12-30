@@ -4,7 +4,8 @@
 
 use crate::ui::HintExt as _;
 use crate::app::App;
-use crate::audio::AudioBuf;
+use crate::archive::{Job, Out, Progress};
+use crate::audio::{AudioBuf, SampleMeta, WavFormat};
 use crate::daw::project::TrackKind;
 use crate::daw::{DawState, VideoTarget, Win};
 use crate::finder::{self, Cand, Detect, Filter, Pick, Role, Scan, ScanJob};
@@ -52,6 +53,8 @@ pub struct Found {
     pub fade_in_ms: f32,
     pub fade_out_ms: f32,
     pub normalize: bool,
+    /// Its category in the project bin.
+    pub label: &'static str,
 }
 
 pub struct FinderUi {
@@ -73,7 +76,7 @@ pub struct FinderUi {
     thumb_rx: Option<Receiver<(u64, Option<crate::video::media::Image>)>>,
     /// Cut sounds (by start and length in ms), for previews.
     cuts: HashMap<(u64, u64), Arc<AudioBuf>>,
-    export: Option<Receiver<Result<usize, String>>>,
+    export: Option<Job<usize>>,
     /// Scan generation (thumbnails and picks belong to one scan).
     generation: usize,
 }
@@ -131,7 +134,7 @@ impl Found {
             (None, Some((k, _))) => conv.midi_to_name(k as i32),
             (None, None) => "sound".into(),
         };
-        Found { path: scan.path.clone(), start, dur, name: format!("{what} {}", finder::clock(c.t)), root, video: scan.has_video, fade_in_ms: f.pre_ms.clamp(0.5, 4.0), fade_out_ms: f.tail_ms, normalize: f.normalize }
+        Found { path: scan.path.clone(), start, dur, name: format!("{what} {}", finder::clock(c.t)), root, video: scan.has_video, fade_in_ms: f.pre_ms.clamp(0.5, 4.0), fade_out_ms: f.tail_ms, normalize: f.normalize, label: role.map_or("", bin_label) }
     }
 
     fn key(&self) -> (u64, u64) {
@@ -149,6 +152,113 @@ impl Found {
     fn map(&self, len: usize, sr: u32) -> TimeMap {
         TimeMap { segs: vec![Seg { len, src: Some((self.start, self.start + len as f64 / sr.max(1) as f64)) }] }
     }
+}
+
+/// The bin's category for a kind of sound.
+fn bin_label(r: Role) -> &'static str {
+    match r {
+        Role::Kick => "Kick",
+        Role::Snare | Role::Clap => "Snare",
+        Role::Hat => "Hi-hat",
+        Role::Cymbal => "Crash",
+        r if r.tonal() => "Pitch",
+        r => r.label(),
+    }
+}
+
+/// Keep the sound as a sample in the project bin, under its category.
+pub fn to_bin(d: &mut DawState, s: &Found) -> anyhow::Result<u64> {
+    let buf = s.cut()?;
+    let (sr, len) = (buf.sample_rate, buf.len());
+    let from = crate::daw::samples::Source { path: s.path.clone(), start: s.start, len: s.dur };
+    let id = d.add_sample(crate::daw::samples::NewSample { label: s.label.into(), name: s.name.clone(), buf: Arc::new(buf), root: s.root, from: Some(from) });
+    if s.video {
+        d.set_edited_video(VideoTarget::Sample(id), s.path.clone(), s.map(len, sr), sr);
+    }
+    d.status = Some(format!("Added {} to the project bin", s.name));
+    Ok(id)
+}
+
+/// Where downloaded sounds go.
+pub enum To {
+    File(PathBuf),
+    /// A file for each, beside what is there.
+    Folder(PathBuf),
+    /// One .zip or .tar.gz.
+    Archive(PathBuf),
+}
+
+impl To {
+    pub fn path(&self) -> &std::path::Path {
+        let (To::File(p) | To::Folder(p) | To::Archive(p)) = self;
+        p
+    }
+}
+
+/// A sound's name (it has a time in it) as one of a file.
+fn file_name(name: &str) -> String {
+    crate::collab::blobs::safe_stem(&name.replace([':', '/', '\\'], "-").replace('#', "s"), "sound")
+}
+
+/// Cut the sounds and write them as WAVs with their root notes. Says how many. `video`: beside
+/// each one from a video an .mp4 of the same name, its picture and sound.
+pub fn download(list: &[Found], to: &To, video: bool, p: &Progress) -> anyhow::Result<usize> {
+    p.expect(list.len() as u64);
+    let meta = |s: &Found| SampleMeta { root_note: s.root.map(|r| r.0), fine_cents: s.root.map(|r| r.1).unwrap_or(0.0), loop_points: None };
+    let digits = list.len().to_string().len().max(3);
+    let named = |i: usize, s: &Found| format!("{:0digits$} {}.wav", i + 1, file_name(&s.name));
+    let mut out = match to {
+        To::Archive(a) => Some(Out::create(a, p)?),
+        _ => None,
+    };
+    let top = to.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let top = crate::collab::blobs::safe_stem(top.trim_end_matches(".zip").trim_end_matches(".tgz").trim_end_matches(".tar.gz"), "Sounds");
+    for (i, s) in list.iter().enumerate() {
+        p.step(0)?;
+        let b = s.cut()?;
+        // (made first: a sound whose video can't be cut isn't half downloaded)
+        let mp4 = match video && s.video {
+            true => {
+                let f = crate::video::TempFile::new("karvus_download", "mp4")?;
+                crate::video::timemap::bake_with_sound(&s.path, &s.map(b.len(), b.sample_rate), &b, &f.0)?;
+                p.step(0)?;
+                Some(f)
+            }
+            false => None,
+        };
+        let wav = match (&mut out, to) {
+            (Some(o), _) => {
+                let name = format!("{top}/{}", named(i, s));
+                o.wav(&name, &b, WavFormat::Pcm24, &meta(s), false)?;
+                if let Some(f) = &mp4 {
+                    o.file_uncounted(&format!("{}.mp4", name.trim_end_matches(".wav")), &f.0)?;
+                }
+                None
+            }
+            (_, To::Folder(d)) => Some(crate::archive::free(d, &named(i, s))),
+            _ => Some(to.path().to_path_buf()),
+        };
+        if let Some(wav) = wav {
+            crate::audio::save_wav(&wav, &b, WavFormat::Pcm24, &meta(s))?;
+            if let Some(f) = &mp4 {
+                // (nobody was asked about this name: what has it already stays)
+                let stem = wav.file_stem().unwrap_or_default().to_string_lossy();
+                let to = crate::archive::free(wav.parent().unwrap_or(std::path::Path::new(".")), &format!("{stem}.mp4"));
+                let copied = std::fs::File::create_new(&to).and_then(|mut o| std::io::copy(&mut std::fs::File::open(&f.0)?, &mut o));
+                if let Err(e) = copied {
+                    if e.kind() != std::io::ErrorKind::AlreadyExists {
+                        let _ = std::fs::remove_file(&to);
+                    }
+                    return Err(anyhow::Error::new(e).context(format!("writing {}", to.display())));
+                }
+            }
+        }
+        p.step(1)?;
+    }
+    if let Some(o) = out {
+        o.finish()?;
+    }
+    Ok(list.len())
 }
 
 /// Load the sound into the sampler of `track` (an instrument track).
@@ -291,11 +401,15 @@ fn poll(app: &mut App, ctx: &egui::Context) {
         }
     }
     if let Some(rx) = &f.export {
-        if let Ok(r) = rx.try_recv() {
+        if let Some(r) = rx.poll() {
+            ctx.request_repaint();
+            let to = rx.path.display().to_string();
             f.export = None;
             match r {
-                Ok(n) => app.daw.status = Some(format!("Exported {n} sounds")),
-                Err(e) => f.error = Some(e),
+                Ok(1) => app.daw.status = Some(format!("Downloaded a sound to {to}")),
+                Ok(n) => app.daw.status = Some(format!("Downloaded {n} sounds to {to}")),
+                Err(e) if e.root_cause().to_string() == "cancelled" => {}
+                Err(e) => f.error = Some(format!("Download failed: {e:#}")),
             }
         }
     }
@@ -593,7 +707,7 @@ fn results(app: &mut App, ui: &mut Ui) {
     let rows = rows(f, &scan, &filter);
     let (samplers, selected) = (sampler_spots(&app.daw), selected_sampler(&app.daw));
     let mut to: Option<(Found, SamplerTo)> = None;
-    let mut export = None;
+    let mut export: Option<(Vec<Found>, To)> = None;
     let conv0 = app.convention;
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{} sounds", rows.len())).small().color(pal::text_dim()));
@@ -604,44 +718,41 @@ fn results(app: &mut App, ui: &mut Ui) {
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if f.export.is_some() {
-                ui.spinner();
-            } else if ui.add_enabled(!rows.is_empty(), egui::Button::new("Export…")).hint("Save these sounds as WAV files in a folder (pitched ones with their root note)").clicked() {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    let list: Vec<(String, Found)> = rows
-                        .iter()
-                        .enumerate()
-                        .map(|(n, (i, _, role))| {
-                            let s = Found::of(&scan, &scan.cands[*i], *role, &filter, conv0);
-                            let file = format!("{:03} {}.wav", n + 1, s.name.replace([':', '/', '\\'], "-"));
-                            (file, s)
-                        })
-                        .collect();
-                    let (tx, rx) = channel();
-                    std::thread::spawn(move || {
-                        let mut n = 0;
-                        let r = (|| {
-                            for (file, s) in list {
-                                let b = s.cut().map_err(|e| format!("{e:#}"))?;
-                                let meta = crate::audio::SampleMeta { root_note: s.root.map(|r| r.0), fine_cents: s.root.map(|r| r.1).unwrap_or(0.0), loop_points: None };
-                                crate::audio::save_wav(&dir.join(file), &b, crate::audio::WavFormat::Pcm24, &meta).map_err(|e| format!("{e:#}"))?;
-                                n += 1;
-                            }
-                            Ok(n)
-                        })();
-                        let _ = tx.send(r);
-                    });
-                    export = Some(rx);
+            if let Some(j) = &f.export {
+                if ui.button("Cancel").clicked() {
+                    j.progress.cancel();
                 }
+                ui.add(egui::ProgressBar::new(j.progress.fraction()).desired_width(120.0).show_percentage());
+                return;
+            }
+            let all = || -> Vec<Found> { rows.iter().map(|(i, _, role)| Found::of(&scan, &scan.cands[*i], *role, &filter, conv0)).collect() };
+            ui.add_enabled_ui(!rows.is_empty(), |ui| {
+                let m = ui.menu_button("Download all", |ui| {
+                    if ui.button("To a folder…").hint("A WAV file for each sound listed").clicked() {
+                        ui.close();
+                        if let Some(dir) = rfd::FileDialog::new().set_title("Folder for the sounds").pick_folder() {
+                            export = Some((all(), To::Folder(dir)));
+                        }
+                    }
+                    if ui.button("Compressed…").hint("All the sounds listed in one .zip or .tar.gz file (Settings > General has the format)").clicked() {
+                        ui.close();
+                        let stem = scan.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                        if let Some(p) = crate::archive::ask("Download the sounds", &format!("{} sounds", crate::collab::blobs::safe_stem(&stem, "Found"))) {
+                            export = Some((all(), To::Archive(p)));
+                        }
+                    }
+                });
+                m.response.hint("Save the sounds listed here as WAV files (pitched ones with their root note), in a folder or as one compressed file");
+            });
+            if scan.has_video {
+                ui.checkbox(&mut app.prefs.finder_video, "With video").hint("Downloads also save the video of each sound: an .mp4 with picture and sound beside its WAV");
             }
         });
     });
-    if export.is_some() {
-        f.export = export;
-    }
     ui.separator();
     let conv = app.convention;
-    let mut action: Option<(Found, u8)> = None; // 0 play, 1 sampler, 2 clip, 3 editor
+    let with_video = scan.has_video && app.prefs.finder_video;
+    let mut action: Option<(Found, u8)> = None; // 0 play, 1 bin, 2 clip, 3 editor, 4 download
     egui::ScrollArea::vertical().id_salt("finder_rows").auto_shrink([false, false]).show_rows(ui, ROW_H, rows.len(), |ui, range| {
         for &(i, pick, role) in &rows[range] {
             let c = &scan.cands[i];
@@ -650,8 +761,11 @@ fn results(app: &mut App, ui: &mut Ui) {
                 ui.set_height(ROW_H - 4.0);
                 // the thumbnail and the description can be dragged onto the arrangement
                 let id = ui.scope_id().with(("finder_row", i));
+                // (the buttons need their room)
+                let room = (ui.available_width() - ts(336.0)).max(120.0);
                 let r = ui
                     .dnd_drag_source(id, s.clone(), |ui| {
+                        ui.set_max_width(room);
                         ui.horizontal(|ui| {
                             let (rect, _) = ui.allocate_exact_size(egui::vec2(THUMB.0 as f32, THUMB.1 as f32), egui::Sense::hover());
                             ui.painter().rect_filled(rect, cr(3.0), pal::bg_deep());
@@ -678,7 +792,7 @@ fn results(app: &mut App, ui: &mut Ui) {
                                 if let Some(p) = pick {
                                     info += &format!("  ·  score {:.2}", p.score);
                                 }
-                                ui.label(RichText::new(info).small().color(pal::text_dim()));
+                                ui.add(egui::Label::new(RichText::new(info).small().color(pal::text_dim())).truncate());
                             });
                         });
                     })
@@ -691,6 +805,9 @@ fn results(app: &mut App, ui: &mut Ui) {
                     if ui.small_button("Clip").hint("Put it on an audio track at the playhead").clicked() {
                         action = Some((s.clone(), 2));
                     }
+                    if ui.small_button("Bin").hint("Keep it in the project bin, under its category: what plays it from there can be changed all at once").clicked() {
+                        action = Some((s.clone(), 1));
+                    }
                     let m = ui.menu_button(RichText::new("Sampler").small(), |ui| {
                         if let Some(t) = sampler_menu(ui, &samplers, selected) {
                             to = Some((s.clone(), t));
@@ -698,6 +815,9 @@ fn results(app: &mut App, ui: &mut Ui) {
                         }
                     });
                     m.response.hint("Load it into a sampler or sub-sampler, or a new track, tuned to its note");
+                    if ui.add_enabled(app.finder.export.is_none(), egui::Button::new("Download").small()).hint(if with_video { "Save it as a WAV file, and its video beside it as an .mp4" } else { "Save it as a WAV file" }).clicked() {
+                        action = Some((s.clone(), 4));
+                    }
                     if ui.button("Play").clicked() {
                         action = Some((s.clone(), 0));
                     }
@@ -712,13 +832,29 @@ fn results(app: &mut App, ui: &mut Ui) {
     if let Some((s, what)) = action {
         let r = match what {
             0 => preview(app, &s),
+            1 => to_bin(&mut app.daw, &s).map(|_| ()),
             2 => {
                 let (track, beat) = app.daw.clip_drop_spot();
                 to_clip(app, &s, track, beat)
             }
+            4 => {
+                let name = format!("{}.wav", file_name(&s.name));
+                if let Some(mut p) = rfd::FileDialog::new().set_title("Download the sound").add_filter("WAV", &["wav"]).set_file_name(name).save_file() {
+                    if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
+                        p = crate::archive::free(p.parent().unwrap_or(std::path::Path::new(".")), &format!("{}.wav", p.file_name().unwrap_or_default().to_string_lossy()));
+                    }
+                    export = Some((vec![s], To::File(p)));
+                }
+                Ok(())
+            }
             _ => to_editor(app, &s),
         };
         app.finder.error = r.err().map(|e| format!("{e:#}"));
+    }
+    if let Some((list, to)) = export {
+        app.finder.error = None;
+        let at = to.path().to_path_buf();
+        app.finder.export = Some(Job::start(&at, move |p| download(&list, &to, with_video, p)));
     }
 }
 
@@ -743,11 +879,96 @@ fn preview(app: &mut App, s: &Found) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    /// One sound, all in a folder (beside what is there), all in an archive; a source that is
+    /// gone leaves no archive.
+    #[test]
+    fn sounds_are_downloaded() {
+        let d = std::env::temp_dir().join(format!("karvus_download_{}", std::process::id()));
+        std::fs::create_dir_all(d.join("all")).unwrap();
+        let src = d.join("film.wav");
+        crate::audio::save_wav(&src, &AudioBuf::from_channels(vec![(0..44_100).map(|i| (i as f32 * 0.05).sin() * 0.5).collect()], 44_100), WavFormat::Float32, &Default::default()).unwrap();
+        let found = |name: &str, start: f64, root| Found { path: src.clone(), start, dur: 0.2, name: name.into(), root, video: false, fade_in_ms: 1.0, fade_out_ms: 1.0, normalize: false, label: "" };
+        let list = [found("kick 0:01.5", 0.1, None), found("pluck F#4 0:02", 0.5, Some((64, 10.0)))];
+        let p = Progress::default();
+        assert_eq!(download(&list[1..], &To::File(d.join("one.wav")), true, &p).unwrap(), 1);
+        let (b, m) = crate::audio::load_file(&d.join("one.wav")).unwrap();
+        assert!((b.duration_secs() - 0.2).abs() < 0.01 && m.root_note == Some(64) && p.fraction() == 1.0);
+        let names = |d: &std::path::Path| {
+            let mut v: Vec<_> = std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+            v.sort();
+            v
+        };
+        let both = ["001 kick 0-01.5.wav", "002 pluck Fs4 0-02.wav"];
+        download(&list, &To::Folder(d.join("all")), true, &Progress::default()).unwrap();
+        assert_eq!(names(&d.join("all")), both);
+        download(&list, &To::Folder(d.join("all")), true, &Progress::default()).unwrap();
+        assert_eq!(names(&d.join("all")).len(), 4, "nothing is written over");
+        for a in ["Film sounds.zip", "Film sounds.tar.gz"] {
+            download(&list, &To::Archive(d.join(a)), true, &Progress::default()).unwrap();
+            let got = crate::archive::unpack(&d.join(a), &d, &Progress::default()).unwrap();
+            assert!(got.ends_with("Film sounds"), "{got:?}");
+            assert_eq!(names(&got), both);
+            assert_eq!(crate::audio::load_file(&got.join(both[1])).unwrap().1.root_note, Some(64));
+            std::fs::remove_dir_all(got).unwrap();
+        }
+        let gone = [found("a", 0.0, None), Found { path: d.join("none.wav"), ..found("b", 0.0, None) }];
+        assert!(download(&gone, &To::Archive(d.join("bad.zip")), true, &Progress::default()).is_err());
+        assert!(!names(&d).iter().any(|n| n.starts_with("bad") || n.ends_with(".part")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The video of a sound comes along when it is asked for: its part of the picture, with the
+    /// sound, under the same name; one that has the name already stays.
+    #[test]
+    fn videos_are_downloaded_too() {
+        let d = std::env::temp_dir().join(format!("karvus_download_video_{}", std::process::id()));
+        std::fs::create_dir_all(d.join("all")).unwrap();
+        let src = d.join("film.mp4");
+        // red for a second, then blue
+        let ok = std::process::Command::new(crate::video::tool("ffmpeg"))
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=160x90:d=1:r=30", "-f", "lavfi", "-i", "color=c=blue:s=160x90:d=1:r=30", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-filter_complex", "[0][1]concat=n=2:v=1[v]", "-map", "[v]", "-map", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let found = |name: &str, start: f64| Found { path: src.clone(), start, dur: 0.4, name: name.into(), root: None, video: true, fade_in_ms: 1.0, fade_out_ms: 1.0, normalize: false, label: "" };
+        let list = [found("a", 0.3), found("b", 1.3)];
+        let names = |d: &std::path::Path| {
+            let mut v: Vec<_> = std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+            v.sort();
+            v
+        };
+        let blue = |p: &std::path::Path| {
+            let i = crate::video::media::probe(p).unwrap();
+            let sound = crate::video::media::extract_audio_range(p, 0.0, 9.0).unwrap();
+            assert!(i.has_video && (sound.duration_secs() - 0.4).abs() < 0.06, "{} s", sound.duration_secs());
+            assert!(sound.channels[0].iter().any(|x| x.abs() > 0.05), "silent");
+            let px = crate::video::media::grab_frame(p, 0.2, 16, 9).unwrap().px;
+            px[16 * 4 * 4 + 32 + 2] > px[16 * 4 * 4 + 32]
+        };
+        download(&list, &To::Folder(d.join("all")), true, &Progress::default()).unwrap();
+        assert_eq!(names(&d.join("all")), ["001 a.mp4", "001 a.wav", "002 b.mp4", "002 b.wav"]);
+        assert!(!blue(&d.join("all/001 a.mp4")) && blue(&d.join("all/002 b.mp4")));
+        // only when it is asked for
+        download(&list[..1], &To::File(d.join("one.wav")), false, &Progress::default()).unwrap();
+        assert!(!d.join("one.mp4").exists());
+        std::fs::write(d.join("one.mp4"), "mine").unwrap();
+        download(&list[..1], &To::File(d.join("one.wav")), true, &Progress::default()).unwrap();
+        assert_eq!(std::fs::read(d.join("one.mp4")).unwrap(), b"mine");
+        assert!(!blue(&d.join("one (2).mp4")));
+        download(&list, &To::Archive(d.join("Film sounds.zip")), true, &Progress::default()).unwrap();
+        let got = crate::archive::unpack(&d.join("Film sounds.zip"), &d, &Progress::default()).unwrap();
+        assert_eq!(names(&got).len(), 4);
+        assert!(blue(&got.join("002 b.mp4")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// The Sampler menu's choices: the selected sampler or its open sub-sampler first, a new
     /// sub-sampler, a new track; each loads there, tuned, and is then the selected one.
     #[test]
     fn sounds_go_to_the_chosen_sampler() {
-        let found = |name: &str| Found { path: "x.wav".into(), start: 0.0, dur: 0.1, name: name.into(), root: Some((64, 10.0)), video: false, fade_in_ms: 0.0, fade_out_ms: 0.0, normalize: false };
+        let found = |name: &str| Found { path: "x.wav".into(), start: 0.0, dur: 0.1, name: name.into(), root: Some((64, 10.0)), video: false, fade_in_ms: 0.0, fade_out_ms: 0.0, normalize: false, label: "" };
         let buf = || AudioBuf::from_channels(vec![vec![0.1; 4410]], 44100);
         let mut d = DawState::new();
         let t = d.project.tracks.iter().find(|t| t.kind == TrackKind::Instrument).unwrap().id;

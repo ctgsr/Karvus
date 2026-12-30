@@ -30,8 +30,6 @@ pub struct AutoUi {
     pub sel: Option<u64>,
     /// A copied automation clip, with its lane.
     pub clipboard: Option<(u64, AutoClip)>,
-    /// The lane under the pointer, and the beat there.
-    pub hover: Option<(u64, f64)>,
     /// What the lane menu was opened on.
     menu: Menu,
     pub filter: String,
@@ -60,7 +58,7 @@ struct Menu {
 
 impl Default for AutoUi {
     fn default() -> Self {
-        Self { view_beat: 0.0, px_per_beat: 24.0, snap: 0.25, drag: None, sel: None, clipboard: None, hover: None, menu: Menu::default(), filter: String::new() }
+        Self { view_beat: 0.0, px_per_beat: 24.0, snap: 0.25, drag: None, sel: None, clipboard: None, menu: Menu::default(), filter: String::new() }
     }
 }
 
@@ -470,17 +468,16 @@ pub fn copy(d: &mut DawState, clip: u64) {
     d.auto_ui.clipboard = d.project.automation.clip(clip).map(|(l, c)| (l, c.clone()));
 }
 
-/// Paste the copied clip on `at` (a lane and beat), else where the pointer is, else at the
-/// playhead on the lane it comes from. It plays the same pattern as the one copied.
+/// Paste the copied clip on `at` (a lane and beat), else at the playhead on the lane it comes from. It plays the same pattern as the one copied.
 pub fn paste(d: &mut DawState, at: Option<(u64, f64)>) {
     let Some((lane, c)) = d.auto_ui.clipboard.clone() else { return };
     let snap = if d.snap > 0.0 { d.snap } else { 0.25 };
-    let (lane, start) = at.or(d.auto_ui.hover).map_or((lane, d.position_beats()), |(l, b)| (l, super::snap_floor(b, snap)));
+    let (lane, start) = at.map_or((lane, d.paste_beat()), |(l, b)| (l, super::snap_floor(b, snap)));
     let end = start + c.len;
     if let Some(id) = d.put_auto_clip(lane, AutoClip { start, ..c }) {
         select(d, id);
         // the next one goes after it
-        if at.is_none() && d.auto_ui.hover.is_none() && !d.engine.shared.is_playing() {
+        if at.is_none() && !d.engine.shared.is_playing() {
             d.seek_beat(end);
         }
     } else {
@@ -574,11 +571,6 @@ pub fn lane(d: &mut DawState, ui: &mut Ui, id: u64, header: Rect, env: Rect, vie
                 d.auto_ui.view_beat = (d.auto_ui.view_beat - (dx / ppb) as f64).max(0.0);
             }
         }
-    }
-    match resp.hover_pos() {
-        Some(p) => d.auto_ui.hover = Some((id, beat_of(p.x).max(0.0))),
-        None if d.auto_ui.hover.is_some_and(|h| h.0 == id) => d.auto_ui.hover = None,
-        None => {}
     }
     let alt = super::free(ui);
     let ctrl = ui.input(|i| i.modifiers.command);

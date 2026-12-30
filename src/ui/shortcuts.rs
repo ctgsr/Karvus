@@ -16,6 +16,7 @@ pub enum Scope {
     Kit,
     Daw,
     Film,
+    Picker,
 }
 
 impl Scope {
@@ -26,6 +27,7 @@ impl Scope {
             Scope::Kit => "Drum kit",
             Scope::Daw => "Arrangement and piano roll",
             Scope::Film => "Video mode",
+            Scope::Picker => "Mark samples",
         }
     }
     fn overlaps(self, o: Scope) -> bool {
@@ -87,6 +89,8 @@ commands! {
     ClipOctDown, "clip_oct_down", "Audio clip down an octave", Daw, ["Shift+Minus"];
     ClipCentUp, "clip_cent_up", "Audio clip up a cent", Daw, ["Ctrl+Plus", "Ctrl+Equals"];
     ClipCentDown, "clip_cent_down", "Audio clip down a cent", Daw, ["Ctrl+Minus"];
+    ClipReverse, "clip_reverse", "Reverse audio clips", Daw, ["Alt+R"];
+    ClipUnique, "clip_unique", "Make clips unique", Daw, ["Alt+U"];
     Marker, "marker", "Add a marker", Daw, ["Ctrl+M"];
     Inspector, "inspector", "Show / hide the inspector", Daw, ["Ctrl+I"];
     Browser, "browser", "Show / hide the browser", Daw, ["Ctrl+B"];
@@ -129,6 +133,11 @@ commands! {
     SpaceFocus, "space_focus", "3D: look at the selected object", Film, ["F"];
     SpaceFree, "space_free", "3D: look around freely / through the camera", Film, ["O"];
     FilmHome, "film_home", "To the start", Film, ["Home"];
+    PickIn, "pick_in", "Start of the sample", Picker, ["I"];
+    PickOut, "pick_out", "End of the sample", Picker, ["O"];
+    PickNext, "pick_next", "Mark the next sound", Picker, ["N"];
+    PickPrev, "pick_prev", "Mark the sound before", Picker, ["P"];
+    PickAdd, "pick_add", "Add the sample", Picker, ["Enter"];
 }
 
 /// "Ctrl+Shift+Z" -> the shortcut. Ctrl means Cmd on macOS.
@@ -309,7 +318,7 @@ pub fn editor(ui: &mut egui::Ui, prefs: &mut crate::settings::Settings) {
         Cmd::ALL.iter().copied().find(|o| *o != c && o.scope().overlaps(c.scope()) && table.get(o.id()).is_some_and(|v| v.contains(k)))
     };
     ui.label(egui::RichText::new("Click a key to change it, then press the new one (Esc: keep the old one).").color(pal::text_dim()));
-    for scope in [Scope::Everywhere, Scope::Daw, Scope::Film, Scope::Editor, Scope::Kit] {
+    for scope in [Scope::Everywhere, Scope::Daw, Scope::Film, Scope::Editor, Scope::Kit, Scope::Picker] {
         ui.add_space(4.0);
         ui.label(egui::RichText::new(scope.label()).strong());
         egui::Grid::new(ui.scope_id().with(scope.label())).num_columns(2).spacing([12.0, 2.0]).striped(true).show(ui, |ui| {

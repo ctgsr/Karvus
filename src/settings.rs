@@ -54,6 +54,8 @@ pub struct Settings {
     pub autosave: bool,
     /// Seconds between autosaves.
     pub autosave_secs: u32,
+    /// What Save as archive and Find sounds' compressed downloads make.
+    pub archive: crate::archive::Format,
     pub note_names: OctaveConvention,
     /// The computer keyboard plays notes.
     pub computer_keyboard: bool,
@@ -64,6 +66,10 @@ pub struct Settings {
     /// Find sounds: how to scan, and which sounds to show.
     pub finder_detect: crate::finder::Detect,
     pub finder_filter: crate::finder::Filter,
+    /// Downloads from Find sounds save the video of each sound, too.
+    pub finder_video: bool,
+    /// Categories of samples besides the usual ones.
+    pub sample_labels: Vec<String>,
     /// Projects may load any plugin file they name, not only installed ones (unsafe with
     /// projects from others: loading a plugin runs its code).
     pub load_any_plugin: bool,
@@ -80,6 +86,8 @@ pub struct Settings {
     pub midi: MidiSettings,
     /// Quality of the live video preview (renders always use the full size).
     pub video_preview: VideoPreview,
+    /// What the picture of a new track starts with.
+    pub new_track: crate::video::model::NewTrack,
     /// How tall the tracks of the Video mode are.
     pub film_row: f32,
     /// The scope over the video preview.
@@ -337,12 +345,15 @@ impl Default for Settings {
             transcribe_gpu: true,
             autosave: true,
             autosave_secs: 60,
+            archive: Default::default(),
             note_names: OctaveConvention::FlStudio,
             computer_keyboard: true,
             follow: true,
             confirm_unsaved: true,
             finder_detect: Default::default(),
             finder_filter: Default::default(),
+            finder_video: false,
+            sample_labels: Vec::new(),
             load_any_plugin: false,
             plugin_paths: Default::default(),
             audio: Default::default(),
@@ -350,6 +361,7 @@ impl Default for Settings {
             multiplayer: Default::default(),
             midi: Default::default(),
             video_preview: Default::default(),
+            new_track: Default::default(),
             film_row: crate::ui::film::ROW_H,
             video_scope: Default::default(),
             docked: None,

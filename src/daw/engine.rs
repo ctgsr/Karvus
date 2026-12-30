@@ -447,7 +447,7 @@ fn track_block(t: &TrackSnap, trt: &mut TrackRt, keys: &[[Vec<f32>; 2]], now: &N
                     None => *offset as f64 + (i - cs) as f64 * ratio,
                 };
                 let k = src as usize;
-                if k + 1 >= ch0.len() {
+                if k.saturating_add(1) >= ch0.len() {
                     if way.is_some() {
                         continue;
                     }
@@ -1710,7 +1710,8 @@ fn callback(shared: Arc<Shared>) -> impl FnMut(&mut [f32], usize) + Send + 'stat
         for (i, frame) in data.chunks_mut(channels).enumerate() {
             for (c, o) in frame.iter_mut().enumerate() {
                 let v = if c == 0 { l[i] } else if c == 1 { r[i] } else { 0.0 };
-                *o = v.clamp(-1.0, 1.0);
+                // (`clamp` lets through what is no number, and nobody knows what a sound card does then)
+                *o = if v.is_nan() { 0.0 } else { v.clamp(-1.0, 1.0) };
             }
         }
         let load = t0.elapsed().as_secs_f32() * shared.sample_rate as f32 / frames.max(1) as f32;

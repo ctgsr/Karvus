@@ -7,6 +7,7 @@ use super::{M34, V3};
 use crate::video::media::Image;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -43,7 +44,7 @@ pub fn load(path: &Path) -> Result<Arc<Model>> {
     if let Some(k) = KEPT.lock().iter().find(|k| k.0 == path && k.1 == stamp) {
         return k.2.clone().map_err(|e| anyhow!(e));
     }
-    let made = read(path).map(Arc::new).map_err(|e| format!("{e:#}"));
+    let made = read(path, &Default::default()).map(Arc::new).map_err(|e| format!("{e:#}"));
     let mut k = KEPT.lock();
     k.retain(|k| k.0 != path);
     if k.len() >= 12 {
@@ -53,11 +54,26 @@ pub fn load(path: &Path) -> Result<Arc<Model>> {
     made.map_err(|e| anyhow!(e))
 }
 
-fn read(path: &Path) -> Result<Model> {
+/// The files that were read for a model.
+type Seen = RefCell<Vec<PathBuf>>;
+
+/// The file and those it names that are there (materials, pictures, data).
+pub fn files(path: &Path) -> Vec<PathBuf> {
+    let seen = Seen::default();
+    let _ = read(path, &seen);
+    let mut v = seen.into_inner();
+    v.retain(|p| p != path);
+    v.sort();
+    v.dedup();
+    v.insert(0, path.to_path_buf());
+    v
+}
+
+fn read(path: &Path, seen: &Seen) -> Result<Model> {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let mut m = match ext.as_str() {
-        "gltf" | "glb" => gltf(path)?,
-        _ => obj(path)?,
+        "gltf" | "glb" => gltf(path, seen)?,
+        _ => obj(path, seen)?,
     };
     if m.mesh.is_empty() {
         bail!("{} has no faces", path.display());
@@ -82,9 +98,10 @@ fn read(path: &Path) -> Result<Model> {
     Ok(m)
 }
 
-fn bytes(p: &Path) -> Result<Vec<u8>> {
-    let p = crate::video::media::local_file(p, MAX_FILE)?;
-    Ok(std::fs::read(p)?)
+fn bytes(p: &Path, seen: &Seen) -> Result<Vec<u8>> {
+    let b = std::fs::read(crate::video::media::local_file(p, MAX_FILE)?)?;
+    seen.borrow_mut().push(p.to_path_buf());
+    Ok(b)
 }
 
 /// A file a model names: in the model's folder or below it.
@@ -116,8 +133,8 @@ fn picture(data: &[u8]) -> Option<Arc<Image>> {
 
 // ---------------------------------------------------------------- .obj
 
-fn obj(path: &Path) -> Result<Model> {
-    let text = String::from_utf8_lossy(&bytes(path)?).into_owned();
+fn obj(path: &Path, seen: &Seen) -> Result<Model> {
+    let text = String::from_utf8_lossy(&bytes(path, seen)?).into_owned();
     let mut lib: HashMap<String, Mat> = HashMap::new();
     let (mut v, mut vn, mut vt): (Vec<V3>, Vec<V3>, Vec<[f32; 2]>) = (Vec::new(), Vec::new(), Vec::new());
     let mut m = Model::default();
@@ -138,7 +155,7 @@ fn obj(path: &Path) -> Result<Model> {
             }
             Some("mtllib") => {
                 let name = line.trim_start()[6..].trim();
-                let Some(t) = near(path, name).and_then(|p| bytes(&p).ok()) else { continue };
+                let Some(t) = near(path, name).and_then(|p| bytes(&p, seen).ok()) else { continue };
                 let mut cur: Option<Mat> = None;
                 for l in String::from_utf8_lossy(&t).lines() {
                     let mut w = l.split_whitespace();
@@ -152,7 +169,7 @@ fn obj(path: &Path) -> Result<Model> {
                         (Some("map_Kd"), Some(m)) if lib.len() < MAX_MATS => {
                             let rest = l.trim_start()[6..].trim();
                             let last = rest.split_whitespace().last().unwrap_or("");
-                            m.pic = [rest, last].iter().find_map(|n| picture(&bytes(&near(path, n)?).ok()?));
+                            m.pic = [rest, last].iter().find_map(|n| picture(&bytes(&near(path, n)?, seen).ok()?));
                         }
                         _ => {}
                     }
@@ -219,8 +236,8 @@ impl Model {
 
 // ---------------------------------------------------------------- glTF
 
-fn gltf(path: &Path) -> Result<Model> {
-    let data = bytes(path)?;
+fn gltf(path: &Path, seen: &Seen) -> Result<Model> {
+    let data = bytes(path, seen)?;
     let word = |at: usize| data.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
     let (doc, inside): (Value, Option<Vec<u8>>) = if data.starts_with(b"glTF") {
         let (mut at, mut json, mut bin) = (12, None, None);
@@ -251,7 +268,7 @@ fn gltf(path: &Path) -> Result<Model> {
             }
             None => {
                 let name = percent(uri);
-                bytes(&near(path, &name).ok_or_else(|| anyhow!("{name}?"))?).with_context(|| name)
+                bytes(&near(path, &name).ok_or_else(|| anyhow!("{name}?"))?, seen).with_context(|| name)
             }
         }
     };
@@ -479,6 +496,7 @@ mod tests {
         let m = load(&d.join("m.obj")).unwrap();
         assert_eq!(m.mats.iter().map(|m| (m.name.as_str(), m.pic.is_some())).collect::<Vec<_>>(), [("Red", false), ("Leaf", true)]);
         assert_eq!((m.of.clone(), m.mesh[0].color, m.mats[1].pic.as_ref().unwrap().px[1]), (vec![0, 1], [1.0, 0.0, 0.0, 0.0], 200));
+        assert_eq!(files(&d.join("m.obj")), ["m.obj", "a.png", "m.mtl"].map(|n| d.join(n)));
         // nothing outside its folder is read
         assert_eq!(near(Path::new("/x/y/m.obj"), "../../etc/passwd"), Some("/x/y/passwd".into()));
         std::fs::create_dir(d.join("tex")).unwrap();
@@ -539,11 +557,11 @@ mod tests {
         // broken ones say so
         for bad in ["{}", "{\"nodes\":[{\"children\":[0]}]}", "glTF", "[1"] {
             std::fs::write(d.join("c.gltf"), bad).unwrap();
-            assert!(read(&d.join("c.gltf")).is_err(), "{bad}");
+            assert!(read(&d.join("c.gltf"), &Default::default()).is_err(), "{bad}");
         }
         glb.truncate(60);
         std::fs::write(d.join("d.glb"), &glb).unwrap();
-        assert!(read(&d.join("d.glb")).is_err());
+        assert!(read(&d.join("d.glb"), &Default::default()).is_err());
         std::fs::remove_dir_all(d).unwrap();
     }
 }

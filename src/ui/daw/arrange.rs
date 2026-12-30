@@ -6,6 +6,7 @@ use crate::app::App;
 use crate::daw::project::{ClipData, TrackKind};
 use crate::daw::{ClipDrag, ClipDragKind};
 use crate::ui::theme::*;
+use crate::daw::samples::SampleDrag;
 use egui::{pos2, vec2, Align2, Color32, Rect, RichText, Sense, Stroke, Ui};
 use std::path::PathBuf;
 
@@ -234,8 +235,10 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     lp.galley(pos2(fr.left() + 2.0, fr.center().y - g.size().y * 0.5), g, Color32::WHITE);
                     text_x += fr.width() + 2.0;
                 }
-                // its pitch and stretch
-                if let Some(t) = c.shift().map(|s| s.text()).filter(|t| !t.is_empty()) {
+                // its pitch and stretch, and a flip of its own
+                let own = c.flip.map(|f| if f == crate::video::model::FlipMode::Off { "no flip" } else { "flip" });
+                let shift = c.shift().map(|s| s.text()).filter(|t| !t.is_empty());
+                if let Some(t) = shift.into_iter().chain(own.map(String::from)).reduce(|a, b| format!("{a} · {b}")) {
                     // (clear of the fade handle, which would hide its sign)
                     text_x = text_x.max(r.left() + 13.0);
                     let g = lp.layout_no_wrap(t, fid(9.0), Color32::WHITE);
@@ -339,8 +342,6 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         }
     }
 
-    // where Ctrl+V pastes
-    d.arrange_hover = resp.hover_pos().map(|p| (beat_of(p.x).max(0.0), row_at(p.y)));
     if let Some(c) = &mut d.collab {
         c.pointer = resp.hover_pos().and_then(|p| rows.iter().find(|(_, r)| r.y_range().contains(p.y)).map(|(id, r)| (beat_of(p.x).max(0.0), *id, (p.y - r.top()) / r.height())));
     }
@@ -623,6 +624,15 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 open_clip_in_editor(app, cid);
                 return;
             }
+            if !is_midi {
+                let mut edit = None;
+                super::bin::clip_menu(&mut app.daw, &app.prefs.sample_labels, cid, &mut edit, ui);
+                if let Some(id) = edit {
+                    app.editor_open_sample(id);
+                    ui.close();
+                    return;
+                }
+            }
             let d = &mut app.daw;
             // acts on the whole selection when this clip is part of it
             if !d.is_clip_selected(cid) {
@@ -630,6 +640,12 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             }
             let n = d.selected_clips().len();
             let what = if n > 1 { format!(" {n} clips") } else { String::new() };
+            let ids = d.selected_clips();
+            if super::clipshift::menu(d, &ids, cid, ui) {
+                ui.close();
+                return;
+            }
+            super::clipshift::flip_menu(d, &ids, cid, ui);
             if ui.button(crate::ui::shortcuts::with_key(&format!("Duplicate{what}"), crate::ui::shortcuts::Cmd::Duplicate)).hint(if is_midi { "The copy stays linked to the same pattern" } else { "" }).clicked() {
                 d.duplicate_clips();
                 ui.close();
@@ -646,12 +662,6 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 return;
             }
             if is_midi {
-                let copies = d.project.clip(cid).map(|(_, c)| c.pattern).map(|p| d.project.tracks.iter().flat_map(|t| t.clips.iter()).filter(|c| c.pattern == p).count()).unwrap_or(0);
-                if copies > 1 && ui.button(format!("Make unique (unlink from {} copies)", copies - 1)).clicked() {
-                    d.push_undo();
-                    d.make_unique(cid);
-                    ui.close();
-                }
                 ui.menu_button(if n > 1 { format!("Transform notes ({n} clips)") } else { "Transform notes".into() }, |ui| {
                     ui.label(RichText::new("Opens the tool in the piano roll, previewed on this clip; Apply does the other selected clips too").small().color(pal::text_dim()));
                     for f in crate::daw::notefn::NoteFn::ALL {
@@ -821,7 +831,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     d.inspector.show_clip = true;
                     ui.close();
                 }
-                if d.project.clip(cid).and_then(|(_, c)| c.shift()).is_some_and(|s| !s.is_plain()) && ui.button("Reset pitch and stretch").clicked() {
+                if d.project.clip(cid).and_then(|(_, c)| c.shift()).is_some_and(|s| !s.in_tune()) && ui.button("Reset pitch and stretch").clicked() {
                     d.push_undo();
                     let ids: Vec<u64> = d.selected_clips();
                     super::clipshift::reset(d, if ids.contains(&cid) { &ids } else { std::slice::from_ref(&cid) });
@@ -889,7 +899,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     // ---------------------------------------------------------------- drops (browser drag & OS files)
     let d = &mut app.daw;
     let mut dropped: Vec<(PathBuf, egui::Pos2)> = Vec::new();
-    if let Some(path) = resp.dnd_release_payload::<PathBuf>() {
+    if let Some(path) = crate::ui::widgets::dropped::<PathBuf>(&resp) {
         if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
             dropped.push(((*path).clone(), p));
         }
@@ -908,11 +918,20 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         }
     }
     let _ = d;
+    // a sample of the bin: the same
+    if let Some(p) = resp.dnd_hover_payload::<SampleDrag>().and(ui.input(|i| i.pointer.hover_pos())) {
+        lane_painter.line_segment([pos2(p.x, lanes.top()), pos2(p.x, lanes.bottom())], Stroke::new(lw(1.0), pal::accent()));
+    }
+    if let (Some(s), Some(p)) = (crate::ui::widgets::dropped::<SampleDrag>(&resp), ui.input(|i| i.pointer.hover_pos())) {
+        let beat = snap_beat(beat_of(p.x), app.daw.snap).max(0.0);
+        let tid = row_at(p.y);
+        app.daw.use_sample(s.0, tid, beat);
+    }
     // a sound dragged from Find sounds: the sampler on an instrument track, else a clip
     if let Some(p) = resp.dnd_hover_payload::<crate::ui::finder::Found>().and(ui.input(|i| i.pointer.hover_pos())) {
         lane_painter.line_segment([pos2(p.x, lanes.top()), pos2(p.x, lanes.bottom())], Stroke::new(lw(1.0), pal::accent()));
     }
-    if let Some(s) = resp.dnd_release_payload::<crate::ui::finder::Found>() {
+    if let Some(s) = crate::ui::widgets::dropped::<crate::ui::finder::Found>(&resp) {
         if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
             let beat = snap_beat(beat_of(p.x), app.daw.snap).max(0.0);
             let tid = row_at(p.y);
@@ -927,7 +946,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         }
     }
     // a Session clip dragged onto the arrangement: a copy at that beat
-    if let Some(sd) = resp.dnd_release_payload::<super::session::SlotDrag>() {
+    if let Some(sd) = crate::ui::widgets::dropped::<super::session::SlotDrag>(&resp) {
         if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
             let beat = snap_beat(beat_of(p.x), app.daw.snap).max(0.0);
             app.daw.slot_to_arrangement((sd.0, sd.1), row_at(p.y), beat);
@@ -937,14 +956,14 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         lane_painter.line_segment([pos2(p.x, lanes.top()), pos2(p.x, lanes.bottom())], Stroke::new(lw(1.0), pal::accent()));
     }
     // a pattern dragged from the Patterns window
-    if let Some(pd) = resp.dnd_release_payload::<crate::daw::PatternDrag>() {
+    if let Some(pd) = crate::ui::widgets::dropped::<crate::daw::PatternDrag>(&resp) {
         if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
             let beat = snap_beat(beat_of(p.x), app.daw.snap).max(0.0);
             app.daw.insert_pattern(pd.0, row_at(p.y), beat);
         }
     }
     for (path, p) in dropped {
-        if super::is_project(&path) {
+        if super::is_project(&path) || super::archive::is_archive(&path) {
             super::replace_project(app, crate::app::Pending::Open(path));
             continue;
         }

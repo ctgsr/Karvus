@@ -21,10 +21,18 @@ pub enum FlipMode {
     ByBeat,
     /// Mirrored on every other bar.
     ByBar,
+    /// The same way round on every note.
+    AlwaysH,
+    AlwaysV,
+    AlwaysBoth,
 }
 
 impl FlipMode {
-    pub const ALL: [FlipMode; 7] = [Self::Off, Self::AlternateH, Self::AlternateV, Self::Cycle, Self::ByPitch, Self::ByBeat, Self::ByBar];
+    pub const ALL: [FlipMode; 10] = [Self::Off, Self::AlwaysH, Self::AlwaysV, Self::AlwaysBoth, Self::AlternateH, Self::AlternateV, Self::Cycle, Self::ByPitch, Self::ByBeat, Self::ByBar];
+    /// What a clip can choose for itself (an audio clip is one picture: nothing to alternate).
+    pub fn for_clip(midi: bool) -> &'static [FlipMode] {
+        if midi { &Self::ALL } else { &Self::ALL[..4] }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
@@ -34,6 +42,9 @@ impl FlipMode {
             Self::ByPitch => "By pitch (above/below root)",
             Self::ByBeat => "Every other beat (by position)",
             Self::ByBar => "Every other bar (by position)",
+            Self::AlwaysH => "Left/right",
+            Self::AlwaysV => "Up/down",
+            Self::AlwaysBoth => "Both ways",
         }
     }
     /// (flip horizontally, flip vertically) for the `index`th note of a track, starting at
@@ -48,6 +59,9 @@ impl FlipMode {
             // a hair of slack so notes a tick early still count as on the beat
             Self::ByBeat => ((beat + 1e-3).floor() as i64 % 2 == 1, false),
             Self::ByBar => (((beat + 1e-3) / bpb.max(1.0)).floor() as i64 % 2 == 1, false),
+            Self::AlwaysH => (true, false),
+            Self::AlwaysV => (false, true),
+            Self::AlwaysBoth => (true, true),
         }
     }
 }
@@ -337,6 +351,35 @@ impl TrackVideo {
 impl Default for TrackVideo {
     fn default() -> Self {
         Self { legacy_source: None, enabled: true, sync_sampler: true, offset: 0.0, speed: Speed::Auto, flip: FlipMode::AlternateH, end: NoteEnd::Smart, fit: Fit::Cover, fx: Vec::new(), arp: Arp::Off, arp_rate: 0.25, chords: Chords::default(), opacity: NoteOpacity::default() }
+    }
+}
+
+/// What a new track's picture starts with (Settings > Video).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NewTrack {
+    pub speed: Speed,
+    pub flip: FlipMode,
+    pub end: NoteEnd,
+    pub fit: Fit,
+    pub flip_per_chord: bool,
+}
+
+impl Default for NewTrack {
+    fn default() -> Self {
+        let v = TrackVideo::default();
+        Self { speed: v.speed, flip: v.flip, end: v.end, fit: v.fit, flip_per_chord: v.chords.step_per_chord }
+    }
+}
+
+impl NewTrack {
+    pub fn apply(&self, v: &mut TrackVideo) {
+        (v.speed, v.flip, v.end, v.fit, v.chords.step_per_chord) = (self.speed, self.flip, self.end, self.fit, self.flip_per_chord);
+    }
+    pub fn video(&self) -> TrackVideo {
+        let mut v = TrackVideo::default();
+        self.apply(&mut v);
+        v
     }
 }
 
@@ -920,6 +963,17 @@ mod tests {
         assert_eq!(v.legacy_source.as_deref(), Some(std::path::Path::new("a.mp4")));
         assert_eq!(v.flip, FlipMode::Cycle);
         assert!(!serde_json::to_string(&v).unwrap().contains("source"));
+    }
+
+    /// A new track starts with what Settings say; without a choice, with what tracks always had.
+    #[test]
+    fn new_tracks_start_as_chosen() {
+        assert_eq!(NewTrack::default().video(), TrackVideo::default());
+        assert_eq!(serde_json::from_str::<NewTrack>("{}").unwrap(), NewTrack::default());
+        let v = NewTrack { flip: FlipMode::Off, fit: Fit::Contain, flip_per_chord: false, ..Default::default() }.video();
+        assert_eq!((v.flip, v.fit, v.chords.step_per_chord, v.end), (FlipMode::Off, Fit::Contain, false, TrackVideo::default().end));
+        // a song from before the choice keeps what it had, whatever Settings say
+        assert_eq!(serde_json::from_str::<TrackVideo>("{}").unwrap().flip, FlipMode::AlternateH);
     }
 
     #[test]

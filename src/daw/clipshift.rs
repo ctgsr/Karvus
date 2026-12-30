@@ -81,17 +81,29 @@ pub struct Shift {
     pub engine: Engine,
     /// Keep the formants (Rubber Band and Signalsmith; the voice engines always do).
     pub formants: bool,
+    /// Played backwards. The clip's offset and place in the video are then those in the
+    /// sound turned round (its end is 0), so that trims, splits and stretches need nothing extra.
+    #[serde(skip_serializing_if = "is_false")]
+    pub back: bool,
+}
+
+fn is_false(x: &bool) -> bool {
+    !x
 }
 
 impl Default for Shift {
     fn default() -> Self {
-        Self { cents: 0.0, stretch: 1.0, engine: Engine::RubberBand, formants: false }
+        Self { cents: 0.0, stretch: 1.0, engine: Engine::RubberBand, formants: false, back: false }
     }
 }
 
 impl Shift {
     /// Does it change nothing?
     pub fn is_plain(&self) -> bool {
+        !self.back && self.in_tune()
+    }
+    /// Its own pitch and length, backwards or not?
+    pub fn in_tune(&self) -> bool {
         self.cents.abs() < 1e-6 && (self.stretch - 1.0).abs() < 1e-9
     }
     /// Within limits, whatever a file says.
@@ -126,11 +138,14 @@ impl Shift {
     }
     /// The same sound?
     fn same(&self, o: &Shift) -> bool {
-        self.is_plain() && o.is_plain() || (self.cents, self.stretch, self.engine) == (o.cents, o.stretch, o.engine) && (!self.engine.formants() || self.formants == o.formants)
+        self.back == o.back && (self.in_tune() && o.in_tune() || (self.cents, self.stretch, self.engine) == (o.cents, o.stretch, o.engine) && (!self.engine.formants() || self.formants == o.formants))
     }
-    /// For the clip: "+3 st · 150%".
+    /// For the clip: "reversed · +3 st · 150%".
     pub fn text(&self) -> String {
         let mut v = Vec::new();
+        if self.back {
+            v.push("reversed".to_string());
+        }
         if self.cents.abs() >= 0.5 {
             let s = format!("{:+.2}", self.cents / 100.0);
             v.push(format!("{} st", s.trim_end_matches('0').trim_end_matches('.')));
@@ -169,7 +184,31 @@ struct Done {
     video: (VideoAt, VideoAt),
 }
 
+/// A place in the video, seen from the other end of a sound `secs` long.
+pub fn turned(v: VideoAt, secs: f64) -> VideoAt {
+    VideoAt { secs: v.time(secs), back: !v.back, ..v }
+}
+
 impl AudioClip {
+    /// Play the same part of the sound the other way round, as a clip `secs` long. Returns how
+    /// long it can be: silence after the sound's end doesn't move to the front.
+    fn turn(&mut self, secs: f64) -> f64 {
+        self.unshift();
+        let (n, sr, k) = (self.buf.len(), self.buf.sample_rate.max(1) as f64, self.shift.want.stretch);
+        let played = (secs / k * sr).round() as usize;
+        let (left, past) = (n.saturating_sub(self.offset), self.offset.saturating_add(played).saturating_sub(n));
+        let cut = past > 1 && left > 0;
+        self.offset = left.saturating_sub(if cut { left } else { played });
+        self.video_at = turned(self.video_at, n as f64 / sr);
+        self.shift.want.back = !self.shift.want.back;
+        if cut { left as f64 / sr * k } else { secs }
+    }
+    /// The part of the original (forwards, in samples) that a clip `secs` long plays.
+    pub fn plays(&self, secs: f64) -> (usize, usize) {
+        let (offset, n) = (self.plain().0, self.original().len());
+        let end = offset.saturating_add((secs / self.shift.want.stretch * self.original().sample_rate as f64).round() as usize);
+        if self.shift.want.back { (n.saturating_sub(end), n.saturating_sub(offset)) } else { (offset.min(n), end.min(n)) }
+    }
     /// (a clip that was given another sound since has a new original)
     fn done(&self) -> Option<&Done> {
         self.shift.done.as_ref().filter(|d| Arc::ptr_eq(&d.out, &self.buf))
@@ -311,7 +350,15 @@ impl Clip {
 /// `part` of a sound, shifted.
 fn render(orig: &AudioBuf, (lo, hi): (usize, usize), s: &Shift) -> AudioBuf {
     let cut;
-    let src = if (lo, hi) == (0, orig.len()) {
+    let src = if s.back {
+        let mut b = orig.slice(orig.len() - hi, orig.len() - lo);
+        b.channels.iter_mut().for_each(|c| c.reverse());
+        if s.in_tune() {
+            return b;
+        }
+        cut = b;
+        &cut
+    } else if (lo, hi) == (0, orig.len()) {
         orig
     } else {
         cut = orig.slice(lo, hi);
@@ -508,6 +555,7 @@ impl super::DawState {
             if film {
                 // (its speed is the film clip's)
                 want.stretch = 1.0;
+                want.back = was.back;
                 if want.engine == Engine::Tape {
                     want.engine = was.engine;
                 }
@@ -522,6 +570,59 @@ impl super::DawState {
         }
         self.snap_dirty |= n > 0;
         n
+    }
+
+    /// Turn audio clips round: each plays the same part of its sound (and picture) backwards, or
+    /// forwards again. Returns how many turned.
+    pub fn reverse_clips(&mut self, ids: &[u64]) -> usize {
+        let tempo = self.project.tempo();
+        self.push_undo();
+        let (mut n, mut frozen, mut films) = (0, false, Vec::new());
+        for id in ids {
+            if self.project.clip(*id).is_none_or(|(_, c)| c.is_midi()) {
+                continue;
+            }
+            if self.project.clip(*id).is_some_and(|(t, _)| t.frozen.is_some()) {
+                frozen = true;
+                continue;
+            }
+            // (the sound of a film clip is made from the film's)
+            if let Some(c) = self.project.video.film.all_clips().find(|c| c.sound.is_some_and(|s| s.clip == *id) || c.sounds.contains(id)) {
+                if !films.iter().any(|(f, _)| *f == c.id) {
+                    films.push((c.id, !c.reverse));
+                }
+                continue;
+            }
+            let Some(c) = self.project.clip_mut(*id) else { continue };
+            let (start, end) = (c.start, c.end());
+            let ClipData::Audio(a) = &mut c.data else { continue };
+            let secs = tempo.dur(start, end);
+            let now = a.turn(secs);
+            if now != secs {
+                c.len = tempo.add_secs(start, now) - start;
+            }
+            n += 1;
+        }
+        for (clip, reverse) in films {
+            n += self.film_do(&[crate::video::film::Op::Speed { clip, speed: None, reverse: Some(reverse), ripple: false }]).is_some() as usize;
+        }
+        if frozen {
+            self.status = Some("That track is frozen: unfreeze it (right-click its header) to change its clips".into());
+        } else if n > 0 {
+            self.status = Some(format!("Reversed {n} clip{}", if n == 1 { "" } else { "s" }));
+        }
+        self.snap_dirty |= n > 0;
+        n
+    }
+
+    /// Turn the selected audio clips round.
+    pub fn reverse_selected(&mut self) {
+        let ids = self.selected_clips();
+        if ids.iter().any(|c| self.project.clip(*c).is_some_and(|(_, c)| !c.is_midi())) {
+            self.reverse_clips(&ids);
+        } else {
+            self.status = Some("Select an audio clip to reverse".into());
+        }
     }
 
     /// Shift the selected audio clips up or down.

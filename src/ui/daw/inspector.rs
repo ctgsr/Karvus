@@ -368,6 +368,7 @@ fn clip(app: &mut App, ui: &mut Ui, cid: u64) {
             }
             dirty |= ui.checkbox(&mut c.muted, "Muted").changed();
         }
+        super::clipshift::flip_row(d, ui, cid);
     });
     if r.header_response.clicked() {
         d.inspector.show_clip = !open;
@@ -399,21 +400,13 @@ fn clip(app: &mut App, ui: &mut Ui, cid: u64) {
 
     // the clip's own audio effects
     let mut remove = None;
-    let mut sel: Option<u64> = ui.data(|x| x.get_temp(egui::Id::NULL.with(("clip_fx_sel", cid))));
+    let mut sel = clip_fx_sel(ui, cid);
     if is_audio {
         heading("CLIP EFFECTS").show(ui, |ui| {
             ui.label(RichText::new("Only this clip goes through them (its tail rings on after it ends).").small().color(pal::text_dim()));
-            if let Some(list) = app.daw.clip_fx_mut(cid) {
-                let did = fx_rows(ui, list, sel, "Click: its parameters below");
-                dirty |= did.dirty;
-                remove = did.remove;
-                if let Some(id) = did.clicked {
-                    sel = if sel == Some(id) { None } else { Some(id) };
-                }
-                if let Some((from, to)) = did.moved {
-                    app.daw.move_fx(ChainAt::Clip(cid), from, to);
-                }
-            }
+            let did = clip_fx_list(&mut app.daw, ui, cid, &mut sel);
+            dirty |= did.dirty;
+            remove = did.remove;
             let r = ui.button("+ Effect");
             egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 ui.set_width(440.0);
@@ -424,34 +417,11 @@ fn clip(app: &mut App, ui: &mut Ui, cid: u64) {
                 }
             });
             super::chains::button(ui, &mut app.daw, crate::daw::ChainAt::Clip(cid), RichText::new("Saved chains"), false);
-            let d = &mut app.daw;
-            // the selected effect's controls
-            let found = sel.and_then(|s| d.clip_fx_mut(cid).and_then(|l| l.iter_mut().find(|x| x.id == s)));
-            if let Some(slot) = found {
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&slot.name).strong().color(pal::wave()));
-                    let has_ed = crate::plugins::caps(&slot.plugin).has_editor;
-                    if has_ed && ui.small_button("Window").clicked() {
-                        let mut p = slot.plugin.lock();
-                        if p.editor_open() {
-                            p.close_editor();
-                        } else {
-                            let _ = crate::plugins::open_editor(&mut **p);
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Dry / wet").small().color(pal::text_dim()));
-                    dirty |= ui.add(egui::Slider::new(&mut slot.mix, 0.0..=1.0).show_value(false)).changed();
-                });
-                let (plugin, shared) = (slot.plugin.clone(), slot.builtin.clone());
-                super::instrument::plugin_controls(ui, &plugin, shared.as_deref(), &format!("cfx{}", slot.id), &mut d.plugin_filter);
-            }
+            dirty |= clip_fx_controls(&mut app.daw, ui, cid, sel);
         });
     }
     let d = &mut app.daw;
-    ui.data_mut(|x| x.insert_temp(egui::Id::NULL.with(("clip_fx_sel", cid)), sel));
+    set_clip_fx_sel(ui, cid, sel);
     if let Some(id) = remove {
         d.push_undo();
         d.remove_clip_fx(cid, id);
@@ -472,6 +442,47 @@ fn clip(app: &mut App, ui: &mut Ui, cid: u64) {
     if dirty {
         d.snap_dirty = true;
     }
+}
+
+/// The clip effect whose controls show.
+fn clip_fx_sel(ui: &Ui, cid: u64) -> Option<u64> {
+    // (kept as an Option: read as anything else, it is never found)
+    ui.data(|x| x.get_temp::<Option<u64>>(egui::Id::NULL.with(("clip_fx_sel", cid)))).flatten()
+}
+
+fn set_clip_fx_sel(ui: &Ui, cid: u64, sel: Option<u64>) {
+    ui.data_mut(|x| x.insert_temp(egui::Id::NULL.with(("clip_fx_sel", cid)), sel));
+}
+
+/// A clip's effects; a click on one opens or closes its controls (`sel`).
+fn clip_fx_list(d: &mut crate::daw::DawState, ui: &mut Ui, cid: u64, sel: &mut Option<u64>) -> RowsDid {
+    let Some(list) = d.clip_fx_mut(cid) else { return RowsDid::default() };
+    let did = fx_rows(ui, list, *sel, "Click: its settings below");
+    if let Some(id) = did.clicked {
+        *sel = if *sel == Some(id) { None } else { Some(id) };
+    }
+    if let Some((from, to)) = did.moved {
+        d.move_fx(ChainAt::Clip(cid), from, to);
+    }
+    did
+}
+
+/// The controls of the clip effect that is open. Did they change its mix?
+fn clip_fx_controls(d: &mut crate::daw::DawState, ui: &mut Ui, cid: u64, sel: Option<u64>) -> bool {
+    let Some(slot) = sel.and_then(|s| d.clip_fx_mut(cid).and_then(|l| l.iter_mut().find(|x| x.id == s))) else { return false };
+    ui.separator();
+    ui.label(RichText::new(&slot.name).strong().color(pal::wave()));
+    let mut dirty = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Dry / wet").small().color(pal::text_dim()));
+        dirty = ui.add(egui::Slider::new(&mut slot.mix, 0.0..=1.0).show_value(false)).changed();
+    });
+    let (plugin, shared, id) = (slot.plugin.clone(), slot.builtin.clone(), format!("cfx{}", slot.id));
+    // (the inspector scrolls: a list with a scroll bar of its own needs a height)
+    ui.allocate_ui(vec2(ui.available_width(), 360.0), |ui| {
+        super::instrument::plugin_controls(ui, &plugin, shared.as_deref(), &id, &mut d.plugin_filter);
+    });
+    dirty
 }
 
 #[cfg(test)]
@@ -557,5 +568,43 @@ mod tests {
         frame(&ctx, &mut d, vec![press(p, PointerButton::Primary, true)]);
         let did = frame(&ctx, &mut d, vec![press(p, PointerButton::Primary, false)]).1;
         assert_eq!(did.clicked, Some(d.project.master_fx[2].id));
+    }
+
+    /// A click on a clip's effect shows its knobs, and they stay; another click puts them away.
+    #[test]
+    fn clip_effects_show_their_knobs() {
+        use crate::plugins::builtin::{plugin_ref, ALL};
+        let mut d = DawState::new();
+        let buf = std::sync::Arc::new(crate::audio::AudioBuf::from_channels(vec![vec![0.1; 4800]], 48000));
+        let cid = d.add_audio_clip(None, 0.0, buf, "c", None);
+        let fx = d.add_clip_fx(cid, &plugin_ref(ALL.iter().find(|x| x.name == "Utility").unwrap())).unwrap();
+        let ctx = egui::Context::default();
+        let mut show = |events: Vec<Event>| {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 700.0))), events, ..Default::default() };
+            let mut open = None;
+            let out = ctx.run_ui(input, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let mut sel = clip_fx_sel(ui, cid);
+                    clip_fx_list(&mut d, ui, cid, &mut sel);
+                    clip_fx_controls(&mut d, ui, cid, sel);
+                    set_clip_fx_sel(ui, cid, sel);
+                    open = sel;
+                });
+            });
+            let t: Vec<(String, Pos2)> = out.shapes.iter().filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some((t.galley.text().to_string(), t.visual_bounding_rect().center())) } else { None }).collect();
+            (open, t)
+        };
+        show(vec![]);
+        let at = show(vec![]).1.iter().find(|x| x.0 == "Utility").unwrap().1;
+        let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        for want in [Some(fx), None] {
+            show(vec![Event::PointerMoved(at)]);
+            show(vec![press(true)]);
+            show(vec![press(false)]);
+            show(vec![]);
+            let (open, t) = show(vec![]);
+            assert_eq!(open, want);
+            assert_eq!(t.iter().any(|x| x.0 == "Gain" && Rect::from_min_size(Pos2::ZERO, vec2(300.0, 700.0)).contains(x.1)), want.is_some(), "{t:?}");
+        }
     }
 }

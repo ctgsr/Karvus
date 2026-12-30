@@ -231,7 +231,7 @@ pub fn editor(app: &mut App, ui: &mut Ui) {
     });
 }
 
-fn enum_combo<T: Copy + PartialEq>(ui: &mut Ui, id: &str, v: &mut T, all: &[T], label: fn(T) -> &'static str) {
+pub fn enum_combo<T: Copy + PartialEq>(ui: &mut Ui, id: &str, v: &mut T, all: &[T], label: fn(T) -> &'static str) {
     egui::ComboBox::from_id_salt(id).selected_text(label(*v)).width(180.0).show_ui(ui, |ui| {
         for x in all {
             ui.selectable_value(v, *x, label(*x));

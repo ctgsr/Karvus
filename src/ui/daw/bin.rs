@@ -1,13 +1,55 @@
-//! The project bin (browser panel): media and samples gathered for the project, in
-//! folders. Items drag onto tracks and samplers like files from disk; a click previews.
+//! The project bin (browser panel): the project's samples by category (`daw::samples`: what plays
+//! one changes with it), and files gathered for the project, in folders. Items drag onto tracks
+//! like files from disk; a click previews.
 
 use crate::ui::HintExt as _;
+use super::files::{sampler_menu, sampler_spots, selected_sampler, SamplerTo};
 use super::is_audio;
 use crate::app::App;
 use crate::daw::project::{BinItem, ClipData};
+use crate::daw::samples::{self, Sample, SampleDrag};
+use crate::daw::DawState;
+use crate::ui::picker::{label_color, labels};
 use crate::ui::theme::*;
 use egui::{RichText, Ui};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+/// Which files are silent, found out in the background.
+#[derive(Default)]
+pub struct Silence {
+    known: HashMap<PathBuf, bool>,
+    work: Option<(Sender<PathBuf>, Receiver<(PathBuf, bool)>)>,
+}
+
+impl Silence {
+    /// Is there nothing to hear in it? (No, until it is known.)
+    fn of(&mut self, p: &Path, ctx: &egui::Context) -> bool {
+        let (tx, rx) = self.work.get_or_insert_with(|| {
+            let (tx, jobs) = channel::<PathBuf>();
+            let (out, rx) = channel();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                while let Ok(p) = jobs.recv() {
+                    let silent = samples::is_silent(&p).unwrap_or(false);
+                    if out.send((p, silent)).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+            (tx, rx)
+        });
+        self.known.extend(rx.try_iter());
+        if let Some(s) = self.known.get(p) {
+            return *s;
+        }
+        let _ = tx.send(p.to_path_buf());
+        self.known.insert(p.to_path_buf(), false);
+        false
+    }
+}
 
 /// Media the bin takes: audio, video and pictures.
 pub fn is_media(p: &Path) -> bool {
@@ -31,9 +73,9 @@ pub fn add(app: &mut App, paths: &[PathBuf], folder: &str) -> usize {
 }
 
 /// Every file the project uses: audio clip sources, samples and videos.
-fn project_media(app: &App) -> Vec<PathBuf> {
+fn project_media(d: &DawState) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for t in &app.daw.project.tracks {
+    for t in &d.project.tracks {
         for c in &t.clips {
             if let ClipData::Audio(a) = &c.data {
                 out.extend(a.path.clone());
@@ -53,20 +95,235 @@ fn project_media(app: &App) -> Vec<PathBuf> {
     }
     out.sort();
     out.dedup();
-    out.retain(|p| crate::platform::is_project_file(p));
+    // (videos cut to match a sample: they have no sound, and belong to it)
+    let cut = crate::video::timemap::edits_dir();
+    out.retain(|p| crate::platform::is_project_file(p) && !p.starts_with(&cut));
     out
 }
 
 enum Act {
     Remove(u64),
+    RemoveAll(Vec<u64>),
     Move(u64, String),
     Rename(u64, String),
     ToTrack(PathBuf),
     ToSampler(PathBuf),
     Find(PathBuf),
+    Mark(PathBuf),
     Preview(PathBuf),
+    Sample(SampleAct),
     /// With the people in the multiplayer session.
     Share(Vec<PathBuf>),
+}
+
+/// What a click on a sample does.
+enum SampleAct {
+    Play(u64),
+    /// In the sample editor; it goes back to every place.
+    Edit(u64),
+    /// Its part of the file it came from.
+    Mark(u64),
+    Sampler(u64, SamplerTo),
+    Label(u64, String),
+    Rename(u64, String),
+    Track(u64),
+    Select(u64),
+    Remove(u64),
+}
+
+/// The samples by category.
+fn samples_view(d: &DawState, own: &[String], ui: &mut Ui) -> Option<SampleAct> {
+    let f = d.inspector.bin_filter.to_lowercase();
+    let all = labels(d, own);
+    let mut act = None;
+    for l in all.iter().map(String::as_str).chain([""]) {
+        let title = if l.is_empty() { "Other" } else { l };
+        let hit = |s: &&Sample| s.label == l && (f.is_empty() || s.name.to_lowercase().contains(&f) || title.to_lowercase().contains(&f));
+        let shown: Vec<&Sample> = d.project.samples.iter().filter(hit).collect();
+        if shown.is_empty() {
+            continue;
+        }
+        let head = RichText::new(format!("{title} ({})", shown.len())).color(label_color(l));
+        egui::CollapsingHeader::new(head).id_salt(("bin_label", l)).default_open(true).show(ui, |ui| {
+            for s in shown {
+                sample_row(d, s, &all, ui, &mut act);
+            }
+        });
+    }
+    act
+}
+
+/// A submenu with the categories.
+fn label_menu(ui: &mut Ui, title: &str, all: &[String], now: Option<&str>) -> Option<String> {
+    let mut to = None;
+    ui.menu_button(title, |ui| {
+        for l in all.iter().map(String::as_str).chain([""]) {
+            let name = if l.is_empty() { "Other" } else { l };
+            if ui.selectable_label(now == Some(l), RichText::new(name).color(label_color(l))).clicked() {
+                to = Some(l.to_string());
+                ui.close();
+            }
+        }
+    });
+    to
+}
+
+/// For an audio clip's menu: into the bin, or edit the sample it plays everywhere (`edit`).
+pub fn clip_menu(d: &mut DawState, own: &[String], cid: u64, edit: &mut Option<u64>, ui: &mut Ui) {
+    let Some(ClipData::Audio(a)) = d.project.clip(cid).map(|c| &c.1.data) else { return };
+    let (buf, s) = (a.original().clone(), d.project.sample_of(a.original()).map(|s| (s.id, s.label.clone())));
+    if let Some((id, _)) = &s {
+        let n = d.project.uses_of(&buf);
+        if ui.button(format!("Edit everywhere ({n} place{})", if n == 1 { "" } else { "s" })).hint("Edit this clip's sample in the sample editor: Send back changes every clip and sampler that plays it").clicked() {
+            *edit = Some(*id);
+        }
+    }
+    let title = if s.is_some() { "Category in the bin" } else { "Add to the bin as" };
+    if let Some(l) = label_menu(ui, title, &labels(d, own), s.as_ref().map(|s| s.1.as_str())) {
+        let id = match s {
+            Some((id, _)) => {
+                d.push_undo();
+                if let Some(s) = d.project.sample_mut(id) {
+                    s.label = l;
+                }
+                Some(id)
+            }
+            None => d.sample_from_clip(cid, &l),
+        };
+        if let Some(s) = id.and_then(|id| d.project.sample(id)) {
+            d.status = Some(format!("{} is in the project bin", s.name));
+        }
+        ui.close();
+    }
+}
+
+fn sample_row(d: &DawState, s: &Sample, all: &[String], ui: &mut Ui, act: &mut Option<SampleAct>) {
+    let id = ui.scope_id().with(("bin_sample", s.id));
+    let r = crate::ui::widgets::drag_source(ui, id, SampleDrag(s.id), |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(if s.video.is_some() { "V" } else { "A" }).small().monospace().color(label_color(&s.label)));
+            ui.add(egui::Label::new(RichText::new(&s.name).color(pal::wave())).selectable(false).truncate());
+        });
+    })
+    .response;
+    if r.clicked() {
+        *act = Some(SampleAct::Play(s.id));
+    }
+    if r.double_clicked() {
+        *act = Some(SampleAct::Edit(s.id));
+    }
+    let r = if r.hovered() {
+        let n = d.project.uses_of(&s.buf);
+        r.hint(format!("{:.2} s, plays in {n} place{}. Click: preview. Double-click: edit it everywhere. Drag onto a track. Right-click for more.", s.buf.duration_secs(), if n == 1 { "" } else { "s" }))
+    } else {
+        r
+    };
+    r.context_menu(|ui| {
+        let name_id = ui.scope_id().with(("sample_rename", s.id));
+        let mut name: String = ui.data(|d| d.get_temp(name_id)).unwrap_or_else(|| s.name.clone());
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            if ui.text_edit_singleline(&mut name).lost_focus() && name != s.name && !name.trim().is_empty() {
+                *act = Some(SampleAct::Rename(s.id, name.trim().to_string()));
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(name_id, name));
+        if let Some(l) = label_menu(ui, "Category", all, Some(&s.label)) {
+            *act = Some(SampleAct::Label(s.id, l));
+        }
+        let n = d.project.uses_of(&s.buf);
+        if ui.button("Edit everywhere").hint("In the sample editor: Send back changes every clip and sampler that plays it").clicked() {
+            *act = Some(SampleAct::Edit(s.id));
+            ui.close();
+        }
+        if s.from.as_ref().is_some_and(|f| crate::platform::is_project_file(&f.path)) && ui.button("Mark its part again…").hint("Another start or end in the file it came from, everywhere it plays").clicked() {
+            *act = Some(SampleAct::Mark(s.id));
+            ui.close();
+        }
+        if ui.button("Put on a track at the playhead").clicked() {
+            *act = Some(SampleAct::Track(s.id));
+            ui.close();
+        }
+        ui.menu_button("Load into a sampler", |ui| {
+            if let Some(to) = sampler_menu(ui, &sampler_spots(d), selected_sampler(d)) {
+                *act = Some(SampleAct::Sampler(s.id, to));
+                ui.close();
+            }
+        });
+        if ui.add_enabled(n > 0, egui::Button::new(format!("Select its clips ({n} place{})", if n == 1 { "" } else { "s" }))).clicked() {
+            *act = Some(SampleAct::Select(s.id));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Remove from the bin").hint("Clips and samplers that play it keep their sound").clicked() {
+            *act = Some(SampleAct::Remove(s.id));
+            ui.close();
+        }
+    });
+}
+
+fn do_sample(app: &mut App, act: SampleAct) {
+    let d = &mut app.daw;
+    match act {
+        SampleAct::Play(id) => {
+            if let Some(s) = d.project.sample(id) {
+                if d.engine.shared.preview_pos(&s.buf).is_some() {
+                    d.engine.shared.stop_preview();
+                } else {
+                    d.engine.shared.preview(s.buf.clone());
+                }
+            }
+        }
+        SampleAct::Edit(id) => {
+            if app.dirty && !app.buf.is_empty() {
+                d.status = Some("The sample editor has unsaved changes: save or undo them there first".into());
+            } else {
+                d.engine.shared.stop_preview();
+                app.editor_open_sample(id);
+            }
+        }
+        SampleAct::Mark(id) => {
+            if let Some((s, f)) = d.project.sample(id).and_then(|s| Some((s, s.from.as_ref()?))) {
+                app.picker.show(f.path.clone(), Some((id, s)));
+            }
+        }
+        SampleAct::Label(id, l) => {
+            d.push_undo();
+            if let Some(s) = d.project.sample_mut(id) {
+                s.label = l;
+            }
+        }
+        SampleAct::Rename(id, n) => {
+            d.push_undo();
+            if let Some(s) = d.project.sample_mut(id) {
+                s.name = n;
+            }
+        }
+        SampleAct::Track(id) => {
+            let (track, beat) = d.clip_drop_spot();
+            d.use_sample(id, track, beat);
+        }
+        SampleAct::Sampler(id, to) => {
+            let at = match to {
+                SamplerTo::NewTrack => Some((d.add_track(crate::daw::project::TrackKind::Instrument), None, 0)),
+                SamplerTo::Into(t, s, sub) => Some((t, Some(s), sub)),
+                SamplerTo::NewSub(t, s) => d.add_sub_sampler(t, s).map(|sub| (t, Some(s), sub)),
+            };
+            if let Some((t, s, sub)) = at {
+                d.sample_to_sampler(id, t, s, sub);
+            }
+        }
+        SampleAct::Select(id) => {
+            if let Some(b) = d.project.sample(id).map(|s| s.buf.clone()) {
+                let ids = d.project.tracks.iter().flat_map(|t| &t.clips).filter(|c| matches!(&c.data, ClipData::Audio(a) if samples::same_sound(a.original(), &b))).map(|c| c.id).collect();
+                d.select_clips(ids);
+            }
+        }
+        SampleAct::Remove(id) => {
+            d.push_undo();
+            d.project.samples.retain(|s| s.id != id);
+        }
+    }
 }
 
 pub fn view(app: &mut App, ui: &mut Ui) {
@@ -82,9 +339,12 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             app.daw.status = Some(format!("{n} file{} added to the bin", if n == 1 { "" } else { "s" }));
         }
         if ui.button("Gather").hint("Add every file the project uses (clip sources, samples, videos)").clicked() {
-            let ps = project_media(app);
+            let ps = project_media(&app.daw);
             let n = add(app, &ps, "Used");
             app.daw.status = Some(format!("{n} file{} gathered into the bin", if n == 1 { "" } else { "s" }));
+        }
+        if ui.button("Mark samples…").hint("Take parts of a video or recording into the bin as a Kick, Snare, Pitch, Quote…").clicked() {
+            app.picker.open = true;
         }
     });
     super::multiplayer::in_the_bin(&mut app.daw, ui);
@@ -95,14 +355,25 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let mut folders: Vec<String> = d.project.bin.iter().map(|b| b.folder.clone()).collect();
     folders.sort();
     folders.dedup();
-    let items: Vec<BinItem> = d.project.bin.clone();
+    // files with nothing to hear go to the end, folded up (unless they were put in a folder)
+    let mut items: Vec<BinItem> = Vec::new();
+    let mut silent: Vec<BinItem> = Vec::new();
+    for b in &d.project.bin {
+        let sorted = !(b.folder.is_empty() || b.folder == "Used");
+        let sounds = is_audio(&b.path) || crate::video::is_video(&b.path);
+        let quiet = !sorted && sounds && crate::platform::is_project_file(&b.path) && app.bin_silence.of(&b.path, ui.ctx());
+        if quiet { silent.push(b.clone()) } else { items.push(b.clone()) }
+    }
     let has_sampler = d.selected_track.and_then(|t| d.project.track(t)).is_some_and(|t| t.instruments.iter().any(|s| s.sampler().is_some()));
     let mut share: Option<Vec<PathBuf>> = None;
     let rect = egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            if items.is_empty() {
-                ui.label(RichText::new("Empty. Drag files here from the Files tab, use Import…, or Gather the project's media. Items drag onto tracks and samplers.").small().color(pal::text_dim()));
+            if let Some(a) = samples_view(d, &app.prefs.sample_labels, ui) {
+                act = Some(Act::Sample(a));
+            }
+            if d.project.bin.is_empty() && d.project.samples.is_empty() {
+                ui.label(RichText::new("Empty. Drag files here from the Files tab, use Import…, or Gather the project's media. Mark samples takes parts of a recording as a Kick, Pitch, Quote… Items drag onto tracks and samplers.").small().color(pal::text_dim()));
             }
             for folder in &folders {
                 let shown: Vec<&BinItem> = items.iter().filter(|b| &b.folder == folder && (f.is_empty() || b.name.to_lowercase().contains(&f))).collect();
@@ -125,12 +396,26 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     });
                 }
             }
+            let quiet: Vec<&BinItem> = silent.iter().filter(|b| f.is_empty() || b.name.to_lowercase().contains(&f)).collect();
+            if !quiet.is_empty() {
+                let r = egui::CollapsingHeader::new(RichText::new(format!("Silent ({})", quiet.len())).color(pal::text_dim())).id_salt("bin_silent").show(ui, |ui| {
+                    for b in &quiet {
+                        item(ui, b, &folders, has_sampler, can_share, &mut act);
+                    }
+                });
+                r.header_response.hint("Files without any sound. Right-click to remove them all").context_menu(|ui| {
+                    if ui.button("Remove them all from the bin").hint("The files stay on disk").clicked() {
+                        act = Some(Act::RemoveAll(quiet.iter().map(|b| b.id).collect()));
+                        ui.close();
+                    }
+                });
+            }
             ui.allocate_space(egui::vec2(ui.available_width(), 40.0));
         })
         .inner_rect;
     // files dragged in from the Files tab
     let resp = ui.interact(rect, ui.scope_id().with("bin_drop"), egui::Sense::hover());
-    if let Some(p) = resp.dnd_release_payload::<PathBuf>() {
+    if let Some(p) = crate::ui::widgets::dropped::<PathBuf>(&resp) {
         let p = (*p).clone();
         if !app.daw.project.bin.iter().any(|b| b.path == p) {
             add(app, &[p], "");
@@ -145,6 +430,12 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let act = share.map(Act::Share).or(act);
     let d = &mut app.daw;
     match act {
+        Some(Act::Sample(a)) => do_sample(app, a),
+        Some(Act::Mark(p)) => app.picker.show(p, None),
+        Some(Act::RemoveAll(ids)) => {
+            d.push_undo();
+            d.project.bin.retain(|b| !ids.contains(&b.id));
+        }
         Some(Act::Remove(id)) => {
             d.push_undo();
             d.project.bin.retain(|b| b.id != id);
@@ -225,6 +516,10 @@ fn item(ui: &mut Ui, b: &BinItem, folders: &[String], has_sampler: bool, can_sha
                 *act = Some(Act::ToSampler(b.path.clone()));
                 ui.close();
             }
+            if ui.button("Mark samples…").hint("Take parts of it into the bin as a Kick, Snare, Pitch, Quote…").clicked() {
+                *act = Some(Act::Mark(b.path.clone()));
+                ui.close();
+            }
             if ui.button("Find sounds in it…").clicked() {
                 *act = Some(Act::Find(b.path.clone()));
                 ui.close();
@@ -259,4 +554,59 @@ fn item(ui: &mut Ui, b: &BinItem, folders: &[String], has_sampler: bool, can_sha
             ui.close();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::AudioBuf;
+    use crate::daw::samples::NewSample;
+    use egui::{Event, PointerButton, Pos2};
+    use std::sync::Arc;
+
+    /// Samples show under their category and a click plays one. Gather leaves out the silent
+    /// videos Karvus cuts itself.
+    #[test]
+    fn samples_by_category() {
+        let mut d = DawState::new();
+        let sr = d.engine.sample_rate();
+        let buf = |v: f32| Arc::new(AudioBuf::from_channels(vec![vec![v; 4800]], sr));
+        let new: Vec<_> = [("Quote", "hello", 0.1), ("Kick", "", 0.2), ("Horn", "", 0.3), ("", "thing", 0.4)].map(|(l, n, v)| NewSample { label: l.into(), name: n.into(), buf: buf(v), root: None, from: None }).into();
+        let ids: Vec<u64> = new.into_iter().map(|s| d.add_sample(s)).collect();
+        let ctx = egui::Context::default();
+        let show = |events: Vec<Event>, d: &DawState| {
+            let mut act = None;
+            let out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| act = samples_view(d, &[], ui).or(act.take()));
+            let t: Vec<(String, Pos2)> = out.shapes.iter().filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some((t.galley.text().to_string(), t.visual_bounding_rect().center())) } else { None }).collect();
+            (act, t)
+        };
+        show(vec![], &d);
+        let (_, t) = show(vec![], &d);
+        let names: Vec<&str> = t.iter().map(|x| x.0.as_str()).filter(|x| x.len() > 1).collect();
+        assert_eq!(names, ["Kick (1)", "Kick 1", "Quote (1)", "hello", "Horn (1)", "Horn 1", "Other (1)", "thing"]);
+        let at = t.iter().find(|x| x.0 == "hello").unwrap().1;
+        let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        show(vec![Event::PointerMoved(at)], &d);
+        show(vec![press(true)], &d);
+        let (act, _) = show(vec![press(false)], &d);
+        assert!(matches!(act, Some(SampleAct::Play(id)) if id == ids[0]));
+        // the filter finds categories, too
+        d.inspector.bin_filter = "kick".into();
+        assert_eq!(show(vec![], &d).1.iter().filter(|x| x.0.len() > 1).count(), 2);
+
+        let dir = crate::video::timemap::edits_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cut, film) = (dir.join("bin-test-edit.mp4"), std::env::temp_dir().join(format!("karvus_bin_{}.mp4", std::process::id())));
+        for p in [&cut, &film] {
+            std::fs::write(p, "x").unwrap();
+        }
+        for p in [&cut, &film] {
+            let c = d.add_audio_clip(None, 0.0, buf(0.5), "c", None);
+            d.set_target_video(crate::daw::VideoTarget::Clip(c), Some(p.clone()));
+        }
+        assert_eq!(project_media(&d), [film.clone()]);
+        for p in [&cut, &film] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }

@@ -27,6 +27,10 @@ const TICKS: f64 = 960.0;
 /// Regions read, and the longest one (seconds).
 const MAX_REGIONS: usize = 20_000;
 const MAX_REGION_SECS: f64 = 3.0 * 3600.0;
+/// The most samples in the project bin, and how long those may be that no clip or pattern plays
+/// (seconds: each, and together).
+const MAX_SAMPLES: usize = 2000;
+const IDLE_SECS: (f64, f64) = (120.0, 3600.0);
 /// Regions up to this long get a video of their own, cut out of the source (seconds).
 const CUT_SECS: f64 = 60.0;
 /// Layers of a sampler.
@@ -134,6 +138,58 @@ fn sound_key(region: i64, layer: usize, name: &str) -> String {
     format!("{region}.{layer}/{name}")
 }
 
+/// The parts nothing plays that come into the project bin: short ones, while there is room.
+fn idle(j: &Value, regions: &HashMap<i64, &Value>, played: &BTreeSet<i64>) -> Vec<i64> {
+    let (mut room, mut out) = (IDLE_SECS.1, Vec::new());
+    for id in list(j, "regions").iter().take(MAX_REGIONS).filter_map(|r| int(r, "id")) {
+        let Some((_, secs)) = regions.get(&id).and_then(|r| span(r)).filter(|s| s.1 <= IDLE_SECS.0.min(room)) else { continue };
+        if out.len() < MAX_SAMPLES && !played.contains(&id) && !out.contains(&id) {
+            room -= secs;
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// The project bin's category of a region.
+fn category(r: &Value) -> String {
+    let l = match word(r, "label") {
+        "Custom" => word(r, "customLabelName"),
+        "HiHat" => "Hi-hat",
+        l => l,
+    };
+    l.chars().filter(|c| !c.is_control()).take(40).collect::<String>().trim().into()
+}
+
+/// The regions as samples of the project bin, with their categories. Clips and samplers that
+/// play one as it is stay with it.
+fn bin(b: &mut Builder, s: &Song) {
+    for r in list(s.j, "regions").iter().take(MAX_REGIONS) {
+        if b.d.project.samples.len() >= MAX_SAMPLES {
+            b.lost("a sample for the project bin (too many)");
+            return;
+        }
+        let Some(id) = int(r, "id") else { continue };
+        let Some(Ok(m)) = b.audio.get(&sound_key(id, 0, word(r, "name"))) else { continue };
+        let buf = m.buf.clone();
+        // (silent ones would only be in the way)
+        if crate::daw::samples::sounding(&buf).is_none() || b.d.project.sample_of(&buf).is_some() {
+            continue;
+        }
+        let label = category(r);
+        let name: String = word(r, "name").chars().filter(|c| !c.is_control()).take(120).collect();
+        let name = if name.trim().is_empty() { b.d.project.next_sample_name(&label) } else { name };
+        let from = int(r, "sourceId").and_then(|x| s.sources.get(&x)).filter(|_| !yes(r, "hasSwappedAudio")).and_then(|x| s.find.find(word(x, "filePath"))).zip(span(r));
+        let from = from.map(|(path, (start, len))| crate::daw::samples::Source { path, start, len });
+        // (60 is what it says when nobody has set one)
+        let note = list(r, "slots").first().map_or(60.0, |x| num(x, "rootNote", 60.0)).round();
+        let root = (label == "Pitch" && note != 60.0 && (0.0..=127.0).contains(&note)).then_some((note as u8, 0.0));
+        let video = s.video(r).filter(|v| v.1 == 0.0).map(|v| v.0);
+        let id = b.d.project.new_id();
+        b.d.project.samples.push(crate::daw::samples::Sample { id, name, label, buf, video, root, from });
+    }
+}
+
 /// A part of a video to cut out.
 pub(super) struct Cut {
     pub key: String,
@@ -178,7 +234,9 @@ pub(super) fn media(j: &Value, path: &Path) -> (Vec<(String, Src)>, Vec<Cut>) {
     let (sources, regions) = (by_id(j, "sources", MAX_REGIONS), by_id(j, "regions", MAX_REGIONS));
     let (clips, patterns) = used(j);
     let (mut out, mut cuts, mut seen) = (Vec::new(), Vec::<Cut>::new(), HashSet::new());
-    for id in clips.union(&patterns) {
+    let played: BTreeSet<i64> = clips.union(&patterns).copied().collect();
+    let idle = idle(j, &regions, &played);
+    for id in played.iter().chain(&idle) {
         let Some(r) = regions.get(id) else { continue };
         let name = word(r, "name");
         let own = if yes(r, "hasSwappedAudio") { f.find(word(r, "swappedAudioPath")) } else { None };
@@ -187,6 +245,10 @@ pub(super) fn media(j: &Value, path: &Path) -> (Vec<(String, Src)>, Vec<Cut>) {
             (None, Some(s), Some((from, secs))) => f.find(word(s, "filePath")).map_or(Src::Missing, |p| Src::Part(p, from, secs)),
             _ => Src::Missing,
         };
+        // (nobody misses what nothing plays)
+        if matches!(src, Src::Missing) && !played.contains(id) {
+            continue;
+        }
         out.push((sound_key(*id, 0, name), src));
         if patterns.contains(id) {
             for (i, s) in list(r, "slots").iter().enumerate().take(MAX_LAYERS).skip(1) {
@@ -264,6 +326,7 @@ pub(super) fn build(b: &mut Builder, j: &Value, path: &Path, videos: HashMap<Str
     route(b, &s);
     clips(b, &s, &inner);
     patterns(b, &s, &inner);
+    bin(b, &s);
     super::xleth_fx::build(b, &s);
     super::xleth_picture::build(b, &s, &inner);
     for k in ["automationLanes", "automationClips"] {

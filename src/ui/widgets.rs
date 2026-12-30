@@ -439,6 +439,12 @@ pub fn move_item<T>(v: &mut Vec<T>, from: usize, to: usize) {
     }
 }
 
+/// What is dropped on a widget, if it is a `P`. (egui's `dnd_release_payload` throws away what is of
+/// another kind, so a place that takes several kinds only ever got the first it asked for.)
+pub fn dropped<P: std::any::Any + Send + Sync>(r: &egui::Response) -> Option<std::sync::Arc<P>> {
+    egui::DragAndDrop::has_payload_of_type::<P>(&r.ctx).then(|| r.dnd_release_payload::<P>()).flatten()
+}
+
 /// A row you can drag (the payload goes to drop targets, as `Ui::dnd_drag_source`) that
 /// also takes clicks and right-clicks.
 /// (egui's own senses drags only, so a click or a right-click never reaches the row.)
@@ -463,6 +469,41 @@ pub fn drag_source<P: std::any::Any + Send + Sync, R>(ui: &mut Ui, id: egui::Id,
 mod tests {
     use super::*;
     use egui::{pos2, vec2, Event, PointerButton, RawInput, Rect};
+
+    /// A place that takes several kinds of things gets each of them.
+    #[test]
+    fn drops_of_every_kind() {
+        for kind in 0..3 {
+            let ctx = egui::Context::default();
+            let mut got = Vec::new();
+            let mut t = 0.0;
+            let mut frame = |events: Vec<Event>| {
+                t += 1.0 / 60.0;
+                let input = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 300.0))), time: Some(t), events, ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| {
+                    let to = ui.interact(Rect::from_min_size(pos2(100.0, 100.0), vec2(200.0, 200.0)), egui::Id::NULL.with("to"), egui::Sense::click_and_drag());
+                    let id = egui::Id::NULL.with("row");
+                    match kind {
+                        0 => drop(super::drag_source(ui, id, std::path::PathBuf::from("a.wav"), |ui| ui.label("a row"))),
+                        1 => drop(super::drag_source(ui, id, crate::daw::samples::SampleDrag(5), |ui| ui.label("a row"))),
+                        _ => drop(super::drag_source(ui, id, crate::daw::PatternDrag(6), |ui| ui.label("a row"))),
+                    }
+                    got.extend(super::dropped::<std::path::PathBuf>(&to).map(|_| 0));
+                    got.extend(super::dropped::<crate::daw::samples::SampleDrag>(&to).map(|_| 1));
+                    got.extend(super::dropped::<crate::daw::PatternDrag>(&to).map(|_| 2));
+                });
+            };
+            let press = |p, pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            let (a, b) = (pos2(15.0, 8.0), pos2(200.0, 200.0));
+            frame(vec![]);
+            frame(vec![Event::PointerMoved(a)]);
+            frame(vec![press(a, true)]);
+            frame(vec![Event::PointerMoved(pos2(100.0, 100.0))]);
+            frame(vec![Event::PointerMoved(b)]);
+            frame(vec![press(b, false)]);
+            assert_eq!(got, [kind]);
+        }
+    }
 
     /// Dragging the first of three items past the third moves it to the end.
     #[test]

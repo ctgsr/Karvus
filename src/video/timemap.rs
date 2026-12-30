@@ -268,6 +268,32 @@ pub fn bake(src: &Path, map: &TimeMap, sr: u32, out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `bake` with the edited sample itself as the sound: a video of its own, written over `out`.
+pub fn bake_with_sound(src: &Path, map: &TimeMap, sound: &crate::audio::AudioBuf, out: &Path) -> Result<()> {
+    let picture = super::TempFile::new("karvus_cut", "mp4")?;
+    let wav = super::TempFile::new("karvus_cut", "wav")?;
+    bake(src, map, sound.sample_rate, &picture.0)?;
+    crate::audio::save_wav(&wav.0, sound, crate::audio::WavFormat::Pcm24, &Default::default())?;
+    let r = Command::new(super::tool("ffmpeg"))
+        .args(["-v", "error", "-y", "-nostdin"])
+        .args(super::media::LOCAL_ONLY)
+        .arg("-i")
+        .arg(super::media::local_input(&picture.0)?)
+        .args(super::media::LOCAL_ONLY)
+        .arg("-i")
+        .arg(super::media::local_input(&wav.0)?)
+        .args(["-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", "-f", "mp4", "-protocol_whitelist", "file"])
+        .arg(super::local_output(out)?)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .context("running ffmpeg (is ffmpeg installed?)")?;
+    if !r.status.success() {
+        return Err(anyhow!("ffmpeg failed: {}", String::from_utf8_lossy(&r.stderr).trim()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

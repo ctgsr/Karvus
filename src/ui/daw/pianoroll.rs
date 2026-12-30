@@ -174,21 +174,17 @@ fn note_keys(d: &mut DawState, ui: &mut Ui) -> bool {
         let first = cb.iter().map(|n| n.start).fold(f64::MAX, f64::min);
         let last = cb.iter().map(|n| n.start + n.len).fold(0.0, f64::max);
         let ph = d.position_beats() - clip_start;
-        // where the pointer is, else at the playhead when it's inside the clip, else right
-        // after the copied notes; pasting again at the same spot goes after the last paste
-        let asked = if let Some(b) = d.pr.hover_beat {
-            snap_floor(b.max(0.0), d.pr.snap)
-        } else if ph >= 0.0 && ph < clip_len {
-            snap_floor(ph, d.pr.snap)
-        } else {
-            snap_beat(last, step).max(last)
-        };
-        let at = match d.pr.last_paste {
-            Some((a, next)) if (a - asked).abs() < 1e-9 => next,
-            _ => asked,
-        };
         let span = ((last - first) / step - 1e-9).ceil().max(1.0) * step;
-        d.pr.last_paste = Some((asked, at + span));
+        // at the playhead, which moves on for the next paste; when it is outside the clip, right
+        // after the copied notes, and again after those
+        let inside = ph > -1e-3 && ph < clip_len + 1e-3;
+        let after = snap_beat(last, step).max(last);
+        let at = match d.pr.last_paste {
+            _ if inside => snap_beat(ph.max(0.0), d.pr.snap),
+            Some((a, next)) if (a - after).abs() < 1e-9 => next,
+            _ => after,
+        };
+        d.pr.last_paste = (!inside).then_some((after, at + span));
         d.push_undo();
         if let Some(ns) = d.selected_notes_mut() {
             for n in ns.iter_mut() {
@@ -200,6 +196,9 @@ fn note_keys(d: &mut DawState, ui: &mut Ui) -> bool {
             sort_notes(ns);
         }
         grow_clip(d, cid);
+        if inside {
+            d.playhead_after(clip_start + at + span);
+        }
         d.snap_dirty = true;
     }
     if has_sel && on(ui, Cmd::Duplicate) {
@@ -620,7 +619,6 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
     // ---------------------------------------------------------------- grid interaction
     let resp = ui.interact(grid, ui.scope_id().with("pr_grid"), Sense::click_and_drag());
     // where Ctrl+V pastes
-    d.pr.hover_beat = resp.hover_pos().map(|p| beat_of(p.x));
     let (pressed_l, pressed_r, origin, ptr, any_down) = ui.input(|i| {
         (i.pointer.primary_pressed(), i.pointer.secondary_pressed(), i.pointer.press_origin(), i.pointer.interact_pos(), i.pointer.any_down())
     });
@@ -2648,7 +2646,7 @@ mod tests {
         assert_eq!(h.notes().len(), before);
     }
 
-    /// Notes paste where the pointer is, again right after, and from clipboard text.
+    /// Notes paste at the playhead wherever the pointer is, again right after, and from clipboard text.
     #[test]
     fn copy_paste_notes() {
         let mut h = Harness::new();
@@ -2660,19 +2658,20 @@ mod tests {
         let text = notes_to_text(&h.d.pr.clipboard);
         assert_eq!(text_to_notes(&text).unwrap().len(), 2);
         assert!(text_to_notes("hello").is_none() && text_to_notes("karvus-notes:[]").is_none());
-        // the pointer at beat 4.1: pasted from beat 4 (the 1/4 grid)
-        let p = h.pos(4.1, 70);
+        // the playhead near beat 2, the pointer elsewhere: pasted from beat 2 (the 1/4 grid)
+        let from = h.d.project.clip(h.d.selected_clip.unwrap()).map(|(_, c)| c.start - c.offset).unwrap();
+        h.d.seek_beat(from + 2.1);
+        let p = h.pos(1.0, 70);
         h.frame(vec![Event::PointerMoved(p)]);
         h.frame(vec![Event::Paste(text.clone())]);
         let starts = |h: &mut Harness| { let mut v: Vec<f64> = h.notes().iter().map(|n| n.start).collect(); v.sort_by(f64::total_cmp); v };
-        assert_eq!(starts(&mut h), vec![0.0, 0.5, 4.0, 4.5]);
-        // again at the same spot: right after (the copied notes span 1.5 beats)
+        assert_eq!(starts(&mut h), vec![0.0, 0.5, 2.0, 2.5]);
+        // again: right after, where the playhead went (the copied notes span 1.5 beats)
         h.frame(vec![Event::Paste(text)]);
-        assert_eq!(starts(&mut h), vec![0.0, 0.5, 4.0, 4.5, 5.5, 6.0]);
+        assert_eq!(starts(&mut h), vec![0.0, 0.5, 2.0, 2.5, 3.5, 4.0]);
         // notes copied somewhere else (another project or Karvus) arrive as text
         let other = notes_to_text(&[Note { start: 2.0, len: 0.5, key: 72, vel: 90, selected: false, slide: false, ..Default::default() }]);
-        let p = h.pos(1.0, 70);
-        h.frame(vec![Event::PointerMoved(p)]);
+        h.d.seek_beat(from + 1.0);
         h.frame(vec![Event::Paste(other)]);
         assert!(h.notes().iter().any(|n| n.key == 72 && n.start == 1.0 && n.selected));
     }

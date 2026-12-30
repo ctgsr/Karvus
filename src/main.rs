@@ -1,4 +1,5 @@
 mod app;
+mod archive;
 #[cfg(all(windows, feature = "asio"))]
 mod asio_host;
 mod audikus;

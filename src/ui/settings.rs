@@ -399,6 +399,13 @@ fn projects(app: &mut App, ui: &mut Ui) {
             ui.add_enabled(p.autosave, egui::DragValue::new(&mut p.autosave_secs).range(10..=3600).speed(1.0).suffix(" s"));
         });
         note(ui, format!("Copies go to {}", crate::daw::file::autosave_dir().display()));
+        ui.add_space(4.0);
+        row(ui, "Archive format", |ui| {
+            use crate::archive::Format;
+            for f in Format::ALL {
+                ui.selectable_value(&mut p.archive, f, f.label()).hint("What Project > Save as archive… makes, and Find sounds when it downloads all sounds compressed");
+            }
+        });
     });
 }
 
@@ -623,6 +630,30 @@ fn video(app: &mut App, ui: &mut Ui) {
             app.prefs.video_preview = n;
         }
         note(ui, "Only the live preview: renders always decode and draw at the full size.");
+    });
+    section(ui, "New tracks");
+    card(ui, |ui| {
+        use crate::ui::daw::video::enum_combo;
+        use crate::video::model::{Fit, FlipMode, NoteEnd, Speed};
+        let n = &mut app.prefs.new_track;
+        row(ui, "Flip", |ui| enum_combo(ui, "new_flip", &mut n.flip, &FlipMode::ALL, FlipMode::label));
+        row(ui, "Chords", |ui| ui.checkbox(&mut n.flip_per_chord, "Flip once per chord").hint("Off: every note of a chord counts"));
+        row(ui, "Speed", |ui| enum_combo(ui, "new_speed", &mut n.speed, &Speed::ALL, Speed::label));
+        row(ui, "After a note", |ui| enum_combo(ui, "new_end", &mut n.end, &NoteEnd::ALL, NoteEnd::label));
+        row(ui, "Fit", |ui| enum_combo(ui, "new_fit", &mut n.fit, &Fit::ALL, Fit::label));
+        let n = *n;
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Use on this song's tracks").hint("Gives every track of the open song these settings, too (Ctrl+Z takes it back)").clicked() {
+                app.daw.push_undo();
+                app.daw.project.tracks.iter_mut().for_each(|t| n.apply(&mut t.video));
+                app.daw.invalidate_video();
+                app.daw.status = Some("Every track shows its picture this way now".into());
+            }
+            if ui.add_enabled(n != Default::default(), egui::Button::new("Reset")).clicked() {
+                app.prefs.new_track = Default::default();
+            }
+        });
+        note(ui, "What the picture of a new track starts with. Each track can be changed in the Video panel, and a clip can flip its own way: right-click it, or see the inspector.");
     });
     section(ui, "Drawing and encoding");
     card(ui, |ui| {

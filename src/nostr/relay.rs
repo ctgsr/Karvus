@@ -238,6 +238,11 @@ fn listen(relay: &str, keys: &Keys, tx: &Sender<Event>, stop: &AtomicBool, up: &
             }
             Some("EVENT") if v[1] == "karvus" => {
                 let Ok(ev) = serde_json::from_value::<Event>(v[2].take()) else { continue };
+                // (a relay may say anything: a forgery that counted as seen would hide the real
+                // message, which another relay has)
+                if seen.lock().contains(&ev.id) || ev.verify().is_err() {
+                    continue;
+                }
                 let mut s = seen.lock();
                 if s.len() > 100_000 {
                     s.clear();
@@ -328,6 +333,38 @@ pub(crate) mod tests {
             }
         });
         url
+    }
+
+    /// A relay that says whatever it likes: `evs`, to anyone who asks.
+    fn lying_relay(evs: Vec<Event>) -> String {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://127.0.0.1:{}", l.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let Ok(mut ws) = tungstenite::accept(s) else { continue };
+                for e in &evs {
+                    let _ = ws.send(Message::Text(json!(["EVENT", "karvus", e]).to_string().into()));
+                }
+                std::thread::spawn(move || while ws.read().is_ok() {});
+            }
+        });
+        url
+    }
+
+    /// One bad relay can't keep a message from getting here over another.
+    #[test]
+    fn a_forged_message_hides_nothing() {
+        let (a, b) = (Keys::generate().unwrap(), Arc::new(Keys::generate().unwrap()));
+        let w = crypt::wrap(&a, &b.pubkey_hex(), 7, "hi".into(), now() + 60).unwrap();
+        let empty = Event { content: "nothing".into(), ..w.clone() };
+        let unsigned = Event { sig: "0".repeat(128), ..w.clone() };
+        let bad = lying_relay(vec![empty, unsigned]);
+        let good = local_relay();
+        let inbox = Inbox::start(b.clone(), &[bad, good.clone()]);
+        assert!(inbox.rx.recv_timeout(Duration::from_millis(1500)).is_err(), "a forgery was passed on");
+        publish(&good, &w, Some(&a)).unwrap();
+        let e = inbox.rx.recv_timeout(Duration::from_secs(10)).expect("the real one is hidden");
+        assert_eq!(crypt::unwrap(&b, &e, 7).unwrap().2, "hi");
     }
 
     #[test]

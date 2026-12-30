@@ -718,6 +718,19 @@ mod tests {
         ok(call("set_clip", json!({ "clip": clip, "pitch": -2.5, "stretch": 1.5, "engine": "Vocoder" })));
         let c = len(&ok(call("get_project", json!({}))));
         assert!((c["length"].as_f64().unwrap() / was - 1.5).abs() < 1e-6 && c["pitch"] == -2.5 && c["engine"] == "Vocoder", "{c}");
+        ok(call("set_clip", json!({ "clip": clip, "reverse": true })));
+        assert_eq!(len(&ok(call("get_project", json!({}))))["reverse"], true);
+        ok(call("set_clip", json!({ "clip": clip, "reverse": false })));
+        assert!(len(&ok(call("get_project", json!({})))).get("reverse").is_none());
+        ok(call("set_clip", json!({ "clip": clip, "flip": "AlwaysH" })));
+        assert_eq!(len(&ok(call("get_project", json!({}))))["flip"], "AlwaysH");
+        ok(call("set_clip", json!({ "clip": clip, "flip": "Track" })));
+        assert!(call("set_clip", json!({ "clip": clip, "flip": "Sideways" })).0 && len(&ok(call("get_project", json!({})))).get("flip").is_none());
+        // a sample of its own, once something else plays the same one
+        assert!(call("make_unique", json!({ "clips": [clip] })).0 && call("make_unique", json!({ "clips": [999_999] })).0);
+        let s = ok(call("add_sample", json!({ "label": "Kick", "clip": clip })));
+        ok(call("use_sample", json!({ "sample": s["id"], "beat": 60.0 })));
+        assert_eq!(ok(call("make_unique", json!({ "clips": [clip] })))["unlinked"], 1);
         for bad in [json!({ "clip": clip, "stretch": 50 }), json!({ "clip": clip, "engine": "Best" }), json!({ "clip": clip, "engine": "Tape", "pitch": 1, "stretch": 2 })] {
             assert!(call("set_clip", bad).0);
         }
@@ -1164,6 +1177,30 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_picture_is_saved() {
+        let dir = std::env::temp_dir().join(format!("karvus_mcp_cut_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let film = dir.join("film.mp4");
+        let ok = std::process::Command::new(crate::video::tool("ffmpeg")).args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=160x90:r=25:d=3", "-f", "lavfi", "-i", "sine=440:d=3", "-shortest"]).arg(&film).status().unwrap();
+        assert!(ok.success());
+        let (mut daw, mut db) = (crate::daw::DawState::new(), crate::plugins::db::PluginDb::new());
+        let (err, v) = tool(&mut daw, &mut db, "add_sample", json!({ "label": "Quote", "path": film, "start": 1, "length": 1 }));
+        assert!(!err, "{v}");
+        // (from the very start of the film: a part of it all the same)
+        let (err, v) = tool(&mut daw, &mut db, "add_sample", json!({ "label": "Kick", "path": film, "start": 0, "length": 1 }));
+        assert!(!err, "{v}");
+        let song = dir.join("song.karvus");
+        let (err, v) = tool(&mut daw, &mut db, "save", json!({ "path": song }));
+        assert!(!err, "{v}");
+        let mut back = crate::daw::DawState::new();
+        crate::daw::file::load(&mut back, &song).unwrap();
+        assert!(back.project.samples[0].video.is_some(), "saved before its picture was cut");
+        let cut = back.project.samples[1].video.clone().unwrap();
+        assert!(cut != film && crate::video::media::probe(&cut).unwrap().duration < 1.5, "{cut:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn find_and_use_sounds() {
         let (x, _) = crate::finder::tests::film();
         let dir = std::env::temp_dir().join(format!("karvus_mcp_finder_{}", std::process::id()));
@@ -1225,6 +1262,36 @@ mod tests {
         assert!(!err, "{v}");
         let c = daw.project.clip(v["clip"].as_u64().unwrap()).unwrap().1;
         assert_eq!(c.start, 2.0);
+
+        // samples of the bin: every place changes with them
+        let (err, s) = tool(&mut daw, &mut db, "add_sample", json!({ "label": "Kick", "path": wav, "start": kick["start"], "length": kick["length"] }));
+        assert!(!err && s["name"] == "Kick 1" && s["uses"] == 0, "{s}");
+        for beat in [8, 12] {
+            assert!(!tool(&mut daw, &mut db, "use_sample", json!({ "sample": s["id"], "beat": beat })).0);
+        }
+        let was = daw.project.samples[0].buf.clone();
+        let (err, s) = tool(&mut daw, &mut db, "change_sample", json!({ "sample": s["id"], "label": "Drum", "start": 1.0, "length": 1.0 }));
+        assert!(!err && s["uses"] == 2 && s["label"] == "Drum" && daw.project.uses_of(&was) == 0, "{s}");
+        assert_eq!(tool(&mut daw, &mut db, "list_samples", json!({})).1["samples"].as_array().unwrap().len(), 1);
+        assert!(tool(&mut daw, &mut db, "change_sample", json!({ "sample": 999_999, "name": "x" })).0);
+        // downloaded: one, or several in an archive; never over the source
+        let cut = json!([{ "start": kick["start"], "length": kick["length"], "root": 48.5, "name": "kick" }, { "start": 1.0, "length": 0.5 }]);
+        for to in ["s.zip", "s.tar.gz", ""] {
+            let (err, v) = tool(&mut daw, &mut db, "download_sounds", json!({ "path": wav, "to": dir.join(to), "sounds": cut }));
+            assert!(!err && v["sounds"] == 2, "{v}");
+        }
+        assert!(dir.join("s.zip").is_file() && dir.join("s.tar.gz").is_file() && dir.join("001 kick.wav").is_file());
+        for (to, sounds) in [("film.wav", json!([cut[0]])), ("two.wav", cut.clone()), ("nowhere/s.zip", cut.clone()), ("no folder", cut.clone()), ("s.zip", json!([]))] {
+            assert!(tool(&mut daw, &mut db, "download_sounds", json!({ "path": wav, "to": dir.join(to), "sounds": sounds })).0, "{to}");
+        }
+        // (a recording has no video to save)
+        assert!(tool(&mut daw, &mut db, "download_sounds", json!({ "path": wav, "to": dir.join("v.zip"), "sounds": cut, "video": true })).0 && !dir.join("v.zip").exists());
+        // the song as an archive: a copy
+        let before = daw.project.path.clone();
+        let (err, v) = tool(&mut daw, &mut db, "save", json!({ "path": dir.join("Song.tar.gz") }));
+        assert!(!err && daw.project.path == before, "{v}");
+        let song = crate::daw::file::pack::open(&dir.join("Song.tar.gz"), &dir, &Default::default()).unwrap();
+        assert!(crate::daw::file::missing(&song).unwrap().is_empty());
 
         if let Some(cache) = crate::finder::cache_file(&wav, &crate::settings::get().finder_detect) {
             let _ = std::fs::remove_file(cache);

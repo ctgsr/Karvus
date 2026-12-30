@@ -6,7 +6,7 @@ use crate::nostr::Event;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 pub const MAX_CHAT: usize = 2000;
 pub const KEEP_CHAT: usize = 200;
 /// Largest message from a guest, and from the host (a whole song).

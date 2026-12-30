@@ -109,7 +109,16 @@ pub fn set_clip(c: &mut Ctx, a: &Value) -> Result<Value> {
     let stretch = within(a, "stretch", *STRETCH.start(), *STRETCH.end())?;
     let formants = flag(a, "keep_formants");
     let engine: Option<Engine> = str_arg(a, "engine").map(|e| serde_json::from_value(json!(e)).map_err(|_| anyhow!("engine is one of {:?}", Engine::ALL))).transpose()?;
-    let shift = pitch.is_some() || stretch.is_some() || formants.is_some() || engine.is_some();
+    let reverse = flag(a, "reverse");
+    let flip: Option<Option<crate::video::model::FlipMode>> = match str_arg(a, "flip") {
+        None => None,
+        Some(f) if f.eq_ignore_ascii_case("track") => Some(None),
+        Some(f) => Some(Some(serde_json::from_value(json!(f)).map_err(|_| anyhow!("flip is Track or one of {:?}", crate::video::model::FlipMode::ALL))?)),
+    };
+    if reverse.is_some() && c.daw.project.is_film_sound(id) {
+        bail!("this sound belongs to a clip of the film: reverse that one (edit_film)");
+    }
+    let shift = reverse.is_some() || pitch.is_some() || stretch.is_some() || formants.is_some() || engine.is_some();
     if shift {
         if c.daw.project.clip(id).is_some_and(|(t, _)| t.frozen.is_some()) {
             bail!("the clip's track is frozen: unfreeze it first");
@@ -146,11 +155,15 @@ pub fn set_clip(c: &mut Ctx, a: &Value) -> Result<Value> {
                 f.curve = k.map_or(f.curve, |k| k as f32);
             }
         }
-        ClipData::Midi(_) if sound => bail!("pitch, stretch, gain, fades, vibrato and scratch are for audio clips; notes have velocities, and the sampler has the others"),
+        ClipData::Midi(_) if sound => bail!("pitch, stretch, reverse, gain, fades, vibrato and scratch are for audio clips; notes have velocities, and the sampler has the others"),
         ClipData::Midi(_) => {}
     }
     if let Some(n) = str_arg(a, "name") {
         clip.name = n.to_string();
+    }
+    clip.flip = flip.unwrap_or(clip.flip);
+    if reverse.is_some_and(|r| c.daw.project.clip(id).and_then(|(_, x)| x.shift()).is_some_and(|s| s.back != r)) {
+        c.daw.reverse_clips(&[id]);
     }
     if shift {
         c.daw.shift_clips(&[id], |mut s| {
@@ -164,6 +177,17 @@ pub fn set_clip(c: &mut Ctx, a: &Value) -> Result<Value> {
         c.daw.set_clip_key(id, k as u8);
     }
     Ok(json!("changed"))
+}
+
+pub fn make_unique(c: &mut Ctx, a: &Value) -> Result<Value> {
+    let ids: Vec<u64> = a.get("clips").and_then(|v| v.as_array()).ok_or_else(|| anyhow!("clips (a list of clip ids) is missing"))?.iter().map(|v| v.as_u64().filter(|id| c.daw.project.clip(*id).is_some()).ok_or_else(|| anyhow!("no clip {v}"))).collect::<Result<_>>()?;
+    let first = *ids.first().ok_or_else(|| anyhow!("clips is empty"))?;
+    c.daw.status = None;
+    let n = c.daw.make_clips_unique(&ids, first);
+    if n == 0 {
+        bail!("{}", c.daw.status.take().unwrap_or_else(|| "nothing to unlink".into()));
+    }
+    Ok(json!({ "unlinked": n }))
 }
 
 pub fn split_clip(c: &mut Ctx, a: &Value) -> Result<Value> {
@@ -828,13 +852,19 @@ pub fn clip_extras(o: &mut Value, clip: &crate::daw::project::Clip) {
     if clip.key > 0 {
         o["key"] = json!(clip.key);
     }
+    if let Some(f) = clip.flip {
+        o["flip"] = json!(f);
+    }
     if !clip.fx.is_empty() {
         o["effects"] = clip.fx.iter().map(|s| json!({ "id": s.id, "name": s.name, "on": s.enabled })).collect();
     }
     if let ClipData::Audio(x) = &clip.data {
         o["gain"] = json!(x.gain);
         let s = x.shift.want;
-        if !s.is_plain() {
+        if s.back {
+            o["reverse"] = json!(true);
+        }
+        if !s.in_tune() {
             (o["pitch"], o["stretch"], o["engine"], o["keep_formants"]) = (json!(s.cents / 100.0), json!(s.stretch), json!(s.engine), json!(s.formants));
         }
         if x.moves.active() {

@@ -246,13 +246,13 @@ fn grid(d: &mut DawState, ui: &mut Ui) {
                     lp.text(rr.left_center() + vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, if copy { format!("+ {name}") } else { name.clone() }, fid(12.0), pal::text());
                 }
             }
-            if let Some(from) = resp.dnd_release_payload::<SlotDrag>() {
+            if let Some(from) = crate::ui::widgets::dropped::<SlotDrag>(&resp) {
                 let from = (from.0, from.1);
                 action = Some(Box::new(move |d: &mut DawState| {
                     d.move_slot(from, (tid, r), copy);
                 }));
             }
-            if let Some(path) = resp.dnd_release_payload::<std::path::PathBuf>() {
+            if let Some(path) = crate::ui::widgets::dropped::<std::path::PathBuf>(&resp) {
                 let path = (*path).clone();
                 action = Some(Box::new(move |d: &mut DawState| {
                     if let Err(e) = d.file_to_slot(&path, tid, r) {
@@ -260,7 +260,15 @@ fn grid(d: &mut DawState, ui: &mut Ui) {
                     }
                 }));
             }
-            if let Some(pd) = resp.dnd_release_payload::<crate::daw::PatternDrag>() {
+            if let Some(s) = crate::ui::widgets::dropped::<crate::daw::samples::SampleDrag>(&resp) {
+                let id = s.0;
+                action = Some(Box::new(move |d: &mut DawState| {
+                    if !d.sample_to_slot(id, tid, r) {
+                        d.status = Some("Samples go on audio tracks (or into a sampler)".into());
+                    }
+                }));
+            }
+            if let Some(pd) = crate::ui::widgets::dropped::<crate::daw::PatternDrag>(&resp) {
                 let pat = pd.0;
                 action = Some(Box::new(move |d: &mut DawState| {
                     if !d.pattern_to_slot(pat, tid, r) {
@@ -418,6 +426,12 @@ fn slot_menu(d: &mut DawState, ui: &mut Ui, tid: u64, r: usize, kind: TrackKind)
             ui.close();
         }
         return;
+    }
+    if let Some(cid) = d.project.track(tid).and_then(|t| t.slots.get(r)?.as_ref()).map(|s| s.clip.id) {
+        if super::clipshift::menu(d, &[cid], cid, ui) {
+            ui.close();
+            return;
+        }
     }
     let at = d.position_beats();
     let mut delete = false;

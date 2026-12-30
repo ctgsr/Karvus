@@ -138,7 +138,8 @@ impl Wire {
     pub fn take(&mut self, ev: &Event, max: usize) -> Result<Vec<Vec<u8>>> {
         // (only the two of us can have written what this opens)
         let Some(p) = open(&self.conv, ev) else { return Ok(Vec::new()) };
-        if p.from == 0 || (p.to != 0 && p.to != self.mine) || (self.theirs != 0 && p.from != self.theirs) {
+        // (a relay can send me my own words back: they open with the same key)
+        if p.from == 0 || p.from == self.mine || (p.to != 0 && p.to != self.mine) || (self.theirs != 0 && p.from != self.theirs) {
             return Ok(Vec::new());
         }
         if p.to == 0 {
@@ -273,6 +274,25 @@ mod tests {
         let e = a.bye("done").unwrap();
         let (_, mut fresh) = (0, b);
         assert_eq!(fresh.take(&e, 100).unwrap_err().downcast_ref::<Bye>().unwrap().0, "done");
+    }
+
+    /// A relay that sends someone their own words back can't pass for the other end.
+    #[test]
+    fn an_echo_is_nobody() {
+        let (mut a, mut b) = pair();
+        let t = Instant::now();
+        for e in a.due(t).unwrap() {
+            a.take(&e, 100).unwrap();
+        }
+        assert!(!a.open(), "talking to itself");
+        a.push(b"hi").unwrap();
+        let mut got = Vec::new();
+        for i in 1..5 {
+            let t = t + Duration::from_secs(4 * i);
+            a.due(t).unwrap().iter().for_each(|e| got.extend(b.take(e, 100).unwrap()));
+            b.due(t).unwrap().iter().for_each(|e| drop(a.take(e, 100).unwrap()));
+        }
+        assert_eq!(got, [b"hi".to_vec()]);
     }
 
     impl Wire {

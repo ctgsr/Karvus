@@ -232,6 +232,15 @@ pub fn known(path: &Path) -> Option<std::result::Result<Arc<Bank>, String>> {
     }
 }
 
+/// The file and, for SFZ instruments, those it is made of (nothing is decoded).
+pub fn files(path: &Path) -> Vec<PathBuf> {
+    let mut out = vec![path.to_path_buf()];
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("sfz")) {
+        out.extend(sfz::files(path).unwrap_or_default());
+    }
+    out
+}
+
 fn read(path: &Path) -> Result<Bank> {
     let path = crate::video::media::local_file(path, MAX_FILE)?;
     let mut b = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("sfz")) { sfz::read(&path)? } else { sf2(&std::fs::read(&path)?)? };
@@ -551,6 +560,8 @@ mod sfz {
     struct Spent {
         files: usize,
         bytes: usize,
+        /// The files that were included.
+        paths: Vec<PathBuf>,
     }
 
     type Ops = HashMap<String, String>;
@@ -607,6 +618,7 @@ mod sfz {
             if let Some(f) = line.strip_prefix("#include") {
                 let f = f.trim().trim_matches('"').replace('\\', "/");
                 if let Some(f) = find(folder, &f) {
+                    spent.paths.push(f.clone());
                     whole(&f, folder, deep + 1, defs, spent, out)?;
                 }
                 continue;
@@ -686,10 +698,27 @@ mod sfz {
         Some((rest.parse::<i32>().ok()?.clamp(-10, 20) + 1) * 12 + base + up)
     }
 
-    pub fn read(path: &Path) -> Result<Bank> {
+    /// What a region plays: a file's name in the text, or `*wave`.
+    fn sample_of(o: &Ops) -> Option<String> {
+        let s = o.get("sample").filter(|s| s.as_str() != "*silence")?;
+        Some(if s.starts_with('*') { s.clone() } else { format!("{}{s}", o.get("default_path").map_or("", |s| s)).replace('\\', "/") })
+    }
+
+    /// The files an instrument includes and plays, as far as they are there.
+    pub fn files(path: &Path) -> Result<Vec<PathBuf>> {
         let folder = path.parent().context("no folder")?;
+        let mut spent = Spent::default();
+        let list = regions(path, folder, &mut spent)?;
+        let names: std::collections::BTreeSet<String> = list.iter().filter_map(sample_of).filter(|n| !n.starts_with('*')).collect();
+        let mut out = spent.paths;
+        out.extend(names.iter().filter_map(|n| find(folder, n)));
+        Ok(out)
+    }
+
+    /// The regions, each with all that is said about it.
+    fn regions(path: &Path, folder: &Path, spent: &mut Spent) -> Result<Vec<Ops>> {
         let mut t = String::new();
-        whole(path, folder, 0, &mut Vec::new(), &mut Spent::default(), &mut t)?;
+        whole(path, folder, 0, &mut Vec::new(), spent, &mut t)?;
         let (mut control, mut global, mut master, mut group, mut region) = (Ops::new(), Ops::new(), Ops::new(), Ops::new(), Ops::new());
         let mut at = String::new();
         let mut list: Vec<Ops> = Vec::new();
@@ -732,15 +761,19 @@ mod sfz {
             }
         }
         close(&at, &control, [&global, &master, &group], &mut region)?;
+        Ok(list)
+    }
 
+    pub fn read(path: &Path) -> Result<Bank> {
+        let folder = path.parent().context("no folder")?;
+        let list = regions(path, folder, &mut Spent::default())?;
         // each file once
         let mut names: Vec<String> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
         let mut zones: Vec<Zone> = Vec::new();
         let mut switch = None;
         for o in &list {
-            let Some(s) = o.get("sample").filter(|s| s.as_str() != "*silence") else { continue };
-            let name = if s.starts_with('*') { s.clone() } else { format!("{}{s}", o.get("default_path").map_or("", |s| s)).replace('\\', "/") };
+            let Some(name) = sample_of(o) else { continue };
             let i = *index.entry(name.clone()).or_insert_with(|| {
                 names.push(name);
                 names.len() - 1
@@ -1012,6 +1045,9 @@ pub mod tests {
         std::fs::write(dir.join("more.sfz"), "<region> sample=*sine key=$K // another\n#include \"more.sfz\"\n").unwrap();
         std::fs::write(dir.join("i.sfz"), "/* a\nremark */ <control> default_path=samples\\\n#define $K 40\n<global> ampeg_release=0.5\n<group> volume=-6 lokey=50 hikey=60\n<region> sample=a B.WAV pitch_keycenter=55 loop_mode=loop_continuous loop_start=10 loop_end=99\n<region> sample=gone.wav\n<region> sample=/etc/passwd\n<group>\n<region> sample=*saw key=$K ampeg_sustain=50 seq_length=2 seq_position=2\n").unwrap();
         let b = read(&dir.join("i.sfz")).unwrap();
+        let mut f: Vec<_> = files(&dir.join("i.sfz")).iter().map(|p| p.file_name().unwrap().to_string_lossy().to_lowercase()).collect();
+        f.sort();
+        assert_eq!(f, ["a b.wav", "i.sfz"], "never what is outside or not there");
         let z = &b.programs[0].zones;
         assert!(z.len() == 2 && b.missing.len() == 2, "{z:?} {:?}", b.missing);
         assert!(z[0].key == (50, 60) && z[0].root == 55.0 && z[0].gain == -6.0 && z[0].looped == (10, 100) && z[0].mode == Mode::Loop && z[0].amp.release == 0.5);

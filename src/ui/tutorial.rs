@@ -43,6 +43,7 @@ pub enum Topic {
     Editor,
     Panel(Win),
     Finder,
+    Picker,
     Chorus,
     Audikus,
     Transcribe,
@@ -76,6 +77,7 @@ pub enum Place {
     Film,
     Editor,
     Finder,
+    Picker,
     Chorus,
     Audikus,
 }
@@ -335,7 +337,18 @@ pub static LESSONS: &[Lesson] = &[
         steps: &[
             todo("Choose a file", "Open a video or a recording. Karvus listens through it and sorts what it hears into drums, notes and noises.", Place::Finder, Spot::Window(Topic::Finder), Watch::FinderFile),
             step("Sort the results", "Too many sounds, or too few? The sliders on the left say how strictly each kind has to fit.", Place::Finder, Spot::Window(Topic::Finder)),
-            step("Use them", "Play a sound to hear it, then send it to a Sampler, a Clip or the Editor, or drag it onto a track. Its video comes along.", Place::Finder, Spot::Window(Topic::Finder)),
+            step("Use them", "Play a sound to hear it, then send it to a Sampler, a Clip or the Editor, or drag it onto a track. Its video comes along. Download saves it as a file, Download all the whole list.", Place::Finder, Spot::Window(Topic::Finder)),
+        ],
+    },
+    Lesson {
+        id: "picker",
+        topic: Topic::Picker,
+        name: "Mark samples",
+        about: "Sort parts of a recording into the project bin",
+        steps: &[
+            step("Mark a part", "Drag over the waveform, or press {pick_next} to go to the next sound past any silence. {pick_in} and {pick_out} set the start and end while it plays.", Place::Picker, Spot::Window(Topic::Picker)),
+            step("Say what it is", "Kick, Snare, Pitch, Quote… The digits 1 to 9 choose one, {pick_add} adds the sample to the project bin.", Place::Picker, Spot::Window(Topic::Picker)),
+            step("Change it everywhere", "Drag samples from the bin onto tracks. Edit a sample there later, or mark its part again here, and every clip and sampler that plays it changes with it.", Place::Picker, Spot::Window(Topic::Picker)),
         ],
     },
     Lesson {
@@ -426,6 +439,7 @@ fn spot_rect(app: &App, ctx: &egui::Context, s: Spot) -> Option<Rect> {
         Spot::Panel(w) if app.mode != Mode::Editor && app.daw.windows.is_open(w) && !app.daw.windows.is_docked(w) => area(Id::NULL.with(("karvus_window", w as usize))),
         Spot::Window(t) if open(app).contains(&t) => area(Id::NULL.with(match t {
             Topic::Finder => "karvus_finder",
+            Topic::Picker => "karvus_picker",
             Topic::Chorus => "karvus_chorus",
             Topic::Audikus => "karvus_audikus",
             Topic::Transcribe => "karvus_transcribe",
@@ -444,6 +458,9 @@ fn open(app: &App) -> Vec<Topic> {
     let mut v = Vec::new();
     if app.finder.open {
         v.push(Topic::Finder);
+    }
+    if app.picker.open {
+        v.push(Topic::Picker);
     }
     if app.mode == Mode::Daw {
         for (on, t) in [(d.audikus.open, Topic::Audikus), (d.chorus.open, Topic::Chorus), (d.transcribe.source.is_some(), Topic::Transcribe), (d.stems.source.is_some(), Topic::Stems)] {
@@ -833,6 +850,7 @@ fn go(app: &mut App, p: Place) {
             }
         }
         Place::Finder => app.finder.open = true,
+        Place::Picker => app.picker.open = true,
         Place::Chorus => {
             app.mode = Mode::Daw;
             if !app.daw.chorus.open {
