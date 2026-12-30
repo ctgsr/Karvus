@@ -18,6 +18,9 @@ const MAX_DEPTH: usize = 32;
 /// An archive may always unpack to this much, and to more only up to `MAX_RATIO` times its size.
 const FREE_BYTES: u64 = 8 << 30;
 const MAX_RATIO: u64 = 100;
+/// The most a .tar.gz may unpack to between two files: headers and long names, which the
+/// reader keeps in memory.
+const MAX_BETWEEN: u64 = 1 << 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Format {
@@ -315,6 +318,24 @@ impl Drop for Room {
     }
 }
 
+/// Gives no more than `left` bytes, then an error.
+struct Rationed<R> {
+    r: R,
+    left: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+impl<R: Read> Read for Rationed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let most = (buf.len() as u64).min(self.left.get()) as usize;
+        if most == 0 && !buf.is_empty() {
+            return Err(std::io::Error::other("too much in it that is not a file"));
+        }
+        let n = self.r.read(&mut buf[..most])?;
+        self.left.set(self.left.get() - n as u64);
+        Ok(n)
+    }
+}
+
 /// Unpack `path` into a new folder in `into`, and say which. Nothing is left when it fails.
 pub fn unpack(path: &Path, into: &Path, p: &Progress) -> Result<PathBuf> {
     let (format, stem) = Format::split(path).ok_or_else(|| anyhow!("{} is not a .zip or .tar.gz file", path.display()))?;
@@ -347,9 +368,18 @@ pub fn unpack(path: &Path, into: &Path, p: &Progress) -> Result<PathBuf> {
         Format::TarGz => {
             p.expect(size);
             let r = Watched { r: BufReader::new(f), n: 0, counts: true, p };
-            let mut t = tar::Archive::new(flate2::read::MultiGzDecoder::new(r));
-            for e in t.entries()? {
+            let left = std::rc::Rc::new(std::cell::Cell::new(0));
+            let mut t = tar::Archive::new(Rationed { r: flate2::read::MultiGzDecoder::new(r), left: left.clone() });
+            let mut all = t.entries()?;
+            let mut count = 0;
+            loop {
+                left.set(MAX_BETWEEN);
+                let Some(e) = all.next() else { break };
                 let e = e.context("not a tar.gz archive, or a damaged one")?;
+                count += 1;
+                if count > MAX_FILES {
+                    bail!("it has too many files in it");
+                }
                 use tar::EntryType as T;
                 match e.header().entry_type() {
                     T::Regular | T::Continuous | T::GNUSparse => {}
@@ -357,6 +387,8 @@ pub fn unpack(path: &Path, into: &Path, p: &Progress) -> Result<PathBuf> {
                     _ => bail!("it has links or devices in it"),
                 }
                 let name = std::str::from_utf8(&e.path_bytes()).context("a file name that can't be read")?.to_string();
+                // the file itself: `Room` counts it
+                left.set(u64::MAX);
                 room.put(&name, e, p, false)?;
             }
         }
@@ -517,6 +549,31 @@ mod tests {
         r.put("a", std::io::repeat(0).take(60), &Progress::default(), true).unwrap();
         assert!(r.put("b", std::io::repeat(0), &Progress::default(), true).is_err());
         drop(r);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Long names, extended headers and folders that unpack to far more than they should.
+    #[test]
+    fn bombs_between_files_are_noticed() {
+        use tar::EntryType as T;
+        let d = scratch("between");
+        let a = d.join("a.tar.gz");
+        for (kind, size, ok) in [(T::GNULongName, 300, true), (T::GNULongName, 8 << 20, false), (T::XHeader, 8 << 20, false), (T::XGlobalHeader, 8 << 20, false), (T::Directory, 8 << 20, false)] {
+            let gz = flate2::write::GzEncoder::new(File::create(&a).unwrap(), flate2::Compression::fast());
+            let mut b = tar::Builder::new(gz);
+            for (kind, name, size) in [(kind, "x", size), (T::Regular, "f", 4)] {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(kind);
+                h.set_path(name).unwrap();
+                h.set_size(size);
+                h.set_cksum();
+                b.append(&h, std::io::repeat(b'n').take(size)).unwrap();
+            }
+            b.into_inner().unwrap().finish().unwrap();
+            // the long name is one no file system takes, so only what is said tells them apart
+            let said = format!("{:#}", unpack(&a, &d.join("out"), &Progress::default()).err().unwrap_or_else(|| anyhow!("fine")));
+            assert_eq!(said.contains("not a file"), !ok, "{kind:?} {size}: {said}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }
