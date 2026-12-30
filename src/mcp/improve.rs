@@ -97,6 +97,8 @@ pub fn improve_sample(c: &mut Ctx, a: &Value) -> Result<Value> {
         if !matches!(a.get("as"), None | Some(Value::Null)) && !matches!(str_arg(a, "as"), Some("sampler" | "clip")) {
             bail!("as is sampler or clip");
         }
+        let sounds = [Some(path.clone()), str_arg(a, "reference").map(PathBuf::from)];
+        str_arg(a, "save").map(|p| wav_path(Path::new(p), sounds.iter().flatten())).transpose()?;
         let s = settings(a)?;
         let to = str_arg(a, "reference").map(|_| existing_path(a, "reference")).transpose()?;
         let (stop, (tx, rx)) = (Arc::new(AtomicBool::new(false)), std::sync::mpsc::channel());
@@ -124,7 +126,8 @@ pub fn improve_sample(c: &mut Ctx, a: &Value) -> Result<Value> {
         (v["distance_before"], v["distance_after"]) = (num(before), num(after));
     }
     if let Some(out) = str_arg(a, "save") {
-        let out = std::path::absolute(out)?;
+        // (again: a while has passed)
+        let out = wav_path(Path::new(out), [&path])?;
         crate::audio::save_wav(&out, &d.buf, crate::audio::WavFormat::Pcm24, &Default::default())?;
         v["file"] = json!(out);
     }

@@ -6,7 +6,7 @@ use crate::audikus::{Job, Rendered, Request, Wave, Zone};
 use crate::daw::audikus::{Raw, Source};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// The render running, and what to do with its result.
@@ -21,6 +21,8 @@ struct Running {
     level: bool,
     midi: bool,
     save: Option<PathBuf>,
+    /// Files it is made from, which `save` must not touch.
+    from: Vec<PathBuf>,
     job: Job,
 }
 static JOB: Mutex<Option<Running>> = Mutex::new(None);
@@ -101,7 +103,11 @@ fn start(c: &Ctx, a: &Value, of: String) -> Result<Running> {
         }
         None => None,
     };
-    let save = str_arg(a, "save").map(std::path::absolute).transpose()?;
+    let zones_too = a.get("zones").and_then(|v| v.as_array()).into_iter().flatten();
+    let from: Vec<PathBuf> = std::iter::once(a).chain(zones_too).flat_map(|v| ["path", "wave_path"].map(|k| str_arg(v, k))).flatten().map(PathBuf::from).collect();
+    // (a name without .wav gets it)
+    let named = str_arg(a, "save").map(|p| if p.to_lowercase().ends_with(".wav") { p.to_string() } else { format!("{p}.wav") });
+    let save = named.map(|p| wav_path(Path::new(&p), &from)).transpose()?;
     let (place, midi) = (flag(a, "place", true), flag(a, "midi", false));
     if !place && !midi && save.is_none() {
         bail!("nothing to do with the result: place, midi or save");
@@ -114,7 +120,7 @@ fn start(c: &Ctx, a: &Value, of: String) -> Result<Running> {
     }
     let song = flag(a, "follow_song", true).then(|| c.daw.audikus_song(&src));
     let r = Request { target, wave: wave.clone(), zones, setup: setup.clone(), band, range, song };
-    Ok(Running { of, src, wave: wave.name(), setup, band, place, midi, save, mute: flag(a, "mute", true), level: flag(a, "match_level", true), job: Job::start(r, Default::default(), || {}) })
+    Ok(Running { of, src, wave: wave.name(), setup, band, place, midi, save, from, mute: flag(a, "mute", true), level: flag(a, "match_level", true), job: Job::start(r, Default::default(), || {}) })
 }
 
 pub fn audikus(c: &mut Ctx, a: &Value) -> Result<Value> {
@@ -151,6 +157,9 @@ pub fn audikus(c: &mut Ctx, a: &Value) -> Result<Value> {
     }
     if let Some(p) = &r.save {
         let k = &r.setup.knobs;
+        for f in out.files(p, k.stems) {
+            wav_path(&f, &r.from)?;
+        }
         v["files"] = json!(out.save(p, k.bits, k.stems).map_err(|e| anyhow!("{e}"))?);
     }
     if r.midi {

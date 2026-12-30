@@ -495,6 +495,16 @@ impl Plugin for BuiltinPlugin {
         self.active = true;
         Ok(())
     }
+    fn clear(&mut self) {
+        if self.active {
+            self.dsp.reset(self.sr as f32);
+            for p in self.shared.inner() {
+                p.lock().clear();
+            }
+            // (what the device made of its data went with the rest)
+            self.shared.send();
+        }
+    }
     fn deactivate(&mut self) {
         for p in self.shared.inner() {
             p.lock().deactivate();
@@ -666,6 +676,40 @@ pub(crate) mod tests {
 
     pub fn rms(x: &[f32]) -> f32 {
         (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
+    }
+
+    /// After `clear`, a device sounds as it did when it was new: nothing of before is left.
+    #[test]
+    fn clearing_forgets_what_was_heard() {
+        let mut wrong = Vec::new();
+        for d in all() {
+            let mut p = create(d.id, 48_000.0).unwrap();
+            p.activate(48_000.0, super::super::BLOCK).unwrap();
+            let play = |p: &mut Box<dyn Plugin>, seed: u32| {
+                let mut s = seed;
+                let mut heard = Vec::new();
+                for b in 0..60 {
+                    let x: Vec<f32> = (0..512).map(|_| {
+                        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                        ((s >> 8) as f32 / (1 << 23) as f32 - 1.0) * 0.3
+                    }).collect();
+                    let ev = if b == 0 { vec![MidiEvent::note_on(0, 50 + (seed % 12) as u8, 100)] } else { vec![] };
+                    let (mut l, mut r) = (vec![0.0; 512], vec![0.0; 512]);
+                    p.set_transport(&crate::plugins::Transport { bpm: 120.0, beat: b as f64 * 512.0 / 24_000.0, playing: true, beats_per_bar: 4, sample_pos: b * 512, offline: true });
+                    p.process_block([&x, &x], [&mut l, &mut r], &ev);
+                    heard.extend(l.into_iter().chain(r));
+                }
+                heard
+            };
+            let new = play(&mut p, 1);
+            play(&mut p, 7);
+            p.clear();
+            let far = play(&mut p, 1).iter().zip(&new).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            if far > 0.0 {
+                wrong.push((d.id, far));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     #[test]

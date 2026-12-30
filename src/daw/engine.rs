@@ -1578,6 +1578,8 @@ impl Shared {
         let mut dl = vec![0.0f32; BLOCK];
         let mut dr = vec![0.0f32; BLOCK];
         guard.process(snap, false, 0, &[], &mut dl, &mut dr, false);
+        // (else the echoes of what was played last are at the start of the render)
+        snap.clear_plugins();
         let mut rt = Rt::new(self.sample_rate as f64);
         rt.offline = true;
         let mut out = AudioBuf::new(2, len as usize, self.sample_rate);
@@ -1595,6 +1597,8 @@ impl Shared {
         // silence the offline voices in the plugins
         rt.release_all(true);
         rt.process(snap, false, 0, &[], &mut dl, &mut dr, false);
+        // (and the render's end isn't heard when playback starts again)
+        snap.clear_plugins();
         guard.release_all(true);
         drop(guard);
         self.suspended.store(false, Ordering::SeqCst);
@@ -2066,8 +2070,7 @@ mod side_by_side_tests {
     use crate::plugins::builtin;
 
     /// Samplers and sounds through effects, groups in groups, sends and sidechains (two of them
-    /// in a circle, if wanted). Effects go on from what they played last, so every render gets
-    /// its own.
+    /// in a circle, if wanted).
     fn song(circle: bool) -> DawState {
         let sr = 48_000u32;
         let mut d = DawState::new();
@@ -2110,11 +2113,10 @@ mod side_by_side_tests {
         }
         d.project.track_mut(ids[1]).unwrap().volume = 0.6;
         d.project.track_mut(ids[4]).unwrap().pan = -0.4;
+        // (no sound card: the live engine would play through the same effects)
+        d.engine._stream = None;
         // (the samplers are silent until they are built)
         d.settle();
-        // (that let the live engine have the song too: it mustn't play through the same effects)
-        d.engine.shared.suspended.store(true, Ordering::SeqCst);
-        drop(d.engine.shared.rt.lock());
         d
     }
 
@@ -2132,6 +2134,26 @@ mod side_by_side_tests {
             let side = SideBySide::new(&song(circle).project.snapshot()).expect("there are tracks that run at once");
             assert_eq!(side.run, if circle { 1 } else { RUN });
         }
+    }
+
+    /// A render doesn't begin with the echoes of what was played before it, and leaves none.
+    #[test]
+    fn renders_start_and_end_clean() {
+        let d = song(false);
+        let (snap, sh) = (d.project.snapshot(), Shared::offline(48_000));
+        let fresh = sh.render_offline(&snap, 48_000, &|_| {});
+        // the live engine plays a loud second and is stopped in the middle of it
+        let play = |sh: &Shared, playing: bool| {
+            let mut out = [vec![0.0; BLOCK * 90], vec![0.0; BLOCK * 90]];
+            let [l, r] = &mut out;
+            sh.rt.lock().process(&snap, playing, 0, &[], l, r, false);
+            crate::dsp::rt::peak(l)
+        };
+        assert!(play(&sh, true) > 0.05);
+        let again = sh.render_offline(&snap, 48_000, &|_| {});
+        assert!(again.channels == fresh.channels, "something of before is in the render");
+        // (on another engine: this one still lets go of its own notes)
+        assert!(play(&Shared::offline(48_000), false) < 1e-4, "something of the render is left");
     }
 
     /// One track taken out of the mix, before and after its fader, is the same too.

@@ -1083,6 +1083,13 @@ mod tests {
             a["path"] = json!(wav);
             assert!(tool(&mut daw, &mut db, "improve_sample", a).0, "{bad}");
         }
+        // only a new sound is written, never over the one it came from or another kind of file
+        let (script, before) = (dir.join("run.sh"), std::fs::read(&wav).unwrap());
+        std::fs::write(&script, "mine").unwrap();
+        for bad in [&script, &wav, &dir.join("no/such.wav")] {
+            assert!(tool(&mut daw, &mut db, "improve_sample", json!({ "path": wav, "save": bad })).0, "{bad:?}");
+        }
+        assert!(std::fs::read(&script).unwrap() == b"mine" && std::fs::read(&wav).unwrap() == before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1101,6 +1108,15 @@ mod tests {
         assert!(!err && v["status"] == "done", "{v}");
         assert_eq!((v["files"].as_array().unwrap().len(), v["midi"]["notes"].as_u64()), (3, Some(1)), "{v}");
         assert!(dir.join("out.v2 (noise).wav").is_file());
+        // never over what it is made from, by a stem's name either
+        let own = dir.join("x (noise).wav");
+        std::fs::copy(&wav, &own).unwrap();
+        for (path, save) in [(&wav, &wav), (&own, &dir.join("x")), (&wav, &dir.join("no/such.wav"))] {
+            let before = std::fs::read(path).unwrap();
+            assert!(tool(&mut daw, &mut db, "audikus", json!({ "path": path, "wave": "saw", "settings": { "stems": true, "noise": 50 }, "place": false, "save": save })).0, "{save:?}");
+            assert!(std::fs::read(path).unwrap() == before);
+        }
+        assert!(!dir.join("x.wav").exists());
         let t = v["track"].as_u64().unwrap();
         let clip = daw.project.track(t).unwrap().clips[0].id;
         // the result again, out of the target itself, with half of it replaced

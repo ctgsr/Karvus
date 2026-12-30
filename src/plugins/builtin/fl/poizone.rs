@@ -2335,12 +2335,9 @@ impl Viper {
 impl Dsp for Viper {
     fn reset(&mut self, sr: f32) {
         let sr = if sr > 0.0 { sr as f64 } else { 44100.0 };
-        if self.eng.fs as i32 != sr as i32 {
-            self.eng.set_rate(sr);
-        } else {
-            self.eng.all_notes_off_raw();
-        }
-        self.on = [false; 128];
+        // (a new engine: its delay, chorus and random numbers go on otherwise)
+        *self = Self::new();
+        self.eng.set_rate(sr);
         self.tables();
     }
 

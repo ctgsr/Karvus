@@ -1937,12 +1937,9 @@ impl Primer {
 impl Dsp for Primer {
     fn reset(&mut self, sr: f32) {
         let sr = if sr > 0.0 { sr as f64 } else { 44100.0 };
-        for v in 0..VOICES {
-            self.eng.kill(v);
-        }
+        // (a new engine: its chorus, LFO and random numbers go on otherwise)
+        *self = Self::new();
         self.eng.set_rate(sr);
-        self.held = [-1; 128];
-        self.open = [false; VOICES];
     }
 
     fn process(&mut self, cx: &Cx, _input: [&[f32]; 2], output: [&mut [f32]; 2], events: &[MidiEvent]) {

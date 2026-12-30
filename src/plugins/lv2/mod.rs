@@ -1472,6 +1472,17 @@ impl Plugin for Lv2Plugin {
         }
         Ok(())
     }
+    fn clear(&mut self) {
+        // (activating clears an instance, says the standard)
+        if self.active {
+            let (off, on) = (self.d().deactivate, self.d().activate);
+            for i in &self.instances {
+                for f in [off, on].into_iter().flatten() {
+                    unsafe { f(i.handle) };
+                }
+            }
+        }
+    }
     fn deactivate(&mut self) {
         if std::mem::take(&mut self.active) {
             if let Some(f) = self.d().deactivate {

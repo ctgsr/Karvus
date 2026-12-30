@@ -727,6 +727,15 @@ impl Plugin for ClapPlugin {
         self.active = false;
     }
 
+    fn clear(&mut self) {
+        if self.active {
+            // (as good as the audio thread: nothing else plays it meanwhile)
+            self.host.state.borrow_mut().in_process = true;
+            unsafe { (*self.plugin).reset.map(|r| r(self.plugin)) };
+            self.host.state.borrow_mut().in_process = false;
+        }
+    }
+
     fn set_transport(&mut self, t: &Transport) {
         let beats = |b: f64| (b * clap_sys::fixedpoint::CLAP_BEATTIME_FACTOR as f64).round() as i64;
         let tr = &mut self.transport;

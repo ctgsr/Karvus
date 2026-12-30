@@ -605,6 +605,7 @@ impl Dsp for Raster {
         self.listed = false;
         self.settings.reset_global();
         self.ticks = Ticks::default();
+        self.seed = 0;
         self.last.fill(f32::NAN);
     }
 

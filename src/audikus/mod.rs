@@ -307,6 +307,15 @@ pub struct Rendered {
 
 impl Rendered {
     /// Write it as a WAV of 16, 24 or 32 bits, and its layers next to it. Returns the files.
+    /// The files `save` writes: the mix, then the stems.
+    pub fn files(&self, path: &Path, stems: bool) -> Vec<PathBuf> {
+        // (not `set_extension`: a name may have dots in it)
+        let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let base = if name.to_lowercase().ends_with(".wav") { &name[..name.len() - 4] } else { &name };
+        let stems = self.stems.iter().filter(|_| stems).map(|(stem, _)| path.with_file_name(format!("{base} ({stem}).wav")));
+        std::iter::once(path.with_file_name(format!("{base}.wav"))).chain(stems).collect()
+    }
+
     pub fn save(&self, path: &Path, bits: u32, stems: bool) -> Result<Vec<PathBuf>, String> {
         let f = match bits {
             16 => WavFormat::Pcm16,
@@ -314,15 +323,10 @@ impl Rendered {
             _ => WavFormat::Float32,
         };
         let write = |p: &Path, b: &AudioBuf| save_wav(p, b, f, &Default::default()).map_err(|e| format!("{}: {e:#}", p.display()));
-        // (not `set_extension`: a name may have dots in it)
-        let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let base = if name.to_lowercase().ends_with(".wav") { &name[..name.len() - 4] } else { &name };
-        let mut out = vec![path.with_file_name(format!("{base}.wav"))];
+        let out = self.files(path, stems);
         write(&out[0], &self.mix)?;
-        for (stem, sides) in self.stems.iter().filter(|_| stems) {
-            let p = path.with_file_name(format!("{base} ({stem}).wav"));
-            write(&p, &AudioBuf::from_channels(sides.clone(), self.mix.sample_rate))?;
-            out.push(p);
+        for (p, (_, sides)) in out[1..].iter().zip(&self.stems) {
+            write(p, &AudioBuf::from_channels(sides.clone(), self.mix.sample_rate))?;
         }
         Ok(out)
     }

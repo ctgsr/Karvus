@@ -2391,10 +2391,6 @@ impl Engine {
         }
     }
 
-    fn set_rate(&mut self, sr: i32) {
-        self.fs = sr.max(1);
-        self.rate_setup();
-    }
     fn set_tempo(&mut self, bpm: f64) {
         self.bpm = bpm as f32;
         self.time_scales();
@@ -2652,9 +2648,9 @@ impl Sieve {
 impl Dsp for Sieve {
     fn reset(&mut self, sr: f32) {
         self.sr = (sr.round() as i32).max(1);
-        self.engine.set_rate(self.sr);
-        self.playing = false;
-        self.engine.playing = false;
+        self.engine = Box::new(Engine::new(self.engine.s.clone(), self.sr));
+        self.last.fill(f32::NAN);
+        (self.playing, self.expected, self.last_bpm) = (false, 0.0, -1.0);
     }
 
     fn load_data(&mut self, data: &[u8]) {

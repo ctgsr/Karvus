@@ -193,6 +193,12 @@ impl Plugin for Copies {
             (c.raw, c.key, c.quiet) = (RawMidi::default(), None, usize::MAX);
         }
     }
+    fn clear(&mut self) {
+        for c in &mut self.all {
+            c.p.clear();
+            (c.raw, c.key, c.quiet) = (RawMidi::default(), None, usize::MAX);
+        }
+    }
     fn is_active(&self) -> bool {
         self.all[0].p.is_active()
     }

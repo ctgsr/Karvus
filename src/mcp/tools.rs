@@ -10,7 +10,7 @@ use crate::daw::{ChainAt, DawState};
 use crate::plugins::PluginRef;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// What the tools work on.
@@ -656,6 +656,26 @@ pub(super) fn opt_track(d: &DawState, a: &Value) -> Result<Option<u64>> {
         None | Some(Value::Null) => Ok(None),
         Some(v) => track_of(d, v).map(Some),
     }
+}
+
+/// Where a tool may write a sound: a .wav (never another kind of file) in a folder that exists
+/// on this computer, and none of the sounds it was made from.
+pub(super) fn wav_path<'a>(p: &Path, from: impl IntoIterator<Item = &'a PathBuf>) -> Result<PathBuf> {
+    let p = std::path::absolute(p)?;
+    if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
+        bail!("save must be a .wav file");
+    }
+    crate::video::local_output(&p)?;
+    if let Ok(m) = crate::platform::stat(&p) {
+        if !m.is_file() {
+            bail!("{} is not a file", p.display());
+        }
+        let real = crate::platform::canonicalize(&p)?;
+        if from.into_iter().any(|f| crate::platform::canonicalize(f).is_ok_and(|f| f == real)) {
+            bail!("save would replace {}, which it is made from: give another name", p.display());
+        }
+    }
+    Ok(p)
 }
 
 /// A file path from the caller: made absolute, and it must exist.

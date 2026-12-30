@@ -1410,6 +1410,20 @@ pub struct TrackSnap {
     pub silent: bool,
 }
 
+impl Snap {
+    /// All plugins forget what they heard (`Plugin::clear`).
+    pub fn clear_plugins(&self) {
+        let fx = self.tracks.iter().flat_map(|t| t.fx.iter().chain(t.clips.iter().flat_map(|c| &c.fx))).chain(&self.master_fx).map(|f| &f.plugin);
+        let insts = self.tracks.iter().flat_map(|t| &t.insts).filter_map(|i| match &i.inst {
+            InstSnap::Plugin(p) => Some(p),
+            InstSnap::Sampler(_) => None,
+        });
+        for p in fx.chain(insts) {
+            p.lock().clear();
+        }
+    }
+}
+
 pub struct Snap {
     /// The Session is in charge: every track's arrangement is silent, only launched clips play.
     pub session_only: bool,

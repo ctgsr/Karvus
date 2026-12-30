@@ -333,6 +333,16 @@ impl Plugin for LadspaPlugin {
         Ok(())
     }
 
+    fn clear(&mut self) {
+        if self.active {
+            let d = unsafe { &*self.info.d };
+            for &h in &self.handles {
+                for f in [d.deactivate, d.activate].into_iter().flatten() {
+                    unsafe { f(h) };
+                }
+            }
+        }
+    }
     fn deactivate(&mut self) {
         if self.active {
             if let Some(f) = unsafe { &*self.info.d }.deactivate {

@@ -323,6 +323,10 @@ pub trait Plugin: Send {
     fn activate(&mut self, sample_rate: f64, max_block: usize) -> Result<()>;
     /// Main thread.
     fn deactivate(&mut self);
+    /// Forget everything heard so far: echoes, tails, envelopes, held notes (not the settings).
+    /// Any thread but the audio thread's, while nothing plays. VST2 and JSFX have no way to ask
+    /// for this that is safe outside the main thread: those keep what they have.
+    fn clear(&mut self) {}
     #[allow(dead_code)]
     fn is_active(&self) -> bool;
     /// Audio thread. Process `out[0].len()` frames (<= max_block). Input/output are stereo;

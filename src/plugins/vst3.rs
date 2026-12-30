@@ -972,6 +972,15 @@ impl Plugin for Vst3Plugin {
         Ok(())
     }
 
+    fn clear(&mut self) {
+        if let (Some(_), Some(p)) = (&self.rt, &self.processor) {
+            unsafe {
+                p.setProcessing(0);
+                p.setProcessing(1);
+            }
+        }
+    }
+
     fn deactivate(&mut self) {
         if self.rt.take().is_some() {
             if let Some(p) = &self.processor {
