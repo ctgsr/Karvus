@@ -55,4 +55,12 @@ pub fn check(f: Engine, within: f64) {
         }
     }
     assert!(f(&AudioBuf::new(1, 0, 44_100), 2.0, &|_| 1.0).is_empty());
+    // a file may claim any sample rate
+    for rate in [0, 1, 60, 3000, 8000, 192_000, 768_000, 50_000_000, 1 << 31, u32::MAX] {
+        for ratio in [0.1, 1.0, 10.0] {
+            let y = f(&AudioBuf::from_channels(vec![x.channels[0][..6000].to_vec()], rate), 1.5, &|_| ratio);
+            assert_eq!((y.len(), y.sample_rate), (9000, rate));
+            assert!(y.channels[0].iter().all(|v| v.is_finite() && v.abs() < 8.0), "{rate} Hz");
+        }
+    }
 }

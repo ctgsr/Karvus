@@ -8,6 +8,9 @@ using Stretch = signalsmith::stretch::SignalsmithStretch<float>;
 extern "C" {
 
 void *karvus_ss_new(int channels, float rate, int quick) {
+	// the buffers go by the rate: too low a one leaves an interval of 0
+	if (!(rate >= 8000.f && rate <= 192000.f))
+		return nullptr;
 	try {
 		auto *s = new Stretch(12345L);
 		if (quick) {

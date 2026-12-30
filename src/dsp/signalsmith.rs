@@ -27,6 +27,8 @@ unsafe impl Send for Shifter {}
 impl Shifter {
     /// `quick`: half the delay, and a rougher sound. Allocates. None when there is no memory.
     pub fn new(rate: f32, quick: bool) -> Option<Self> {
+        // (its buffers go by the rate, which a file can claim to be anything; this takes NaN too)
+        let rate = rate.max(8000.0).min(192_000.0);
         // SAFETY: plain values
         let s = unsafe { karvus_ss_new(2, rate, quick as i32) };
         (!s.is_null()).then_some(Self { s, rate })

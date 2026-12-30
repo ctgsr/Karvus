@@ -15,6 +15,8 @@ extern "C" int karvus_bungee(const float *in, int channels, int rate, int frames
 		if (channels < 1 || frames < 1 || frames_out < 1 || count < 1 || step < 1)
 			return 0;
 		using namespace Bungee;
+		// the tables (Fourier.h, not checked there) and the FFT's stack go by the rate
+		rate = std::clamp(rate, 8000, 192000);
 		std::fill(out, out + size_t(channels) * frames_out, 0.f);
 		Stretcher<Basic> s(SampleRates{rate, rate}, channels);
 		auto pitch = [&](double at) {

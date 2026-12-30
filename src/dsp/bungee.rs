@@ -22,8 +22,10 @@ pub fn process(buf: &AudioBuf, stretch: f64, ratio_at: &(dyn Fn(usize) -> f64 + 
     let flat: Vec<f32> = buf.channels.iter().flat_map(|c| c.iter().copied()).collect();
     let ratios: Vec<f32> = (0..n.div_ceil(STEP) + 1).map(|i| ratio_at((i * STEP).min(n - 1)).clamp(1.0 / 16.0, 16.0) as f32).collect();
     let mut out = vec![0.0f32; m * c];
+    // (its tables and grains go by the rate, which a file can claim to be anything)
+    let rate = buf.sample_rate.clamp(8000, 192_000);
     // SAFETY: the lengths are those of the slices; nothing is kept
-    unsafe { karvus_bungee(flat.as_ptr(), c as i32, buf.sample_rate as i32, n as i32, out.as_mut_ptr(), m as i32, n as f64 / m as f64, ratios.as_ptr(), ratios.len() as i32, STEP as i32) };
+    unsafe { karvus_bungee(flat.as_ptr(), c as i32, rate as i32, n as i32, out.as_mut_ptr(), m as i32, n as f64 / m as f64, ratios.as_ptr(), ratios.len() as i32, STEP as i32) };
     AudioBuf { channels: out.chunks(m).map(|c| c.iter().map(|v| if v.is_finite() { *v } else { 0.0 }).collect()).collect(), sample_rate: buf.sample_rate }
 }
 
