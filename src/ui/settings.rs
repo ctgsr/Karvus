@@ -48,7 +48,7 @@ impl Tab {
     }
     fn about(self) -> &'static str {
         match self {
-            Tab::General => "Autosave, note names and how Karvus starts",
+            Tab::General => "Saving, note names and how Karvus starts",
             Tab::Appearance => "Theme and the size of everything",
             Tab::Audio => "Where sound goes out and comes in",
             Tab::Midi => "Keyboards and controllers",
@@ -394,6 +394,35 @@ fn projects(app: &mut App, ui: &mut Ui) {
     section(ui, "Saving");
     card(ui, |ui| {
         let p = &mut app.prefs;
+        row(ui, "Projects folder", |ui| {
+            match &p.projects_dir {
+                Some(d) => {
+                    let d = d.display().to_string();
+                    ui.add(egui::Label::new(RichText::new(&d).monospace().small()).truncate()).hint(d);
+                }
+                None => {
+                    ui.label(RichText::new("Not set").color(pal::text_dim())).hint("The system's file dialog decides where it starts");
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Choose folder…").hint("Where the dialog starts when you save a project for the first time").clicked() {
+                let mut d = rfd::FileDialog::new().set_title("Folder for new projects");
+                if let Some(cur) = p.projects_folder() {
+                    d = d.set_directory(cur);
+                }
+                if let Some(d) = d.pick_folder() {
+                    p.projects_dir = Some(d);
+                }
+            }
+            if p.projects_dir.is_some() && ui.button("Clear").hint("Let the system's file dialog decide where it starts").clicked() {
+                p.projects_dir = None;
+            }
+        });
+        if p.projects_dir.is_some() && p.projects_folder().is_none() {
+            note(ui, "This folder isn't there now, so it is skipped until it is back.");
+        }
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.checkbox(&mut p.autosave, "Autosave every").hint("While a project has unsaved changes, keep a copy for crash recovery");
             ui.add_enabled(p.autosave, egui::DragValue::new(&mut p.autosave_secs).range(10..=3600).speed(1.0).suffix(" s"));

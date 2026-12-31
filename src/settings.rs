@@ -43,6 +43,8 @@ pub struct Settings {
     pub browser_places: Vec<PathBuf>,
     /// Play a sound when it is clicked in the browser (off: only show it in the preview panel).
     pub browser_autoplay: bool,
+    /// Where the dialog starts when a project is saved for the first time (None: up to the system).
+    pub projects_dir: Option<PathBuf>,
     /// Where transcription models are kept (None: `~/.local/share/karvus/models`).
     pub models_dir: Option<PathBuf>,
     /// The models folder of Ultimate Vocal Remover, for stem separation (None: found by itself).
@@ -339,6 +341,7 @@ impl Default for Settings {
             browser_dir: None,
             browser_places: Vec::new(),
             browser_autoplay: true,
+            projects_dir: None,
             models_dir: None,
             uvr_dir: None,
             helper: None,
@@ -449,6 +452,9 @@ impl Settings {
         if self.uvr_dir.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
             self.uvr_dir = None;
         }
+        if self.projects_dir.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+            self.projects_dir = None;
+        }
         if self.models_dir.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
             self.models_dir = None;
         }
@@ -475,6 +481,14 @@ impl Settings {
     }
 }
 
+impl Settings {
+    /// The folder to save a project in that has no file yet. None without one, or while it
+    /// isn't there (a disk that is unplugged).
+    pub fn projects_folder(&self) -> Option<&std::path::Path> {
+        self.projects_dir.as_deref().filter(|d| d.is_dir())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,5 +506,20 @@ mod tests {
         let partial: Settings = serde_json::from_str(r#"{"ui_scale": 1.25}"#).unwrap();
         assert_eq!((partial.ui_scale, partial.autosave, partial.palette), (1.25, true, Palette::default()));
         assert!(partial.tutorials.on && partial.tutorials.seen.is_empty());
+    }
+
+    #[test]
+    fn projects_folder_has_to_be_there() {
+        let here = std::env::temp_dir();
+        let of = |d: Option<PathBuf>| {
+            let mut s = Settings { projects_dir: d, ..Default::default() };
+            s.sanitize();
+            let s: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+            s.projects_folder().map(|p| p.to_path_buf())
+        };
+        assert_eq!(of(None), None);
+        assert_eq!(of(Some(PathBuf::new())), None);
+        assert_eq!(of(Some(here.join("karvus-no-such-folder"))), None);
+        assert_eq!(of(Some(here.clone())), Some(here));
     }
 }

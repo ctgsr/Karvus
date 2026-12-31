@@ -1382,15 +1382,18 @@ pub fn confirm_dialog(app: &mut App, ui: &mut Ui) {
 pub fn save_project(app: &mut App, save_as: bool) -> bool {
     let path = match (&app.daw.project.path, save_as) {
         (Some(p), false) => p.clone(),
-        _ => match rfd::FileDialog::new().add_filter("Karvus project", &["karvus"]).set_file_name(format!("{}.karvus", app.daw.project.name)).save_file() {
-            Some(mut p) => {
-                if p.extension().is_none() {
-                    p.set_extension("karvus");
-                }
-                p
+        (at, _) => {
+            let mut d = rfd::FileDialog::new().add_filter("Karvus project", &["karvus"]).set_file_name(format!("{}.karvus", app.daw.project.name));
+            // (one that has a file is left where the system's dialog starts)
+            if let (None, Some(dir)) = (at, crate::settings::get().projects_folder()) {
+                d = d.set_directory(dir);
             }
-            None => return false,
-        },
+            let Some(mut p) = d.save_file() else { return false };
+            if p.extension().is_none() {
+                p.set_extension("karvus");
+            }
+            p
+        }
     };
     match crate::daw::file::save(&app.daw, &path) {
         Ok(()) => {
