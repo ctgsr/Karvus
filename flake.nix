@@ -5,7 +5,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     # The newest release. The Build workflow moves this on after each one.
     karvus-release = {
-      url = "github:ctgsr/Karvus/v1.1.0";
+      url = "github:ctgsr/Karvus/v1.2.0";
       flake = false;
     };
   };

@@ -3,16 +3,16 @@
     "karvus-release": {
       "flake": false,
       "locked": {
-        "lastModified": 1798201662,
-        "narHash": "sha256-1cR/tulp2gVTMi1hPJYogJcWUyCMtO0r8xvlVnuTNYE=",
+        "lastModified": 1798680155,
+        "narHash": "sha256-7WyUfTJVlEErsO5pLMQvkHly3MQMOqWiV2AckaJO1XY=",
         "owner": "ctgsr",
         "repo": "Karvus",
-        "rev": "882e90477ea8405c49fc0c517c727b90bfc4adc0",
+        "rev": "547c0efcce5dbfbfbcdb34c1d504c8d90283c81f",
         "type": "github"
       },
       "original": {
         "owner": "ctgsr",
-        "ref": "v1.1.0",
+        "ref": "v1.2.0",
         "repo": "Karvus",
         "type": "github"
       }
