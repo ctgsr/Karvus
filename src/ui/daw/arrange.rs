@@ -962,6 +962,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             app.daw.insert_pattern(pd.0, row_at(p.y), beat);
         }
     }
+    let mut pictures: Vec<(PathBuf, f64)> = Vec::new();
     for (path, p) in dropped {
         if super::is_project(&path) || super::archive::is_archive(&path) {
             super::replace_project(app, crate::app::Pending::Open(path));
@@ -973,7 +974,8 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             super::import_midi(app, &path, row_at(p.y), beat);
             continue;
         }
-        // a picture dropped on an instrument track: its first instrument shows it
+        // a picture dropped on an instrument track: its first instrument shows it; elsewhere it
+        // becomes a clip of the video
         if crate::video::is_image(&path) {
             let tid = row_at(p.y).filter(|t| app.daw.project.track(*t).is_some_and(|t| t.kind == TrackKind::Instrument));
             match tid.and_then(|t| app.daw.project.track_mut(t)).and_then(|t| t.instruments.first_mut()) {
@@ -981,7 +983,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     slot.video = Some(path.clone());
                     app.daw.status = Some(format!("{} now shows {}", slot.name(), crate::video::source_label(&path)));
                 }
-                None => app.daw.status = Some("Drop a picture on an instrument track (with an instrument) to show it for its notes".into()),
+                None => pictures.push((path, snap_beat(beat_of(p.x), app.daw.snap).max(0.0))),
             }
             continue;
         }
@@ -990,6 +992,8 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             continue;
         }
         if !super::is_audio(&path) {
+            // (says why, if it is a picture of a kind that can't be read)
+            app.daw.status = crate::video::unreadable_image(&path).or(app.daw.status.take());
             continue;
         }
         let beat = snap_beat(beat_of(p.x), app.daw.snap).max(0.0);
@@ -1011,6 +1015,10 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         } else {
             super::import_audio(app, &path, tid, beat);
         }
+    }
+    if let Some(at) = pictures.first().map(|p| p.1) {
+        let files: Vec<PathBuf> = pictures.into_iter().map(|p| p.0).collect();
+        crate::ui::film::add_pictures(&mut app.daw, &files, at);
     }
 
     let d = &mut app.daw;

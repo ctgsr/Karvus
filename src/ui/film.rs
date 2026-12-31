@@ -590,11 +590,31 @@ fn unpack(d: &mut DawState, clip: u64) {
     }
 }
 
+/// Pictures from elsewhere in the program: clips of the Video page, one after another from `at`.
+pub fn add_pictures(d: &mut DawState, files: &[PathBuf], at: f64) {
+    let has = |d: &DawState| d.project.video.film.clips().count();
+    let before = has(d);
+    d.status = None;
+    add_files(d, files, None, at, false);
+    let n = has(d).saturating_sub(before).min(files.len());
+    // (what went wrong with one of them is worth more than what went well)
+    if n > 0 && d.status.is_none() {
+        d.status = Some(match files {
+            [f] => format!("{} is now in the video: see the Video page", crate::video::source_label(f)),
+            _ => format!("{n} pictures are now in the video, one after another: see the Video page"),
+        });
+    }
+}
+
 /// Put files one after another from `at`. Sound files go on an audio track.
 fn add_files(d: &mut DawState, files: &[PathBuf], track: Option<u64>, at: f64, insert: bool) {
     let mut at = at;
     let mut track = track;
     for f in files {
+        if let Some(why) = crate::video::unreadable_image(f) {
+            d.status = Some(why);
+            continue;
+        }
         if !crate::video::is_video(f) && !crate::video::is_image(f) && super::daw::is_audio(f) {
             match DawState::load_audio(f, d.engine.sample_rate()) {
                 Ok((b, _)) => {
@@ -937,9 +957,15 @@ struct View {
     row_h: f32,
     /// Top and height (its keyframe rows too) of each film track.
     at: Vec<(f32, f32)>,
+    /// The tracks these rows were made for.
+    ids: Vec<u64>,
 }
 
 impl View {
+    /// Are the tracks others by now? Then no row fits: `lay_out` again.
+    fn is_old(&self, d: &DawState) -> bool {
+        !self.ids.iter().copied().eq(d.project.video.film.tracks.iter().map(|t| t.id))
+    }
     fn x(&self, b: f64) -> f32 {
         self.x0 + ((b - self.beat0) * self.px as f64) as f32
     }
@@ -1081,23 +1107,11 @@ pub fn timeline(d: &mut DawState, ui: &mut Ui) {
     let painter = ui.painter_at(full);
     let lanes = Rect::from_min_max(pos2(full.left() + HEAD_W, full.top()), full.max);
     let rows_area = Rect::from_min_max(pos2(full.left(), full.top() + RULER_H + SONG_H), full.max);
-    let n = d.project.video.film.tracks.len();
-    let keys: Vec<Option<(FilmClip, Vec<KeyLane>)>> = d.project.video.film.tracks.iter().map(|t| {
-        let c = d.film_ui.open.contains(&t.id).then(|| open_clip(d, t)).flatten()?;
-        Some((c.clone(), key_lanes(c)))
-    }).collect();
     zooms(d, ui, Rect::from_min_max(full.left_bottom(), pos2(full.right(), full.bottom() + FOOT_H)), lanes, rows_area);
     wheel_zoom(d, ui, lanes, rows_area);
-    let row_h = d.film_ui.row_h;
-    let heights: Vec<f32> = keys.iter().zip(&d.project.video.film.tracks).map(|(k, t)| row_h + if d.film_ui.open.contains(&t.id) { k.as_ref().map_or(1, |k| k.1.len().max(1)) as f32 * KEY_H } else { 0.0 }).collect();
-    navigate(d, ui, lanes, rows_area, heights.iter().sum());
-    let mut y = rows_area.top() - d.film_ui.scroll;
-    let mut at = vec![(0.0, 0.0); n];
-    for t in (0..n).rev() {
-        at[t] = (y, heights[t]);
-        y += heights[t];
-    }
-    let v = View { lanes, x0: lanes.left(), beat0: d.view_beat, px: d.px_per_beat, rows: n, row_h, at };
+    let tall = lay_out(d, lanes, rows_area).0.at.iter().map(|a| a.1).sum();
+    navigate(d, ui, lanes, rows_area, tall);
+    let (mut v, mut keys) = lay_out(d, lanes, rows_area);
     let_go(d);
 
     // what a drag would do
@@ -1110,6 +1124,11 @@ pub fn timeline(d: &mut DawState, ui: &mut Ui) {
             d.film_do(&ops);
         }
     }
+    // (a menu or a drop may have made or removed tracks)
+    if v.is_old(d) {
+        (v, keys) = lay_out(d, lanes, rows_area);
+    }
+    let n = v.rows;
     let film = tried.unwrap_or_else(|| d.project.video.film.clone());
     let song_end = d.project.song_end();
 
@@ -1170,8 +1189,31 @@ pub fn timeline(d: &mut DawState, ui: &mut Ui) {
     backdrop::playhead(&lp, v.x(d.position_beats()), lanes.y_range(), Stroke::new(lw(1.5), pal::playhead()));
     lp.add(egui::Shape::convex_polygon(vec![pos2(v.x(d.position_beats()) - 5.0, lanes.top()), pos2(v.x(d.position_beats()) + 5.0, lanes.top()), pos2(v.x(d.position_beats()), lanes.top() + 8.0)], pal::playhead(), Stroke::NONE));
     drop_media(d, ui, &resp, &v, &cp);
+    if v.is_old(d) {
+        (v, keys) = lay_out(d, lanes, rows_area);
+        ui.ctx().request_repaint();
+    }
     heads(d, ui, &v, &keys, rows_area);
     thumb_work(d, ui);
+}
+
+/// Where the tracks are now, and the keyframe rows of the unfolded ones.
+fn lay_out(d: &DawState, lanes: Rect, rows: Rect) -> (View, Vec<Option<(FilmClip, Vec<KeyLane>)>>) {
+    let tracks = &d.project.video.film.tracks;
+    let row_h = d.film_ui.row_h;
+    let mut keys = Vec::with_capacity(tracks.len());
+    let mut at = vec![(0.0, 0.0); tracks.len()];
+    for t in tracks {
+        let c = d.film_ui.open.contains(&t.id).then(|| open_clip(d, t)).flatten();
+        keys.push(c.map(|c| (c.clone(), key_lanes(c))));
+    }
+    let mut y = rows.top() - d.film_ui.scroll;
+    for (i, t) in tracks.iter().enumerate().rev() {
+        let h = row_h + if d.film_ui.open.contains(&t.id) { keys[i].as_ref().map_or(1, |k| k.1.len().max(1)) as f32 * KEY_H } else { 0.0 };
+        at[i] = (y, h);
+        y += h;
+    }
+    (View { lanes, x0: lanes.left(), beat0: d.view_beat, px: d.px_per_beat, rows: tracks.len(), row_h, at, ids: tracks.iter().map(|t| t.id).collect() }, keys)
 }
 
 /// Clips that are gone or on a locked track can't stay selected.
@@ -2877,6 +2919,91 @@ mod tests {
         fn clips(&self) -> Vec<(f64, f64)> {
             self.d.project.video.film.clips().map(|c| ((c.start * 1e3).round() / 1e3, (c.len * 1e3).round() / 1e3)).collect()
         }
+    }
+
+    /// Edits that add tracks in the middle of a frame: a file dropped on the timeline, and
+    /// the song picture unpacked from the right-click menu. (The rows were laid out before.)
+    #[test]
+    fn new_tracks_in_mid_frame() {
+        let dir = std::env::temp_dir().join(format!("karvus_film_drop_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.png");
+        image::RgbaImage::from_pixel(32, 16, image::Rgba([200, 0, 0, 255])).save(&p).unwrap();
+        let mut u = Ui1::new();
+        let n = u.d.project.video.film.tracks.len();
+        // over the clips that are there: it needs a track of its own
+        let to = u.at(2.0, 0.0);
+        let to = pos2(to.x, 490.0 - FOOT_H);
+        let ev = |pressed| Event::PointerButton { pos: to, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for _ in 0..2 {
+            u.frame(vec![Event::PointerMoved(to), ev(true)]);
+            egui::DragAndDrop::set_payload(&u.ctx, p.clone());
+            u.frame(vec![Event::PointerMoved(to)]);
+            u.frame(vec![ev(false)]);
+            u.frame(vec![]);
+        }
+        let film = &u.d.project.video.film;
+        assert!(film.tracks.len() > n, "{} tracks", film.tracks.len());
+        assert_eq!(film.clips().filter(|c| c.path() == Some(p.as_path())).count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pictures imported from the arrangement, a menu or a list: clips one after another, a
+    /// cut-out over what is under it on both compositors, and an answer for what can't be read.
+    #[test]
+    fn pictures_into_the_video() {
+        use crate::video::{compose, gpu, media::Image, snap::VideoSnap};
+        let dir = std::env::temp_dir().join(format!("karvus_film_pictures_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // a red disc on nothing
+        let (a, b) = (dir.join("a.png"), dir.join("b.QOI"));
+        image::RgbaImage::from_fn(160, 90, |x, y| image::Rgba(if (x as f32 - 80.0).hypot(y as f32 - 45.0) < 30.0 { [255, 0, 0, 255] } else { [0, 0, 0, 0] })).save(&a).unwrap();
+        std::fs::copy(&a, &b).unwrap();
+        let mut d = DawState::new();
+        let under = serde_json::from_value::<Op>(serde_json::json!({ "op": "add", "color": [0, 0, 255], "start": 0.0, "len": 16.0 })).unwrap();
+        d.film_edit(&[under]).unwrap();
+        add_pictures(&mut d, &[a.clone(), b.clone()], 2.0);
+        let at = |d: &DawState, p: &PathBuf| d.project.video.film.clips().find(|c| c.path() == Some(p.as_path())).map(|c| (c.start, c.end())).unwrap();
+        assert_eq!(at(&d, &a).0, 2.0);
+        assert_eq!(at(&d, &b).0, at(&d, &a).1, "one after another");
+        assert!(d.status.as_deref().is_some_and(|s| s.starts_with("2 pictures")), "{:?}", d.status);
+        let n = d.project.video.film.clips().count();
+        add_pictures(&mut d, &[dir.join("logo.svg")], 0.0);
+        assert!(d.status.as_deref().is_some_and(|s| s.contains(".svg")), "{:?}", d.status);
+        add_pictures(&mut d, &[dir.join("gone.png")], 0.0);
+        assert!(d.status.is_some() && d.project.video.film.clips().count() == n);
+        // saved, opened and drawn
+        let file = dir.join("p.karvus");
+        crate::daw::file::save(&mut d, &file).unwrap();
+        let mut d = DawState::new();
+        crate::daw::file::load(&mut d, &file).unwrap();
+        let snap = VideoSnap::build(&d.project);
+        let t = d.project.beats_to_secs(3.0);
+        let get = |p: &std::path::Path| {
+            let s = d.video_cache.get(p, 90, 30.0);
+            s.wait();
+            Some(s)
+        };
+        let (w, h) = (320u32, 180u32);
+        let look = |i: &Image, who: &str| {
+            let px = |x: u32, y: u32| &i.px[((y * w + x) * 4) as usize..][..3];
+            assert!(px(160, 90)[0] > 240 && px(160, 90)[2] < 15, "{who}: the disc {:?}", px(160, 90));
+            assert!(px(20, 90)[2] > 240 && px(20, 90)[0] < 15, "{who}: what is under it {:?}", px(20, 90));
+            // across the edge it goes from one to the other, never dark
+            for x in 80..160 {
+                let p = px(x, 90);
+                assert!(p[0] as u32 + p[2] as u32 > 225, "{who}: a dark rim at {x}: {p:?}");
+            }
+        };
+        let mut i = Image::new(w, h);
+        compose::render(&snap, t, &mut i, &get);
+        look(&i, "CPU");
+        if let Some(g) = gpu::get() {
+            let mut i = Image::new(w, h);
+            g.render(&snap, t, &mut i, &get).unwrap();
+            look(&i, "GPU");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

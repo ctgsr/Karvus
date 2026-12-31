@@ -424,6 +424,13 @@ pub fn project_menu(app: &mut App, ui: &mut Ui) {
                 }
             }
         }
+        if ui.button("Import picture…").hint("Show pictures in the video from the playhead on, one after another: clips on the Video page. Or drop them on the arrangement; on an instrument track, a picture is shown for its notes.").clicked() {
+            if let Some(files) = rfd::FileDialog::new().add_filter("Picture (still or GIF)", &crate::video::IMAGE_EXT).add_filter("All files", &["*"]).pick_files() {
+                let beat = app.daw.position_beats();
+                crate::ui::film::add_pictures(&mut app.daw, &files, beat);
+            }
+            ui.close();
+        }
         ui.separator();
         if ui.button("Render audio / video…  F5").hint("Choose formats and render the song to a file").clicked() {
             app.daw.show(Win::Render);

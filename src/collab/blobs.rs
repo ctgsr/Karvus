@@ -20,8 +20,8 @@ const GONE: &str = "gone:";
 const MAX_SOUND: u64 = 2 << 30;
 
 /// What can be shared, by file name ending.
-pub const KINDS: [&str; 31] = [
-    "wav", "mp3", "flac", "ogg", "opus", "aiff", "aif", "m4a", "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "mpg", "mpeg", "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "cube", "obj", "glb", "sf2", "sf3",
+pub const KINDS: [&str; 37] = [
+    "wav", "mp3", "flac", "ogg", "opus", "aiff", "aif", "m4a", "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "mpg", "mpeg", "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "avif", "heic", "heif", "tga", "qoi", "ico", "cube", "obj", "glb", "sf2", "sf3",
 ];
 /// Fonts, for texts in the video.
 const FONTS: [&str; 2] = ["ttf", "otf"];
@@ -58,6 +58,11 @@ pub fn is_what_it_says(ext: &str, head: &[u8]) -> bool {
         "bmp" => at(0, b"BM"),
         "gif" => at(0, b"GIF8"),
         "tif" | "tiff" => at(0, b"II*\0") || at(0, b"MM\0*"),
+        "avif" | "heic" | "heif" => at(4, b"ftyp"),
+        "qoi" => at(0, b"qoif"),
+        "ico" => at(0, &[0, 0, 1, 0]),
+        // (says nothing about itself at its start: do its colour map, kind and depth make sense?)
+        "tga" => matches!(head, [_, 0 | 1, 1..=3 | 9..=11, ..]) && head.get(16).is_some_and(|d| matches!(d, 8 | 15 | 16 | 24 | 32)),
         "glb" => at(0, b"glTF"),
         "sf2" | "sf3" => riff(b"sfbk"),
         "ttf" | "otf" => at(0, &[0, 1, 0, 0]) || at(0, b"OTTO") || at(0, b"true") || at(0, b"ttcf"),
@@ -567,6 +572,10 @@ mod tests {
         assert!(!is_what_it_says("cube", b"\x7fELF\0"));
         assert!(!is_what_it_says("so", b"\x7fELF"));
         assert!(!is_what_it_says("wav", b""));
+        assert!(is_what_it_says("heic", b"\0\0\0\x18ftypheic") && is_what_it_says("avif", b"\0\0\0\x20ftypavif"));
+        assert!(is_what_it_says("qoi", b"qoif\0\0\0\x40") && is_what_it_says("ico", &[0, 0, 1, 0, 1, 0]));
+        assert!(is_what_it_says("tga", &[0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 64, 0, 32, 8]) && !is_what_it_says("tga", b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x03\0"));
+        assert!(crate::video::IMAGE_EXT.iter().all(|e| KINDS.contains(e)), "every picture can be shared and archived");
         assert!(KINDS.iter().chain(&FONTS).all(|k| !is_what_it_says(k, b"MZ\x90\0\x03\0\0\0\x04\0")));
     }
 }

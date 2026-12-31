@@ -30,6 +30,8 @@ pub struct Info {
     /// Seconds from the start of the file to its first sound (a decoded sound track starts
     /// there).
     pub audio_offset: f64,
+    /// A picture kept as several streams (see `grouped`).
+    grouped: bool,
 }
 
 fn parse_rate(s: &str) -> f64 {
@@ -46,7 +48,7 @@ fn parse_rate(s: &str) -> f64 {
 /// are left out: they name other files, also on other machines, and ffmpeg knows some of them by
 /// their contents, whatever the file is called.
 const FORMATS: &str = "mov,matroska,webm,avi,flv,live_flv,asf,asf_o,mpeg,mpegts,mpegvideo,m4v,h264,hevc,av1,obu,ivf,mjpeg,dv,mxf,nut,rm,wtv,yuv4mpegpipe,\
-image2,png_pipe,apng,jpeg_pipe,webp_pipe,webp_anim,bmp_pipe,gif,gif_pipe,tiff_pipe,jpegxl_pipe,jpegxl_anim,\
+image2,png_pipe,apng,jpeg_pipe,webp_pipe,webp_anim,bmp_pipe,gif,gif_pipe,tiff_pipe,jpegxl_pipe,jpegxl_anim,qoi_pipe,ico,\
 wav,w64,aiff,caf,au,flac,mp3,ogg,aac,ac3,eac3,dts,amr,ape,wv,tta,mpc,mpc8";
 
 /// ffmpeg / ffprobe arguments that go before every `-i` of a `local_input`.
@@ -96,6 +98,26 @@ pub fn read_local(path: &Path, max: u64) -> Result<Vec<u8>> {
     Ok(b)
 }
 
+/// The size of a HEIC / AVIF picture that is kept as several streams: a phone's photo is cut
+/// into tiles, and what is see-through is a picture of its own. (None: one stream, or an
+/// ffmpeg that doesn't know of such groups.)
+fn grouped(path: &Path, input: &str) -> Option<(u32, u32)> {
+    let e = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !["heic", "heif", "avif"].contains(&e.as_str()) {
+        return None;
+    }
+    let out = Command::new(super::tool("ffprobe")).args(LOCAL_ONLY).args(["-v", "error", "-show_stream_groups", "-of", "json", "-i"]).arg(input).stdin(Stdio::null()).output().ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let g = v["stream_groups"].get(0)?;
+    let size = |v: &serde_json::Value| Some((v["width"].as_u64()? as u32, v["height"].as_u64()? as u32));
+    size(&g["components"][0]).or_else(|| size(&g["streams"][0]))
+}
+
+/// ffmpeg arguments for a filter on the picture of a file, `grouped` or not.
+fn filter(grouped: bool, vf: &str) -> [String; 2] {
+    if grouped { ["-filter_complex".into(), format!("[0:g:0]{vf}")] } else { ["-vf".into(), vf.into()] }
+}
+
 pub fn probe(path: &Path) -> Result<Info> {
     let input = local_input(path)?;
     let out = Command::new(super::tool("ffprobe"))
@@ -126,8 +148,18 @@ pub fn probe(path: &Path) -> Result<Info> {
                     info.audio_offset = (a - f).clamp(0.0, 10.0);
                 }
             }
+            // (an icon has a picture for each size, and ffmpeg takes the largest)
+            Some("video") if super::is_image(path) => {
+                let (w, h) = (s["width"].as_u64().unwrap_or(0) as u32, s["height"].as_u64().unwrap_or(0) as u32);
+                if w as u64 * h as u64 > info.width as u64 * info.height as u64 {
+                    (info.width, info.height) = (w, h);
+                }
+            }
             _ => {}
         }
+    }
+    if let Some((w, h)) = grouped(path, &input) {
+        (info.width, info.height, info.grouped) = (w, h, true);
     }
     Ok(info)
 }
@@ -201,12 +233,18 @@ pub fn extract_audio_range(path: &Path, start: f64, dur: f64) -> Result<AudioBuf
 /// One frame of a video at `secs`, scaled into `w`×`h` (letterboxed).
 pub fn grab_frame(path: &Path, secs: f64, w: u32, h: u32) -> Result<Image> {
     let input = local_input(path)?;
+    // (some pictures can't be read from a time on, not even from 0)
+    let still = super::is_image(path) && !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+    let seek = if secs > 0.0 && !still { vec!["-ss".to_string(), format!("{secs:.3}")] } else { vec![] };
     let vf = format!("scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2");
     let out = Command::new(super::tool("ffmpeg"))
         .args(LOCAL_ONLY)
-        .args(["-v", "error", "-nostdin", "-ss", &format!("{:.3}", secs.max(0.0)), "-i"])
+        .args(["-v", "error", "-nostdin"])
+        .args(seek)
+        .arg("-i")
         .arg(&input)
-        .args(["-frames:v", "1", "-an", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .args(filter(grouped(path, &input).is_some(), &vf))
+        .args(["-frames:v", "1", "-an", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
         .stdin(Stdio::null())
         .output()
         .context("running ffmpeg (is ffmpeg installed?)")?;
@@ -250,6 +288,64 @@ fn split_jpegs(buf: &[u8]) -> (Vec<Arc<[u8]>>, usize) {
     (out, start)
 }
 
+/// `split_jpegs` for PNGs, which pictures are kept as: what is see-through stays so.
+fn split_pngs(buf: &[u8]) -> (Vec<Arc<[u8]>>, usize) {
+    let mut start = 0;
+    let mut out = Vec::new();
+    while let Some(len) = png_len(&buf[start..]) {
+        out.push(Arc::<[u8]>::from(&buf[start..start + len]));
+        start += len;
+    }
+    (out, start)
+}
+
+/// Length of the complete PNG at the start of `b`, or None if it isn't one or more is needed.
+fn png_len(b: &[u8]) -> Option<usize> {
+    if !b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let mut i = 8usize;
+    loop {
+        // length, kind, data, checksum
+        let head = b.get(i..i + 8)?;
+        let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        i = i.checked_add(len)?.checked_add(12)?;
+        if i > b.len() {
+            return None;
+        }
+        if &head[4..] == b"IEND" {
+            return Some(i);
+        }
+    }
+}
+
+fn decode_png(data: &[u8]) -> Option<Image> {
+    let i = image::load_from_memory_with_format(data, image::ImageFormat::Png).ok()?.into_rgba8();
+    let mut img = Image { w: i.width(), h: i.height(), px: i.into_raw() };
+    spread_edges(&mut img);
+    Some(img)
+}
+
+/// The colour of an edge goes on into the see-through pixels beside it, so that drawing the
+/// picture larger or turned leaves no dark rim.
+fn spread_edges(img: &mut Image) {
+    if img.px.chunks_exact(4).all(|p| p[3] > 0) {
+        return;
+    }
+    let (w, h, from) = (img.w as i32, img.h as i32, img.px.clone());
+    for (i, o) in img.px.chunks_exact_mut(4).enumerate().filter(|(_, o)| o[3] == 0) {
+        let (x, y) = (i as i32 % w, i as i32 / w);
+        let near = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)].iter().find_map(|(dx, dy)| {
+            let (nx, ny) = (x + dx, y + dy);
+            let at = (ny * w + nx) as usize * 4;
+            (nx >= 0 && ny >= 0 && nx < w && ny < h && from[at + 3] > 0).then(|| [from[at], from[at + 1], from[at + 2]])
+        });
+        if let Some(c) = near {
+            o[..3].copy_from_slice(&c);
+        }
+    }
+}
+
 /// Proxies are kept for preview-size decodes only (full-size renders decode the original).
 const PROXY_MAX_H: u32 = 720;
 
@@ -271,7 +367,7 @@ fn proxy_path(path: &Path, h: u32, fps: f64) -> Option<PathBuf> {
     for b in format!("{}|{}|{}|{}|{}", path.display(), m.len(), mtime, h, (fps * 1000.0).round()).bytes() {
         x = (x ^ b as u64).wrapping_mul(0x100_0000_01b3);
     }
-    Some(proxy_dir().join(format!("{x:016x}.mjpeg")))
+    Some(proxy_dir().join(format!("{x:016x}.{}", if super::is_image(path) { "pngs" } else { "mjpeg" })))
 }
 
 fn save_proxy(p: &Path, frames: &[Arc<[u8]>]) {
@@ -555,6 +651,11 @@ impl Source {
         self.state.read().error.clone()
     }
 
+    /// Whether its frames may have see-through parts: pictures do, videos don't.
+    pub fn see_through(&self) -> bool {
+        self.still.is_none() && super::is_image(&self.path)
+    }
+
     /// The frame shown at `secs` into the file (clamped to the file). While the file is
     /// still decoding, the newest decoded frame stands in for frames not there yet.
     pub fn frame_at(&self, secs: f64) -> Option<Arc<Image>> {
@@ -584,7 +685,7 @@ impl Source {
         let img = slot.get_or_init(|| {
             let _p = crate::prof::scope("video: jpeg");
             fresh = true;
-            decode_jpeg(&data).map(Arc::new)
+            if self.see_through() { decode_png(&data) } else { decode_jpeg(&data) }.map(Arc::new)
         });
         if let Some(i) = img.as_ref().filter(|_| fresh) {
             unpacked().lock().filled((self.id, idx), i.px.len());
@@ -606,6 +707,7 @@ impl Source {
         };
         let h = (info.height.max(2).min(self.max_h.max(2)) / 2) * 2;
         let fps = if info.fps > 0.0 { info.fps.min(self.fps_cap) } else { self.fps_cap.min(30.0) };
+        let split = if self.see_through() { split_pngs } else { split_jpegs };
         {
             let mut st = self.state.write();
             st.fps = fps;
@@ -614,7 +716,7 @@ impl Source {
         // a proxy made earlier: the same frames, read from disk without decoding the original
         let proxy = (h <= PROXY_MAX_H && crate::settings::get().video_proxies).then(|| proxy_path(&self.path, h, fps)).flatten();
         if let Some(bytes) = proxy.as_ref().and_then(|p| std::fs::read(p).ok()) {
-            let (frames, _) = split_jpegs(&bytes);
+            let (frames, _) = split(&bytes);
             if !frames.is_empty() {
                 let mut st = self.state.write();
                 st.frames = frames;
@@ -626,12 +728,28 @@ impl Source {
             Ok(i) => i,
             Err(e) => return fail(&self, format!("{e:#}")),
         };
+        let scale = format!("scale=-2:{h}:flags=area");
+        let (vf, codec): (_, &[&str]) = if self.see_through() {
+            // (scaled with its colours weighed by how solid they are: no rim of what can't be seen)
+            let vf = format!("format=gbrap16le,premultiply=inplace=1,{scale},unpremultiply=inplace=1");
+            if info.grouped {
+                // (one picture, which `fps` would leave out: it isn't told how long it lasts)
+                (vf, &["-frames:v", "1", "-c:v", "png", "-pix_fmt", "rgba"])
+            } else {
+                (format!("fps={fps},{vf}"), &["-c:v", "png", "-pix_fmt", "rgba"])
+            }
+        } else {
+            (format!("fps={fps},{scale}"), &["-c:v", "mjpeg", "-q:v", "3"])
+        };
         let child = Command::new(super::tool("ffmpeg"))
             .args(["-v", "error", "-nostdin"])
             .args(LOCAL_ONLY)
             .arg("-i")
             .arg(&input)
-            .args(["-an", "-sn", "-vf", &format!("fps={fps},scale=-2:{h}:flags=area"), "-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe", "-"])
+            .args(["-an", "-sn"])
+            .args(filter(info.grouped, &vf))
+            .args(codec)
+            .args(["-f", "image2pipe", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -653,7 +771,7 @@ impl Source {
                 Ok(n) => n,
             };
             buf.extend_from_slice(&chunk[..n]);
-            let (new, start) = split_jpegs(&buf);
+            let (new, start) = split(&buf);
             buf.drain(..start);
             if !new.is_empty() {
                 self.state.write().frames.extend(new);
@@ -1003,6 +1121,118 @@ mod tests {
             tried += 1;
         }
         eprintln!("{tried} kinds of files opened");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn decoded(p: &Path, h: u32) -> Arc<Source> {
+        let s = VideoCache::default().get(p, h, 30.0);
+        s.wait();
+        s
+    }
+
+    fn at(i: &Image, x: f32, y: f32) -> [u8; 4] {
+        let (x, y) = ((x * i.w as f32) as usize, (y * i.h as f32) as usize);
+        i.px[(y * i.w as usize + x) * 4..][..4].try_into().unwrap()
+    }
+
+    fn near(a: [u8; 4], b: [u8; 4]) -> bool {
+        a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 12)
+    }
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+    /// Pictures of every kind there is an encoder for, left half red, right half blue: decoded
+    /// as the video shows them, and as a thumbnail. Those that can be see-through stay so.
+    #[test]
+    fn pictures_of_every_kind() {
+        let tmp = crate::video::TempFile::new("karvus_pictures", "d").unwrap();
+        let dir = tmp.0.with_extension("dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let halves = "color=red:s=64x64:d=1:r=1,format=rgba,drawbox=x=32:w=32:h=64:color=blue:t=fill";
+        // (a red disc on nothing)
+        let disc = "color=red:s=64x64:d=1:r=1,format=rgba,geq=r=255:g=0:b=0:a='255*lt(hypot(X-32,Y-32),20)'";
+        let make = |src: &str, p: &Path| Command::new(crate::video::tool("ffmpeg")).args(["-v", "error", "-y", "-f", "lavfi", "-i", src, "-frames:v", "1"]).arg(p).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        let mut made = Vec::new();
+        for ext in crate::video::IMAGE_EXT {
+            // (also with an ending in capitals, as cameras write it)
+            let p = dir.join(format!("halves.{}", ext.to_uppercase()));
+            if !make(halves, &p) {
+                eprintln!("{ext}: not made, skipped");
+                continue;
+            }
+            assert!(crate::video::is_image(&p));
+            let s = decoded(&p, 32);
+            assert_eq!(s.error(), None, "{ext}");
+            let i = s.frame_at(0.0).unwrap_or_else(|| panic!("{ext}: no picture"));
+            assert_eq!((i.w, i.h), (32, 32), "{ext}");
+            assert!(near(at(&i, 0.2, 0.5), RED) && near(at(&i, 0.8, 0.5), BLUE), "{ext}: {:?} {:?}", at(&i, 0.2, 0.5), at(&i, 0.8, 0.5));
+            let g = grab_frame(&p, 0.0, 32, 32).unwrap_or_else(|e| panic!("{ext}: {e:#}"));
+            assert!(near(at(&g, 0.2, 0.5), RED), "{ext}: thumbnail");
+            made.push(ext);
+            if ["png", "webp", "tiff", "tga", "qoi", "gif", "ico"].contains(&ext) {
+                let p = dir.join(format!("disc.{ext}"));
+                // (a GIF needs a palette with a see-through colour)
+                let src = if ext == "gif" { format!("{disc},split[a][b];[a]palettegen[p];[b][p]paletteuse") } else { disc.to_string() };
+                assert!(make(&src, &p), "{ext}");
+                let i = decoded(&p, 32).frame_at(0.0).unwrap();
+                assert_eq!(at(&i, 0.05, 0.05)[3], 0, "{ext}: the corner is see-through");
+                assert!(near(at(&i, 0.5, 0.5), RED), "{ext}");
+                // no dark rim where the edge was scaled
+                for p in i.px.chunks_exact(4).filter(|p| p[3] > 40) {
+                    assert!(p[0] > 200, "{ext}: a dark rim {p:?}");
+                }
+            }
+        }
+        eprintln!("opened: {}", made.join(" "));
+        assert!(made.is_empty() || made.len() >= 8, "{made:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A phone's HEIC (in tiles), a see-through AVIF (its opacity is a second picture), a photo
+    /// taken with the phone upright, a wrong ending, and files that are damaged or no pictures.
+    #[test]
+    fn pictures_with_quirks() {
+        let tmp = crate::video::TempFile::new("karvus_quirks", "d").unwrap();
+        let dir = tmp.0.with_extension("dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str, b: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, b).unwrap();
+            p
+        };
+        let heic = put("photo.heic", include_bytes!("testdata/tiles.heic"));
+        let avif = put("cut.avif", include_bytes!("testdata/see_through.avif"));
+        // (an older ffmpeg knows no groups of streams)
+        if Command::new(crate::video::tool("ffprobe")).args(["-v", "error", "-show_stream_groups"]).arg(&heic).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("STREAM_GROUP")) {
+            let i = probe(&heic).unwrap();
+            assert_eq!((i.width, i.height), (1200, 800), "the whole picture, not a tile");
+            let i = decoded(&heic, 400).frame_at(0.0).unwrap();
+            assert_eq!((i.w, i.h), (600, 400));
+            assert!(near(at(&i, 0.01, 0.01), RED) && near(at(&i, 0.45, 0.99), RED) && near(at(&i, 0.99, 0.99), BLUE));
+            assert!(near(at(&grab_frame(&heic, 0.0, 60, 40).unwrap(), 0.9, 0.9), BLUE));
+            let i = decoded(&avif, 100).frame_at(0.0).unwrap();
+            assert!(at(&i, 0.02, 0.02)[3] < 5 && near(at(&i, 0.5, 0.5), RED), "{:?}", at(&i, 0.02, 0.02));
+        } else {
+            eprintln!("ffmpeg without stream groups: tiles skipped");
+        }
+        // JPEG: left red, right blue, with a note that it is to be turned a quarter
+        let mut j = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_fn(64, 32, |x, _| image::Rgb(if x < 32 { [255, 0, 0] } else { [0, 0, 255] })).write_to(&mut j, image::ImageFormat::Jpeg).unwrap();
+        let j = j.into_inner();
+        let exif = b"\xff\xe1\x00\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let turned = put("upright.jpg", &[&j[..2], exif, &j[2..]].concat());
+        let i = decoded(&turned, 64).frame_at(0.0).unwrap();
+        assert!(i.h > i.w && near(at(&i, 0.5, 0.1), RED) && near(at(&i, 0.5, 0.9), BLUE), "{}x{}", i.w, i.h);
+        // what it is counts, not what it is called
+        assert!(decoded(&put("really_a_jpeg.png", &j), 32).frame_at(0.0).is_some());
+        // nothing to see, said without a crash
+        for p in [put("empty.png", b""), put("words.png", b"not a picture"), put("cut_off.jpg", &j[..40]), put("half.heic", &include_bytes!("testdata/tiles.heic")[..600])] {
+            let s = decoded(&p, 32);
+            assert!(s.frame_at(0.0).is_none() && s.error().is_some(), "{}", p.display());
+        }
+        assert!(crate::video::unreadable_image(Path::new("a/logo.SVG")).is_some_and(|s| s.contains(".svg") && s.contains("PNG")));
+        assert!(crate::video::IMAGE_EXT.iter().all(|e| crate::video::unreadable_image(Path::new(&format!("a.{e}"))).is_none()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

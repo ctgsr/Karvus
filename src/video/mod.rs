@@ -110,7 +110,16 @@ pub fn is_video(p: &Path) -> bool {
 }
 
 /// Still or animated pictures a cell can show (no sound): ffmpeg reads them like a video.
-pub const IMAGE_EXT: [&str; 8] = ["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"];
+pub const IMAGE_EXT: [&str; 14] = ["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "avif", "heic", "heif", "tga", "qoi", "ico"];
+
+/// Kinds of pictures people have that ffmpeg can't read (or only some builds of it).
+const OTHER_IMAGES: [&str; 14] = ["svg", "svgz", "psd", "psb", "xcf", "kra", "ai", "eps", "jxl", "raw", "dng", "cr2", "nef", "arw"];
+
+/// Why a picture of this kind can't be imported, if it is one that can't.
+pub fn unreadable_image(p: &Path) -> Option<String> {
+    let e = p.extension()?.to_str()?.to_ascii_lowercase();
+    OTHER_IMAGES.contains(&e.as_str()).then(|| format!("Karvus can't open .{e} pictures: save {} as a PNG and import that", p.file_name().unwrap_or_default().to_string_lossy()))
+}
 
 pub fn is_image(p: &Path) -> bool {
     p.extension().and_then(|e| e.to_str()).map(|e| IMAGE_EXT.contains(&e.to_ascii_lowercase().as_str())).unwrap_or(false)

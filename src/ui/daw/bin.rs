@@ -108,6 +108,8 @@ enum Act {
     Rename(u64, String),
     ToTrack(PathBuf),
     ToSampler(PathBuf),
+    /// A picture: a clip of the video at the playhead.
+    ToVideo(PathBuf),
     Find(PathBuf),
     Mark(PathBuf),
     Preview(PathBuf),
@@ -473,6 +475,10 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 Err(e) => d.status = Some(format!("Could not open {}: {e}", p.display())),
             }
         }
+        Some(Act::ToVideo(p)) => {
+            let at = d.position_beats();
+            crate::ui::film::add_pictures(d, &[p], at);
+        }
         Some(Act::Share(p)) => super::multiplayer::share(d, &p, ui.ctx()),
         Some(Act::Find(p)) => crate::ui::finder::open_file(app, p),
         None => {}
@@ -524,6 +530,10 @@ fn item(ui: &mut Ui, b: &BinItem, folders: &[String], has_sampler: bool, can_sha
                 *act = Some(Act::Find(b.path.clone()));
                 ui.close();
             }
+        }
+        if crate::video::is_image(&b.path) && !missing && ui.button("Put in the video").hint("A clip on the Video page, at the playhead").clicked() {
+            *act = Some(Act::ToVideo(b.path.clone()));
+            ui.close();
         }
         if can_share && !missing && ui.button("Share with the session").hint("Everyone in the multiplayer session gets a copy").clicked() {
             *act = Some(Act::Share(vec![b.path.clone()]));

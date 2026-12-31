@@ -159,6 +159,8 @@ enum Act {
     NewSamplerTrack(PathBuf),
     ToEditor(PathBuf),
     ToBin(PathBuf),
+    /// A picture: a clip of the video at the playhead.
+    ToVideo(PathBuf),
     Mark(PathBuf),
     /// With the people in the multiplayer session.
     Share(PathBuf),
@@ -467,7 +469,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             } else if font {
                 "A SoundFont or SFZ instrument: drag it onto a track, or right-click"
             } else if picture {
-                "A picture: drag it onto an instrument track to show it for that track's notes. Right-click: more."
+                "A picture: drag it onto the arrangement to put it in the video there, or onto an instrument track to show it for that track's notes. Right-click: more."
             } else {
                 "Click: preview (again: stop). Drag onto a track: audio clip. Drag onto the sampler: load sample. Right-click: more."
             };
@@ -540,6 +542,9 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                         if ui.button("Open in the sample editor").clicked() {
                             chosen = Some(Act::ToEditor(path.clone()));
                         }
+                    }
+                    if picture && ui.button("Put in the video").hint("A clip on the Video page, at the playhead").clicked() {
+                        chosen = Some(Act::ToVideo(path.clone()));
                     }
                     if !picture && ui.button("Mark samples…").hint("Take parts of it into the project bin as a Kick, Pitch, Quote…").clicked() {
                         chosen = Some(Act::Mark(path.clone()));
@@ -717,6 +722,10 @@ fn run(app: &mut App, ui: &mut Ui, a: Act) {
             if bin::add(app, &[p], "") > 0 {
                 app.daw.status = Some("Added to the project bin".into());
             }
+        }
+        Act::ToVideo(p) => {
+            let at = app.daw.position_beats();
+            crate::ui::film::add_pictures(&mut app.daw, &[p], at);
         }
         Act::Share(p) => super::multiplayer::share(&mut app.daw, &[p], ui.ctx()),
         Act::Find(p) => crate::ui::finder::open_file(app, p),

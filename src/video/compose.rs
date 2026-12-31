@@ -1125,7 +1125,8 @@ fn prepare_one(p: &Placement, t: f64, k: f32, frames: Frames) -> Option<Prepared
         Pix::File => {
             let path = layer.sources.get(ev.source)?;
             let secs = p.item.and_then(|i| i.motion.time(p.snap.tempo.beat(t))).unwrap_or_else(|| ev.src_time(at) - if ev.rate < 0.0 { 1e-4 } else { 0.0 });
-            (frames.of(path)?.frame_at(secs)?, super::text::is_text(path))
+            let s = frames.of(path)?;
+            (s.frame_at(secs)?, super::text::is_text(path) || s.see_through())
         }
     };
     let cr = p.roam.crop_rect();
