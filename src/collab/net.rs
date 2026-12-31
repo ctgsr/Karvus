@@ -772,9 +772,10 @@ impl Inner {
         let _ = tx.set_priority(10);
         let tags = proof_tags(&invite.secret, &invite.addr.id.to_string(), &self.ep.id().to_string());
         let proof = keys.sign(PROOF, tags, String::new(), nostr::now())?;
-        tx.write_all(&frame(&ToHost::Hello { version: VERSION, name: name.into(), proof })?).await?;
+        // (before the hello: the host may answer at once, and what is sent without a link is lost)
         let (out, mut queue) = chan::channel::<Arc<[u8]>>(MAX_QUEUE);
         self.links.lock().insert(0, Link { line: Line::Iroh(conn.clone()), out, npub: String::new(), who: Some(0) });
+        tx.write_all(&frame(&ToHost::Hello { version: VERSION, name: name.into(), proof })?).await?;
         self.tell(Ev::Up);
         let write = async {
             while let Some(m) = queue.recv().await {
@@ -1288,6 +1289,7 @@ mod tests {
         Invite { v: 1, secret, title: "t".into(), name: "h".into(), addr: host.addr(), until, post: String::new(), relays: Vec::new() }
     }
 
+    #[track_caller]
     fn wait<T>(n: &Net, mut f: impl FnMut(Ev) -> Option<T>) -> T {
         let t = Instant::now();
         while t.elapsed().as_secs() < 20 {
