@@ -1,4 +1,4 @@
-# Builds Karvus for Linux and Windows on GitHub's machines, runs the tests, and keeps the
+# Builds Karvus for Linux, Windows and Android on GitHub's machines, runs the tests, and keeps the
 # programs as downloads on the run's page (Actions tab). A pushed tag like v0.2.0 also
 # makes a GitHub Release with them attached, and points flake.nix at it.
 name: Build
@@ -99,9 +99,67 @@ jobs:
         shell: pwsh
         run: Get-ChildItem -Recurse C:\t -Filter muscriptor.log | ForEach-Object { Get-Content $_ -Tail 80 }
 
+  # The app for phones (64-bit ARM). Signed with the key in the secrets KARVUS_KEYSTORE_BASE64 and
+  # KARVUS_KEYSTORE_PASS (BUILDING.md says how to make one); without them, as in pull requests,
+  # with a key made for this run, and such an app doesn't install over another.
+  android:
+    runs-on: ubuntu-24.04
+    env:
+      # (not there on Android yet)
+      KARVUS_REQUIRE_MUSCRIPTOR: ""
+    steps:
+      - uses: actions/checkout@v7
+      - name: Signing key
+        env:
+          KEY: ${{ secrets.KARVUS_KEYSTORE_BASE64 }}
+          PASS: ${{ secrets.KARVUS_KEYSTORE_PASS }}
+        run: |
+          if [ -n "$KEY" ] && [ -n "$PASS" ]; then
+            (umask 077; base64 -d <<<"$KEY" > "$RUNNER_TEMP/karvus.keystore")
+            echo "KARVUS_KEYSTORE=$RUNNER_TEMP/karvus.keystore" >> "$GITHUB_ENV"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "::error::A release needs the secrets KARVUS_KEYSTORE_BASE64 and KARVUS_KEYSTORE_PASS (see BUILDING.md)"
+            exit 1
+          else
+            echo "::notice::No signing key: this app is signed with a throwaway one"
+          fi
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Use the flake's nixpkgs, and a Rust that runs in its shell
+        run: |
+          rev=$(jq -r .nodes.nixpkgs.locked.rev flake.lock)
+          echo "NIX_PATH=nixpkgs=https://github.com/NixOS/nixpkgs/archive/$rev.tar.gz" >> "$GITHUB_ENV"
+          echo "RUSTUP_HOME=$HOME/.rustup-nix" >> "$GITHUB_ENV"
+      - run: nix-shell nix/android.nix --run 'rustup toolchain install stable --profile minimal --target aarch64-linux-android'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/cache@v6
+        id: ffmpeg
+        with:
+          path: android-programs
+          key: android-ffmpeg-arm64-${{ hashFiles('nix/android.nix', 'nix/android-ffmpeg.nix', 'flake.lock') }}
+      - name: Build ffmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          out=$(nix-build --no-out-link nix/android.nix -A arm64)
+          mkdir -p android-programs/arm64-v8a
+          install -m 755 "$out"/lib*.so android-programs/arm64-v8a/
+      - name: Build
+        env:
+          KARVUS_KEYSTORE_PASS: ${{ secrets.KARVUS_KEYSTORE_PASS }}
+        run: |
+          [ -n "${KARVUS_KEYSTORE:-}" ] || unset KARVUS_KEYSTORE_PASS
+          export KARVUS_ANDROID_PROGRAMS=$PWD/android-programs
+          mkdir -p dist
+          android/build.sh arm64 dist/karvus-android-arm64.apk
+      - name: Check that ffmpeg is in it
+        run: unzip -l dist/karvus-android-arm64.apk | grep -q lib/arm64-v8a/libffmpeg.so
+      - uses: actions/upload-artifact@v7
+        with:
+          name: karvus-android-arm64
+          path: dist/karvus-android-arm64.apk
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows]
+    needs: [linux, windows, android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -10,6 +10,9 @@ cd "$(dirname "$0")/.."
 if [ -z "${ANDROID_NDK_ROOT:-}" ]; then
     exec nix-shell nix/android.nix --run "$(printf '%q ' android/build.sh "$@")"
 fi
+# (out of sight of the builds of other people's crates)
+pass=${KARVUS_KEYSTORE_PASS:-karvus}
+unset KARVUS_KEYSTORE_PASS
 API=29
 case "${1:-arm64}" in
     arm64) archs=(aarch64) ;;
@@ -31,11 +34,14 @@ for a in "${archs[@]}"; do
     export "CARGO_TARGET_${u^^}_LINKER=$bin/$t$API-clang"
     # (16 KB pages: phones since Android 15 may have them. no-undefined: a function that Android
     # doesn't have is an error here, not a crash at the start)
-    export "CARGO_TARGET_${u^^}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--no-undefined"
+    # (the paths of sources end up in the program: without the name of whoever builds it)
+    export "CARGO_TARGET_${u^^}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--no-undefined --remap-path-prefix=$HOME=~"
+    export "CFLAGS_$u=-ffile-prefix-map=$HOME=~" "CXXFLAGS_$u=-ffile-prefix-map=$HOME=~"
     KARVUS_RPATH='' KARVUS_FFMPEG_DIR='' cargo rustc --release --lib --crate-type cdylib --no-default-features --target "$t"
     abi=$([ "$a" = aarch64 ] && echo arm64-v8a || echo x86_64)
     mkdir -p "$work/lib/$abi"
     "$bin/llvm-strip" -o "$work/lib/$abi/libkarvus.so" "target/$t/release/libkarvus.so"
+    if grep -qaF "$HOME/" "$work/lib/$abi/libkarvus.so"; then echo "$HOME is named in libkarvus.so" >&2; exit 1; fi
     # programs it runs (ffmpeg…): Android only starts files that are packed as libraries
     programs=${KARVUS_ANDROID_PROGRAMS:+$KARVUS_ANDROID_PROGRAMS/$abi}
     if [ -z "$programs" ] && command -v nix-build >/dev/null; then
@@ -57,7 +63,6 @@ find "$work/classes" -name '*.class' -print0 | xargs -0 "$KARVUS_BUILD_TOOLS/d8"
 
 # a key for trying it out stays the same, so that a new build installs over the old one
 key=${KARVUS_KEYSTORE:-$out/debug.keystore}
-pass=${KARVUS_KEYSTORE_PASS:-karvus}
 if [ ! -f "$key" ]; then
     keytool -genkeypair -keystore "$key" -storepass "$pass" -keypass "$pass" -alias karvus -keyalg RSA -keysize 2048 -validity 10000 -dname CN=Karvus >/dev/null 2>&1
 fi

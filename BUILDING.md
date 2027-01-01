@@ -288,6 +288,18 @@ phone and open it (Android asks to allow installing from there), or `adb install
 It is signed with a key made on your computer (`target/android/debug.keystore`): an APK signed with
 another key only installs after the old one is removed. Projects are in `Documents/Karvus` on the phone.
 
+The Build workflow on GitHub makes the APK, too, and puts it into releases. It signs with a key from two
+secrets of the repository. Make one once (`keytool` comes with a JDK), and keep the file and its password
+somewhere safe: without them no update installs over the app.
+
+```sh
+keytool -genkeypair -keystore karvus-release.keystore -alias karvus -keyalg RSA -keysize 4096 -validity 10000 -dname CN=Karvus
+base64 -w0 karvus-release.keystore | gh secret set KARVUS_KEYSTORE_BASE64
+gh secret set KARVUS_KEYSTORE_PASS     # asks for the password
+```
+
+To sign your own builds with it, set `KARVUS_KEYSTORE` (the file) and `KARVUS_KEYSTORE_PASS`.
+
 Karvus sees only that folder until you tap "Allow all files…" (in its file dialog or on the Files page) and
 switch it on in Android's settings. Opening a project needs it: an XLETH, Ableton, FL Studio or Karvus
 project names sounds and videos beside it, and Android's own file picker gives an app one file at a time.
