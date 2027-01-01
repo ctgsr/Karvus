@@ -441,6 +441,9 @@ struct ProjectFile {
     bin: Vec<super::project::BinItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     samples: Vec<SampleFile>,
+    /// Sounds that weren't found yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lost: Vec<LostFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     markers: Vec<super::project::Marker>,
     /// MIDI learn: controllers mapped to knobs (targets stored like automation's).
@@ -457,6 +460,15 @@ fn is_default<T: Default + PartialEq>(t: &T) -> bool {
 
 fn is_default_session(s: &super::session::Session) -> bool {
     *s == super::session::Session::default()
+}
+
+/// A sound that wasn't found (`project::Lost`).
+#[derive(Serialize, Deserialize)]
+struct LostFile {
+    /// Where it was.
+    path: PathBuf,
+    /// Its silent stand-in in `NAME_files/`, which its clips play.
+    file: String,
 }
 
 /// A sample of the project bin.
@@ -605,6 +617,11 @@ fn each_file(f: &mut ProjectFile, go: &mut dyn FnMut(Place, &str)) {
     }
     f.behind.picture.iter_mut().for_each(|p| path(&mut p.path, "Piano roll picture", go));
     f.bin.iter_mut().for_each(|b| path(&mut b.path, "Project bin", go));
+    for l in &mut f.lost {
+        let played = f.tracks.iter().filter(|t| t.clips.iter().chain(t.slots.iter().flatten().map(|s| &s.clip)).any(|c| matches!(&c.kind, ClipKind::Audio { file, .. } if *file == l.file)));
+        let at: Vec<&str> = played.map(|t| t.name.as_str()).collect();
+        path(&mut l.path, &at.join(", "), go);
+    }
     for s in &mut f.samples {
         let at = format!("Project bin: {}", s.name);
         go(Place::Audio(&s.file), &at);
@@ -947,6 +964,9 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
     }
     // (where a sample was cut out of is nobody else's business)
     let samples = p.samples.iter().map(|s| Ok(SampleFile { id: by_id.then_some(s.id), name: s.name.clone(), label: s.label.clone(), file: w.audio(&s.buf, &s.name)?, video: s.video.clone(), root: s.root, from: s.from.clone().filter(|_| !by_id) })).collect::<Result<Vec<_>>>()?;
+    // (nor is the name of a file here)
+    let played = |l: &super::project::Lost| p.tracks.iter().flat_map(|t| t.clips.iter().chain(t.slots.iter().flatten().map(|s| &s.clip))).any(|c| matches!(&c.data, ClipData::Audio(a) if Arc::ptr_eq(a.original(), &l.buf)));
+    let lost = p.lost.iter().filter(|l| !by_id && played(l)).map(|l| Ok(LostFile { path: l.path.clone(), file: w.audio(&l.buf, "missing")? })).collect::<Result<Vec<_>>>()?;
     let master_fx = p.master_fx.iter().map(|s| w.plugin(s)).collect::<Result<Vec<_>>>()?;
     let mut video = p.video.clone();
     video.film.enter(None);
@@ -1001,6 +1021,7 @@ fn build(d: &DawState, w: &mut Writer) -> Result<ProjectFile> {
         tempo_map: p.tempo_map.clone(),
         bin: p.bin.clone(),
         samples,
+        lost,
         markers: p.markers.clone(),
         midi_map,
         session: p.session.clone(),
@@ -1092,6 +1113,24 @@ fn read(d: &mut DawState, path: &Path, append: bool, found: &Found) -> Result<Ve
                 Err(e) => warnings.push(format!("sample {}: {e}", s.name)),
             }
         }
+    }
+    // sounds an import didn't find: the real one if it is there by now
+    let used = std::sync::atomic::AtomicU64::new(0);
+    for l in &f.lost {
+        if crate::platform::is_project_file(&l.path) {
+            let mut room = crate::audio::Budget::new(&used, super::exchange::MAX_AUDIO);
+            match DawState::load_audio_within(&l.path, sr, Some(&mut room)) {
+                Ok((buf, _)) => {
+                    room.keep(buf.len() as u64 * buf.num_channels() as u64 * 4);
+                    audio_cache.insert(l.file.clone(), buf);
+                    continue;
+                }
+                Err(e) => warnings.push(format!("{}: {e}", l.path.display())),
+            }
+        }
+        let buf = Arc::new(AudioBuf::new(1, 1, sr));
+        audio_cache.insert(l.file.clone(), buf.clone());
+        d.project.lost.push(super::project::Lost { path: l.path.clone(), buf });
     }
     // the file's tracks, in order
     let mut ids: Vec<u64> = Vec::new();

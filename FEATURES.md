@@ -35,7 +35,7 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Debug (a page of the Settings): the log with a filter, copied with one click or written to a file (the last five are kept); a detailed log with plugins being loaded, MIDI coming in and MCP tools; Copy report puts the system, audio, graphics card, the song's plugins and the log into one text for a bug report; what the last internal error was, kept over a restart; frame times in a small window; buttons for Karvus's folders. Nothing is sent anywhere, and your home folder's name and any secret keys are left out.
 - Layout (the Theme window's Layout page): where things are. The inspector, browser, track names and mixer master on the left or right; the dock at the bottom, top or beside the arrangement, between the side panels or along the whole window; transport and status bar at the top or bottom (the status bar can be hidden); the sample editor's tools and keyboard, and the Video page's panels too. Drag the parts of the transport, the inspector's sections and the dock's tabs into another order and hide what you don't use. Six ready-made layouts. A theme can bring a layout along, which is only used when you say so.
 - Settings window (Ctrl+,), in tabs: General, Appearance, Audio, MIDI, Plugins, Video, Models, Sample editor, Shortcuts, Nostr, Sharing and Tutorials. In it: theme (see Themes below), interface size, how the window opens (maximized by default, fullscreen or a window; Shift+F11 switches fullscreen at any time), VST2 / VST3 / CLAP plugin folders, an opt-out of the installed-plugins check for projects, model folder and downloads, GPU / CPU default, MuScriptor helper path, the folder new projects are saved in, autosave on / off and interval, Follow at start, note naming, computer keyboard, audio devices (backend: ALSA, JACK or WASAPI; output and input device; sample rate; buffer size; applied without restarting, a new sample rate at the next start), sample-editor export options.
-- Recent projects: the last 20 projects (`.karvus`, `.flp`, `.als`, `.dawproject`, XLETH's `project.json`), with missing ones greyed out and removable.
+- Recent projects: the last 20 projects (`.karvus`, `.flp`, `.als`, `.dawproject`, `.veg`, XLETH's `project.json`), with missing ones greyed out and removable.
 - About window (click KARVUS in the top-left corner): version, the commit it was built from, a "Copy build info" button for bug reports, and the licence.
 - Metronome, with bar accents and clicks on the time signature's beat unit.
 - The computer keyboard plays the selected track (Z–M and Q–I rows); a number key with a clip on it places that clip instead.
@@ -264,7 +264,7 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
   - Melody engine (built in) for single lines.
   - MuScriptor for whole mixes, many instruments plus drums, one track per instrument or all in one. Runs on the GPU (Vulkan) or the CPU. Models download inside the app (Small / Medium / Large) with resume and checksum checks.
 
-### DAWproject, Ableton Live and XLETH
+### DAWproject, Ableton Live, XLETH and VEGAS
 - **DAWproject** (`.dawproject`, the open format of Bitwig Studio, Studio One, Cubase and others): opens and exports. Tracks, groups, sends, mixer settings, note and audio clips (loops, warping, clips inside clips), fades, session clips and scenes, automation, tempo and signature changes, markers, and VST2 / VST3 / CLAP plugins with their settings, when they are installed.
 - Export: project menu > *Export as DAWproject*. Karvus's own instruments don't exist in other programs, so a track that plays one is rendered to audio, with its notes on a muted track beside it. The equalizer, compressor, gate and limiter become the format's own; other Karvus effects, LFOs, slide notes and the video are left out, and a message says what was.
 - **Ableton Live sets** (`.als`, Live 9 and later): import only. Tracks, groups, returns, mixer, arrangement and session clips with their launch settings, warped audio, tempo changes, automation with its curves, locators; Simpler, Sampler and Drum Racks become Karvus Samplers (keys, envelopes, loops, slices); VST2 / VST3 plugins keep their settings.
@@ -275,6 +275,8 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
   - Picture: each track's video in time with its sound, layouts as scenes with cues, layers with their place, crop and turn, copies that show one voice of a chord or a trail, flips, fades, zooms on notes and video effects. If layers move along the song, they become clips in the Video mode with their keyframes.
   - Files are found by name in the project's folder, so a project from another computer opens.
   - Not brought over, and said after the import: automation, sampler modulation, distortions and arpeggios, slide notes, moves of the picture inside its cell on each note.
+- **VEGAS Pro projects** (`.veg`): import only. Audio tracks become arrangement tracks (volume, pan, mute, envelopes, fades, speed, pitch, reversed parts), video tracks become tracks of the Video mode: pan / crop, track motion and parent motion as keyframes, opacity, fades and crossfades, blend modes, masks by a parent track, solid colours and text. VEGAS's blur, brightness / contrast, black and white, invert, hue, spherize, cookie cutter, chroma key and a few more become Karvus effects; other effects are listed after the import.
+  - Files that aren't where the project says are looked for beside it, and then asked for. Clips whose file stays missing keep their place, silent or empty; the saved project asks for them again whenever it is opened.
 - Not brought over, and listed after the import: Live's synths (Operator, Wavetable…), MIDI effects, Max for Live devices, effect racks with several chains, envelopes inside clips.
 - Samples are looked for where the set says, then by file name in its folder.
 
@@ -492,7 +494,7 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Audio: `--audio-devices` lists the backends and their devices.
 - DAW checks: `--daw-test`, `--rack-test`, `--make-demo`, `--play-test`.
 - FL Studio: `--flp-info`, `--flp-import`.
-- Other DAWs: `--import` (`.als`, `.dawproject`, XLETH's `project.json`), `--export-dawproject`.
+- Other DAWs: `--import` (`.als`, `.dawproject`, `.veg`, XLETH's `project.json`), `--export-dawproject`.
 - MIDI: `--midi-info`, `--download-model`, `--transcribe`.
 - Video: `--video-test`.
 - Assistants: `--mcp [PROJECT]` (MCP server on stdin / stdout).

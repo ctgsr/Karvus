@@ -145,6 +145,16 @@ pub fn note_bend(notes: &[Note], note: &Note, t: f64, secs: f64) -> f64 {
     note.tune as f64 / 100.0 + note.bend.as_ref().map_or(0.0, |b| b.at(t - note.start, secs)) + slide_bend(notes, note, t)
 }
 
+/// A sound that isn't there. Its clips play `buf`, a silent stand-in with one sample (past
+/// its end a clip is silent anyway), at the offsets they have in the real sound; they are
+/// known by it, as clips are by the samples of the bin.
+#[derive(Clone)]
+pub struct Lost {
+    /// Where the file was, as the other program wrote it.
+    pub path: PathBuf,
+    pub buf: Arc<AudioBuf>,
+}
+
 #[derive(Clone)]
 pub struct AudioClip {
     pub buf: Arc<AudioBuf>,
@@ -569,6 +579,8 @@ pub struct Project {
     pub bin: Vec<BinItem>,
     /// Its samples by category: what plays one changes with it.
     pub samples: Vec<super::samples::Sample>,
+    /// Sounds whose files an import didn't find. Opening the saved project asks for them.
+    pub lost: Vec<Lost>,
     /// Named places on the timeline.
     pub markers: Vec<Marker>,
     /// The Session page: scene rows, launch quantum, follow on / off (slots are on the tracks).
@@ -728,6 +740,7 @@ impl Default for Project {
             tempo_map: Default::default(),
             bin: Vec::new(),
             samples: Vec::new(),
+            lost: Vec::new(),
             markers: Vec::new(),
             session: Default::default(),
             midi_map: Vec::new(),

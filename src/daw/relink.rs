@@ -197,19 +197,21 @@ fn walk(root: PathBuf, names: &HashSet<String>, seen: &AtomicU64, stop: &AtomicB
 pub enum Source {
     Project(PathBuf),
     Autosave(super::file::AutosaveInfo),
+    /// Another program's project, which names files all over a disk.
+    Import(PathBuf),
 }
 
 impl Source {
     pub fn file(&self) -> &Path {
         match self {
-            Source::Project(p) => p,
+            Source::Project(p) | Source::Import(p) => p,
             Source::Autosave(a) => &a.file,
         }
     }
     /// The project as the user knows it (an autosave's own file is out of the way).
     pub fn project(&self) -> Option<&Path> {
         match self {
-            Source::Project(p) => Some(p),
+            Source::Project(p) | Source::Import(p) => Some(p),
             Source::Autosave(a) => a.original.as_deref(),
         }
     }
@@ -234,6 +236,9 @@ impl Relink {
     }
     /// Whether what was found names more files that are missing (they are in the list now).
     pub fn ask_more(&mut self) -> bool {
+        if matches!(self.source, Source::Import(_)) {
+            return false;
+        }
         let more = super::file::missing_with(self.source.file(), &found(&self.items)).unwrap_or_default();
         let n = self.items.len();
         for m in more {

@@ -12,7 +12,11 @@ use std::sync::atomic::Ordering;
 /// Open a project or an autosave, first asking for files that are missing.
 pub fn open(app: &mut App, source: Source) {
     app.relink = None;
-    match file::missing(source.file()) {
+    let missing = match &source {
+        Source::Import(p) => crate::daw::exchange::veg::missing(p),
+        s => file::missing(s.file()),
+    };
+    match missing {
         Ok(m) if !m.is_empty() => app.relink = Some(Relink::new(source, m)),
         // (a file that can't be read says so when it is loaded)
         _ => load(app, source, &Found::default()),
@@ -22,6 +26,10 @@ pub fn open(app: &mut App, source: Source) {
 fn load(app: &mut App, source: Source, found: &Found) {
     let list = |w: Vec<String>| w.join("; ");
     app.daw.status = Some(match source {
+        Source::Import(p) => {
+            app.daw.exchange_open = Some(crate::daw::exchange::OpenJob::start(&p, app.daw.engine.sample_rate(), found.clone()));
+            return;
+        }
         Source::Project(p) => match file::load_with(&mut app.daw, &p, found) {
             Ok(w) => {
                 crate::recent::add(&p);
@@ -108,7 +116,7 @@ fn window(r: &mut Relink, ui: &mut Ui) -> Option<Act> {
     r.poll();
     let mut act = None;
     let name = match &r.source {
-        Source::Project(p) => p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+        Source::Project(p) | Source::Import(p) => p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
         Source::Autosave(a) => a.name.clone(),
     };
     let room = ui.ctx().content_rect().size();
@@ -174,6 +182,9 @@ fn window(r: &mut Relink, ui: &mut Ui) -> Option<Act> {
         let left = r.left();
         if r.items.iter().any(|m| m.new.is_none() && matches!(m.named, Named::Audio(_))) {
             ui.label(RichText::new("Audio clips without their audio are left out of the opened project.").small().color(pal::warn()));
+        }
+        if left > 0 && matches!(r.source, Source::Import(_)) {
+            ui.label(RichText::new("Clips without their file keep their place, silent or empty. The project asks for them again when you open it later.").small().color(pal::text_dim()));
         }
         ui.horizontal(|ui| {
             let text = match left {

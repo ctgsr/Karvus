@@ -1,5 +1,5 @@
 //! Projects of other DAWs: DAWproject (`.dawproject`, read and written), Ableton Live sets
-//! (`.als`, read) and XLETH projects (`project.json`, read). The mapping of the first two follows DawVert's plugins (plugins/input/r_dawproject.py,
+//! (`.als`, read), XLETH projects (`project.json`, read) and VEGAS ones (`.veg`, read). The mapping of the first two follows DawVert's plugins (plugins/input/r_dawproject.py,
 //! r_ableton.py and objects/file_proj, SPDX-FileCopyrightText: 2024 SatyrDiamond,
 //! GPL-3.0-or-later, https://github.com/DawVert/DawVert).
 //!
@@ -13,6 +13,12 @@ mod live;
 pub mod preset;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod veg_tests;
+pub mod veg;
+mod veg_fx;
+mod veg_picture;
+mod veg_sound;
 pub mod write;
 pub mod xleth;
 mod xleth_fx;
@@ -21,6 +27,7 @@ mod xleth_picture;
 use super::automation::{Lane, Point, Target};
 use super::project::{AudioClip, Clip, ClipData, Fade, InstKind, InstSlot, Note, PluginSlot, TrackKind};
 use super::session::{SlotClip, SlotSettings};
+use super::relink::Found;
 use super::tempo::Tempo;
 use super::DawState;
 use crate::audio::{AudioBuf, Budget};
@@ -40,7 +47,7 @@ const MAX_BEATS: f64 = 200_000.0;
 const MAX_XML: u64 = 512 << 20;
 const MAX_NODES: u32 = 24_000_000;
 /// Decoded and stretched audio of one project, in bytes.
-const MAX_AUDIO: u64 = 10 << 30;
+pub(super) const MAX_AUDIO: u64 = 10 << 30;
 const MAX_STATE: u64 = 128 << 20;
 const MAX_NOTES: usize = 4_000_000;
 const MAX_CLIPS: usize = 100_000;
@@ -56,6 +63,7 @@ pub enum Kind {
     DawProject,
     Live,
     Xleth,
+    Vegas,
 }
 
 /// The kind of a file this module opens, by its extension (a `.json` by what is in it).
@@ -64,6 +72,7 @@ pub fn kind(p: &Path) -> Option<Kind> {
     match e.as_str() {
         "dawproject" => Some(Kind::DawProject),
         "als" => Some(Kind::Live),
+        "veg" => Some(Kind::Vegas),
         "json" if xleth::is_project(p) => Some(Kind::Xleth),
         _ => None,
     }
@@ -90,6 +99,8 @@ pub struct Loaded {
     pub states: HashMap<String, Vec<u8>>,
     /// Videos cut to the parts of them that are used, by name.
     pub videos: HashMap<String, PathBuf>,
+    /// A VEGAS project (it is no text).
+    veg: Option<Box<veg_sound::Opened>>,
 }
 
 /// Where a sound is.
@@ -130,9 +141,13 @@ fn open_zip(path: &Path) -> Result<Zip> {
     zip::ZipArchive::new(std::io::BufReader::new(f)).context("not a DAWproject file (a ZIP archive)")
 }
 
-/// Unpack `path` and decode its sounds for an engine at `sr`; `progress` gets 0..1.
-pub fn load(path: &Path, sr: u32, progress: &(dyn Fn(f32) + Sync)) -> Result<Loaded> {
-    let kind = kind(path).ok_or_else(|| anyhow!("not a .dawproject, .als or XLETH project.json file"))?;
+/// Unpack `path` and decode its sounds for an engine at `sr`; `progress` gets 0..1. `found`:
+/// files to read in place of missing ones.
+pub fn load(path: &Path, sr: u32, found: &Found, progress: &(dyn Fn(f32) + Sync)) -> Result<Loaded> {
+    let kind = kind(path).ok_or_else(|| anyhow!("not a .dawproject, .als, .veg or XLETH project.json file"))?;
+    if kind == Kind::Vegas {
+        return load_vegas(path, sr, found, progress);
+    }
     let mut states = HashMap::new();
     let xml = match kind {
         Kind::DawProject => {
@@ -160,11 +175,13 @@ pub fn load(path: &Path, sr: u32, progress: &(dyn Fn(f32) + Sync)) -> Result<Loa
             let f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
             text(read_capped(f, xleth::MAX_JSON, "project.json")?)
         }
+        Kind::Vegas => bail!("a VEGAS project isn't text"),
     };
     let (sources, cuts): (Vec<(String, Src)>, Vec<xleth::Cut>) = match kind {
         Kind::DawProject => (dawproject::sounds(&parse(&xml)?, path), Vec::new()),
         Kind::Live => (als::sounds(&parse(&xml)?, path), Vec::new()),
         Kind::Xleth => xleth::media(&xleth::parse(&xml)?, path),
+        Kind::Vegas => Default::default(),
     };
     let (done, used, n) = (AtomicUsize::new(0), AtomicU64::new(0), sources.len() + cuts.len());
     // (a few at a time: each worker holds a whole file)
@@ -178,19 +195,41 @@ pub fn load(path: &Path, sr: u32, progress: &(dyn Fn(f32) + Sync)) -> Result<Loa
         });
         made.collect()
     });
-    let audio = pool.install(|| {
-        sources
-            .into_par_iter()
-            .map(|(key, src)| {
-                let mut b = Budget::new(&used, MAX_AUDIO);
-                let m = decode(path, src, sr, &mut b);
-                b.keep(m.as_ref().map_or(0, |m| bytes(&m.buf)));
-                step();
-                (key, m)
-            })
-            .collect()
+    let audio = pool.install(|| decode_all(path, sources, sr, &used, &step));
+    Ok(Loaded { kind, path: path.to_path_buf(), xml, audio, states, videos, veg: None })
+}
+
+fn decode_all(path: &Path, sources: Vec<(String, Src)>, sr: u32, used: &AtomicU64, step: &(dyn Fn() + Sync)) -> HashMap<String, Result<Media, String>> {
+    let one = |(key, src)| {
+        let mut b = Budget::new(used, MAX_AUDIO);
+        let m = decode(path, src, sr, &mut b);
+        b.keep(m.as_ref().map_or(0, |m| bytes(&m.buf)));
+        step();
+        (key, m)
+    };
+    sources.into_par_iter().map(one).collect()
+}
+
+fn load_vegas(path: &Path, sr: u32, found: &Found, progress: &(dyn Fn(f32) + Sync)) -> Result<Loaded> {
+    let veg = veg::open(path)?;
+    let here = |p: &PathBuf| found.paths.get(p).filter(|f| crate::platform::is_project_file(f)).cloned().or_else(|| veg::locate(path, p));
+    let files: HashMap<PathBuf, PathBuf> = veg.files().into_keys().filter_map(|p| Some((p.clone(), here(&p)?))).collect();
+    let mut o = veg_sound::Opened { veg, files, lens: HashMap::new() };
+    let sources = veg_sound::sounds(&o);
+    let videos: Vec<(PathBuf, PathBuf)> = o.files.iter().filter(|f| crate::video::is_video(f.1)).map(|(a, b)| (a.clone(), b.clone())).collect();
+    let (done, used, n) = (AtomicUsize::new(0), AtomicU64::new(0), (sources.len() + videos.len()).max(1));
+    let step = || progress((done.fetch_add(1, Ordering::Relaxed) + 1) as f32 / n as f32);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 6)).build()?;
+    o.lens = pool.install(|| {
+        let long = |(name, file): (PathBuf, PathBuf)| {
+            let secs = crate::video::media::probe(&file).ok().filter(|i| i.has_video).map(|i| i.duration);
+            step();
+            Some((name, Some(secs.filter(|s| *s > 0.0)?)))
+        };
+        videos.into_par_iter().filter_map(long).collect()
     });
-    Ok(Loaded { kind, path: path.to_path_buf(), xml, audio, states, videos })
+    let audio = pool.install(|| decode_all(path, sources, sr, &used, &step));
+    Ok(Loaded { kind: Kind::Vegas, path: path.to_path_buf(), xml: String::new(), audio, states: HashMap::new(), videos: HashMap::new(), veg: Some(Box::new(o)) })
 }
 
 fn bytes(b: &AudioBuf) -> u64 {
@@ -258,13 +297,18 @@ pub fn import(d: &mut DawState, l: Loaded, db: Option<&mut PluginDb>) -> Result<
     enum Doc<'a> {
         Xml(roxmltree::Document<'a>),
         Json(Box<serde_json::Value>),
+        Vegas(Box<veg_sound::Opened>),
     }
     let xml = l.xml;
-    let doc = if l.kind == Kind::Xleth { Doc::Json(Box::new(xleth::parse(&xml)?)) } else { Doc::Xml(parse(&xml)?) };
+    let doc = match (l.kind, l.veg) {
+        (_, Some(v)) => Doc::Vegas(v),
+        (Kind::Xleth, _) => Doc::Json(Box::new(xleth::parse(&xml)?)),
+        _ => Doc::Xml(parse(&xml)?),
+    };
     match (&doc, l.kind) {
         (Doc::Xml(x), Kind::DawProject) => dawproject::check(x)?,
         (Doc::Xml(x), _) => als::check(x)?,
-        (Doc::Json(_), _) => {}
+        (Doc::Json(_) | Doc::Vegas(_), _) => {}
     }
     d.new_project();
     let old = std::mem::take(&mut d.project);
@@ -277,13 +321,41 @@ pub fn import(d: &mut DawState, l: Loaded, db: Option<&mut PluginDb>) -> Result<
         (Doc::Xml(x), Kind::DawProject) => dawproject::build(&mut b, x),
         (Doc::Xml(x), _) => als::build(&mut b, x),
         (Doc::Json(j), _) => xleth::build(&mut b, j, &l.path, l.videos),
+        (Doc::Vegas(v), _) => vegas(&mut b, v),
     }
     Ok(b.finish())
 }
 
+fn vegas(b: &mut Builder, v: &veg_sound::Opened) {
+    b.set_tempo(v.veg.bpm, (4, 4), Default::default());
+    for (name, at, len) in &v.veg.markers {
+        let mut mark = |t: f64, name: String| {
+            let id = b.d.project.new_id();
+            let beat = b.tempo.beat(t);
+            if beat < MAX_BEATS {
+                b.d.project.markers.push(super::project::Marker { id, beat, name: name.chars().filter(|c| !c.is_control()).take(120).collect() });
+            }
+        };
+        mark(*at, name.clone());
+        if *len > 0.0 {
+            mark(at + len, format!("{name} (end)"));
+        }
+    }
+    veg_sound::build(b, v);
+    veg_picture::build(b, v);
+    let all = v.veg.files();
+    let gone = all.keys().filter(|p| !v.files.contains_key(*p)).count();
+    if gone > 0 {
+        b.warn(format!("{gone} of {} files aren't here: their clips are silent or empty. Save the project, and opening it asks for them again", all.len()));
+    }
+    if v.veg.cut {
+        b.warn("the project is too large: a part of it was left out");
+    }
+}
+
 /// `load` and `import` in one go (command line, tests).
 pub fn open(d: &mut DawState, path: &Path, db: Option<&mut PluginDb>) -> Result<Vec<String>> {
-    let l = load(path, d.engine.sample_rate(), &|_| {})?;
+    let l = load(path, d.engine.sample_rate(), &Found::default(), &|_| {})?;
     import(d, l, db)
 }
 
@@ -938,12 +1010,12 @@ pub struct OpenJob {
 }
 
 impl OpenJob {
-    pub fn start(path: &Path, sr: u32) -> Self {
+    pub fn start(path: &Path, sr: u32, found: Found) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         let progress = Arc::new(AtomicU64::new(0));
         let (p, pr) = (path.to_path_buf(), progress.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(load(&p, sr, &|x| pr.store((x * 1000.0) as u64, Ordering::Relaxed)));
+            let _ = tx.send(load(&p, sr, &found, &|x| pr.store((x * 1000.0) as u64, Ordering::Relaxed)));
         });
         Self { path: path.to_path_buf(), progress, rx }
     }

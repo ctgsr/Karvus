@@ -73,7 +73,7 @@ pub fn up(dir: &Path) -> Option<PathBuf> {
 /// Does a project like this one keep its sounds and videos in files beside it?
 #[cfg(any(target_os = "android", test))]
 fn needs_company(p: &Path) -> bool {
-    p.extension().is_some_and(|e| ["karvus", "als", "flp", "json"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+    p.extension().is_some_and(|e| ["karvus", "als", "flp", "json", "veg"].iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 pub fn ask(d: FileDialog, kind: Kind) -> impl Future<Output = Option<Vec<PathBuf>>> {

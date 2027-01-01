@@ -742,8 +742,8 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "--import" => {
-            // open another DAW's project (.als, .dawproject, an XLETH project.json) and save it as a Karvus project
-            let path = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing FILE.als, FILE.dawproject or project.json (XLETH)"))?);
+            // open another DAW's project (.als, .dawproject, .veg, an XLETH project.json) and save it as a Karvus project
+            let path = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("missing FILE.als, FILE.dawproject, FILE.veg or project.json (XLETH)"))?);
             let mut db = plugins::db::PluginDb::new();
             db.rescan(Vec::new(), false);
             while db.progress().2 {

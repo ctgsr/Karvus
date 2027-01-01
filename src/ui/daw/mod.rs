@@ -1468,7 +1468,7 @@ fn save_project_to(app: &mut App, path: &std::path::Path) -> bool {
 }
 
 fn open_project_dialog() {
-    crate::ui::dialog::FileDialog::new().add_filter("Any project", &["karvus", "zip", "tar.gz", "tgz", "flp", "als", "dawproject", "json"]).add_filter("Karvus project", &["karvus", "zip", "tar.gz", "tgz"]).file_then(|app, p| open_project_path(app, &p));
+    crate::ui::dialog::FileDialog::new().add_filter("Any project", &["karvus", "zip", "tar.gz", "tgz", "flp", "als", "dawproject", "veg", "json"]).add_filter("Karvus project", &["karvus", "zip", "tar.gz", "tgz"]).file_then(|app, p| open_project_path(app, &p));
 }
 
 /// Finish opening another DAW's project once its file is unpacked (called every frame).
@@ -1491,15 +1491,20 @@ pub fn poll_open(app: &mut App) {
     }
 }
 
-/// Open a .karvus project, or import one of another DAW (.flp, .als, .dawproject, XLETH's project.json) as a new
+/// Open a .karvus project, or import one of another DAW (.flp, .als, .dawproject, .veg, XLETH's project.json) as a new
 /// project.
 pub fn open_project_path(app: &mut App, p: &std::path::Path) {
     if archive::is_archive(p) {
         archive::open(app, p);
         return;
     }
+    if crate::daw::exchange::kind(p) == Some(crate::daw::exchange::Kind::Vegas) {
+        // (its media is rarely where it was)
+        relink::open(app, crate::daw::relink::Source::Import(p.to_path_buf()));
+        return;
+    }
     if crate::daw::exchange::kind(p).is_some() {
-        app.daw.exchange_open = Some(crate::daw::exchange::OpenJob::start(p, app.daw.engine.sample_rate()));
+        app.daw.exchange_open = Some(crate::daw::exchange::OpenJob::start(p, app.daw.engine.sample_rate(), Default::default()));
         return;
     }
     if crate::daw::flp::is_flp(p) {

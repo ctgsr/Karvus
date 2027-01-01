@@ -91,7 +91,7 @@ karvus --make-demo OUT.karvus SAMPLE.wav [PLUGIN]   # build and save a small dem
 karvus --play-test PROJECT.karvus [SECONDS]      # play a project through the sound card
 karvus --flp-info FILE.flp                        # list the channels, patterns and playlist of an FL Studio project
 karvus --flp-import FILE.flp OUT.karvus          # import an FL Studio project and save it as a Karvus project
-karvus --import FILE.als|FILE.dawproject|project.json [OUT.karvus]   # import an Ableton Live set, a DAWproject or an XLETH project: list its tracks, save it
+karvus --import FILE.als|FILE.dawproject|FILE.veg|project.json [OUT.karvus]   # import an Ableton Live set, a DAWproject, a VEGAS or an XLETH project: list its tracks, save it
 karvus --export-dawproject PROJECT.karvus OUT.dawproject   # write a project for other DAWs
 karvus --video-test OUTDIR [VIDEO]               # video: flips, effects, scenes, every render format, project round trip
 karvus --midi-info FILE.mid                      # list a MIDI file's tracks, channels, instruments, tempos
@@ -140,6 +140,7 @@ The link to a running window is a socket on 127.0.0.1 guarded by a random token 
 - Audio to MIDI: NeuralNote's older Basic Pitch model isn't included (NeuralNote itself moved to MuScriptor); the built-in Melody engine covers single lines. MuScriptor models are for non-commercial use.
 - Ableton Live import: Live's own synths, MIDI effects and Max for Live devices aren't converted, and its effects become the nearest Karvus device.
 - XLETH import: automation, sampler modulation and slide notes aren't converted.
+- VEGAS import: 3D track motion, shadows and glows, most audio effects, and effects of other makers (Sapphire, BCC…) aren't converted. Clips that loop past the end of their file stop there.
 - FL Studio import: FL's own instruments and effects and automation clips aren't converted, and audio clip offsets ignore FL's time-stretching.
 - Undo doesn't cover a plugin's internal state, changed in its own window.
 - Sidechain inputs are for Karvus's own devices; VST3 / CLAP sidechain buses aren't connected yet.
