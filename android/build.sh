@@ -4,15 +4,13 @@
 # accepts the Android SDK licence); else set ANDROID_NDK_ROOT, KARVUS_BUILD_TOOLS (the SDK's
 # build-tools/VERSION folder) and KARVUS_ANDROID_JAR (platforms/android-36/android.jar).
 # KARVUS_ANDROID_PROGRAMS: a folder with arm64-v8a/libffmpeg.so and libffprobe.so (Nix builds them).
-# Signed with KARVUS_KEYSTORE (password in KARVUS_KEYSTORE_PASS), or a key for trying it out.
+# Signed with KARVUS_KEYSTORE (password in KARVUS_KEYSTORE_PASS), or a key for trying it out;
+# KARVUS_UNSIGNED=1 leaves that to someone else (GitHub's builds sign where nothing is compiled).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [ -z "${ANDROID_NDK_ROOT:-}" ]; then
     exec nix-shell nix/android.nix --run "$(printf '%q ' android/build.sh "$@")"
 fi
-# (out of sight of the builds of other people's crates)
-pass=${KARVUS_KEYSTORE_PASS:-karvus}
-unset KARVUS_KEYSTORE_PASS
 API=29
 case "${1:-arm64}" in
     arm64) archs=(aarch64) ;;
@@ -61,8 +59,15 @@ find "$work/classes" -name '*.class' -print0 | xargs -0 "$KARVUS_BUILD_TOOLS/d8"
 (cd "$work" && zip -qr base.apk classes.dex lib)
 "$KARVUS_BUILD_TOOLS/zipalign" -f -P 16 4 "$work/base.apk" "$work/aligned.apk"
 
+if [ -n "${KARVUS_UNSIGNED:-}" ]; then
+    cp "$work/aligned.apk" "$apk"
+    echo "$apk, not signed ($(du -h "$apk" | cut -f1))"
+    exit
+fi
+
 # a key for trying it out stays the same, so that a new build installs over the old one
 key=${KARVUS_KEYSTORE:-$out/debug.keystore}
+pass=${KARVUS_KEYSTORE_PASS:-karvus}
 if [ ! -f "$key" ]; then
     keytool -genkeypair -keystore "$key" -storepass "$pass" -keypass "$pass" -alias karvus -keyalg RSA -keysize 2048 -validity 10000 -dname CN=Karvus >/dev/null 2>&1
 fi
