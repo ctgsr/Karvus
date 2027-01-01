@@ -55,8 +55,8 @@ pub fn window(app: &mut App, ui: &mut Ui) {
     if app.daw.stems.source.is_none() {
         return;
     }
-    let mut open = true;
-    egui::Window::new("Separate stems").id(egui::Id::NULL.with("karvus_stems")).open(&mut open).pivot(egui::Align2::CENTER_CENTER).default_pos(ui.ctx().content_rect().center()).collapsible(false).resizable(false).default_width(460.0).show(ui.ctx(), |ui| body(app, ui));
+    let mut open = !crate::ui::back(ui.ctx());
+    crate::ui::place(egui::Window::new("Separate stems").id(egui::Id::NULL.with("karvus_stems")).open(&mut open).pivot(egui::Align2::CENTER_CENTER).default_pos(ui.ctx().content_rect().center()).collapsible(false).resizable(false).default_width(460.0), ui.ctx(), true).show(ui.ctx(), |ui| body(app, ui));
     let s = &mut app.daw.stems;
     if !open {
         // (dropping the job cancels it)

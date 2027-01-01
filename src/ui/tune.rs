@@ -239,7 +239,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
     section(ui, "3 · How to tune");
     card(ui, |ui| {
         let s = &mut app.tune.settings;
-        ui.horizontal(|ui| {
+        super::wrapped(ui, |ui| {
             ui.selectable_value(&mut s.correction, Correction::Static, "Static shift").hint("One fixed transposition: keeps slides/vibrato, like a sampler's pitch knob");
             ui.selectable_value(&mut s.correction, Correction::Flatten, "Flatten (autotune)").hint("Correct every frame toward the target: robotic/T-Pain at fast retune");
             ui.selectable_value(&mut s.correction, Correction::Vocoder, "Vocoder").hint("Analyse with the WORLD vocoder and resynthesise at the target pitch: very clean on voices and held notes");

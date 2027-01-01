@@ -84,16 +84,20 @@ pub fn window(app: &mut App, ui: &mut Ui) {
     if !app.daw.chorus.open {
         return;
     }
-    let mut open = true;
-    egui::Window::new("Chorus builder")
-        .id(egui::Id::NULL.with("karvus_chorus"))
-        .open(&mut open)
-        .default_pos(ui.ctx().content_rect().center() - egui::vec2(260.0, 200.0))
-        .collapsible(false)
-        .resizable([true, false])
-        .default_width(crate::ui::fit(ui, 680.0))
-        .min_width(crate::ui::fit(ui, 520.0))
-        .show(ui.ctx(), |ui| body(app, ui));
+    let mut open = !crate::ui::back(ui.ctx());
+    crate::ui::place(
+        egui::Window::new("Chorus builder")
+            .id(egui::Id::NULL.with("karvus_chorus"))
+            .open(&mut open)
+            .default_pos(ui.ctx().content_rect().center() - egui::vec2(260.0, 200.0))
+            .collapsible(false)
+            .resizable([true, false])
+            .default_width(crate::ui::fit(ui, 680.0))
+            .min_width(crate::ui::fit(ui, 520.0)),
+        ui.ctx(),
+        true,
+    )
+    .show(ui.ctx(), |ui| body(app, ui));
     app.daw.chorus.open = open;
 }
 
@@ -591,7 +595,7 @@ fn pattern(d: &mut DawState, ui: &mut Ui) {
 
     // rhythm and the tools
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
+    crate::ui::wrapped(ui, |ui| {
         if ui.add_enabled(!c.history.is_empty(), egui::Button::new("Undo")).hint("Back to the pattern before the last button, block or preset").clicked() {
             if let Some(t) = c.history.pop() {
                 c.text = t;
@@ -642,7 +646,7 @@ fn pattern(d: &mut DawState, ui: &mut Ui) {
     });
 
     // save
-    ui.horizontal(|ui| {
+    crate::ui::wrapped(ui, |ui| {
         ui.label("Save as");
         if ui.add(egui::TextEdit::singleline(&mut c.save_name).desired_width(200.0).hint_text("name")).changed() {
             c.confirm_replace = false;
@@ -675,7 +679,7 @@ fn pattern(d: &mut DawState, ui: &mut Ui) {
     ui.add_space(6.0);
     let at = build_at(d);
     let (bar, beat) = d.project.tempo().bar_at(at);
-    ui.horizontal(|ui| {
+    crate::ui::wrapped(ui, |ui| {
         let on = d.chorus.listening;
         let r = ui.add_enabled(ok || on, egui::Button::new(RichText::new(if on { "Stop" } else { "Listen" }).strong()).selected(on).min_size(vec2(80.0, 26.0)));
         if r.hint("Loop the pattern with your clips, without changing the project. Edits are heard as you make them").clicked() {
@@ -705,7 +709,7 @@ fn random(app: &mut App, ui: &mut Ui) {
     let o = c.gen_opts.get_or_insert_with(GenOpts::default);
     ui.label(RichText::new("Builds 4-beat phrases out of chorus habits: runs of one clip, X+_+ bursts, 1+4+4+4+ / 2+5+5+5+ stutters (4 and 5 only play like that), and short rests. Never more than four of one clip as 16ths in a row.").small().color(pal::text_dim()));
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
+    crate::ui::wrapped(ui, |ui| {
         ui.label("Clips");
         for k in 1..=9u8 {
             let mut on = o.pool.contains(&k);
@@ -739,7 +743,7 @@ fn random(app: &mut App, ui: &mut Ui) {
     });
     ui.add_space(4.0);
     let mut take = false;
-    ui.horizontal(|ui| {
+    crate::ui::wrapped(ui, |ui| {
         if ui.button(RichText::new("Generate").strong()).clicked() {
             match chorus::generate(o, chorus::random_seed()) {
                 Ok(t) => {

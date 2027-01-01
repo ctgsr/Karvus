@@ -20,6 +20,8 @@ use std::sync::Arc;
 
 const THUMB: (u32, u32) = (64, 36);
 const ROW_H: f32 = 44.0;
+/// On a phone held upright the buttons are under the sound.
+const TALL_H: f32 = 84.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -59,6 +61,8 @@ pub struct Found {
 
 pub struct FinderUi {
     pub open: bool,
+    /// On a phone: the settings show in place of the sounds.
+    settings: bool,
     pub path: Option<PathBuf>,
     pub scan: Option<Arc<Scan>>,
     pub job: Option<ScanJob>,
@@ -83,7 +87,7 @@ pub struct FinderUi {
 
 impl Default for FinderUi {
     fn default() -> Self {
-        Self { open: false, path: None, scan: None, job: None, error: None, view: View::Picks, sort: Sort::Score, picks: Vec::new(), counts: Vec::new(), best: Vec::new(), picked_for: None, thumbs: HashMap::new(), thumb_wanted: HashSet::new(), thumb_tx: None, thumb_rx: None, cuts: HashMap::new(), export: None, generation: 0 }
+        Self { open: false, settings: false, path: None, scan: None, job: None, error: None, view: View::Picks, sort: Sort::Score, picks: Vec::new(), counts: Vec::new(), best: Vec::new(), picked_for: None, thumbs: HashMap::new(), thumb_wanted: HashSet::new(), thumb_tx: None, thumb_rx: None, cuts: HashMap::new(), export: None, generation: 0 }
     }
 }
 
@@ -339,18 +343,22 @@ pub fn window(app: &mut App, ui: &mut Ui) {
     if !app.finder.open {
         return;
     }
-    let mut open = true;
-    egui::Window::new("Find sounds")
-        .id(egui::Id::NULL.with("karvus_finder"))
-        .constrain_to(crate::ui::window_bounds(ui.ctx(), egui::Id::NULL.with("karvus_finder")))
-        .open(&mut open)
-        .default_size([1000.0, 640.0])
-        .min_size([700.0, 360.0])
-        .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(ui.ctx().content_rect().center())
-        .collapsible(false)
-        .resizable(true)
-        .show(ui.ctx(), |ui| body(app, ui));
+    let mut open = !crate::ui::back(ui.ctx());
+    crate::ui::place(
+        egui::Window::new("Find sounds")
+            .id(egui::Id::NULL.with("karvus_finder"))
+            .constrain_to(crate::ui::window_bounds(ui.ctx(), egui::Id::NULL.with("karvus_finder")))
+            .open(&mut open)
+            .default_size([1000.0, 640.0])
+            .min_size([700.0, 360.0])
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ui.ctx().content_rect().center())
+            .collapsible(false)
+            .resizable(true),
+        ui.ctx(),
+        false,
+    )
+    .show(ui.ctx(), |ui| body(app, ui));
     if !open {
         app.finder.open = false;
         if let Some(j) = app.finder.job.take() {
@@ -450,17 +458,29 @@ fn role_color(r: Option<Role>) -> Color32 {
 }
 
 fn body(app: &mut App, ui: &mut Ui) {
+    let phone = crate::ui::phone::on();
     // header: the source and the scan
     ui.horizontal(|ui| {
         if ui.button("Open…").hint("Pick a video or a recording to look through").clicked() {
             pick_file(app);
         }
+        let busy = app.finder.job.is_some();
+        // (on a phone the file's name gets what the scan's button leaves)
+        let room = (ui.available_width() - ts(if busy { 70.0 } else { 100.0 })).max(40.0);
         let f = &app.finder;
         match (&f.path, &f.scan) {
             (Some(p), _) => {
                 let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let dur = f.scan.as_ref().filter(|s| &s.path == p).map(|s| format!("  ·  {}", finder::clock(s.duration))).unwrap_or_default();
-                ui.label(RichText::new(format!("{name}{dur}")).strong()).hint(p.display().to_string());
+                let text = egui::Label::new(RichText::new(format!("{name}{dur}")).strong());
+                if phone {
+                    ui.scope(|ui| {
+                        ui.set_max_width(room);
+                        ui.add(text.truncate());
+                    });
+                } else {
+                    ui.add(text).hint(p.display().to_string());
+                }
             }
             _ => {
                 ui.label(RichText::new("No file yet").color(pal::text_dim()));
@@ -472,8 +492,9 @@ fn body(app: &mut App, ui: &mut Ui) {
                 if ui.button("Cancel").clicked() {
                     j.cancel();
                 }
-                let phase = j.phase.lock().unwrap().clone();
-                ui.add(egui::ProgressBar::new(j.fraction()).desired_width(260.0).text(phase).animate(true));
+                if !phone {
+                    ui.add(scan_bar(j, 260.0));
+                }
             } else if f.path.is_some() {
                 let stale = f.scan.as_ref().is_some_and(|s| s.detect != app.prefs.finder_detect);
                 let label = if f.scan.is_none() { "Scan" } else { "Scan again" };
@@ -485,8 +506,25 @@ fn body(app: &mut App, ui: &mut Ui) {
             }
         });
     });
+    if let Some(j) = app.finder.job.as_ref().filter(|_| phone) {
+        ui.add(scan_bar(j, ui.available_width()));
+    }
     if let Some(e) = &app.finder.error {
         ui.label(RichText::new(e).color(pal::warn()));
+    }
+    if phone {
+        // one of the two at a time, in all of the width
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut app.finder.settings, false, "Sounds");
+            ui.selectable_value(&mut app.finder.settings, true, "What to look for");
+        });
+        ui.separator();
+        if app.finder.settings {
+            egui::ScrollArea::vertical().id_salt("finder_side").auto_shrink([false, false]).show(ui, |ui| side(app, ui));
+        } else {
+            results(app, ui);
+        }
+        return;
     }
     ui.separator();
     let avail = ui.available_size();
@@ -497,6 +535,11 @@ fn body(app: &mut App, ui: &mut Ui) {
         ui.separator();
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), avail.y), egui::Layout::top_down(egui::Align::Min), |ui| results(app, ui));
     });
+}
+
+fn scan_bar(j: &ScanJob, w: f32) -> egui::ProgressBar {
+    let phase = j.phase.lock().unwrap().clone();
+    egui::ProgressBar::new(j.fraction()).desired_width(w).text(phase).animate(true)
 }
 
 /// Small label + widget row.
@@ -661,12 +704,18 @@ fn rows(f: &FinderUi, scan: &Scan, filter: &Filter) -> Vec<(usize, Option<Pick>,
 }
 
 fn results(app: &mut App, ui: &mut Ui) {
+    let phone = crate::ui::phone::on();
     let Some(scan) = app.finder.scan.clone() else {
         ui.add_space(30.0);
         ui.vertical_centered(|ui| {
             ui.label(RichText::new("Look through a long video or recording for sounds to sample").strong());
             ui.add_space(4.0);
-            ui.label(RichText::new("Drums, pitched notes, held notes, noises and impacts are sorted into categories.\nTune how strict each category is on the left; listen, then send a sound to a sampler,\nan audio clip or the sample editor (its video comes along), or drag it onto a track.").color(pal::text_dim()));
+            let about = if phone {
+                "Drums, pitched notes, held notes, noises and impacts are sorted into categories. Listen, then send a sound to a sampler, an audio clip or the sample editor (its video comes along)."
+            } else {
+                "Drums, pitched notes, held notes, noises and impacts are sorted into categories.\nTune how strict each category is on the left; listen, then send a sound to a sampler,\nan audio clip or the sample editor (its video comes along), or drag it onto a track."
+            };
+            ui.label(RichText::new(about).color(pal::text_dim()));
             ui.add_space(8.0);
             if app.finder.job.is_none() && ui.button(RichText::new("Open a video or recording…").strong()).clicked() {
                 pick_file(app);
@@ -684,7 +733,7 @@ fn results(app: &mut App, ui: &mut Ui) {
         f.picked_for = Some((f.generation, filter.clone()));
     }
     // view chips
-    ui.horizontal_wrapped(|ui| {
+    let chips = |ui: &mut Ui| {
         let n_all = scan.cands.len();
         if ui.selectable_label(f.view == View::Picks, format!("Best ({})", f.picks.len())).hint("The best sounds of every category").clicked() {
             f.view = View::Picks;
@@ -701,7 +750,12 @@ fn results(app: &mut App, ui: &mut Ui) {
         if ui.selectable_label(f.view == View::Everything, format!("Everything ({n_all})")).hint("Every sound the scan found (only the length and clean filters apply)").clicked() {
             f.view = View::Everything;
         }
-    });
+    };
+    if phone {
+        egui::ScrollArea::horizontal().id_salt("finder_chips").show(ui, |ui| ui.horizontal(chips));
+    } else {
+        ui.horizontal_wrapped(chips);
+    }
     let rows = rows(f, &scan, &filter);
     let (samplers, selected) = (sampler_spots(&app.daw), selected_sampler(&app.daw));
     let mut to: Option<(Found, SamplerTo)> = None;
@@ -709,10 +763,20 @@ fn results(app: &mut App, ui: &mut Ui) {
     let conv0 = app.convention;
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{} sounds", rows.len())).small().color(pal::text_dim()));
-        ui.label(RichText::new("Sort").small().color(pal::text_dim()));
-        for (s, l) in [(Sort::Score, "score"), (Sort::Time, "time"), (Sort::Note, "note"), (Sort::Clean, "clean"), (Sort::Length, "length")] {
-            if ui.selectable_label(f.sort == s, RichText::new(l).small()).clicked() {
-                f.sort = s;
+        let sorts = [(Sort::Score, "score"), (Sort::Time, "time"), (Sort::Note, "note"), (Sort::Clean, "clean"), (Sort::Length, "length")];
+        if phone {
+            let now = sorts.iter().find(|s| s.0 == f.sort).map_or("", |s| s.1);
+            egui::ComboBox::from_id_salt("finder_sort").selected_text(format!("By {now}")).width(84.0).show_ui(ui, |ui| {
+                for (s, l) in sorts {
+                    ui.selectable_value(&mut f.sort, s, l);
+                }
+            });
+        } else {
+            ui.label(RichText::new("Sort").small().color(pal::text_dim()));
+            for (s, l) in sorts {
+                if ui.selectable_label(f.sort == s, RichText::new(l).small()).clicked() {
+                    f.sort = s;
+                }
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -749,75 +813,111 @@ fn results(app: &mut App, ui: &mut Ui) {
     let conv = app.convention;
     let with_video = scan.has_video && app.prefs.finder_video;
     let mut action: Option<(Found, u8)> = None; // 0 play, 1 bin, 2 clip, 3 editor, 4 download
-    egui::ScrollArea::vertical().id_salt("finder_rows").auto_shrink([false, false]).show_rows(ui, ROW_H, rows.len(), |ui, range| {
-        for &(i, pick, role) in &rows[range] {
-            let c = &scan.cands[i];
-            let s = Found::of(&scan, c, role, &filter, conv);
-            ui.horizontal(|ui| {
-                ui.set_height(ROW_H - 4.0);
-                // the thumbnail and the description can be dragged onto the arrangement
-                let id = ui.scope_id().with(("finder_row", i));
-                // (the buttons need their room)
-                let room = (ui.available_width() - ts(336.0)).max(120.0);
-                let r = ui
-                    .dnd_drag_source(id, s.clone(), |ui| {
-                        ui.set_max_width(room);
-                        ui.horizontal(|ui| {
-                            let (rect, _) = ui.allocate_exact_size(egui::vec2(THUMB.0 as f32, THUMB.1 as f32), egui::Sense::hover());
-                            ui.painter().rect_filled(rect, cr(3.0), pal::bg_deep());
-                            if scan.has_video {
-                                if let Some(t) = thumb(&mut app.finder, &scan.path, c.t) {
-                                    ui.painter().image(t.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-                                }
-                            }
-                            ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())), 0.0, role_color(role));
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(role.map(|r| r.label()).unwrap_or("–")).strong().color(role_color(role)));
-                                    ui.label(RichText::new(finder::clock(c.t)).monospace());
-                                    if let (Some(p), true) = (c.pitch, role.is_none_or(|r| r.tonal())) {
-                                        let k = p.midi.round();
-                                        ui.label(RichText::new(format!("{} {:+.0}c", conv.midi_to_name(k as i32), (p.midi - k) * 100.0)).strong().color(pal::accent()));
-                                    }
-                                });
-                                let mut info = format!("{:.2} s  ·  clean {:.0} dB  ·  peak {:.0} dB", c.dur, c.clean, c.peak_db);
-                                if let (Some(p), true) = (c.pitch, role.is_none_or(|r| r.tonal())) {
-                                    info += &format!("  ·  wobble {:.0} c  ·  voiced {:.0}%", p.spread, p.voiced * 100.0);
-                                }
-                                if let Some(p) = pick {
-                                    info += &format!("  ·  score {:.2}", p.score);
-                                }
-                                ui.add(egui::Label::new(RichText::new(info).small().color(pal::text_dim())).truncate());
-                            });
-                        });
-                    })
-                    .response;
-                r.hint("Drag onto an instrument track: load it into the sampler. Onto an audio track or empty space: an audio clip there.");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Editor").hint("Open it in the sample editor").clicked() {
-                        action = Some((s.clone(), 3));
-                    }
-                    if ui.small_button("Clip").hint("Put it on an audio track at the playhead").clicked() {
-                        action = Some((s.clone(), 2));
-                    }
-                    if ui.small_button("Bin").hint("Keep it in the project bin, under its category: what plays it from there can be changed all at once").clicked() {
-                        action = Some((s.clone(), 1));
-                    }
-                    let m = ui.menu_button(RichText::new("Sampler").small(), |ui| {
+    // (buttons beside the sound take 336)
+    let tall = phone && ui.available_width() < ts(600.0);
+    let row_h = if tall { TALL_H } else { ROW_H };
+    let gone = app.finder.export.is_some();
+    // the buttons of a row, from the last to the first when they are laid out from the right
+    let mut buttons = |ui: &mut Ui, s: &Found| {
+        let size = egui::vec2(0.0, if phone { 30.0 } else { 0.0 });
+        let small = |t: &str| if phone { egui::Button::new(t).min_size(size) } else { egui::Button::new(t).small() };
+        let mut order = [3u8, 2, 1, 5, 4, 0];
+        if tall {
+            order.reverse();
+        }
+        for what in order {
+            let r = match what {
+                3 => ui.add(small("Editor")).hint("Open it in the sample editor"),
+                2 => ui.add(small("Clip")).hint("Put it on an audio track at the playhead"),
+                1 => ui.add(small("Bin")).hint("Keep it in the project bin, under its category: what plays it from there can be changed all at once"),
+                5 => {
+                    let b = if phone { egui::Button::new("Sampler").min_size(size) } else { egui::Button::new(RichText::new("Sampler").small()) };
+                    let m = egui::containers::menu::MenuButton::from_button(b).ui(ui, |ui| {
                         if let Some(t) = sampler_menu(ui, &samplers, selected) {
                             to = Some((s.clone(), t));
                             ui.close();
                         }
                     });
-                    m.response.hint("Load it into a sampler or sub-sampler, or a new track, tuned to its note");
-                    if ui.add_enabled(app.finder.export.is_none(), egui::Button::new("Download").small()).hint(if with_video { "Save it as a WAV file, and its video beside it as an .mp4" } else { "Save it as a WAV file" }).clicked() {
-                        action = Some((s.clone(), 4));
+                    m.0.hint("Load it into a sampler or sub-sampler, or a new track, tuned to its note");
+                    continue;
+                }
+                4 => ui.add_enabled(!gone, small(if tall { "Save" } else { "Download" })).hint(if with_video { "Save it as a WAV file, and its video beside it as an .mp4" } else { "Save it as a WAV file" }),
+                _ => ui.add(egui::Button::new("Play").min_size(size)),
+            };
+            if r.clicked() {
+                action = Some((s.clone(), what));
+            }
+        }
+    };
+    egui::ScrollArea::vertical().id_salt("finder_rows").auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, range| {
+        for &(i, pick, role) in &rows[range] {
+            let c = &scan.cands[i];
+            let s = Found::of(&scan, c, role, &filter, conv);
+            // the picture and what it is
+            let mut sound = |ui: &mut Ui| {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(THUMB.0 as f32, THUMB.1 as f32), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, cr(3.0), pal::bg_deep());
+                    if scan.has_video {
+                        if let Some(t) = thumb(&mut app.finder, &scan.path, c.t) {
+                            ui.painter().image(t.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                        }
                     }
-                    if ui.button("Play").clicked() {
-                        action = Some((s.clone(), 0));
-                    }
+                    ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())), 0.0, role_color(role));
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(role.map(|r| r.label()).unwrap_or("–")).strong().color(role_color(role)));
+                            ui.label(RichText::new(finder::clock(c.t)).monospace());
+                            if let (Some(p), true) = (c.pitch, role.is_none_or(|r| r.tonal())) {
+                                let k = p.midi.round();
+                                ui.label(RichText::new(format!("{} {:+.0}c", conv.midi_to_name(k as i32), (p.midi - k) * 100.0)).strong().color(pal::accent()));
+                            }
+                        });
+                        let mut info = format!("{:.2} s  ·  clean {:.0} dB  ·  peak {:.0} dB", c.dur, c.clean, c.peak_db);
+                        if let (Some(p), true) = (c.pitch, role.is_none_or(|r| r.tonal())) {
+                            info += &format!("  ·  wobble {:.0} c  ·  voiced {:.0}%", p.spread, p.voiced * 100.0);
+                        }
+                        if let Some(p) = pick {
+                            info += &format!("  ·  score {:.2}", p.score);
+                        }
+                        ui.add(egui::Label::new(RichText::new(info).small().color(pal::text_dim())).truncate());
+                    });
                 });
+            };
+            if tall {
+                ui.scope(|ui| {
+                    ui.set_height(row_h - 4.0);
+                    ui.vertical(|ui| {
+                        sound(ui);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            buttons(ui, &s);
+                        });
+                    });
+                });
+                continue;
+            }
+            ui.horizontal(|ui| {
+                ui.set_height(row_h - 4.0);
+                // (the buttons need their room)
+                let room = (ui.available_width() - ts(336.0)).max(120.0);
+                if phone {
+                    // (the window is over everything there is to drag it onto)
+                    ui.scope(|ui| {
+                        ui.set_max_width(room);
+                        sound(ui);
+                    });
+                } else {
+                    // the thumbnail and the description can be dragged onto the arrangement
+                    let id = ui.scope_id().with(("finder_row", i));
+                    let r = ui.dnd_drag_source(id, s.clone(), |ui| {
+                        ui.set_max_width(room);
+                        sound(ui);
+                    });
+                    r.response.hint("Drag onto an instrument track: load it into the sampler. Onto an audio track or empty space: an audio clip there.");
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| buttons(ui, &s));
             });
         }
     });
@@ -843,7 +943,10 @@ fn results(app: &mut App, ui: &mut Ui) {
                 });
                 Ok(())
             }
-            _ => to_editor(app, &s),
+            _ => to_editor(app, &s).inspect(|_| {
+                // (on a phone it would be behind this window)
+                app.finder.open &= !phone;
+            }),
         };
         app.finder.error = r.err().map(|e| format!("{e:#}"));
     }

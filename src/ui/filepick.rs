@@ -1,5 +1,6 @@
-//! Karvus's own file dialog, for Android: the folders Karvus may use there, and "From phone…",
-//! which opens the system's picker and copies what is chosen into Karvus's folder.
+//! Karvus's own file dialog, for Android: the folders Karvus may use there (its own; all of the
+//! phone's once that is allowed), and "From phone…", which opens the system's picker and copies
+//! what is chosen into Karvus's folder (or takes the file itself, where that is allowed).
 //! `KARVUS_OWN_DIALOGS=1` uses it on other systems too (to look at it).
 
 use super::dialog::{FileDialog, Kind};
@@ -31,6 +32,12 @@ struct Open {
     /// Asked whether this file may be replaced.
     replace: Option<PathBuf>,
     note: String,
+    /// A project chosen with the system's picker, which came without the files beside it.
+    #[cfg(target_os = "android")]
+    alone: Option<Vec<PathBuf>>,
+    /// Could all the phone's files be used when this was last drawn?
+    #[cfg(target_os = "android")]
+    allowed: bool,
     answer: Answer,
 }
 
@@ -40,15 +47,39 @@ thread_local! {
     static LAST: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
-/// Android lets Karvus see its own folder and nothing above it.
-fn root() -> PathBuf {
-    if cfg!(target_os = "android") { crate::platform::home() } else { PathBuf::from("/") }
+/// The folders everything is in, with their names: on Android Karvus's own, and the phone's
+/// storage when Karvus may use it.
+pub fn roots() -> Vec<(PathBuf, String)> {
+    #[cfg(target_os = "android")]
+    {
+        let mut v = vec![(crate::platform::home(), "Karvus".to_string())];
+        v.extend(crate::android::volumes());
+        v
+    }
+    #[cfg(not(target_os = "android"))]
+    vec![(PathBuf::from("/"), "/".into())]
+}
+
+/// The root `p` is in: the one nearest to it.
+fn root_of<'a>(p: &Path, roots: &'a [(PathBuf, String)]) -> Option<&'a (PathBuf, String)> {
+    roots.iter().filter(|r| p.starts_with(&r.0)).max_by_key(|r| r.0.components().count())
+}
+
+/// The folder over `dir`, if Karvus may look into it.
+pub fn up(dir: &Path) -> Option<PathBuf> {
+    dir.parent().filter(|p| root_of(p, &roots()).is_some()).map(Path::to_path_buf)
+}
+
+/// Does a project like this one keep its sounds and videos in files beside it?
+#[cfg(any(target_os = "android", test))]
+fn needs_company(p: &Path) -> bool {
+    p.extension().is_some_and(|e| ["karvus", "als", "flp", "json"].iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 pub fn ask(d: FileDialog, kind: Kind) -> impl Future<Output = Option<Vec<PathBuf>>> {
     let answer: Answer = Default::default();
-    let start = [d.dir.clone(), LAST.with(|l| l.borrow().clone()), Some(crate::platform::home())].into_iter().flatten().find(|p| p.is_dir() && p.starts_with(root())).unwrap_or_else(root);
-    let mut o = Open { name: d.name.clone().unwrap_or_default(), d, kind, dir: start, list: Vec::new(), chosen: Vec::new(), new_folder: None, replace: None, note: String::new(), answer: answer.clone() };
+    let start = [d.dir.clone(), LAST.with(|l| l.borrow().clone()), Some(crate::platform::home())].into_iter().flatten().find(|p| p.is_dir() && root_of(p, &roots()).is_some()).unwrap_or_else(|| roots().swap_remove(0).0);
+    let mut o = Open { name: d.name.clone().unwrap_or_default(), d, kind, dir: start, list: Vec::new(), chosen: Vec::new(), new_folder: None, replace: None, note: String::new(), #[cfg(target_os = "android")] alone: None, #[cfg(target_os = "android")] allowed: crate::android::all_files(), answer: answer.clone() };
     o.read();
     OPEN.with(|l| l.borrow_mut().push(o));
     std::future::poll_fn(move |_| match answer.borrow_mut().take() {
@@ -84,6 +115,10 @@ impl Open {
         self.chosen.clear();
         self.replace = None;
         self.note.clear();
+        #[cfg(target_os = "android")]
+        {
+            self.alone = None;
+        }
         self.read();
     }
 
@@ -143,13 +178,24 @@ impl Open {
     fn body(&mut self, ui: &mut Ui) {
         ui.label(RichText::new(self.title()).strong().size(ts(15.0)));
         // where we are: a button for each folder on the way
-        let root = root();
+        let roots = roots();
         let mut go = None;
         ui.horizontal_wrapped(|ui| {
-            let mut way: Vec<PathBuf> = self.dir.ancestors().take_while(|p| p.starts_with(&root)).map(Path::to_path_buf).collect();
+            // (the other roots come first)
+            let here = root_of(&self.dir, &roots).unwrap_or(&roots[0]);
+            for (p, name) in roots.iter().filter(|r| *r != here) {
+                if ui.add(egui::Button::new(name)).clicked() {
+                    go = Some(p.clone());
+                }
+            }
+            if roots.len() > 1 {
+                ui.separator();
+            }
+            let (root, root_name) = here;
+            let mut way: Vec<PathBuf> = self.dir.ancestors().take_while(|p| p.starts_with(root)).map(Path::to_path_buf).collect();
             way.reverse();
             for p in way {
-                let name = if p == root { if cfg!(target_os = "android") { "Karvus".into() } else { "/".into() } } else { p.file_name().unwrap_or_default().to_string_lossy().into_owned() };
+                let name = if p == *root { root_name.clone() } else { p.file_name().unwrap_or_default().to_string_lossy().into_owned() };
                 if ui.add(egui::Button::new(name).selected(p == self.dir)).clicked() {
                     go = Some(p);
                 }
@@ -171,6 +217,33 @@ impl Open {
                 self.new_folder = Some(String::new());
             }
         });
+        #[cfg(target_os = "android")]
+        {
+            let may = crate::android::all_files();
+            if may != self.allowed {
+                // just back from the settings: on to where the phone's files are
+                self.allowed = may;
+                self.alone = None;
+                self.note.clear();
+                if may {
+                    go = crate::android::volumes().into_iter().next().map(|v| v.0).filter(|_| self.kind != Kind::Save);
+                }
+            }
+            if !may {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(RichText::new("Allow all files…").strong().color(pal::accent())).clicked() {
+                        crate::android::ask_all_files();
+                    }
+                    ui.label(RichText::new("Shows all folders of the phone here. Projects need it to find their sounds and videos.").small().color(pal::text_dim()));
+                });
+            }
+            if let Some(v) = &self.alone {
+                ui.label(RichText::new("Only the project itself came over, not the sounds and videos beside it. Allow all files, then choose it again.").color(pal::warn()));
+                if ui.button("Open it without them").clicked() {
+                    self.done(Some(v.clone()));
+                }
+            }
+        }
         if let Some(n) = &mut self.new_folder {
             let mut make = false;
             let mut close = false;
@@ -276,7 +349,13 @@ pub fn show(ctx: &egui::Context) {
     if let Some(r) = crate::android::picked() {
         match r {
             // (the endings aren't known to the system's picker: whoever asked says what is wrong)
-            Ok(v) if !v.is_empty() => o.done(Some(v)),
+            Ok(v) if !v.is_empty() => {
+                if !crate::android::all_files() && v.iter().any(|p| needs_company(p)) {
+                    o.alone = Some(v);
+                } else {
+                    o.done(Some(v));
+                }
+            }
             Ok(_) => {}
             Err(e) => o.note = e,
         }
@@ -308,6 +387,19 @@ mod tests {
         assert_eq!(plain_name("My song 2").as_deref(), Some("My song 2"));
         let f = vec![("Any".to_string(), vec!["karvus".to_string(), "tar.gz".to_string()])];
         assert!(fits("A.KARVUS", &f) && fits("a.tar.gz", &f) && !fits("a.gz", &f) && fits("a.gz", &[]));
+    }
+
+    #[test]
+    fn folders_have_their_roots() {
+        let r = |p: &str, n: &str| (PathBuf::from(p), n.to_string());
+        // (Karvus's folder is inside the phone's)
+        let all = [r("/storage/emulated/0/Documents/Karvus", "Karvus"), r("/storage/emulated/0", "Phone"), r("/storage/12AB-34CD", "SD card")];
+        let of = |p: &str| root_of(Path::new(p), &all).map(|r| r.1.as_str());
+        assert_eq!(of("/storage/emulated/0/Documents/Karvus/Imported"), Some("Karvus"));
+        assert_eq!(of("/storage/emulated/0/Documents"), Some("Phone"));
+        assert_eq!(of("/storage/12AB-34CD/x"), Some("SD card"));
+        assert_eq!(of("/storage/emulated"), None);
+        assert!(needs_company(Path::new("a/project.json")) && needs_company(Path::new("B.ALS")) && !needs_company(Path::new("a.wav")) && !needs_company(Path::new("a.zip")));
     }
 
     /// Clicks a file, saves over one after the question, picks a folder.

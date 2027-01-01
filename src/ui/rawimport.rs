@@ -84,15 +84,19 @@ pub fn window(app: &mut App, ui: &mut Ui) {
     if !app.raw.open {
         return;
     }
-    let mut open = true;
-    egui::Window::new("Import raw / ROM")
-        .id(egui::Id::NULL.with("karvus_raw_import"))
-        .constrain_to(crate::ui::window_bounds(ui.ctx(), egui::Id::NULL.with("karvus_raw_import")))
-        .open(&mut open)
-        .default_size([720.0, 560.0])
-        .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(ui.ctx().content_rect().center())
-        .show(ui.ctx(), |ui| body(app, ui));
+    let mut open = !crate::ui::back(ui.ctx());
+    crate::ui::place(
+        egui::Window::new("Import raw / ROM")
+            .id(egui::Id::NULL.with("karvus_raw_import"))
+            .constrain_to(crate::ui::window_bounds(ui.ctx(), egui::Id::NULL.with("karvus_raw_import")))
+            .open(&mut open)
+            .default_size([720.0, 560.0])
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ui.ctx().content_rect().center()),
+        ui.ctx(),
+        true,
+    )
+    .show(ui.ctx(), |ui| body(app, ui));
     app.raw.open &= open;
 }
 
@@ -101,12 +105,31 @@ fn pick(ui: &Ui, ask: bool) -> Option<PathBuf> {
     crate::ui::dialog::FileDialog::new().add_filter("ROM / raw data", &["bin", "rom", "raw", "pcm", "dat", "u8", "s8", "ul", "al", "vox", "hex"]).add_filter("All files", &["*"]).file_at(ui, ask)
 }
 
+/// One row of the form.
+fn line(ui: &mut Ui, label: &str, hint: &str, add: impl FnOnce(&mut Ui)) {
+    let name = |ui: &mut Ui| {
+        let r = ui.label(label);
+        if !hint.is_empty() {
+            r.hint(hint);
+        }
+    };
+    if crate::ui::phone::on() {
+        ui.horizontal_wrapped(|ui| {
+            name(ui);
+            add(ui);
+        });
+    } else {
+        name(ui);
+        ui.horizontal(add);
+        ui.end_row();
+    }
+}
+
 fn body(app: &mut App, ui: &mut Ui) {
     let r = &mut app.raw;
     ui.label(RichText::new("Open headerless sample data: EPROM and mask-ROM dumps of drum machines, samplers and wave synths, game sound banks. Use your own dumps: Karvus ships no ROM data.").small().color(pal::text_dim()));
-    egui::Grid::new("raw_files").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-        ui.label("File");
-        ui.horizontal(|ui| {
+    let mut form = |ui: &mut Ui| {
+        line(ui, "File", "", |ui| {
             let ask = ui.button("Choose…").clicked();
             if let Some(p) = pick(ui, ask) {
                 r.load(p, false);
@@ -115,9 +138,7 @@ fn body(app: &mut App, ui: &mut Ui) {
                 ui.label(format!("{}  ·  {} bytes", p.file_name().unwrap_or_default().to_string_lossy(), b.len()));
             }
         });
-        ui.end_row();
-        ui.label("Second chip").hint("16-bit sound ROMs are often dumped as two 8-bit chips: add the other one here");
-        ui.horizontal(|ui| {
+        line(ui, "Second chip", "16-bit sound ROMs are often dumped as two 8-bit chips: add the other one here", |ui| {
             let ask = ui.button("Choose…").clicked();
             if let Some(p) = pick(ui, ask) {
                 r.load(p, true);
@@ -131,18 +152,16 @@ fn body(app: &mut App, ui: &mut Ui) {
                 }
             }
         });
-        ui.end_row();
         if r.b.is_some() {
-            ui.label("Combine");
-            let mut i = Combine::ALL.iter().position(|c| *c == r.fmt.combine).unwrap_or(0);
-            let labels: Vec<&str> = Combine::ALL.iter().map(|c| c.label()).collect();
-            if combo(ui, "raw_combine", &mut i, &labels) {
-                r.fmt.combine = Combine::ALL[i];
-            }
-            ui.end_row();
+            line(ui, "Combine", "", |ui| {
+                let mut i = Combine::ALL.iter().position(|c| *c == r.fmt.combine).unwrap_or(0);
+                let labels: Vec<&str> = Combine::ALL.iter().map(|c| c.label()).collect();
+                if combo(ui, "raw_combine", &mut i, &labels) {
+                    r.fmt.combine = Combine::ALL[i];
+                }
+            });
         }
-        ui.label("Encoding");
-        ui.horizontal(|ui| {
+        line(ui, "Encoding", "", |ui| {
             let mut i = Encoding::ALL.iter().position(|e| *e == r.fmt.encoding).unwrap_or(0);
             let labels: Vec<&str> = Encoding::ALL.iter().map(|e| e.label()).collect();
             if combo(ui, "raw_enc", &mut i, &labels) {
@@ -156,9 +175,7 @@ fn body(app: &mut App, ui: &mut Ui) {
             ui.checkbox(&mut r.fmt.bit_reverse, "Reverse bits").hint("For dumps read with the data lines in the other order");
             ui.checkbox(&mut r.fmt.invert, "Invert");
         });
-        ui.end_row();
-        ui.label("Rate");
-        ui.horizontal(|ui| {
+        line(ui, "Rate", "", |ui| {
             ui.add(egui::DragValue::new(&mut r.fmt.rate).range(1000..=192000).suffix(" Hz").speed(50));
             egui::ComboBox::from_id_salt("raw_rates").selected_text("Common").show_ui(ui, |ui| {
                 for rate in rawimport::RATES {
@@ -169,16 +186,19 @@ fn body(app: &mut App, ui: &mut Ui) {
             ui.selectable_value(&mut r.fmt.channels, 1, "Mono");
             ui.selectable_value(&mut r.fmt.channels, 2, "Stereo");
         });
-        ui.end_row();
-        ui.label("Bytes");
-        ui.horizontal(|ui| {
+        line(ui, "Bytes", "", |ui| {
             ui.label("from");
             ui.add(egui::DragValue::new(&mut r.fmt.offset).speed(16).hexadecimal(6, false, true).prefix("0x"));
             ui.label("length");
             ui.add(egui::DragValue::new(&mut r.fmt.length).speed(16).hexadecimal(6, false, true).prefix("0x")).hint("0: to the end");
         });
-        ui.end_row();
-    });
+    };
+    // (a grid is as wide as its widest row)
+    if crate::ui::phone::on() {
+        form(ui);
+    } else {
+        egui::Grid::new("raw_files").num_columns(2).spacing([10.0, 6.0]).show(ui, form);
+    }
     let Some(buf) = r.audio() else {
         if !r.status.is_empty() {
             ui.label(RichText::new(&r.status).color(pal::warn()));
@@ -186,7 +206,7 @@ fn body(app: &mut App, ui: &mut Ui) {
         return;
     };
     // the sounds in it
-    ui.horizontal(|ui| {
+    crate::ui::wrapped(ui, |ui| {
         ui.label("Find sounds:");
         ui.add(egui::DragValue::new(&mut r.thresh).range(-90.0..=-6.0).suffix(" dB").speed(0.5)).hint("Quieter than this counts as a gap");
         ui.add(egui::DragValue::new(&mut r.gap).range(0.001..=2.0).suffix(" s gap").speed(0.002));
@@ -232,6 +252,8 @@ fn body(app: &mut App, ui: &mut Ui) {
         let part = buf.slice(s, e);
         app.open_buffer(part, Default::default(), &name);
         app.mode = crate::app::Mode::Editor;
+        // (on a phone it would be behind this window)
+        app.raw.open &= !crate::ui::phone::on();
     }
 }
 

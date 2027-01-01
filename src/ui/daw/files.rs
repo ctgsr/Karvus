@@ -306,13 +306,12 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     // ---- navigation
     ui.horizontal(|ui| {
         if phone {
-            if ui.add_enabled(f.dir.parent().is_some(), egui::Button::new("Up")).clicked() {
-                if let Some(p) = f.dir.parent() {
-                    act = Some(Act::Go(p.to_path_buf()));
-                }
+            let up = crate::ui::filepick::up(&f.dir);
+            if ui.add_enabled(up.is_some(), egui::Button::new("Up")).clicked() {
+                act = up.map(Act::Go);
             }
             #[cfg(target_os = "android")]
-            if ui.add_enabled(!f.adding, egui::Button::new(if f.adding { "Adding…" } else { "+ Add" })).hint("Get sounds, videos and pictures from anywhere on the phone. Karvus keeps a copy in its Imported folder").clicked() {
+            if ui.add_enabled(!f.adding, egui::Button::new(if f.adding { "Adding…" } else { "+ Add" })).hint("Get sounds, videos and pictures from anywhere on the phone. Karvus keeps a copy in its Imported folder, or goes to the file itself where it may").clicked() {
                 f.adding = true;
                 crate::android::pick(true);
             }
@@ -341,9 +340,18 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             act = Some(Act::Go(crate::platform::home()));
         }
         ui.menu_button(if phone { RichText::new("Places") } else { RichText::new("Places").small() }, |ui| {
-            if phone && ui.button("Home").clicked() {
+            if phone && !cfg!(target_os = "android") && ui.button("Home").clicked() {
                 act = Some(Act::Go(crate::platform::home()));
                 ui.close();
+            }
+            // (on a tablet, too)
+            if cfg!(target_os = "android") {
+                for (p, name) in crate::ui::filepick::roots() {
+                    if ui.button(name).clicked() {
+                        act = Some(Act::Go(p));
+                        ui.close();
+                    }
+                }
             }
             if let Some(p) = app.daw.project.path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf) {
                 if ui.button("Project folder").hint(p.display().to_string()).clicked() {
@@ -381,6 +389,16 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             ui.add(egui::Label::new(RichText::new(name).color(pal::accent())).truncate());
         }
     });
+
+    #[cfg(target_os = "android")]
+    if !crate::android::all_files() {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(RichText::new("Allow all files…").color(pal::accent())).clicked() {
+                crate::android::ask_all_files();
+            }
+            ui.label(RichText::new("Shows all folders of the phone here (under Places)").small().color(pal::text_dim()));
+        });
+    }
 
     // ---- the path, one button per folder
     if !phone {

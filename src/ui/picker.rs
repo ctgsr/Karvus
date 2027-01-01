@@ -410,17 +410,21 @@ pub fn window(app: &mut App, ui: &mut Ui) {
     let mut p = std::mem::take(&mut app.picker);
     let mut own = std::mem::take(&mut app.prefs.sample_labels);
     let n = own.len();
-    let mut open = true;
-    let r = egui::Window::new("Mark samples")
-        .id(egui::Id::NULL.with("karvus_picker"))
-        .constrain_to(super::window_bounds(ui.ctx(), egui::Id::NULL.with("karvus_picker")))
-        .open(&mut open)
-        .default_size([980.0, 560.0])
-        .min_size([620.0, 380.0])
-        .pivot(Align2::CENTER_CENTER)
-        .default_pos(ui.ctx().content_rect().center())
-        .collapsible(false)
-        .show(ui.ctx(), |ui| body(&mut p, &mut app.daw, &mut own, ui));
+    let mut open = !crate::ui::back(ui.ctx());
+    let r = crate::ui::place(
+        egui::Window::new("Mark samples")
+            .id(egui::Id::NULL.with("karvus_picker"))
+            .constrain_to(super::window_bounds(ui.ctx(), egui::Id::NULL.with("karvus_picker")))
+            .open(&mut open)
+            .default_size([980.0, 560.0])
+            .min_size([620.0, 380.0])
+            .pivot(Align2::CENTER_CENTER)
+            .default_pos(ui.ctx().content_rect().center())
+            .collapsible(false),
+        ui.ctx(),
+        false,
+    )
+    .show(ui.ctx(), |ui| body(&mut p, &mut app.daw, &mut own, ui));
     if let (Some(r), true) = (r, ui.input(|i| i.pointer.any_pressed())) {
         p.keys = ui.input(|i| i.pointer.interact_pos()).is_some_and(|q| r.response.rect.contains(q) && ui.ctx().layer_id_at(q) == Some(r.response.layer_id));
     }

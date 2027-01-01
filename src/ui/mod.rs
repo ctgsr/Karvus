@@ -120,6 +120,43 @@ pub fn fit(ui: &egui::Ui, w: f32) -> f32 {
     w.min(ui.ctx().content_rect().width() - 28.0)
 }
 
+/// A window of its own (`egui::Window`), before it is shown. On a phone its sizes are left aside:
+/// it takes as much of the screen as it needs, in the middle, and stays there. `scroll` unless
+/// what is in it fits itself to the room there is.
+pub fn place<'a>(w: egui::Window<'a>, ctx: &egui::Context, scroll: bool) -> egui::Window<'a> {
+    if !phone::on() {
+        return w;
+    }
+    // (asked first: the context can't be asked while its data is held)
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("phone_window"), frame));
+    fitted(w, ctx, scroll)
+}
+
+fn fitted<'a>(w: egui::Window<'a>, ctx: &egui::Context, scroll: bool) -> egui::Window<'a> {
+    let r = ctx.content_rect().shrink(4.0);
+    w.pivot(egui::Align2::CENTER_CENTER).fixed_pos(r.center()).fixed_size(r.size()).constrain_to(ctx.content_rect()).collapsible(false).vscroll(scroll)
+}
+
+/// Is there a window (shown through `place`) over the phone's pages?
+pub fn window_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<u64>(egui::Id::NULL.with("phone_window"))).is_some_and(|n| n + 1 >= ctx.cumulative_frame_nr())
+}
+
+/// On a phone: was "back" meant for this window? (Not for a text field, a menu or a question
+/// over it, which close first.) Ask once a frame, before it is drawn.
+pub fn back(ctx: &egui::Context) -> bool {
+    phone::on()
+        && ctx.memory(|m| m.focused().is_none() && m.top_modal_layer().is_none())
+        && !egui::Popup::is_any_open(ctx)
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+}
+
+/// A row that wraps on a phone.
+pub fn wrapped<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    if phone::on() { ui.horizontal_wrapped(add) } else { ui.horizontal(add) }
+}
+
 /// A folder for display: the home folder shown as `~`.
 pub fn home_short(p: &std::path::Path) -> String {
     match p.strip_prefix(crate::platform::home()) {
@@ -150,6 +187,32 @@ pub fn window_bounds(ctx: &egui::Context, id: egui::Id) -> egui::Rect {
 #[cfg(test)]
 mod tests {
     use egui::{pos2, vec2, Event, PointerButton, RawInput, Rect};
+
+    /// Whatever a window asks for and holds, on a phone all of it is on the screen, and what is
+    /// too long for that scrolls.
+    #[test]
+    fn windows_fit_a_phone() {
+        for screen in [vec2(412.0, 860.0), vec2(860.0, 412.0), vec2(360.0, 640.0)] {
+            for lines in [3, 200] {
+                let ctx = egui::Context::default();
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, screen);
+                let mut got = Rect::NOTHING;
+                for _ in 0..4 {
+                    let _ = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let w = egui::Window::new("Test").default_size([1000.0, 640.0]).min_size([700.0, 360.0]).default_pos([300.0, 300.0]);
+                        let r = super::fitted(w, ui.ctx(), true).show(ui.ctx(), |ui| {
+                            for i in 0..lines {
+                                ui.label(format!("Line {i}"));
+                            }
+                        });
+                        got = r.unwrap().response.rect;
+                    });
+                }
+                assert!(screen.contains_rect(got), "{got:?} in {screen:?}");
+                assert!(lines == 3 || got.height() > screen.height() - 40.0, "{got:?} in {screen:?}");
+            }
+        }
+    }
 
     /// A window dragged by its title bar goes past the bottom and side edges of the screen,
     /// but its title bar stays on screen, and it never goes above the top.

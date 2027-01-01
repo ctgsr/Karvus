@@ -562,17 +562,21 @@ pub fn window(app: &mut App, ui: &mut Ui) {
     if !app.daw.audikus.open {
         return;
     }
-    let mut open = true;
+    let mut open = !crate::ui::back(ui.ctx());
     let screen = ui.ctx().content_rect();
-    egui::Window::new("Audikus")
-        .id(window_id())
-        .constrain_to(crate::ui::window_bounds(ui.ctx(), window_id()))
-        .open(&mut open)
-        .default_size(vec2(1440.0, 900.0).min(screen.size() - vec2(40.0, 80.0)))
-        .min_size([380.0, 260.0])
-        .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(screen.center())
-        .show(ui.ctx(), |ui| body(&mut app.daw, ui));
+    crate::ui::place(
+        egui::Window::new("Audikus")
+            .id(window_id())
+            .constrain_to(crate::ui::window_bounds(ui.ctx(), window_id()))
+            .open(&mut open)
+            .default_size(vec2(1440.0, 900.0).min(screen.size() - vec2(40.0, 80.0)))
+            .min_size([380.0, 260.0])
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(screen.center()),
+        ui.ctx(),
+        false,
+    )
+    .show(ui.ctx(), |ui| body(&mut app.daw, ui));
     app.daw.audikus.open = open;
 }
 

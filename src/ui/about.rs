@@ -53,16 +53,20 @@ pub fn window(app: &mut App, ui: &mut Ui) {
         app.crab.forget_clicks();
         return;
     }
-    egui::Window::new("About Karvus")
-        .id(egui::Id::NULL.with("karvus_about"))
-        .constrain_to(crate::ui::window_bounds(ui.ctx(), egui::Id::NULL.with("karvus_about")))
-        .open(&mut open)
-        .collapsible(false)
-        .default_size([560.0, 520.0])
-        .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(ui.ctx().content_rect().center())
-        .show(ui.ctx(), |ui| body(app, ui));
-    app.about_open = open;
+    crate::ui::place(
+        egui::Window::new("About Karvus")
+            .id(egui::Id::NULL.with("karvus_about"))
+            .constrain_to(crate::ui::window_bounds(ui.ctx(), egui::Id::NULL.with("karvus_about")))
+            .open(&mut open)
+            .collapsible(false)
+            .default_size([560.0, 520.0])
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ui.ctx().content_rect().center()),
+        ui.ctx(),
+        true,
+    )
+    .show(ui.ctx(), |ui| body(app, ui));
+    app.about_open = open && !crate::ui::back(ui.ctx());
 }
 
 fn body(app: &mut App, ui: &mut Ui) {

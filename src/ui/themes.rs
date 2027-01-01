@@ -59,17 +59,21 @@ pub fn window(app: &mut App, ui: &mut Ui) {
     if !app.themes.open {
         return;
     }
-    let mut open = true;
+    let mut open = !crate::ui::back(ui.ctx());
     let id = egui::Id::NULL.with("karvus_themes");
     let (state, prefs) = (&mut app.themes, &mut app.prefs);
-    egui::Window::new("Theme")
-        .id(id)
-        .constrain_to(super::window_bounds(ui.ctx(), id))
-        .open(&mut open)
-        .default_size([720.0, 640.0])
-        .pivot(Align2::CENTER_CENTER)
-        .default_pos(ui.ctx().content_rect().center())
-        .show(ui.ctx(), |ui| state.show(ui, prefs, &files::dir()));
+    crate::ui::place(
+        egui::Window::new("Theme")
+            .id(id)
+            .constrain_to(super::window_bounds(ui.ctx(), id))
+            .open(&mut open)
+            .default_size([720.0, 640.0])
+            .pivot(Align2::CENTER_CENTER)
+            .default_pos(ui.ctx().content_rect().center()),
+        ui.ctx(),
+        false,
+    )
+    .show(ui.ctx(), |ui| state.show(ui, prefs, &files::dir()));
     app.themes.open = open;
     super::settings::commit(app, ui);
 }

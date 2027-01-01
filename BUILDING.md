@@ -288,6 +288,10 @@ phone and open it (Android asks to allow installing from there), or `adb install
 It is signed with a key made on your computer (`target/android/debug.keystore`): an APK signed with
 another key only installs after the old one is removed. Projects are in `Documents/Karvus` on the phone.
 
+Karvus sees only that folder until you tap "Allow all files…" (in its file dialog or on the Files page) and
+switch it on in Android's settings. Opening a project needs it: an XLETH, Ableton, FL Studio or Karvus
+project names sounds and videos beside it, and Android's own file picker gives an app one file at a time.
+
 ## After building
 
 ```sh

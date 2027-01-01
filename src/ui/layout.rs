@@ -494,7 +494,8 @@ fn side_panel(app: &mut App, ui: &mut Ui) {
         super::settings::panel(app, ui);
         return;
     }
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match app.tab {
+    // (sideways on a phone: a row that is too wide would push the panel off the screen)
+    egui::ScrollArea::new([super::phone::on(), true]).auto_shrink([false, false]).show(ui, |ui| match app.tab {
         Tab::Improve => super::improve::panel(app, ui),
         Tab::Tune => super::tune::panel(app, ui),
         Tab::StretchPitch => super::stretch::panel(app, ui),

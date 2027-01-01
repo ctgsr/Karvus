@@ -95,8 +95,8 @@ pub fn window(app: &mut App, ui: &mut Ui) {
     if app.daw.transcribe.source.is_none() {
         return;
     }
-    let mut open = true;
-    egui::Window::new("Convert to MIDI").id(egui::Id::NULL.with("karvus_transcribe")).open(&mut open).pivot(egui::Align2::CENTER_CENTER).default_pos(ui.ctx().content_rect().center()).collapsible(false).resizable(false).default_width(430.0).show(ui.ctx(), |ui| body(app, ui));
+    let mut open = !crate::ui::back(ui.ctx());
+    crate::ui::place(egui::Window::new("Convert to MIDI").id(egui::Id::NULL.with("karvus_transcribe")).open(&mut open).pivot(egui::Align2::CENTER_CENTER).default_pos(ui.ctx().content_rect().center()).collapsible(false).resizable(false).default_width(430.0), ui.ctx(), true).show(ui.ctx(), |ui| body(app, ui));
     let t = &mut app.daw.transcribe;
     if !open {
         if let Some(j) = t.job.take() {

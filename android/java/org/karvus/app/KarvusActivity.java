@@ -18,6 +18,10 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.PersistableBundle;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
+import android.provider.DocumentsContract;
+import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.view.OrientationEventListener;
@@ -48,6 +52,7 @@ public class KarvusActivity extends NativeActivity {
 
     private static final int PICK = 1;
     private static final int MIC = 2;
+    private static final int FILES = 3;
 
     private Keyboard keyboard;
     private OrientationEventListener turning;
@@ -70,6 +75,9 @@ public class KarvusActivity extends NativeActivity {
 
     /** Another app comes to the front: this one may be ended at any time from now on. */
     static native void leaving();
+
+    /** May Karvus use the phone's files (1)? And the folders they are in: path, tab, name, one on each line. */
+    static native void storage(int allowed, String folders);
 
     @Override
     protected void onCreate(Bundle state) {
@@ -94,6 +102,16 @@ public class KarvusActivity extends NativeActivity {
     protected void onResume() {
         super.onResume();
         turning.enable();
+        // (back from the settings, maybe)
+        tellStorage();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int what, String[] names, int[] results) {
+        super.onRequestPermissionsResult(what, names, results);
+        if (what == FILES) {
+            tellStorage();
+        }
     }
 
     /**
@@ -177,6 +195,12 @@ public class KarvusActivity extends NativeActivity {
 
     /** The folder for projects and everything Karvus makes: one other apps and a computer can see. */
     public String folder() {
+        File old = getExternalFilesDir(null);
+        String[] kept = old == null ? null : old.list();
+        if (Build.VERSION.SDK_INT < 30 && kept != null && kept.length > 0) {
+            // (Android 10: made before Karvus was allowed to use Documents)
+            return old.getPath();
+        }
         File d = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "Karvus");
         File test = new File(d, ".karvus-test");
         try {
@@ -262,6 +286,96 @@ public class KarvusActivity extends NativeActivity {
         return false;
     }
 
+    private boolean mayUseFiles() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            return Environment.isExternalStorageManager();
+        }
+        return checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** Ask for the phone's files: on a page of the settings, or (Android 10) with a question. */
+    public void askFiles() {
+        runOnUiThread(() -> {
+            if (Build.VERSION.SDK_INT < 30) {
+                requestPermissions(new String[] {Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE}, FILES);
+                return;
+            }
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.fromParts("package", getPackageName(), null)));
+            } catch (RuntimeException e) {
+                try {
+                    startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                } catch (RuntimeException none) {
+                    picked("", "This phone has no page to allow it on: look for \"All files access\" in its settings");
+                }
+            }
+        });
+    }
+
+    private void tellStorage() {
+        StringBuilder all = new StringBuilder();
+        if (mayUseFiles()) {
+            if (Build.VERSION.SDK_INT >= 30) {
+                for (StorageVolume v : getSystemService(StorageManager.class).getStorageVolumes()) {
+                    File d = v.getDirectory();
+                    if (d != null && Environment.MEDIA_MOUNTED.equals(v.getState())) {
+                        String name = v.isPrimary() ? "Phone" : v.getDescription(this);
+                        all.append(d.getPath()).append('\t').append(name == null ? "SD card" : name.replaceAll("\\p{Cntrl}", " ")).append('\n');
+                    }
+                }
+            } else {
+                all.append(Environment.getExternalStorageDirectory().getPath()).append("\tPhone\n");
+            }
+        }
+        storage(mayUseFiles() ? 1 : 0, all.toString());
+    }
+
+    /**
+     * The file itself behind what the system's picker gave, when Karvus may use it: a project
+     * finds the files beside it only from there. Null: it has to be copied.
+     */
+    private File itself(Uri u) {
+        if (!mayUseFiles() || u.getAuthority() == null) {
+            return null;
+        }
+        try {
+            // (only the system's own providers are believed)
+            File f = null;
+            String id = DocumentsContract.getDocumentId(u);
+            int colon = id.indexOf(':');
+            String kind = colon < 0 ? "" : id.substring(0, colon);
+            String rest = id.substring(colon + 1);
+            switch (u.getAuthority()) {
+                case "com.android.externalstorage.documents":
+                    if (kind.equals("primary")) {
+                        f = new File(Environment.getExternalStorageDirectory(), rest);
+                    } else if (kind.equals("home")) {
+                        f = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), rest);
+                    } else if (!kind.isEmpty()) {
+                        f = new File(new File("/storage", kind), rest);
+                    }
+                    break;
+                case "com.android.providers.downloads.documents":
+                case "com.android.providers.media.documents":
+                    if (kind.equals("raw")) {
+                        f = new File(rest);
+                    } else if (!kind.isEmpty()) {
+                        Uri row = MediaStore.Files.getContentUri("external", Long.parseLong(rest));
+                        try (Cursor c = getContentResolver().query(row, new String[] {MediaStore.MediaColumns.DATA}, null, null, null)) {
+                            if (c != null && c.moveToFirst() && c.getString(0) != null) {
+                                f = new File(c.getString(0));
+                            }
+                        }
+                    }
+                    break;
+                default:
+            }
+            return f != null && f.getCanonicalPath().startsWith("/storage/") && f.isFile() && f.canRead() ? f : null;
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
     public void pick(boolean several) {
         runOnUiThread(() -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -298,7 +412,8 @@ public class KarvusActivity extends NativeActivity {
             String error = "";
             for (Uri u : all) {
                 try {
-                    paths.append(copy(u).getPath()).append('\n');
+                    File f = itself(u);
+                    paths.append((f != null ? f : copy(u)).getPath()).append('\n');
                 } catch (IOException | RuntimeException e) {
                     error = "Couldn't copy the file: " + e.getMessage();
                 }

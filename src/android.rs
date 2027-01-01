@@ -26,9 +26,12 @@ struct Heard {
     leaving: bool,
     /// The phone is held the other way than the screen shows.
     tilted: bool,
+    /// May Karvus use the phone's files? And where they are: folders with their names.
+    allowed: bool,
+    volumes: Vec<(PathBuf, String)>,
 }
 
-static HEARD: Mutex<Heard> = Mutex::new(Heard { events: Vec::new(), put_away: false, insets: None, picking: false, picked: None, leaving: false, tilted: false });
+static HEARD: Mutex<Heard> = Mutex::new(Heard { events: Vec::new(), put_away: false, insets: None, picking: false, picked: None, leaving: false, tilted: false, allowed: false, volumes: Vec::new() });
 
 /// Called by the activity on a thread of its own.
 #[unsafe(no_mangle)]
@@ -121,6 +124,21 @@ pub fn tilted() -> bool {
 /// Go to the background, as the back button does in other apps.
 pub fn to_back() {
     with(|env, a| env.call_method(a, jni_str!("toBack"), jni_sig!("()V"), &[]).map(|_| ()));
+}
+
+/// May Karvus use all of the phone's files, as on a computer?
+pub fn all_files() -> bool {
+    HEARD.lock().allowed
+}
+
+/// Where they are (the phone, an SD card…), with names; none while Karvus may not.
+pub fn volumes() -> Vec<(PathBuf, String)> {
+    HEARD.lock().volumes.clone()
+}
+
+/// Ask for them: Android shows a page of its settings.
+pub fn ask_all_files() {
+    with(|env, a| env.call_method(a, jni_str!("askFiles"), jni_sig!("()V"), &[]).map(|_| ()));
 }
 
 /// Open the system's file picker. `picked` has the copies later.
@@ -253,6 +271,15 @@ extern "system" fn Java_org_karvus_app_KarvusActivity_insets<'a>(_env: EnvUnowne
 #[unsafe(no_mangle)]
 extern "system" fn Java_org_karvus_app_KarvusActivity_tilted<'a>(_env: EnvUnowned<'a>, _c: JClass<'a>, on: i32) {
     heard(|h| h.tilted = on != 0);
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_karvus_app_KarvusActivity_storage<'a>(mut env: EnvUnowned<'a>, _c: JClass<'a>, allowed: i32, folders: JString<'a>) {
+    let folders = text(&mut env, &folders);
+    heard(|h| {
+        h.allowed = allowed != 0;
+        h.volumes = folders.lines().filter_map(|l| l.split_once('\t')).map(|(p, n)| (PathBuf::from(p), n.to_string())).collect();
+    });
 }
 
 #[unsafe(no_mangle)]

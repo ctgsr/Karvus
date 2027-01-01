@@ -71,6 +71,8 @@ struct Fingers {
     /// The last tap, for the second one of a double tap; and whether that has just come.
     tap: Option<(f64, Pos2)>,
     double: bool,
+    /// Held long enough, as of the last frame.
+    held: bool,
 }
 
 impl Fingers {
@@ -210,8 +212,11 @@ impl Fingers {
 
     /// The events of one frame: one press or release at most, as the editors look at each.
     fn frame(&mut self, now: f64, hold: Hold) -> Vec<Event> {
+        // (only in the frame after: when one took long, the finger may have left in the meantime)
+        let held = std::mem::take(&mut self.held);
         if let State::Waiting { at, since, .. } = self.state {
-            if now - since >= LONG {
+            self.held = now - since >= LONG;
+            if self.held && held {
                 self.button(at, PointerButton::Secondary, true);
                 self.button(at, PointerButton::Secondary, false);
                 self.state = State::Over;
@@ -443,10 +448,26 @@ mod tests {
         let mut h = Hand::new();
         h.go(1, Start, 50.0, 50.0);
         h.3 += LONG;
+        assert!(h.0.frame(h.3, h.2).is_empty(), "the finger may have left already");
         let v = h.0.frame(h.3, h.2);
         assert_eq!(buttons(&v), [(Secondary, true, pos2(50.0, 50.0))]);
         assert_eq!(buttons(&h.rest().concat()), [(Secondary, false, pos2(50.0, 50.0))]);
         assert!(buttons(&h.go(1, End, 50.0, 50.0)).is_empty(), "no click after it");
+    }
+
+    /// A frame that took long: that the finger left is only heard after it.
+    #[test]
+    fn a_tap_in_a_slow_frame_is_no_right_click() {
+        let mut h = Hand::new();
+        h.go(1, Start, 50.0, 50.0);
+        h.3 += LONG + 0.1;
+        assert!(h.0.frame(h.3, h.2).is_empty());
+        assert_eq!(buttons(&h.go(1, End, 50.0, 50.0)), [(Primary, true, pos2(50.0, 50.0))]);
+        h.rest();
+        // the next one waits as well
+        h.go(1, Start, 150.0, 50.0);
+        h.3 += LONG;
+        assert!(h.0.frame(h.3, h.2).is_empty());
     }
 
     #[test]

@@ -36,18 +36,22 @@ impl Who {
 pub fn window(app: &mut App, ui: &mut Ui) {
     let Some(mut w) = app.daw.multi.who.take() else { return };
     let keys = app.daw.share.keys(&app.prefs.nostr);
-    let mut open = true;
+    let mut open = !crate::ui::back(ui.ctx());
     let id = egui::Id::NULL.with("karvus_who");
-    egui::Window::new("Nostr profile")
-        .id(id)
-        .constrain_to(crate::ui::window_bounds(ui.ctx(), id))
-        .open(&mut open)
-        .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(ui.ctx().content_rect().center())
-        .collapsible(false)
-        .resizable(false)
-        .default_width(ts(340.0))
-        .show(ui.ctx(), |ui| body(&mut w, keys, &app.prefs.nostr.relays, ui));
+    crate::ui::place(
+        egui::Window::new("Nostr profile")
+            .id(id)
+            .constrain_to(crate::ui::window_bounds(ui.ctx(), id))
+            .open(&mut open)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ui.ctx().content_rect().center())
+            .collapsible(false)
+            .resizable(false)
+            .default_width(ts(340.0)),
+        ui.ctx(),
+        true,
+    )
+    .show(ui.ctx(), |ui| body(&mut w, keys, &app.prefs.nostr.relays, ui));
     if open {
         // (another one may have been clicked meanwhile)
         app.daw.multi.who.get_or_insert(w);

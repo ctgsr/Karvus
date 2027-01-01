@@ -353,14 +353,9 @@ pub fn message(app: &App, ui: &mut Ui) {
     });
 }
 
-/// Back, or Escape: close what lies on top, then go back to the song. False when there is
+/// Back, or Escape: to the song (a window over the pages closes itself first, `ui::back`). False when there is
 /// nothing left to go back from.
 fn back(app: &mut App) -> bool {
-    for open in [&mut app.settings_open, &mut app.themes.open, &mut app.about_open, &mut app.finder.open, &mut app.raw.open] {
-        if std::mem::take(open) {
-            return true;
-        }
-    }
     if app.mode != Mode::Daw {
         app.mode = Mode::Daw;
         return true;
@@ -377,8 +372,8 @@ fn first_page() -> Page {
 /// Every frame, before the pages of any mode.
 pub fn begin(app: &mut App, ui: &mut Ui) {
     let page = app.daw.windows.page.get_or_insert_with(first_page);
-    // (Escape in a text field or with a menu open is theirs)
-    let theirs = ui.memory(|m| m.focused().is_some()) || egui::Popup::is_any_open(ui.ctx());
+    // (Escape in a text field or with a menu or window open is theirs)
+    let theirs = ui.memory(|m| m.focused().is_some() || m.top_modal_layer().is_some()) || egui::Popup::is_any_open(ui.ctx()) || super::window_open(ui.ctx());
     let song = app.mode == Mode::Daw && *page == Page::Song;
     if !theirs && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         let went = back(app);

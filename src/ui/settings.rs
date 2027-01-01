@@ -69,16 +69,20 @@ pub fn window(app: &mut App, ui: &mut Ui) {
     if !app.settings_open {
         return;
     }
-    let mut open = true;
-    egui::Window::new("Settings")
-        .id(egui::Id::NULL.with("karvus_settings"))
-        .constrain_to(crate::ui::window_bounds(ui.ctx(), egui::Id::NULL.with("karvus_settings")))
-        .open(&mut open)
-        .default_size([820.0, 620.0])
-        .min_size([360.0, 240.0])
-        .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(ui.ctx().content_rect().center())
-        .show(ui.ctx(), |ui| panel(app, ui));
+    let mut open = !crate::ui::back(ui.ctx());
+    crate::ui::place(
+        egui::Window::new("Settings")
+            .id(egui::Id::NULL.with("karvus_settings"))
+            .constrain_to(crate::ui::window_bounds(ui.ctx(), egui::Id::NULL.with("karvus_settings")))
+            .open(&mut open)
+            .default_size([820.0, 620.0])
+            .min_size([360.0, 240.0])
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ui.ctx().content_rect().center()),
+        ui.ctx(),
+        false,
+    )
+    .show(ui.ctx(), |ui| panel(app, ui));
     // (starting a tutorial closes it too)
     app.settings_open &= open;
     if !app.settings_open {

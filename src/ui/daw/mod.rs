@@ -599,10 +599,10 @@ fn template_menu(app: &mut App, ui: &mut Ui) {
 pub fn cleanup_window(app: &mut App, ui: &mut Ui) {
     use crate::daw::cleanup::{megabytes, remove, Kind};
     let Some(items) = app.daw.cleanup.as_mut() else { return };
-    let mut open = true;
+    let mut open = !crate::ui::back(ui.ctx());
     let mut go = false;
     let id = Id::NULL.with("karvus_cleanup");
-    egui::Window::new("Clean up project").id(id).constrain_to(crate::ui::window_bounds(ui.ctx(), id)).open(&mut open).default_width(460.0).collapsible(false).show(ui.ctx(), |ui| {
+    crate::ui::place(egui::Window::new("Clean up project").id(id).constrain_to(crate::ui::window_bounds(ui.ctx(), id)).open(&mut open).default_width(460.0).collapsible(false), ui.ctx(), true).show(ui.ctx(), |ui| {
         if items.is_empty() {
             ui.label("Nothing to clean up.");
             return;
