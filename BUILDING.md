@@ -298,7 +298,8 @@ base64 -w0 karvus-release.keystore | gh secret set KARVUS_KEYSTORE_BASE64
 gh secret set KARVUS_KEYSTORE_PASS     # asks for the password
 ```
 
-To sign your own builds with it, set `KARVUS_KEYSTORE` (the file) and `KARVUS_KEYSTORE_PASS`.
+Don't give that key to `android/build.sh` on your computer: the code of every crate it compiles could read it.
+On GitHub a job that compiles nothing signs.
 
 Karvus sees only that folder until you tap "Allow all files…" (in its file dialog or on the Files page) and
 switch it on in Android's settings. Opening a project needs it: an XLETH, Ableton, FL Studio or Karvus

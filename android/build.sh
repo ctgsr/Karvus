@@ -8,7 +8,8 @@
 # KARVUS_UNSIGNED=1 leaves that to someone else (GitHub's builds sign where nothing is compiled).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [ -z "${ANDROID_NDK_ROOT:-}" ]; then
+# (GitHub's machines have an NDK of their own, and none of the rest)
+if [ -z "${ANDROID_NDK_ROOT:-}" ] || [ -z "${KARVUS_BUILD_TOOLS:-}" ] || [ -z "${KARVUS_ANDROID_JAR:-}" ]; then
     exec nix-shell nix/android.nix --run "$(printf '%q ' android/build.sh "$@")"
 fi
 API=29
