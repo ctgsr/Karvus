@@ -70,7 +70,7 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
       # Vulkan headers and glslc, for MuScriptor's GPU backend (vulkan-1.dll is delay-loaded,
       # so the program still starts on PCs without Vulkan)
-      - uses: jakoch/install-vulkan-sdk-action@7fe84289ddbf750f7eff9f8e4588e600e1dd06c8 # v1.8.1
+      - uses: jakoch/install-vulkan-sdk-action@8ab6c176680dff846082d2877afd81e4b5e30f6f # v1.8.3
         with:
           vulkan_version: latest
           install_runtime: false
