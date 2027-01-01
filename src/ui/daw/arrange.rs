@@ -675,6 +675,11 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 return;
             }
             super::clipshift::flip_menu(d, &ids, cid, ui);
+            if super::clipnotes::entry(ui, is_midi) {
+                super::clipnotes::run(d, crate::daw::clipnotes::Take::Clips(ids), is_midi);
+                ui.close();
+                return;
+            }
             if ui.button(crate::ui::shortcuts::with_key(&format!("Duplicate{what}"), crate::ui::shortcuts::Cmd::Duplicate)).hint(if is_midi { "The copy stays linked to the same pattern" } else { "" }).clicked() {
                 d.duplicate_clips();
                 ui.close();
@@ -1763,6 +1768,7 @@ fn headers_ui(d: &mut crate::daw::DawState, ui: &mut Ui, headers: Rect, rows: &[
     let in_session = d.collab.as_ref().is_some_and(|c| c.sync.is_some() && !c.viewer());
     let mut send_sound: Option<u64> = None;
     let mut bounce_act: Option<u64> = None;
+    let mut turn: Option<(u64, bool)> = None;
     let mut bounce_opts = d.bounce_opts;
     let others = super::multiplayer::others(d);
     let chosen = d.selected_tracks();
@@ -1957,6 +1963,10 @@ fn headers_ui(d: &mut crate::daw::DawState, ui: &mut Ui, headers: Rect, rows: &[
                 send_sound = Some(*id);
                 ui.close();
             }
+            if t.kind != TrackKind::Group && super::clipnotes::entry(ui, t.kind == TrackKind::Instrument) {
+                turn = Some((*id, t.kind == TrackKind::Instrument));
+                ui.close();
+            }
             ui.add_enabled_ui(!busy, |ui| {
                 ui.menu_button("Bounce to audio track", |ui| {
                     ui.label(RichText::new("Render this track onto a new audio track under it").small().color(pal::text_dim()));
@@ -2008,6 +2018,9 @@ fn headers_ui(d: &mut crate::daw::DawState, ui: &mut Ui, headers: Rect, rows: &[
     }
     if let Some(id) = bounce_act {
         d.bounce_track(id, bounce_opts.0, bounce_opts.1);
+    }
+    if let Some((id, midi)) = turn {
+        super::clipnotes::run(d, crate::daw::clipnotes::Take::Track(id), midi);
     }
     if let Some(id) = send_sound {
         d.send_track_sound(id);
@@ -2163,6 +2176,48 @@ mod tests {
         let r = Rect::from_min_size(pos2(0.0, 10.0), vec2(800.0, SCENE_H));
         let _ = ctx.run_ui(input, |ui| scene_lane(d, ui, r, 0.0, 20.0));
         r
+    }
+
+    /// The menu of a track's header turns its clips into notes, and those into clips again.
+    #[test]
+    fn turned_from_the_header() {
+        let mut d = DawState::new();
+        let sr = d.engine.sample_rate();
+        let buf = crate::audio::AudioBuf::from_channels(vec![(0..sr / 2).map(|i| (i as f32 * 0.05).sin() * 0.5).collect()], sr);
+        let track = d.add_track(TrackKind::Audio);
+        d.add_audio_clip(Some(track), 0.0, std::sync::Arc::new(buf), "ah", None);
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        let mut menu = |d: &mut DawState, track: u64, entry: &str| {
+            let rows = [(track, Rect::from_min_size(pos2(0.0, 40.0), vec2(800.0, 60.0)))];
+            let headers = Rect::from_min_size(pos2(0.0, 40.0), vec2(HEADER_W, 700.0));
+            let mut step = |d: &mut DawState, events: Vec<Event>| {
+                t += 0.5;
+                let input = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 800.0))), time: Some(t), events, ..Default::default() };
+                let out = ctx.run_ui(input, |ui| headers_ui(d, ui, headers, &rows, 100.0, 0.0, 0.0, 0.0));
+                out.shapes.iter().filter_map(|s| if let egui::Shape::Text(x) = &s.shape { Some((x.galley.text().to_string(), x.pos + x.galley.size() * 0.5)) } else { None }).collect::<Vec<_>>()
+            };
+            let press = |p, button, pressed| Event::PointerButton { pos: p, button, pressed, modifiers: Default::default() };
+            let p = pos2(HEADER_W - 4.0, 94.0);
+            step(d, vec![Event::PointerMoved(p)]);
+            step(d, vec![press(p, PointerButton::Secondary, true)]);
+            step(d, vec![press(p, PointerButton::Secondary, false)]);
+            step(d, vec![]);
+            let at = step(d, vec![]);
+            let q = at.iter().find(|x| x.0 == entry).unwrap_or_else(|| panic!("no {entry} in {at:?}")).1;
+            step(d, vec![Event::PointerMoved(q)]);
+            step(d, vec![press(q, PointerButton::Primary, true)]);
+            step(d, vec![press(q, PointerButton::Primary, false)]);
+            step(d, vec![]);
+        };
+        menu(&mut d, track, "Turn into notes");
+        let notes = d.selected_track.unwrap();
+        assert!(notes != track && d.project.track(track).unwrap().mute);
+        assert_eq!(d.project.track(notes).unwrap().clips[0].played_notes().len(), 1);
+        menu(&mut d, notes, "Turn into audio clips");
+        let clips = d.selected_track.unwrap();
+        assert!(clips != notes && d.project.track(clips).unwrap().kind == TrackKind::Audio);
+        assert_eq!(d.project.track(clips).unwrap().clips.len(), 1);
     }
 
     /// Tracks selected by their headers: M and S on one of them are for all of them.

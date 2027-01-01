@@ -976,6 +976,20 @@ mod tests {
         }
         assert_eq!(crate::daw::file::edit_fingerprint(&daw), same);
 
+        // notes as clips, and those as notes again
+        let (err, v) = tool(&mut daw, &mut db, "add_track", json!({ "kind": "instrument", "name": "Cut" }));
+        let cut = v["track"].as_u64().unwrap();
+        assert!(!err);
+        let sound = std::sync::Arc::new(crate::audio::AudioBuf::from_channels(vec![(0..24_000).map(|i| (i as f32 * 0.05).sin() * 0.5).collect()], 48_000));
+        daw.load_sample_into(cut, None, sound, "hm", None, Some((60, 0.0)));
+        tool(&mut daw, &mut db, "add_midi_clip", json!({ "track": cut, "start": 0, "length": 4, "notes": [{ "key": 60, "start": 0, "length": 0.5 }, { "key": 64, "start": 2, "length": 0.5 }] }));
+        let (err, v) = tool(&mut daw, &mut db, "turn_clips", json!({ "track": cut, "to": "clips" }));
+        assert!(!err && v["made"] == 2, "{v}");
+        let (err, w) = tool(&mut daw, &mut db, "turn_clips", json!({ "track": v["tracks"][0], "to": "notes" }));
+        assert!(!err && w["made"] == 2, "{w}");
+        assert!(tool(&mut daw, &mut db, "turn_clips", json!({ "track": cut, "to": "notes" })).0, "no audio on it");
+        assert!(tool(&mut daw, &mut db, "turn_clips", json!({ "clips": [999_999], "to": "notes" })).0);
+
         // a freeze and a bounce are done when the call returns, and make sound
         tool(&mut daw, &mut db, "set_automation", json!({ "target": { "kind": "track_volume", "track": "Lead" }, "remove": true }));
         let (err, v) = tool(&mut daw, &mut db, "bounce_track", json!({ "track": "Lead" }));

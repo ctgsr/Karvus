@@ -1447,6 +1447,12 @@ impl Engine {
         Ok(())
     }
 
+    /// No sound card: renders then have the plugins to themselves.
+    #[cfg(test)]
+    pub fn unplug(&mut self) {
+        self._stream = None;
+    }
+
     /// Open the audio device again with the current Settings (after they changed; `App::reopen_audio`
     /// closes the editor's player first, which ASIO needs). The
     /// engine keeps its sample rate: a device that can't run at it is refused, and a new

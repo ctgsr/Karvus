@@ -831,6 +831,34 @@ pub fn bounce_track(c: &mut Ctx, a: &Value) -> Result<Value> {
     new.map(|t| json!({ "track": t })).ok_or_else(|| said(c))
 }
 
+pub fn turn_clips(c: &mut Ctx, a: &Value) -> Result<Value> {
+    use crate::daw::clipnotes::{Sound, Take};
+    let take = match list(a, "clips")? {
+        Some(v) => {
+            let ids = v.iter().map(|v| v.as_u64().filter(|id| c.daw.project.clip(*id).is_some()).ok_or_else(|| anyhow!("{v} is not a clip id"))).collect::<Result<_>>()?;
+            Take::Clips(ids)
+        }
+        None => Take::Track(need_track(c.daw, a, "track")?),
+    };
+    let r = match str_arg(a, "to") {
+        Some("notes") => c.daw.clips_to_notes(&take),
+        Some("clips") => {
+            let sound = match str_arg(a, "path") {
+                Some(_) => {
+                    let path = existing_path(a, "path")?;
+                    let (buf, _) = DawState::load_audio(&path, c.daw.engine.sample_rate()).map_err(|e| anyhow!(e))?;
+                    Some(Sound { buf, name: path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), path: Some(path) })
+                }
+                None => None,
+            };
+            c.daw.notes_to_clips(&take, sound)
+        }
+        _ => bail!("to is notes or clips"),
+    };
+    let r = r.map_err(|e| anyhow!(e))?;
+    Ok(json!({ "tracks": r.tracks, "groups": r.groups, "made": r.made, "left_out": r.lost }))
+}
+
 pub fn render_status(c: &mut Ctx, a: &Value) -> Result<Value> {
     use std::sync::atomic::Ordering;
     if let Some(j) = &c.daw.render {

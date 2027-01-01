@@ -11,6 +11,7 @@ pub mod chorus;
 pub mod chorusbuild;
 pub mod cleanup;
 pub mod clipmove;
+pub mod clipnotes;
 pub mod clipshift;
 pub mod session;
 pub mod edit;

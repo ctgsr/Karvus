@@ -629,6 +629,13 @@ pub fn all() -> &'static [Tool] {
             run: song::bounce_track,
             edits: true,
         },
+        Tool {
+            name: "turn_clips",
+            description: "Turn pitched audio clips into notes of a sampler (to: notes; each clip is a note at the pitch it is set to, other sounds and cuts become sub-samplers), or a sampler's notes into audio clips, each with its own pitch (to: clips; overlapping notes get tracks of their own in a group). Give a track, or clips (ids). The new track goes under the old one with its fader, effects, sends and place in the picture; what was turned is muted. path: a sound or video file for notes that play no sampler (the first note plays it as it is). Answers with the new tracks and what couldn't come along.",
+            schema: || obj(json!({ "track": track_arg(), "clips": { "type": "array", "items": { "type": "integer" } }, "to": { "type": "string", "enum": ["notes", "clips"] }, "path": { "type": "string" } }), &["to"]),
+            run: song::turn_clips,
+            edits: true,
+        },
     ];
     TOOLS
 }

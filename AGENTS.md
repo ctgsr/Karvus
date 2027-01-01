@@ -73,6 +73,7 @@ Tests never touch the user's own folders: `platform::config_base` / `data_base` 
 - what every newer effect must do (`builtin::everyone`: any setting stays in bounds, blocks of any size sound the same, choices differ, latency is told, nothing is allocated while playing; `effect_speed` is an ignored benchmark), the parts they share (`dsp::rt`: `stft`, `split`, `track`, `shift`, `ring`…), values drawn by hand (`ui::daw::draw::tests`), `a_voice_sings_another_tracks_notes`, `learned_noise_is_kept`, `effects_have_a_kind`;
 - effect graphs (`plugins::builtin::graph`: splits add up, branches lined up, macros and modulators, files, `starting_points_sound`; `notes_open_a_graphs_envelope`; `ui::daw::graph::tests` wires by hand; `mcp::tests::graphs_chains_and_clip_moves`), saved chains (`saved_chains_load_anywhere`), the OTT, amp and convolver (`builtin::ott`, `builtin::amp`, `dsp::conv`), clip vibrato and scratch (`daw::clipmove`, `clip_vibrato_and_scratch`);
 - pitch and stretch of clips (`daw::clipshift::tests`: every engine's pitch and length, sound and picture in the song, cuts before and after the render, saving, undo, long recordings, `backwards`; `ui::daw::clipshift::tests`: edges and the panel; a film clip's sound in `bent_time_is_heard`, a shared one in `a_song_and_back`);
+- clips into notes and back (`daw::clipnotes::tests`: renders before and after compared; `turn_clips` in `mcp_reaches_the_rest_of_the_song`);
 - live voices (`dsp::live`: pitch, throat, speed apart from pitch; `live_voices_play_every_key_at_once`), note warp (`notes_are_warped_one_by_one`), sync and wave shapes (`waves_are_synced_to_the_note`, `waves_are_whole`); `live_speed` is an ignored benchmark;
 - the log (`log::tests`: repeats, room, files, nothing private);
 - the order of effects by drag and menu (`effects_move_by_hand`), a clip effect's knobs (`clip_effects_show_their_knobs`);
@@ -235,6 +236,7 @@ src/dsp/elastic.rs     stretch engines: cyclic, hits + tone, multi-resolution, s
 src/dsp/live.rs        voice engines that pitch while they play: `Parts` (a sample taken apart once), `Live` (one voice)
 src/dsp/conv.rs        convolution with a short impulse, no latency (the amp's cabinet)
 src/daw/clipshift.rs   pitch and stretch of an audio clip: `Shift` (what is wanted), engines, background renders (panel: ui/daw/clipshift.rs)
+src/daw/clipnotes.rs   audio clips as a sampler's notes and back: `Take`, `clips_to_notes`, `notes_to_clips` (menus: ui/daw/clipnotes.rs)
 src/daw/clipmove.rs    vibrato and scratch of an audio clip: `ClipMoves`, `Path` (where in its sound it is at a moment)
 src/ui/daw/graph.rs    the Effect Graph's panel (canvas, macros, modulators, Map mode); chains.rs: the saved chains' menu
 src/dsp/loudness.rs    EBU R128 (K-weighting, gated integrated, LRA, true peak): the Loudness meter and render normalisation

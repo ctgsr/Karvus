@@ -4,6 +4,7 @@ pub mod archive;
 pub mod arrange;
 pub mod audition;
 pub mod bin;
+pub mod clipnotes;
 pub mod automation;
 pub mod builtin;
 pub mod devices;
