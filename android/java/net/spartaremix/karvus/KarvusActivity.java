@@ -1,4 +1,4 @@
-package org.karvus.app;
+package net.spartaremix.karvus;
 
 import android.Manifest;
 import android.app.Activity;

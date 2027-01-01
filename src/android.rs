@@ -236,7 +236,7 @@ fn press(key: egui::Key) -> [egui::Event; 2] {
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_org_karvus_app_KarvusActivity_picked<'a>(mut env: EnvUnowned<'a>, _c: JClass<'a>, paths: JString<'a>, error: JString<'a>) {
+extern "system" fn Java_net_spartaremix_karvus_KarvusActivity_picked<'a>(mut env: EnvUnowned<'a>, _c: JClass<'a>, paths: JString<'a>, error: JString<'a>) {
     let (paths, error) = (text(&mut env, &paths), text(&mut env, &error));
     heard(|h| {
         h.picking = false;
@@ -246,7 +246,7 @@ extern "system" fn Java_org_karvus_app_KarvusActivity_picked<'a>(mut env: EnvUno
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_org_karvus_app_KarvusActivity_typed<'a>(mut env: EnvUnowned<'a>, _c: JClass<'a>, new: JString<'a>, deleted: i32) {
+extern "system" fn Java_net_spartaremix_karvus_KarvusActivity_typed<'a>(mut env: EnvUnowned<'a>, _c: JClass<'a>, new: JString<'a>, deleted: i32) {
     let new = text(&mut env, &new);
     heard(|h| {
         for _ in 0..deleted.clamp(0, 1000) {
@@ -259,22 +259,22 @@ extern "system" fn Java_org_karvus_app_KarvusActivity_typed<'a>(mut env: EnvUnow
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_org_karvus_app_KarvusActivity_key<'a>(_env: EnvUnowned<'a>, _c: JClass<'a>, which: i32) {
+extern "system" fn Java_net_spartaremix_karvus_KarvusActivity_key<'a>(_env: EnvUnowned<'a>, _c: JClass<'a>, which: i32) {
     heard(|h| if which == 0 { h.events.extend(press(egui::Key::Enter)) } else { h.put_away = true });
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_org_karvus_app_KarvusActivity_insets<'a>(_env: EnvUnowned<'a>, _c: JClass<'a>, l: i32, t: i32, r: i32, b: i32) {
+extern "system" fn Java_net_spartaremix_karvus_KarvusActivity_insets<'a>(_env: EnvUnowned<'a>, _c: JClass<'a>, l: i32, t: i32, r: i32, b: i32) {
     heard(|h| h.insets = Some([l, t, r, b]));
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_org_karvus_app_KarvusActivity_tilted<'a>(_env: EnvUnowned<'a>, _c: JClass<'a>, on: i32) {
+extern "system" fn Java_net_spartaremix_karvus_KarvusActivity_tilted<'a>(_env: EnvUnowned<'a>, _c: JClass<'a>, on: i32) {
     heard(|h| h.tilted = on != 0);
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_org_karvus_app_KarvusActivity_storage<'a>(mut env: EnvUnowned<'a>, _c: JClass<'a>, allowed: i32, folders: JString<'a>) {
+extern "system" fn Java_net_spartaremix_karvus_KarvusActivity_storage<'a>(mut env: EnvUnowned<'a>, _c: JClass<'a>, allowed: i32, folders: JString<'a>) {
     let folders = text(&mut env, &folders);
     heard(|h| {
         h.allowed = allowed != 0;
@@ -283,6 +283,6 @@ extern "system" fn Java_org_karvus_app_KarvusActivity_storage<'a>(mut env: EnvUn
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_org_karvus_app_KarvusActivity_leaving<'a>(_env: EnvUnowned<'a>, _c: JClass<'a>) {
+extern "system" fn Java_net_spartaremix_karvus_KarvusActivity_leaving<'a>(_env: EnvUnowned<'a>, _c: JClass<'a>) {
     heard(|h| h.leaving = true);
 }
