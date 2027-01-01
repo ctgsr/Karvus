@@ -732,8 +732,9 @@ impl Source {
         let (vf, codec): (_, &[&str]) = if self.see_through() {
             // (scaled with its colours weighed by how solid they are: no rim of what can't be seen)
             let vf = format!("format=gbrap16le,premultiply=inplace=1,{scale},unpremultiply=inplace=1");
-            if info.grouped {
-                // (one picture, which `fps` would leave out: it isn't told how long it lasts)
+            if info.grouped || (info.duration <= 0.0 && info.fps > 1000.0) {
+                // (one picture, which `fps` would leave out: it isn't told how long it lasts. An icon
+                // has no rate either: what is given as one is how finely its time is counted)
                 (vf, &["-frames:v", "1", "-c:v", "png", "-pix_fmt", "rgba"])
             } else {
                 (format!("fps={fps},{vf}"), &["-c:v", "png", "-pix_fmt", "rgba"])
@@ -1152,12 +1153,12 @@ mod tests {
         let halves = "color=red:s=64x64:d=1:r=1,format=rgba,drawbox=x=32:w=32:h=64:color=blue:t=fill";
         // (a red disc on nothing)
         let disc = "color=red:s=64x64:d=1:r=1,format=rgba,geq=r=255:g=0:b=0:a='255*lt(hypot(X-32,Y-32),20)'";
-        let make = |src: &str, p: &Path| Command::new(crate::video::tool("ffmpeg")).args(["-v", "error", "-y", "-f", "lavfi", "-i", src, "-frames:v", "1"]).arg(p).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        let make = |src: &str, more: &[&str], p: &Path| Command::new(crate::video::tool("ffmpeg")).args(["-v", "error", "-y", "-f", "lavfi", "-i", src, "-frames:v", "1"]).args(more).arg(p).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
         let mut made = Vec::new();
         for ext in crate::video::IMAGE_EXT {
             // (also with an ending in capitals, as cameras write it)
             let p = dir.join(format!("halves.{}", ext.to_uppercase()));
-            if !make(halves, &p) {
+            if !make(halves, &[], &p) {
                 eprintln!("{ext}: not made, skipped");
                 continue;
             }
@@ -1174,8 +1175,12 @@ mod tests {
                 let p = dir.join(format!("disc.{ext}"));
                 // (a GIF needs a palette with a see-through colour)
                 let src = if ext == "gif" { format!("{disc},split[a][b];[a]palettegen[p];[b][p]paletteuse") } else { disc.to_string() };
-                assert!(make(&src, &p), "{ext}");
-                let i = decoded(&p, 32).frame_at(0.0).unwrap();
+                // (by itself ffmpeg makes an animation of a WebP, which older ones can't read)
+                let more: &[&str] = if ext == "webp" { &["-c:v", "libwebp"] } else { &[] };
+                assert!(make(&src, more, &p), "{ext}");
+                let s = decoded(&p, 32);
+                assert_eq!(s.error(), None, "{ext}: see-through");
+                let i = s.frame_at(0.0).unwrap_or_else(|| panic!("{ext}: no see-through picture"));
                 assert_eq!(at(&i, 0.05, 0.05)[3], 0, "{ext}: the corner is see-through");
                 assert!(near(at(&i, 0.5, 0.5), RED), "{ext}");
                 // no dark rim where the edge was scaled
