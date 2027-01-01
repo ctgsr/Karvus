@@ -186,6 +186,7 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Volume envelope with hold; a pitch envelope (drops, scoops, rises) and a filter envelope.
 - Unison: up to 8 copies of each note, detuned and spread. Drive. A little random pitch, start, volume and pan for each note, the same in every render.
 - Presets: ready-made sounds and your own. The sample, its root and region stay.
+- A keyboard to try the sound on, with the root and the rendered keys marked. On a phone its keys are as wide as a finger, always in view, with buttons for the other octaves.
 - Keys are rendered in the background, many at once on all but two of the processor's cores, and cached, with an optional resampled preview while they render. A key you play goes first, the two octaves around the root of the selected track's sampler are made ahead of time, and going back to earlier settings (undo, trying engines) brings their renders back at once. Song renders wait for every key.
 - Root note from pitch detection, read from the WAV `smpl` chunk, or set by hand: right-click a key on the keyboard, step, drag, or type it (`C#5`, `A4 -20`, `440 Hz`).
 - Optional flatten (autotune) of the sample before mapping, with the pitch shifter or one of the WORLD vocoder engines (hard, soft, vocal tract, harmonic + noise) with formant shift and breathiness.

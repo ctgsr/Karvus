@@ -355,7 +355,7 @@ pub(super) fn panel(app: &mut App, ui: &mut Ui, tid: u64, sid: u64) {
     let held: Vec<u8> = app.daw.held_live.iter().filter(|h| h.0 == tid).map(|h| h.1).collect();
     let (act, changed) = {
         let Some(main) = app.daw.project.track_mut(tid).and_then(|t| t.instruments.iter_mut().find(|x| x.id == sid)).and_then(|x| x.sampler_mut()) else { return };
-        body(ui, main, col, conv, sid, &held, &mut df)
+        body(ui, main, col, conv, sid, &held, &mut df, crate::ui::phone::on())
     };
     if changed {
         app.daw.snap_dirty = true;
@@ -420,7 +420,7 @@ impl Layout {
 
 /// The whole panel. Returns what to do with sub-samplers, and whether a setting changed.
 #[allow(clippy::too_many_arguments)]
-fn body(ui: &mut Ui, main: &mut Sampler, col: Color32, conv: OctaveConvention, sid: u64, held: &[u8], df: &mut Deferred) -> (SubAct, bool) {
+fn body(ui: &mut Ui, main: &mut Sampler, col: Color32, conv: OctaveConvention, sid: u64, held: &[u8], df: &mut Deferred, phone: bool) -> (SubAct, bool) {
     let layout = Layout::of(ui.available_size());
     main.sel_sub = main.sel_sub.min(main.subs.len());
     let n_subs = main.subs.len();
@@ -434,7 +434,7 @@ fn body(ui: &mut Ui, main: &mut Sampler, col: Color32, conv: OctaveConvention, s
     }
     let wave_id = egui::Id::NULL.with(("sampler_wave", sid, sub));
     if layout == Layout::Narrow {
-        narrow(ui, s, col, conv, sid, wave_id, held, df);
+        narrow(ui, s, col, conv, sid, wave_id, held, df, phone);
     } else {
         wide(ui, s, col, conv, sid, wave_id, held, df, layout == Layout::Full);
     }
@@ -442,18 +442,25 @@ fn body(ui: &mut Ui, main: &mut Sampler, col: Color32, conv: OctaveConvention, s
 }
 
 #[allow(clippy::too_many_arguments)]
-fn narrow(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention, sid: u64, wave_id: egui::Id, held: &[u8], df: &mut Deferred) {
+fn narrow(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention, sid: u64, wave_id: egui::Id, held: &[u8], df: &mut Deferred, phone: bool) {
     const ROWS: [usize; 8] = [PITCH_ROW, OUTPUT, STRETCH_ROW, LOOP_ROW, FILTER, ENVELOPE, NOTES, PLAY];
     ui.spacing_mut().item_spacing.y = 4.0;
     let avail = ui.available_height();
-    let key_h = if avail < 330.0 { 26.0 } else { 40.0 };
+    let key_h = if phone {
+        (avail * 0.2).clamp(60.0, 110.0)
+    } else if avail < 330.0 {
+        26.0
+    } else {
+        40.0
+    };
     let id = egui::Id::NULL.with(("sampler_rows", sid));
     let rows_h: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(150.0);
     // what is left for the waveform and the tabs
     let rest = avail - rows_h - key_h - 12.0;
     if rest < 84.0 {
-        // hardly any: all of it scrolls
-        egui::ScrollArea::vertical().id_salt(("sampler_all", sid)).auto_shrink([false, false]).show(ui, |ui| {
+        // hardly any: all of it scrolls (on a phone the keys stay, as fingers on them play)
+        let h = if phone { (avail - key_h - 8.0).max(60.0) } else { f32::INFINITY };
+        egui::ScrollArea::vertical().id_salt(("sampler_all", sid)).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
             let r = rows(ui, &ROWS, s, conv, df);
             remember(ui, id, rows_h, r);
             let page = page_bar(ui, &s.settings, &Page::NARROW);
@@ -464,8 +471,13 @@ fn narrow(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention, si
             } else {
                 columns(ui, cards_of(page, df), |ui, c| draw_card(ui, c, s, conv, sid, df));
             }
-            keys(ui, s, held, conv, key_h, df);
+            if !phone {
+                keys(ui, s, held, conv, key_h, df);
+            }
         });
+        if phone {
+            finger_keys(ui, s, held, conv, sid, key_h, df);
+        }
         return;
     }
     if rest > 330.0 {
@@ -482,7 +494,11 @@ fn narrow(ui: &mut Ui, s: &mut Sampler, col: Color32, conv: OctaveConvention, si
     }
     let r = rows(ui, &ROWS, s, conv, df);
     remember(ui, id, rows_h, r);
-    keys(ui, s, held, conv, key_h, df);
+    if phone {
+        finger_keys(ui, s, held, conv, sid, key_h, df);
+    } else {
+        keys(ui, s, held, conv, key_h, df);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -608,9 +624,55 @@ fn remember(ui: &Ui, id: egui::Id, was: f32, now: f32) {
 
 fn keys(ui: &mut Ui, s: &mut Sampler, held: &[u8], conv: OctaveConvention, h: f32, df: &mut Deferred) {
     let cached = s.rt.as_ref().map(|r| r.cached_keys()).unwrap_or_default();
-    if let Some(k) = key_strip(ui, &mut s.settings, &cached, held, conv, h) {
+    if let Some(k) = key_strip(ui, &mut s.settings, &cached, held, conv, h, (24, 108)) {
         df.audition = Some(k);
     }
+}
+
+/// How wide a white key is for a finger, about.
+const FINGER_W: f32 = 40.0;
+
+/// The keys of a phone: as many as fingers can hit, from the root's octave at first, and
+/// buttons for the other octaves beside them.
+fn finger_keys(ui: &mut Ui, s: &mut Sampler, held: &[u8], conv: OctaveConvention, sid: u64, h: f32, df: &mut Deferred) {
+    const SIDE: f32 = 36.0;
+    let id = finger_id(sid);
+    let root = (s.settings.root.round() as i32).clamp(0, 127);
+    let n = ((ui.available_width() - 2.0 * SIDE) / FINGER_W).round().max(7.0) as usize;
+    let whites = |low: i32| (low..128).filter(|k| !matches!(k % 12, 1 | 3 | 6 | 8 | 10));
+    // (always from a C, and never fewer than fit)
+    let most = (0..=10).rev().map(|o| o * 12).find(|l| whites(*l).count() >= n).unwrap_or(0);
+    let last = |low: i32| whites(low).take(n).last().unwrap_or(127);
+    let (mut low, was): (i32, i32) = ui.data(|d| d.get_temp(id)).unwrap_or((root / 12 * 12, root));
+    if root != was && !(low..=last(low)).contains(&root) {
+        low = root / 12 * 12;
+    }
+    low = low.min(most);
+    let cached = s.rt.as_ref().map(|r| r.cached_keys()).unwrap_or_default();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let side = vec2(SIDE - 3.0, h);
+        let shown = low;
+        if ui.add_enabled(shown > 0, egui::Button::new("Oct\n-").min_size(side)).hint("An octave down").clicked() {
+            low -= 12;
+        }
+        ui.scope(|ui| {
+            ui.set_max_width(ui.available_width() - SIDE);
+            let range = (shown, last(shown));
+            crate::ui::touch::instant(egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), h)));
+            if let Some(k) = key_strip(ui, &mut s.settings, &cached, held, conv, h, range) {
+                df.audition = Some(k);
+            }
+        });
+        if ui.add_enabled(shown < most, egui::Button::new("Oct\n+").min_size(side)).hint("An octave up").clicked() {
+            low += 12;
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, (low, root)));
+}
+
+fn finger_id(sid: u64) -> egui::Id {
+    egui::Id::NULL.with(("sampler_finger_keys", sid))
 }
 
 // ------------------------------------------------------------------ the groups in view
@@ -2236,13 +2298,12 @@ pub(super) fn scratch_module(ui: &mut Ui, sc: &mut voicemod::Scratch, sid: u64, 
     });
 }
 
-/// Keyboard strip: root highlighted, rendered keys marked, click/drag to audition, right-click
+/// Keyboard strip from the first to the last key of `range` (both white): root highlighted, rendered keys marked, click/drag to audition, right-click
 /// (or drag) to set the root.
-fn key_strip(ui: &mut Ui, st: &mut SamplerSettings, cached: &[u8], held: &[u8], conv: OctaveConvention, h: f32) -> Option<u8> {
+fn key_strip(ui: &mut Ui, st: &mut SamplerSettings, cached: &[u8], held: &[u8], conv: OctaveConvention, h: f32, range: (i32, i32)) -> Option<u8> {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click_and_drag());
     let p = ui.painter_at(r);
-    let lo = 24i32;
-    let hi = 108i32;
+    let (lo, hi) = range;
     let is_black = |k: i32| matches!(k.rem_euclid(12), 1 | 3 | 6 | 8 | 10);
     let whites: Vec<i32> = (lo..=hi).filter(|k| !is_black(*k)).collect();
     let ww = r.width() / whites.len() as f32;
@@ -2276,7 +2337,7 @@ fn key_strip(ui: &mut Ui, st: &mut SamplerSettings, cached: &[u8], held: &[u8], 
                 p.circle_filled(pos2(kr.center().x, kr.bottom() - 5.0), 2.5, pal::good());
             }
             if pass == 0 && k % 12 == 0 {
-                p.text(pos2(kr.center().x, kr.bottom() - 12.0), egui::Align2::CENTER_CENTER, conv.midi_to_name(k), fid(9.0), pal::key_text());
+                p.text(pos2(kr.center().x, kr.bottom() - 12.0), egui::Align2::CENTER_CENTER, conv.midi_to_name(k), fid(if ww > 24.0 { 11.0 } else { 9.0 }), pal::key_text());
             }
             if let Some(pp) = ptr {
                 if kr.contains(pp) {
@@ -2416,14 +2477,20 @@ mod tests {
         labels: Vec<(String, Rect)>,
         /// The widest anything was drawn.
         right: f32,
+        phone: bool,
+        /// The key being played.
+        plays: Option<u8>,
     }
 
     impl Bench {
         fn new(size: egui::Vec2) -> Self {
+            Self::on(size, false)
+        }
+        fn on(size: egui::Vec2, phone: bool) -> Self {
             // a 100 Hz wave, 2 s
             let x: Vec<f32> = (0..88200).map(|i| (i as f32 * std::f32::consts::TAU * 100.0 / 44100.0).sin() * 0.8).collect();
             let s = Sampler { sample: Some(Arc::new(crate::audio::AudioBuf { channels: vec![x], sample_rate: 44100 })), sample_name: "wave".into(), ..Default::default() };
-            let mut b = Bench { ctx: egui::Context::default(), s, t: 0.0, size, mods: Default::default(), labels: Vec::new(), right: 0.0 };
+            let mut b = Bench { ctx: egui::Context::default(), s, t: 0.0, size, mods: Default::default(), labels: Vec::new(), right: 0.0, phone, plays: None };
             b.frame(vec![]);
             b.frame(vec![]);
             b
@@ -2432,9 +2499,12 @@ mod tests {
             self.t += 1.0 / 60.0;
             let input = RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.size)), time: Some(self.t), events, ..Default::default() };
             let s = &mut self.s;
+            let (phone, mut df) = (self.phone, Deferred::default());
             let out = self.ctx.clone().run_ui(input, |ui| {
-                body(ui, s, pal::accent(), OctaveConvention::FlStudio, 1, &[], &mut Deferred::default());
+                df = Deferred::default();
+                body(ui, s, pal::accent(), OctaveConvention::FlStudio, 1, &[], &mut df, phone);
             });
+            self.plays = df.audition;
             self.labels.clear();
             self.right = 0.0;
             for cs in &out.shapes {
@@ -2481,6 +2551,53 @@ mod tests {
         }
         fn view(&self) -> View {
             self.ctx.data(|d| d.get_temp(egui::Id::NULL.with(("sampler_wave", 1u64, 0usize)))).unwrap()
+        }
+    }
+
+    /// On a phone the keys are wide enough for a finger and in view in any size, around the
+    /// root, with the other octaves a tap away.
+    #[test]
+    fn keys_for_fingers() {
+        for size in [vec2(412.0, 700.0), vec2(360.0, 480.0), vec2(502.0, 500.0), vec2(860.0, 300.0)] {
+            let mut b = Bench::on(size, true);
+            b.s.settings.root = 62.0;
+            b.frame(vec![]);
+            b.frame(vec![]);
+            let c5 = |b: &Bench, n: &str| b.labels.iter().filter(|l| l.0 == n).map(|l| l.1.center()).max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+            let at = c5(&b, "C5");
+            assert!(at.y < size.y && at.y > size.y - 40.0, "{size:?}: {at:?}");
+            let mut press = |p: egui::Pos2| {
+                b.frame(vec![Event::PointerMoved(p)]);
+                b.button(p, true);
+                let k = b.plays;
+                b.button(p, false);
+                b.frame(vec![]);
+                k
+            };
+            // the white keys next to it are a finger's width away, the black one is above
+            assert_eq!(press(at), Some(60), "{size:?}");
+            assert_eq!(press(at + vec2(FINGER_W, 0.0)), Some(62), "{size:?}");
+            assert_eq!(press(at + vec2(FINGER_W * 0.5, -40.0)), Some(61), "{size:?}");
+            // up an octave and two down
+            let (down, up) = (b.find("Oct\n-"), b.find("Oct\n+"));
+            assert!(up.x < size.x && down.x > 0.0);
+            b.click(up);
+            assert!(b.labels.iter().any(|l| l.0 == "C6"));
+            b.click(down);
+            b.click(down);
+            b.frame(vec![]);
+            let at = c5(&b, "C4");
+            b.button(at, true);
+            assert_eq!(b.plays, Some(48), "{size:?}");
+            b.button(at, false);
+            // a root out of sight brings its octave, and the ends of the keyboard are safe
+            for root in [100.0, 127.0, 0.0] {
+                b.s.settings.root = root;
+                b.frame(vec![]);
+                b.frame(vec![]);
+                let (low, _): (i32, i32) = b.ctx.data(|d| d.get_temp(finger_id(1))).unwrap();
+                assert!(low >= 0 && low as f64 <= root, "{size:?} {root}: {low}");
+            }
         }
     }
 
