@@ -1076,7 +1076,7 @@ fn clip_rows(d: &mut DawState, ui: &mut Ui, sid: u64) {
         out = ui.small_button("Take out").hint("Take it out of the picture").clicked();
     });
     ui.horizontal_wrapped(|ui| {
-        let all: Vec<u32> = (0..=8.max(s.voice)).collect();
+        let all = voices(s.voice);
         ui.push_id("voice", |ui| {
             ui.scope(|ui| {
                 ui.spacing_mut().combo_width = 80.0;
@@ -1121,6 +1121,12 @@ fn clip_rows(d: &mut DawState, ui: &mut Ui, sid: u64) {
         (_, _, true) => remove(d),
         _ => {}
     }
+}
+
+/// The voices to choose from, with the one there is now. (That one comes out of the file, and can
+/// be any number.)
+fn voices(now: u32) -> Vec<u32> {
+    (0..=8).chain((now > 8).then_some(now)).collect()
 }
 
 fn voice_name(v: u32) -> &'static str {
@@ -1417,6 +1423,12 @@ mod tests {
     }
 
     /// Dragging a scene in its row moves it; cues keep pointing at the same scene.
+    #[test]
+    fn wild_voices_make_no_long_list() {
+        assert_eq!(voices(3).len(), 9);
+        assert_eq!(voices(u32::MAX), [0, 1, 2, 3, 4, 5, 6, 7, 8, u32::MAX]);
+    }
+
     #[test]
     fn scenes_drag_to_reorder() {
         let mut p = Page::new();

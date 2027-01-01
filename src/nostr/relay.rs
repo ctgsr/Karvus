@@ -3,7 +3,7 @@
 use super::{check_relay, crypt, now, tls, Event, Keys};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -16,13 +16,57 @@ type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
 /// Largest message taken from a relay.
 const MAX_MESSAGE: usize = 1 << 20;
 
+/// An address out on the net: not this computer's, nor one in its own network.
+fn is_outside(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            let [x, y, z, _] = a.octets();
+            !(a.is_private()
+                || a.is_loopback()
+                || a.is_link_local()
+                || a.is_documentation()
+                || x == 0
+                || x >= 224
+                || (x == 100 && y & 0xc0 == 64)
+                || (x == 192 && y == 0 && z == 0)
+                || (x == 198 && y & 0xfe == 18))
+        }
+        IpAddr::V6(a) => {
+            let s = a.segments();
+            let v4 = |hi: u16, lo: u16| is_outside(IpAddr::V4(Ipv4Addr::from((hi as u32) << 16 | lo as u32)));
+            match s {
+                // ones that stand for an IPv4 address: written in IPv6, NAT64, 6to4
+                [0, 0, 0, 0, 0, 0xffff, hi, lo] | [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] => v4(hi, lo),
+                [0x2002, hi, lo, ..] => v4(hi, lo),
+                // (Teredo, examples)
+                [0x2001, 0 | 0xdb8, ..] => false,
+                _ => s[0] & 0xe000 == 0x2000,
+            }
+        }
+    }
+}
+
+/// May this relay be in one's own network? Only one from Settings; `ws://` is always this computer
+/// (`check_relay`) and never taken from others. A name that someone else wrote can lead anywhere.
+fn may_be_near(relay: &str, own: &[String]) -> bool {
+    let bare = |r: &str| r.trim().trim_end_matches('/').to_string();
+    relay.starts_with("ws://") || own.iter().any(|o| bare(o) == bare(relay))
+}
+
 pub(super) fn connect(relay: &str, patience: Duration) -> Result<Ws> {
     check_relay(relay)?;
     let req = relay.into_client_request().map_err(|e| anyhow!("{relay}: {e}"))?;
     let u = req.uri();
     let host = u.host().unwrap_or("").trim_matches(|c| c == '[' || c == ']').to_string();
     let port = u.port_u16().unwrap_or(if u.scheme_str() == Some("wss") { 443 } else { 80 });
-    let addrs: Vec<_> = (host.as_str(), port).to_socket_addrs().with_context(|| format!("{relay}: can't find the server"))?.collect();
+    let mut addrs: Vec<_> = (host.as_str(), port).to_socket_addrs().with_context(|| format!("{relay}: can't find the server"))?.collect();
+    // (the very addresses that are connected to below, so the name can't change its mind in between)
+    if !may_be_near(relay, &crate::settings::get().nostr.relays) {
+        addrs.retain(|a| is_outside(a.ip()));
+        if addrs.is_empty() {
+            bail!("{relay}: it is in a private network, and not one of your relays in Settings");
+        }
+    }
     let stream = addrs.iter().find_map(|a| TcpStream::connect_timeout(a, Duration::from_secs(10)).ok()).ok_or_else(|| anyhow!("{relay}: can't connect"))?;
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     stream.set_write_timeout(Some(Duration::from_secs(15)))?;
@@ -262,6 +306,22 @@ fn listen(relay: &str, keys: &Keys, tx: &Sender<Event>, stop: &AtomicBool, up: &
 pub(crate) mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    /// Names of others that lead into one's own network are left alone.
+    #[test]
+    fn relays_near_by_only_if_ones_own() {
+        for no in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "198.18.0.1", "224.0.0.1", "255.255.255.255", "::", "::1", "fe80::1", "fd00::1", "ff02::1", "::ffff:192.168.1.1", "::127.0.0.1", "64:ff9b::a00:1", "2002:c0a8:101::1"] {
+            assert!(!is_outside(no.parse().unwrap()), "{no}");
+        }
+        for ok in ["1.1.1.1", "100.128.0.1", "172.32.0.1", "2606:4700::1111", "::ffff:1.1.1.1", "64:ff9b::101:101"] {
+            assert!(is_outside(ok.parse().unwrap()), "{ok}");
+        }
+        let own = ["wss://nas.lan/".to_string()];
+        assert!(may_be_near("wss://nas.lan", &own) && !may_be_near("wss://nas.lan.evil.com", &own));
+        // (refused before anything is sent: nothing listens there either way)
+        let e = connect("wss://127.0.0.1:9", Duration::from_secs(1)).unwrap_err().to_string();
+        assert!(e.contains("private network"), "{e}");
+    }
 
     /// A relay on this computer that keeps wraps, and gives them only to whom they're for.
     pub fn local_relay() -> String {
