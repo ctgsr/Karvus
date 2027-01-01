@@ -8,6 +8,7 @@
 //! sent.
 
 pub mod crypt;
+pub mod person;
 pub mod profile;
 pub mod relay;
 
@@ -63,7 +64,8 @@ fn bech32_encode(hrp: &str, data: &[u8]) -> String {
 
 fn bech32_decode(want: &str, s: &str) -> Result<Vec<u8>> {
     let (hrp, data) = bech32::decode(s.trim()).map_err(|e| anyhow!("not a valid {want}: {e}"))?;
-    if hrp.as_str() != want {
+    // (all in capitals is fine, for QR codes)
+    if !hrp.as_str().eq_ignore_ascii_case(want) {
         bail!("expected {want}…, got {}…", hrp.as_str());
     }
     Ok(data)
@@ -123,13 +125,6 @@ impl Keys {
 /// Hex public key -> `npub1…`.
 pub fn npub_of(hex: &str) -> String {
     bech32_encode("npub", &unhex(hex).unwrap_or_default())
-}
-
-/// `npub1…` -> hex public key (checked).
-pub fn npub_to_hex(npub: &str) -> Result<String> {
-    let b = bech32_decode("npub", npub)?;
-    VerifyingKey::from_slice(&b).map_err(|_| anyhow!("not a valid public key"))?;
-    Ok(hex(&b))
 }
 
 /// A signed event (NIP-01).
@@ -601,7 +596,7 @@ mod tests {
         assert_eq!(k.nsec(), "nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5");
         let k2 = Keys::from_secret("67dea2ed018072d675f5415ecfaed7d2597555e202d85b3d65ea4e58d2d92ffa").unwrap();
         assert_eq!(k.pubkey(), k2.pubkey());
-        assert_eq!(npub_to_hex("npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg").unwrap(), "7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e");
+        assert_eq!(person::read("npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg").unwrap().key, "7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e");
         assert!(Keys::from_secret("npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg").is_err());
         assert!(Keys::from_secret("xyz").is_err());
     }

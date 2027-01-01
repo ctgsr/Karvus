@@ -61,7 +61,7 @@ pub fn dialog(app: &mut App, ui: &mut Ui) {
     let Some(act) = window(r, ui) else { return };
     let home = r.source.project().and_then(|p| p.parent()).filter(|p| p.is_dir()).map(|p| p.to_path_buf());
     let picker = |title: &str| {
-        let d = rfd::FileDialog::new().set_title(title);
+        let d = crate::ui::dialog::FileDialog::new().set_title(title);
         match &home {
             Some(h) => d.set_directory(h),
             None => d,
@@ -74,15 +74,20 @@ pub fn dialog(app: &mut App, ui: &mut Ui) {
             if let Some((_, ext)) = name.rsplit_once('.') {
                 d = d.add_filter(format!(".{ext} files"), &[ext, &ext.to_lowercase(), &ext.to_uppercase()]);
             }
-            if let Some(p) = d.add_filter("All files", &["*"]).pick_file() {
-                r.locate(i, p);
-            }
+            // (the window stays open behind the dialog, so the list is the same one)
+            d.add_filter("All files", &["*"]).file_then(move |app, p| {
+                if let Some(r) = app.relink.as_mut().filter(|r| r.items.get(i).is_some_and(|m| m.name() == name)) {
+                    r.locate(i, p);
+                }
+            });
         }
         Act::Clear(i) => r.items[i].new = None,
         Act::Search => {
-            if let Some(d) = picker("Folder to look for the missing files in").pick_folder() {
-                r.look_in(&d);
-            }
+            picker("Folder to look for the missing files in").folder_then(|app, d| {
+                if let Some(r) = &mut app.relink {
+                    r.look_in(&d);
+                }
+            });
         }
         Act::Stop => r.search = None,
         Act::Open if r.ask_more() => r.note = "The files that were found use more that are missing.".into(),

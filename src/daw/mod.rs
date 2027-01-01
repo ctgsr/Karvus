@@ -114,6 +114,20 @@ impl Win {
     }
 }
 
+/// A page of the phone layout (ui/phone.rs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Page {
+    #[default]
+    Song,
+    /// The inspector.
+    Track,
+    /// The browser.
+    Files,
+    /// Keys and pads to play on.
+    Keys,
+    Win(Win),
+}
+
 pub const WIN_COUNT: usize = 12;
 
 /// Where the panels are. A panel is either a floating window or a tab of the dock (the panel
@@ -121,6 +135,8 @@ pub const WIN_COUNT: usize = 12;
 /// while `dock_open`. The one used last gets the keyboard (`focus`), and `raise` brings a
 /// floating window to the front on the next frame.
 pub struct Windows {
+    /// In the phone layout: the one thing on screen (the fields below then wait).
+    pub page: Option<Page>,
     pub open: [bool; WIN_COUNT],
     pub docked: [bool; WIN_COUNT],
     pub tab: Win,
@@ -139,7 +155,7 @@ impl Windows {
     pub const DEFAULT_DOCKED: [Win; 7] = [Win::Devices, Win::Session, Win::PianoRoll, Win::Instrument, Win::Mixer, Win::Automation, Win::Video];
 
     pub fn new() -> Self {
-        let mut w = Self { open: [false; WIN_COUNT], docked: [false; WIN_COUNT], tab: Win::Devices, dock_open: true, dock_max: false, focus: Win::Devices, raise: None, order: Win::ALL.to_vec(), edge: Default::default() };
+        let mut w = Self { page: None, open: [false; WIN_COUNT], docked: [false; WIN_COUNT], tab: Win::Devices, dock_open: true, dock_max: false, focus: Win::Devices, raise: None, order: Win::ALL.to_vec(), edge: Default::default() };
         for d in Self::DEFAULT_DOCKED {
             w.docked[d as usize] = true;
         }
@@ -159,6 +175,9 @@ impl Windows {
 
     /// Whether a panel is on screen: its window is open, or it is the dock's tab.
     pub fn is_open(&self, w: Win) -> bool {
+        if let Some(p) = self.page {
+            return p == Page::Win(w);
+        }
         if self.is_docked(w) {
             self.dock_open && self.tab == w
         } else {
@@ -169,6 +188,11 @@ impl Windows {
     /// Show a panel and give it the keyboard: open its window and bring it to the front, or
     /// open the dock on its tab.
     pub fn show(&mut self, w: Win) {
+        self.focus = w;
+        if let Some(p) = &mut self.page {
+            *p = Page::Win(w);
+            return;
+        }
         if self.is_docked(w) {
             self.dock_open = true;
             self.tab = w;
@@ -176,10 +200,15 @@ impl Windows {
             self.open[w as usize] = true;
             self.raise = Some(w);
         }
-        self.focus = w;
     }
 
     pub fn hide(&mut self, w: Win) {
+        if let Some(p) = &mut self.page {
+            if *p == Page::Win(w) {
+                *p = Page::Song;
+            }
+            return;
+        }
         if self.is_docked(w) {
             if self.tab == w {
                 self.dock_open = false;
@@ -1124,6 +1153,14 @@ impl DawState {
         }
         if let Some(p) = self.recovered.take() {
             file::remove_autosave(&p);
+        }
+    }
+
+    /// Let the next `tick_autosave` save, however short ago the last time was.
+    #[cfg(target_os = "android")]
+    pub fn autosave_soon(&mut self) {
+        if let Some(a) = &mut self.autosave {
+            a.last_time = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(86_400)).unwrap_or(a.last_time);
         }
     }
 

@@ -75,15 +75,14 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                 }
             });
             if ui.button("Export every hit as WAV…").clicked() {
-                export_slices(app);
+                crate::ui::dialog::FileDialog::new().folder_then(export_slices);
             }
         }
     });
     super::kit_ui::panel(app, ui);
 }
 
-fn export_slices(app: &mut App) {
-    let Some(dir) = rfd::FileDialog::new().pick_folder() else { return };
+fn export_slices(app: &mut App, dir: std::path::PathBuf) {
     let stem = app.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or("slice".into());
     let mut n = 0;
     let ons = app.drums.onsets.clone();

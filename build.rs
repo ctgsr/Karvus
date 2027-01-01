@@ -16,7 +16,7 @@ fn main() {
     let paths = std::env::var("KARVUS_RPATH").or_else(|_| std::env::var("LD_LIBRARY_PATH")).unwrap_or_default();
     let dirs: Vec<&str> = if linux { paths.split(':').filter(|p| p.starts_with("/nix/store/")).collect() } else { Vec::new() };
     // also exported to the program: plugins with their own RUNPATH ignore our RPATH when
-    // they dlopen() X11 helpers, so main() puts these on LD_LIBRARY_PATH (see main.rs)
+    // they dlopen() X11 helpers, so main() puts these on LD_LIBRARY_PATH (see lib.rs)
     println!("cargo:rustc-env=KARVUS_LIB_DIRS={}", dirs.join(":"));
     if !dirs.is_empty() {
         println!("cargo:rustc-link-arg-bins=-Wl,--disable-new-dtags,-rpath,{}", dirs.join(":"));
@@ -43,7 +43,8 @@ fn ysfx() {
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     let x64 = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64");
-    let (windows, gfx) = (os == "windows", os != "macos");
+    // (Android has no window system SWELL could use)
+    let (windows, gfx) = (os == "windows", os != "macos" && os != "android");
     if gfx {
         println!("cargo:rustc-cfg=jsfx_gfx");
     }
@@ -169,7 +170,7 @@ fn bungee() {
 }
 
 /// Builds the MuScriptor helper (tools/muscriptor, CMake) for audio to MIDI and links it
-/// into karvus (`cfg(muscriptor)`; main.rs runs it for `--muscriptor-helper`). It's
+/// into karvus (`cfg(muscriptor)`; lib.rs runs it for `--muscriptor-helper`). It's
 /// optional: when it can't be built (no CMake or C++23 compiler, no network for the
 /// sources), Karvus builds without it and the cargo warning says why. Cross-compiling works
 /// for Windows from Linux with MinGW (CPU only: MinGW can't delay-load vulkan-1.dll).
@@ -374,10 +375,22 @@ fn cxx_runtime() {
     match (var("CARGO_CFG_TARGET_ENV").as_deref(), var("CARGO_CFG_TARGET_OS").as_deref()) {
         (Some("msvc"), _) => {}
         (_, Some("macos")) => println!("cargo:rustc-link-lib=c++"),
+        // (static: one library to load, no libc++_shared.so beside it)
+        (_, Some("android")) => {
+            println!("cargo:rustc-link-lib=static=c++_static");
+            println!("cargo:rustc-link-lib=static=c++abi");
+            // the compiler's own functions (JSFX needs __clear_cache), which rustc leaves out
+            let cc = var(&format!("CC_{}", target.replace('-', "_"))).unwrap_or_else(|| "clang".into());
+            let lib = Command::new(&cc).arg("--print-libgcc-file-name").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+            if let (Some(dir), Some(file)) = (std::path::Path::new(&lib).parent(), std::path::Path::new(&lib).file_name()) {
+                println!("cargo:rustc-link-search=native={}", dir.display());
+                println!("cargo:rustc-link-lib=static:+verbatim={}", file.to_string_lossy());
+            }
+        }
         // MinGW: static, so karvus.exe needs no libstdc++ / thread-library DLLs
         _ if windows && gnu => {
             // by file name: rustc puts -l libraries between -Bdynamic, which would pick the DLLs
-            println!("cargo:rustc-link-lib=static:+verbatim=libstdc++.a");
+            println!("cargo:rustc-link-lib=static:+verbatim,-bundle=libstdc++.a");
             // the threads libstdc++ was built on ("Thread model: mcf" in Nix's MinGW, posix in most others)
             let cxx = var("CXX_x86_64_pc_windows_gnu").unwrap_or_else(|| if target == host { "g++".into() } else { "x86_64-w64-mingw32-g++".into() });
             let info = Command::new(&cxx).arg("-v").output().map(|o| String::from_utf8_lossy(&o.stderr).into_owned()).unwrap_or_default();
@@ -389,7 +402,7 @@ fn cxx_runtime() {
                 _ => None,
             };
             if let Some(t) = threads {
-                println!("cargo:rustc-link-lib=static:+verbatim=lib{t}.a");
+                println!("cargo:rustc-link-lib=static:+verbatim,-bundle=lib{t}.a");
                 for a in [format!("-l:lib{t}.a"), "-lkernel32".into(), "-lntdll".into()] {
                     println!("cargo:rustc-link-arg={a}");
                 }

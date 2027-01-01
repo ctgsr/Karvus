@@ -9,7 +9,7 @@ use crate::app::{App, JobTarget, Mode, Tab};
 use crate::dsp::effects::EffectType;
 use egui::{RichText, Ui};
 
-pub fn draw(app: &mut App, ui: &mut Ui) {
+fn menubar(app: &mut App, ui: &mut Ui) {
     backdrop::panel(ui, egui::Panel::top("menubar"), backdrop::Place::Top, pal::top_bar(), egui::Margin::symmetric(8, 4), |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
             let logo = ui.add(egui::Label::new(RichText::new("KARVUS").strong().color(pal::accent())).sense(egui::Sense::click()));
@@ -45,6 +45,17 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
             }
         });
     });
+}
+
+pub fn draw(app: &mut App, ui: &mut Ui) {
+    super::shortcuts::tick();
+    let phone = super::phone::on();
+    if phone {
+        super::phone::begin(app, ui);
+    } else {
+        app.daw.windows.page = None;
+        menubar(app, ui);
+    }
     if on(ui, Cmd::Settings) {
         app.settings_open = !app.settings_open;
     }
@@ -70,6 +81,10 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     handle_drop(app, ui);
     shortcuts(app, ui);
 
+    if phone {
+        editor_on_phone(app, ui);
+        return;
+    }
     let lay = app.prefs.layout.clone();
     backdrop::panel(ui, layouts::edge("transport", lay.transport), backdrop::Place::Top, pal::bg(), egui::Margin::symmetric(10, 6), |ui| {
         transport(app, ui);
@@ -89,6 +104,21 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         mark(ui.ctx(), Spot::EditorWave, ui.max_rect());
         super::waveform::view(app, ui);
     });
+}
+
+/// The sample editor on a phone: the waveform over the tools, or beside them.
+fn editor_on_phone(app: &mut App, ui: &mut Ui) {
+    let r = ui.available_rect_before_wrap();
+    let p = if r.width() > r.height() {
+        egui::Panel::right("phone_editor_side").exact_size((r.width() * 0.55).min(480.0))
+    } else {
+        let keys = egui::Panel::bottom("phone_editor_keys").resizable(false).exact_size(92.0);
+        backdrop::panel(ui, keys, backdrop::Place::Editor, pal::bg(), egui::Margin::symmetric(6, 6), |ui| super::keyboard::keyboard(app, ui));
+        egui::Panel::bottom("phone_editor_tools").exact_size(r.height() * 0.5)
+    };
+    backdrop::panel(ui, p.resizable(false), backdrop::Place::Editor, pal::bg(), 6, |ui| side_panel(app, ui));
+    backdrop::central(ui, backdrop::Place::Editor, pal::bg(), 4, |ui| super::waveform::view(app, ui));
+    super::phone::message(app, ui);
 }
 
 fn handle_drop(app: &mut App, ui: &mut Ui) {
@@ -168,7 +198,7 @@ fn shortcuts(app: &mut App, ui: &mut Ui) {
     }
 }
 
-fn menus(app: &mut App, ui: &mut Ui) {
+pub fn menus(app: &mut App, ui: &mut Ui) {
     ui.menu_button("File", |ui| {
         if ui.button(crate::ui::shortcuts::with_key("Open…", crate::ui::shortcuts::Cmd::Open)).clicked() {
             app.open_dialog();
@@ -298,7 +328,7 @@ fn menus(app: &mut App, ui: &mut Ui) {
     });
 }
 
-fn transport(app: &mut App, ui: &mut Ui) {
+pub fn transport(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
         let playing = app.is_playing();
         let big = |t: &str| egui::Button::new(RichText::new(t).size(ts(16.0))).min_size(egui::vec2(38.0, 28.0));

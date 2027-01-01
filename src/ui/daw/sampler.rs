@@ -1180,10 +1180,9 @@ fn header(ui: &mut Ui, s: &mut Sampler, col: Color32, df: &mut Deferred, sub: us
                 ui.label(RichText::new(if sub == 0 { "KARVUS SAMPLER".to_string() } else { format!("SUB-SAMPLER {sub}") }).strong().color(col));
             }
         }
-        if ui.button("Load…").clicked() {
-            if let Some(p) = rfd::FileDialog::new().add_filter("Audio or video", &super::MEDIA_EXT).pick_file() {
-                df.load = Some(Dropped::File(p));
-            }
+        let ask = ui.button("Load…").clicked();
+        if let Some(p) = crate::ui::dialog::FileDialog::new().add_filter("Audio or video", &super::MEDIA_EXT).file_at(ui, ask) {
+            df.load = Some(Dropped::File(p));
         }
         presets_menu(ui, &mut s.settings);
         let loaded = s.sample.is_some();

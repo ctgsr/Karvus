@@ -245,7 +245,7 @@ fn uvr_list(ui: &mut Ui, downloads: &mut Downloads) {
     egui::CollapsingHeader::new(RichText::new(format!("All {} models of UVR", all.len())).small()).id_salt("uvr_catalog").default_open(open_lists()).show(ui, |ui| {
         let id = egui::Id::NULL.with("uvr_search");
         let (mut words, mut every): (String, bool) = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add(egui::TextEdit::singleline(&mut words).hint_text("search: vocals, karaoke, dereverb, demucs…").desired_width(230.0));
             ui.checkbox(&mut every, "Also those only UVR runs").hint("Karvus runs the RoFormers. The other kinds (VR, MDX-Net, Demucs, SCNet…) can be downloaded here too, for use in UVR.");
         });

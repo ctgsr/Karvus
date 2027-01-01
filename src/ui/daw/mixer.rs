@@ -413,7 +413,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                 // the empty slot, then padding to the longest chain
                 let r = ui.add_sized([ui.available_width(), ROW], egui::Button::new(RichText::new("+ insert").size(ts(10.0)).color(pal::text_dim())).fill(pal::bg_deep()).corner_radius(cr(4.0)));
                 egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                    ui.set_width(440.0);
+                    ui.set_width(crate::ui::fit(ui, 440.0));
                     ui.set_max_height(460.0);
                     if let Some(crate::ui::plugins::Pick::Plugin(r)) = crate::ui::plugins::picker(app, ui, crate::ui::plugins::PickerMode::Effects, &format!("fx{track:?}")) {
                         *action = Some(Action::AddFx(track, r));

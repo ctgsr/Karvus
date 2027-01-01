@@ -1441,6 +1441,10 @@ impl Engine {
         if let Some((_, sr)) = &self.input {
             return Ok(*sr);
         }
+        #[cfg(target_os = "android")]
+        if !crate::android::microphone() {
+            anyhow::bail!("allow Karvus to use the microphone, then record again");
+        }
         let input = crate::audio_dev::open_input(&crate::settings::get().audio)?;
         let sr = input.rate;
         let shared = self.shared.clone();

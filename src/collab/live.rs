@@ -126,6 +126,8 @@ pub struct Live {
     conns: HashMap<u64, u32>,
     pub knocks: Vec<Knock>,
     pub guestlist: Vec<Guestlist>,
+    /// Relays where people are found, by key, besides my own (host).
+    found_at: HashMap<String, Vec<String>>,
     /// The invitation I came with (`invite_id`).
     pub invited: Option<String>,
     /// Says that the session's folder is in use.
@@ -257,6 +259,7 @@ impl Live {
             conns: HashMap::new(),
             knocks: Vec::new(),
             guestlist: Vec::new(),
+            found_at: HashMap::new(),
             invited: None,
             _held: held,
             to_send: Vec::new(),
@@ -363,11 +366,22 @@ impl Live {
 
     // ---- what the user does ----
 
-    /// Ask someone in (host). `to`: `npub1…`.
+    /// Ask someone in (host). `to`: `npub1…` or `nprofile1…`.
     pub fn invite(&mut self, to: &str, role: Role) -> Result<()> {
-        let npub = nostr::npub_to_hex(to.trim().trim_start_matches("nostr:"))?;
+        self.invite_person(nostr::person::read(to)?, role)
+    }
+
+    pub fn invite_person(&mut self, to: nostr::person::Person, role: Role) -> Result<()> {
+        let npub = to.key;
         if npub == self.keys.pubkey_hex() {
             bail!("That's you");
+        }
+        // (what went to a relay before has to be taken back there, too)
+        let l = self.found_at.entry(npub.clone()).or_default();
+        for r in to.relays {
+            if !l.contains(&r) && l.len() < 8 {
+                l.push(r);
+            }
         }
         self.guestlist.retain(|g| g.npub != npub);
         // (the numbers in `to_send` are places in the list: all of them go out again)
@@ -376,19 +390,33 @@ impl Live {
         Ok(())
     }
 
+    /// The relays for messages to someone: mine, and where they are said to be.
+    fn relays_to(&self, npub: &str) -> Vec<String> {
+        let mut l: Vec<String> = self.cfg.nostr.iter().take(10).cloned().collect();
+        for r in self.found_at.get(npub).into_iter().flatten() {
+            if !l.iter().any(|x| x.trim_end_matches('/') == r) {
+                l.push(r.clone());
+            }
+        }
+        l
+    }
+
     /// Tell people that their invitations are no good any more (`only`: one of them), so that
     /// nobody is offered a session that is over. Ends with a word for each relay.
     fn take_back(&self, only: Option<&str>) -> (usize, Receiver<()>) {
         let (tx, rx) = channel();
-        let evs: Vec<nostr::Event> = self.door.lock().invited.iter().filter(|(n, _)| only.is_none_or(|o| o == n.as_str())).filter_map(|(npub, l)| {
-            let text = serde_json::to_string(&Over { over: l.iter().map(|i| i.secret.clone()).collect() }).ok()?;
-            crypt::wrap(&self.keys, npub, OVER, text, l.iter().map(|i| i.until).max()?).ok()
-        }).collect();
-        let relays: Vec<String> = if evs.is_empty() { Vec::new() } else { self.cfg.nostr.iter().take(10).cloned().collect() };
-        let evs = Arc::new(evs);
-        let n = relays.len();
-        for r in relays {
-            let (evs, keys, tx) = (evs.clone(), self.keys.clone(), tx.clone());
+        let mut to: HashMap<String, Vec<nostr::Event>> = HashMap::new();
+        for (npub, l) in self.door.lock().invited.iter().filter(|(n, _)| only.is_none_or(|o| o == n.as_str())) {
+            let Ok(text) = serde_json::to_string(&Over { over: l.iter().map(|i| i.secret.clone()).collect() }) else { continue };
+            let Some(until) = l.iter().map(|i| i.until).max() else { continue };
+            let Ok(ev) = crypt::wrap(&self.keys, npub, OVER, text, until) else { continue };
+            for r in self.relays_to(npub) {
+                to.entry(r).or_default().push(ev.clone());
+            }
+        }
+        let n = to.len();
+        for (r, evs) in to {
+            let (keys, tx) = (self.keys.clone(), tx.clone());
             std::thread::spawn(move || {
                 let _ = relay::publish_all(&r, &evs, Some(&keys));
                 let _ = tx.send(());
@@ -410,6 +438,7 @@ impl Live {
             return;
         }
         for i in std::mem::take(&mut self.to_send) {
+            let Some(relays) = self.guestlist.get(i).map(|g| self.relays_to(&g.npub)) else { continue };
             let Some(g) = self.guestlist.get_mut(i) else { continue };
             let Ok(secret) = nostr::random::<16>().map(blobs::hash_hex) else { continue };
             let until = nostr::now() + DAY;
@@ -424,9 +453,9 @@ impl Live {
             };
             self.door.lock().invited.entry(g.npub.clone()).or_default().push(Invited { secret, until });
             g.code = code_of(&ev);
-            let (tx, keys, relays, wake) = (self.sent.0.clone(), self.keys.clone(), self.cfg.nostr.clone(), self.cfg.wake.clone());
+            let (tx, keys, relays, wake) = (self.sent.0.clone(), self.keys.clone(), relays, self.cfg.wake.clone());
             std::thread::spawn(move || {
-                let jobs: Vec<_> = relays.into_iter().take(10).map(|r| {
+                let jobs: Vec<_> = relays.into_iter().map(|r| {
                     let (ev, keys) = (ev.clone(), keys.clone());
                     std::thread::spawn(move || relay::publish(&r, &ev, Some(&keys)))
                 }).collect();
@@ -1899,12 +1928,14 @@ pub(crate) mod tests {
         h.collab = Some(Box::new(Live::host(&h, host, config("Host", &relay), dir.join("s")).unwrap()));
         until(&mut [&mut h], "hosting", |a| a[0].in_session());
         let c = h.collab.as_mut().unwrap();
-        c.invite(&mika.npub(), Role::Editor).unwrap();
+        // (Mika isn't on the host's relays: where they are found came with their address)
+        let far = local_relay();
+        c.invite_person(nostr::person::Person { key: mika.pubkey_hex(), relays: vec![far.clone()] }, Role::Editor).unwrap();
         c.invite(&kim.npub(), Role::Editor).unwrap();
         c.started -= Duration::from_secs(60);
         // what someone's relays have for them: invitations, and which are over
-        let read = |k: &Arc<Keys>, over: usize| {
-            let (inbox, t) = (relay::Inbox::start(k.clone(), std::slice::from_ref(&relay)), Instant::now());
+        let read = |relay: &String, k: &Arc<Keys>, over: usize| {
+            let (inbox, t) = (relay::Inbox::start(k.clone(), std::slice::from_ref(relay)), Instant::now());
             let (mut open, mut gone) = (Vec::new(), Vec::new());
             while open.is_empty() || gone.len() < over {
                 assert!(t.elapsed().as_secs() < 20, "{} and {}", open.len(), gone.len());
@@ -1918,14 +1949,16 @@ pub(crate) mod tests {
         };
         let t = Instant::now();
         until(&mut [&mut h], "sending", |_| t.elapsed().as_millis() > 1500);
-        assert!(read(&mika, 0).1.is_empty());
+        assert!(read(&far, &mika, 0).1.is_empty());
         // one is put off the list, then the session ends (nobody ever joined)
-        h.collab.as_ref().unwrap().take_back(Some(&mika.pubkey_hex())).1.recv_timeout(Duration::from_secs(10)).unwrap();
-        let (open, gone) = read(&mika, 1);
+        let (n, told) = h.collab.as_ref().unwrap().take_back(Some(&mika.pubkey_hex()));
+        assert_eq!(n, 2);
+        (0..n).for_each(|_| told.recv_timeout(Duration::from_secs(10)).unwrap());
+        let (open, gone) = read(&far, &mika, 1);
         assert_eq!(open, gone);
-        assert!(read(&kim, 0).1.is_empty());
+        assert!(read(&relay, &kim, 0).1.is_empty());
         h.quit_session();
-        let (open, gone) = read(&kim, 1);
+        let (open, gone) = read(&relay, &kim, 1);
         assert_eq!(open, gone);
         let _ = std::fs::remove_dir_all(&dir);
     }

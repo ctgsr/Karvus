@@ -100,6 +100,12 @@ pub fn is_audio(p: &std::path::Path) -> bool {
 pub fn draw(app: &mut App, ui: &mut Ui) {
     shortcuts(app, ui);
     computer_keyboard(app, ui);
+    if crate::ui::phone::on() {
+        crate::ui::phone::daw(app, ui);
+        dsp_load(app);
+        dialogs(app, ui);
+        return;
+    }
     let p = crate::prof::scope("transport + status");
     let lay = app.prefs.layout.clone();
     (app.daw.windows.order, app.daw.windows.edge) = (lay.tab_order(), lay.dock);
@@ -145,6 +151,12 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         let _p = crate::prof::scope("windows");
         windows(app, ui);
     }
+    dialogs(app, ui);
+    save_layout(app);
+}
+
+/// The windows that are no panels.
+fn dialogs(app: &mut App, ui: &mut Ui) {
     transcribe::window(app, ui);
     voice::window(app, ui);
     stems::window(app, ui);
@@ -154,7 +166,6 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     multiplayer::toasts(app, ui);
     who::window(app, ui);
     cleanup_window(app, ui);
-    save_layout(app);
 }
 
 /// Keep the docked panels in the settings when they change.
@@ -391,10 +402,10 @@ pub fn project_menu(app: &mut App, ui: &mut Ui) {
         }
         recent_menu(app, ui);
         if ui.button(crate::ui::shortcuts::with_key("Save project", crate::ui::shortcuts::Cmd::Save)).clicked() {
-            let _ = save_project(app, false);
+            save_project(app, false);
         }
         if ui.button(crate::ui::shortcuts::with_key("Save project as…", crate::ui::shortcuts::Cmd::SaveAs)).clicked() {
-            let _ = save_project(app, true);
+            save_project(app, true);
         }
         if ui.add_enabled(app.daw.archive.is_none(), egui::Button::new("Save as archive…")).hint("Pack a copy of the song into one .zip or .tar.gz file, with every sound, video, picture and SoundFont it uses, to send or keep. The open project stays where it is. Settings > General has the format").clicked() {
             archive::save(app);
@@ -410,25 +421,26 @@ pub fn project_menu(app: &mut App, ui: &mut Ui) {
         }
         ui.separator();
         if ui.button("Import MIDI file (.mid)…").hint("Add the file's parts as new instrument tracks at the playhead (an empty project also takes its tempo and time signature). Or drop a .mid on an instrument track for one clip.").clicked() {
-            if let Some(f) = rfd::FileDialog::new().add_filter("MIDI file", &["mid", "midi", "smf", "rmi"]).pick_file() {
+            crate::ui::dialog::FileDialog::new().add_filter("MIDI file", &["mid", "midi", "smf", "rmi"]).file_then(|app, f| {
                 let beat = snap_beat(app.daw.position_beats(), 1.0);
                 import_midi(app, &f, None, beat);
-            }
+            });
             ui.close();
         }
         if ui.button("Import audio / video as clip…").clicked() {
-            if let Some(files) = rfd::FileDialog::new().add_filter("Audio or video", &MEDIA_EXT).pick_files() {
+            crate::ui::dialog::FileDialog::new().add_filter("Audio or video", &MEDIA_EXT).files_then(|app, files| {
                 let beat = app.daw.position_beats();
                 for f in files {
                     import_audio(app, &f, None, beat);
                 }
-            }
+            });
+            ui.close();
         }
         if ui.button("Import picture…").hint("Show pictures in the video from the playhead on, one after another: clips on the Video page. Or drop them on the arrangement; on an instrument track, a picture is shown for its notes.").clicked() {
-            if let Some(files) = rfd::FileDialog::new().add_filter("Picture (still or GIF)", &crate::video::IMAGE_EXT).add_filter("All files", &["*"]).pick_files() {
+            crate::ui::dialog::FileDialog::new().add_filter("Picture (still or GIF)", &crate::video::IMAGE_EXT).add_filter("All files", &["*"]).files_then(|app, files| {
                 let beat = app.daw.position_beats();
                 crate::ui::film::add_pictures(&mut app.daw, &files, beat);
-            }
+            });
             ui.close();
         }
         ui.separator();
@@ -438,12 +450,12 @@ pub fn project_menu(app: &mut App, ui: &mut Ui) {
         }
         if ui.button("Export as DAWproject (.dawproject)…").hint("Write the song for other DAWs (Bitwig Studio, Studio One, Cubase…): tracks, clips, notes, sounds, plugins with their settings, automation. Tracks that play Karvus's own instruments are rendered to audio.").clicked() {
             let name = if app.daw.project.name.is_empty() { "song" } else { &app.daw.project.name };
-            if let Some(mut f) = rfd::FileDialog::new().add_filter("DAWproject", &["dawproject"]).set_file_name(format!("{name}.dawproject")).save_file() {
+            crate::ui::dialog::FileDialog::new().add_filter("DAWproject", &["dawproject"]).set_file_name(format!("{name}.dawproject")).save_then(|app, mut f| {
                 if crate::daw::exchange::kind(&f) != Some(crate::daw::exchange::Kind::DawProject) {
                     f.as_mut_os_string().push(".dawproject");
                 }
                 app.daw.save_dawproject(&f);
-            }
+            });
             ui.close();
         }
         if ui.button("Mixdown -> sample editor").hint("Render the song and open it in the sample editor").clicked() {
@@ -684,10 +696,10 @@ fn clip_copy(app: &mut App, ui: &Ui) {
 pub fn shortcuts(app: &mut App, ui: &mut Ui) {
     use crate::ui::shortcuts::{on, Cmd};
     if on(ui, Cmd::SaveAs) {
-        let _ = save_project(app, true);
+        save_project(app, true);
     }
     if on(ui, Cmd::Save) {
-        let _ = save_project(app, false);
+        save_project(app, false);
     }
     if on(ui, Cmd::Open) {
         replace_project(app, Pending::OpenDialog);
@@ -869,11 +881,21 @@ fn computer_keyboard(app: &mut App, ui: &mut Ui) {
 
 pub fn transport(app: &mut App, ui: &mut Ui) {
     let lay = app.prefs.layout.clone();
+    ui.horizontal_wrapped(|ui| transport_parts(app, ui, &lay.bar.shown(&layouts::BAR)));
+    // (the Video page has its Render button there)
+    if !lay.window_row && app.mode != crate::app::Mode::Video {
+        return;
+    }
+    window_row(app, ui);
+}
+
+/// Parts of the transport bar (`layouts::BAR`), in a row.
+pub fn transport_parts(app: &mut App, ui: &mut Ui, parts: &[&str]) {
     let d = &mut app.daw;
-    ui.horizontal_wrapped(|ui| {
+    {
         let beats = d.position_beats();
         let tempo = d.project.tempo();
-        for (nth, part) in lay.bar.shown(&layouts::BAR).into_iter().enumerate() {
+        for (nth, part) in parts.iter().copied().enumerate() {
             if nth > 0 && matches!(part, "bar" | "loop" | "snap" | "master") {
                 ui.separator();
             }
@@ -1021,11 +1043,10 @@ pub fn transport(app: &mut App, ui: &mut Ui) {
             ui.spinner();
             ui.label(format!("Rendering {:.0}%", job.progress.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0));
         }
-    });
-    // (the Video page has its Render button there)
-    if !lay.window_row && app.mode != crate::app::Mode::Video {
-        return;
     }
+}
+
+fn window_row(app: &mut App, ui: &mut Ui) {
     ui.horizontal_wrapped(|ui| {
         let d = &mut app.daw;
         ui.toggle_value(&mut d.inspector.open, "Inspector").hint(format!("The selected track's and clip's settings ({})", crate::ui::shortcuts::label(crate::ui::shortcuts::Cmd::Inspector)));
@@ -1153,17 +1174,25 @@ pub fn status(app: &mut App, ui: &mut Ui) {
     });
 }
 
+/// Which list the browser shows.
+pub fn browser_tabs(app: &mut App, ui: &mut Ui) {
+    use crate::daw::BrowserTab;
+    for (t, name, help) in [(BrowserTab::Files, "Files", "Samples, videos and projects on disk"), (BrowserTab::Bin, "Project bin", "Media gathered for this project"), (BrowserTab::Plugins, "Plugins", "Instruments and effects")] {
+        if ui.add(egui::Button::new(RichText::new(name).small()).selected(app.daw.browser_tab == t)).hint(help).clicked() {
+            app.daw.browser_tab = t;
+        }
+    }
+}
+
 /// The browser panel (right): files on disk, the project bin, and plugins.
 pub fn side_browser(app: &mut App, ui: &mut Ui) {
     use crate::daw::BrowserTab;
-    ui.horizontal(|ui| {
-        for (t, name, help) in [(BrowserTab::Files, "Files", "Samples, videos and projects on disk"), (BrowserTab::Bin, "Project bin", "Media gathered for this project"), (BrowserTab::Plugins, "Plugins", "Instruments and effects")] {
-            if ui.add(egui::Button::new(RichText::new(name).small()).selected(app.daw.browser_tab == t)).hint(help).clicked() {
-                app.daw.browser_tab = t;
-            }
-        }
-    });
-    ui.separator();
+    crate::ui::touch::list(ui.available_rect_before_wrap());
+    // (on a phone they are in the page's header)
+    if !crate::ui::phone::on() {
+        ui.horizontal(|ui| browser_tabs(app, ui));
+        ui.separator();
+    }
     if app.daw.browser_tab != BrowserTab::Plugins {
         audition::view(app, ui);
     }
@@ -1239,7 +1268,7 @@ fn run_pending(app: &mut App, p: Pending) {
             app.daw.status = Some("New project".into());
         }
         Pending::Open(path) => open_project_path(app, &path),
-        Pending::OpenDialog => open_project_dialog(app),
+        Pending::OpenDialog => open_project_dialog(),
         Pending::Join => multiplayer::join(app),
     }
 }
@@ -1263,7 +1292,7 @@ pub fn recover_dialog(app: &mut App, ui: &mut Ui) {
     let mut act: Option<(usize, bool)> = None;
     let mut later = false;
     let m = egui::Modal::new(Id::NULL.with("recover")).show(ui.ctx(), |ui| {
-        ui.set_width(420.0);
+        ui.set_width(crate::ui::fit(ui, 420.0));
         ui.label(RichText::new("Karvus closed without saving").strong());
         ui.label(RichText::new("This work was saved automatically before that:").color(pal::text_dim()));
         ui.add_space(6.0);
@@ -1360,21 +1389,8 @@ pub fn confirm_dialog(app: &mut App, ui: &mut Ui) {
     }
     match choice {
         Some(0) => {
-            // anything not saved (a cancelled file dialog, an error) keeps the question open
-            if project {
-                if !save_project(app, false) {
-                    return;
-                }
-                app.confirm_project = Some(false);
-            }
-            if sample {
-                app.save(false);
-                if app.dirty {
-                    return;
-                }
-            }
             app.confirm = None;
-            run_pending(app, p);
+            save_before(app, p, project, sample);
         }
         Some(1) => {
             app.confirm = None;
@@ -1385,30 +1401,58 @@ pub fn confirm_dialog(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// Save the project (asking for a file when it has none). False when cancelled or failed.
-pub fn save_project(app: &mut App, save_as: bool) -> bool {
-    let path = match (&app.daw.project.path, save_as) {
-        (Some(p), false) => p.clone(),
+/// Save what has to be saved, then do `p`. Anything not saved (a cancelled file dialog, an
+/// error) asks the question again.
+fn save_before(app: &mut App, p: Pending, project: bool, sample: bool) {
+    if project {
+        save_project_then(app, false, move |app, ok| if ok { save_before(app, p, false, sample) } else { app.confirm = Some(p) });
+    } else if sample {
+        app.save_or_ask(false, move |app| if app.dirty { app.confirm = Some(p) } else { save_before(app, p, false, false) });
+    } else {
+        run_pending(app, p);
+    }
+}
+
+/// Save the project (asking for a file when it has none).
+pub fn save_project(app: &mut App, save_as: bool) {
+    save_project_then(app, save_as, |_, _| ());
+}
+
+/// `save_project`, then `then` with whether it was saved (not when cancelled or failed).
+fn save_project_then(app: &mut App, save_as: bool, then: impl FnOnce(&mut App, bool) + 'static) {
+    match (&app.daw.project.path, save_as) {
+        (Some(p), false) => {
+            let p = p.clone();
+            let ok = save_project_to(app, &p);
+            then(app, ok);
+        }
         (at, _) => {
-            let mut d = rfd::FileDialog::new().add_filter("Karvus project", &["karvus"]).set_file_name(format!("{}.karvus", app.daw.project.name));
+            let mut d = crate::ui::dialog::FileDialog::new().add_filter("Karvus project", &["karvus"]).set_file_name(format!("{}.karvus", app.daw.project.name));
             // (one that has a file is left where the system's dialog starts)
             if let (None, Some(dir)) = (at, crate::settings::get().projects_folder()) {
                 d = d.set_directory(dir);
             }
-            let Some(mut p) = d.save_file() else { return false };
-            if p.extension().is_none() {
-                p.set_extension("karvus");
-            }
-            p
+            d.ask(crate::ui::dialog::Kind::Save, |app, v| {
+                let ok = v.into_iter().next().is_some_and(|mut p| {
+                    if p.extension().is_none() {
+                        p.set_extension("karvus");
+                    }
+                    save_project_to(app, &p)
+                });
+                then(app, ok);
+            });
         }
-    };
-    match crate::daw::file::save(&app.daw, &path) {
+    }
+}
+
+fn save_project_to(app: &mut App, path: &std::path::Path) -> bool {
+    match crate::daw::file::save(&app.daw, path) {
         Ok(()) => {
             app.daw.project.name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            app.daw.project.path = Some(path.clone());
+            app.daw.project.path = Some(path.to_path_buf());
             app.daw.status = Some(format!("Saved {}", path.display()));
             app.daw.mark_saved();
-            crate::recent::add(&path);
+            crate::recent::add(path);
             true
         }
         Err(e) => {
@@ -1418,10 +1462,8 @@ pub fn save_project(app: &mut App, save_as: bool) -> bool {
     }
 }
 
-fn open_project_dialog(app: &mut App) {
-    if let Some(p) = rfd::FileDialog::new().add_filter("Any project", &["karvus", "zip", "tar.gz", "tgz", "flp", "als", "dawproject", "json"]).add_filter("Karvus project", &["karvus", "zip", "tar.gz", "tgz"]).pick_file() {
-        open_project_path(app, &p);
-    }
+fn open_project_dialog() {
+    crate::ui::dialog::FileDialog::new().add_filter("Any project", &["karvus", "zip", "tar.gz", "tgz", "flp", "als", "dawproject", "json"]).add_filter("Karvus project", &["karvus", "zip", "tar.gz", "tgz"]).file_then(|app, p| open_project_path(app, &p));
 }
 
 /// Finish opening another DAW's project once its file is unpacked (called every frame).

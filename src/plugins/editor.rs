@@ -4,7 +4,7 @@
 
 #[cfg(windows)]
 pub use super::win32win::EditorWindow;
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 pub use super::x11win::EditorWindow;
 
 /// Dispatch this thread's window messages. Only for loops without a GUI (`--plugin-gui`):
@@ -49,14 +49,15 @@ pub fn clap_window(win: &EditorWindow) -> clap_sys::ext::gui::clap_window {
     clap_window { api: CLAP_API.as_ptr(), specific }
 }
 
-/// No native editor windows on macOS yet: opening an editor reports an error.
-#[cfg(target_os = "macos")]
+/// No native editor windows on macOS yet (and on Android there are no such plugins): opening an
+/// editor reports an error.
+#[cfg(any(target_os = "macos", target_os = "android"))]
 pub struct EditorWindow;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 impl EditorWindow {
     pub fn new(_title: &str, _w: u32, _h: u32) -> anyhow::Result<Self> {
-        Err(anyhow::anyhow!("plugin editors are not supported on macOS yet"))
+        Err(anyhow::anyhow!("plugin editors are not supported on this system yet"))
     }
     pub fn handle(&self) -> *mut std::ffi::c_void {
         std::ptr::null_mut()

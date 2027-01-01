@@ -8,7 +8,7 @@ use crate::collab::{blobs, folders, kept};
 use super::who::Who;
 use crate::daw::{file::shared, DawState, Win};
 use super::faces::{self, Faces};
-use crate::nostr::{self, relay::Inbox, Keys};
+use crate::nostr::{self, person::{self, Person}, relay::Inbox, Keys};
 use crate::settings::{Contact, Settings};
 use crate::ui::color;
 use crate::ui::dialog::{self, Pending as Asked};
@@ -39,6 +39,8 @@ pub struct MultiUi {
     npub: String,
     nick: String,
     role: Role,
+    /// A name (NIP-05) that is being looked up, to invite who has it.
+    looking: Option<Looking>,
     pub(super) text: String,
     error: Option<String>,
     pick_files: Option<Asked<Option<Vec<PathBuf>>>>,
@@ -65,6 +67,12 @@ pub struct MultiUi {
     /// The list of warnings is unfolded; the ones hidden in this session.
     warnings_open: bool,
     hidden: HashSet<(u64, String)>,
+}
+
+struct Looking {
+    rx: Receiver<Result<Person, String>>,
+    nick: String,
+    role: Role,
 }
 
 /// What sessions left on this computer, in the settings.
@@ -213,9 +221,40 @@ fn remember(p: &mut Settings, hex: &str, name: &str) -> bool {
     if name.trim().is_empty() || p.multiplayer.contacts.iter().any(|c| c.npub == npub && c.name == name) {
         return false;
     }
-    p.multiplayer.contacts.retain(|c| c.npub != npub);
-    p.multiplayer.contacts.push(Contact { npub, name: clean_name(name) });
+    let l = &mut p.multiplayer.contacts;
+    let relays = l.iter().position(|c| c.npub == npub).map(|i| l.remove(i).relays).unwrap_or_default();
+    l.push(Contact { npub, name: clean_name(name), relays });
     true
+}
+
+/// Invite someone, and keep their name and where they're found. True: the settings changed.
+fn ask_in(c: &mut Live, prefs: &mut Settings, mut to: Person, nick: &str, role: Role) -> anyhow::Result<bool> {
+    let npub = nostr::npub_of(&to.key);
+    let said = to.relays.clone();
+    if let Some(k) = prefs.multiplayer.contacts.iter().find(|k| k.npub == npub && said.is_empty()) {
+        to.relays.clone_from(&k.relays);
+    }
+    let key = to.key.clone();
+    c.invite_person(to, role)?;
+    let mut changed = remember(prefs, &key, nick);
+    if let Some(k) = prefs.multiplayer.contacts.iter_mut().find(|k| k.npub == npub && !said.is_empty() && k.relays != said) {
+        k.relays = said;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// The name that was looked up, once there is an answer. True: the settings changed.
+fn looked_up(m: &mut MultiUi, c: &mut Live, prefs: &mut Settings) -> bool {
+    let Some(r) = m.looking.as_ref().and_then(|l| l.rx.try_recv().ok()) else { return false };
+    let Some(l) = m.looking.take() else { return false };
+    match r.map_err(|e| anyhow::anyhow!(e)).and_then(|p| ask_in(c, prefs, p, &l.nick, l.role)) {
+        Ok(changed) => changed,
+        Err(e) => {
+            m.error = Some(format!("{e:#}"));
+            false
+        }
+    }
 }
 
 pub(super) fn size(b: u64) -> String {
@@ -302,8 +341,8 @@ fn lobby(m: &mut MultiUi, d: &mut DawState, prefs: &mut Settings, ui: &mut Ui) -
             let up = m.inbox.as_ref().map_or(0, |i| i.1.up.lock().len());
             note(ui, match (&key, up) {
                 (None, _) => "Unlock your account to see invitations.".into(),
-                (_, 0) => "Looking for invitations…".to_string(),
-                (_, n) => format!("No invitations yet. Listening on {n} relay{}.", if n == 1 { "" } else { "s" }),
+                (_, 0) => "When a host invites your npub, it shows here. Connecting to the relays…".to_string(),
+                (_, n) => format!("When a host invites your npub, it shows here. Listening on {n} relay{}.", if n == 1 { "" } else { "s" }),
             });
         }
         let (mut gone, mut who) = (None, None);
@@ -349,20 +388,23 @@ fn lobby(m: &mut MultiUi, d: &mut DawState, prefs: &mut Settings, ui: &mut Ui) -
                 act = Some(Act::Save);
             }
         }
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() - ts(70.0)).clamp(60.0, ts(300.0));
-            ui.add(egui::TextEdit::singleline(&mut m.code).hint_text("or paste an invitation").desired_width(w));
-            if ui.add_enabled(key.is_some() && !m.code.trim().is_empty(), egui::Button::new("Open")).clicked() {
-                let r = live::read_code(&m.code).and_then(|e| live::open_invite(&key.as_ref().ok_or_else(|| anyhow::anyhow!("Unlock an account first"))?.0, &e));
-                match r {
-                    Ok((_, i)) if is_over(prefs, &i) => m.error = Some("That session is over: ask for a new invitation".into()),
-                    Ok((from, invite)) => {
-                        m.code.clear();
-                        add_letter(m, from, invite);
+        egui::CollapsingHeader::new(dim("Didn't get it? Paste an invitation")).id_salt("multi_paste").show(ui, |ui| {
+            note(ui, "If the relays lose it, the host can copy the invitation next to your name and send it to you in any chat.");
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - ts(70.0)).clamp(60.0, ts(300.0));
+                ui.add(egui::TextEdit::singleline(&mut m.code).hint_text("karvus-invite:…").desired_width(w));
+                if ui.add_enabled(key.is_some() && !m.code.trim().is_empty(), egui::Button::new("Open")).clicked() {
+                    let r = live::read_code(&m.code).and_then(|e| live::open_invite(&key.as_ref().ok_or_else(|| anyhow::anyhow!("Unlock an account first"))?.0, &e));
+                    match r {
+                        Ok((_, i)) if is_over(prefs, &i) => m.error = Some("That session is over: ask for a new invitation".into()),
+                        Ok((from, invite)) => {
+                            m.code.clear();
+                            add_letter(m, from, invite);
+                        }
+                        Err(e) => m.error = Some(format!("{e:#}")),
                     }
-                    Err(e) => m.error = Some(format!("{e:#}")),
                 }
-            }
+            });
         });
     });
     act
@@ -714,7 +756,13 @@ pub fn toasts(app: &mut crate::app::App, ui: &mut Ui) {
     const SECS: u64 = 7;
     let open = app.daw.is_open(Win::Multiplayer) && app.mode != crate::app::Mode::Video;
     let chat = open || (app.daw.is_open(Win::Chat) && app.mode != crate::app::Mode::Video);
-    let Some(c) = &mut app.daw.collab else { return };
+    let Some(c) = &mut app.daw.collab else {
+        app.daw.multi.looking = None;
+        return;
+    };
+    if looked_up(&mut app.daw.multi, c, &mut app.prefs) {
+        let _ = crate::settings::save(&app.prefs);
+    }
     c.news.retain(|(t, _)| !chat && t.elapsed().as_secs() < SECS);
     if c.news.is_empty() && (open || c.knocks.is_empty()) {
         return;
@@ -922,7 +970,7 @@ fn people(m: &mut MultiUi, c: &mut Live, d: &mut DawState, prefs: &mut Settings,
     super::render::heading(ui, "Invite");
     ui.horizontal(|ui| {
         let w = (ui.available_width() - ts(70.0)).max(60.0);
-        ui.add(egui::TextEdit::singleline(&mut m.npub).hint_text("npub1…").desired_width(w)).hint("The public key of their Nostr account: they find it in their own Multiplayer window");
+        ui.add(egui::TextEdit::singleline(&mut m.npub).hint_text("npub, nprofile or name@domain").desired_width(w)).hint("Their Nostr account: the public key (npub1… or nprofile1…; they find it in their own Multiplayer window), or a Nostr address like mika@example.com, which is looked up at that domain");
         ui.menu_button("Known", |ui| {
             if prefs.multiplayer.contacts.is_empty() {
                 ui.label(dim("People you've worked with show here"));
@@ -942,18 +990,27 @@ fn people(m: &mut MultiUi, c: &mut Live, d: &mut DawState, prefs: &mut Settings,
         let w = (ui.available_width() - ts(160.0)).max(50.0);
         ui.add(egui::TextEdit::singleline(&mut m.nick).hint_text("name").desired_width(w).char_limit(40)).hint("What you call them, kept on this computer");
         role_box(ui, "invite_role", &mut m.role);
-        if ui.add_enabled(!m.npub.trim().is_empty(), egui::Button::new("Invite")).hint("Send an invitation only they can read. It is good for a day").clicked() {
-            match c.invite(&m.npub, m.role) {
-                Ok(()) => {
-                    if let Ok(hex) = nostr::npub_to_hex(m.npub.trim().trim_start_matches("nostr:")) {
-                        if remember(prefs, &hex, &m.nick) {
+        if m.looking.is_some() {
+            ui.spinner().on_hover_text("Looking up who has that name");
+        } else if ui.add_enabled(!m.npub.trim().is_empty(), egui::Button::new("Invite")).hint("Send an invitation only they can read. It is good for a day").clicked() {
+            m.error = None;
+            if person::is_name(&m.npub) {
+                let ctx = ui.ctx().clone();
+                let nick = if m.nick.trim().is_empty() { person::nick(&m.npub) } else { m.nick.clone() };
+                m.looking = Some(Looking { rx: person::find(&m.npub, move || ctx.request_repaint()), nick, role: m.role });
+                m.npub.clear();
+                m.nick.clear();
+            } else {
+                match person::read(&m.npub).and_then(|p| ask_in(c, prefs, p, &m.nick, m.role)) {
+                    Ok(changed) => {
+                        if changed {
                             *act = Some(Act::Save);
                         }
+                        m.npub.clear();
+                        m.nick.clear();
                     }
-                    m.npub.clear();
-                    m.nick.clear();
+                    Err(e) => m.error = Some(format!("{e:#}")),
                 }
-                Err(e) => m.error = Some(format!("{e:#}")),
             }
         }
     });
@@ -1250,13 +1307,13 @@ pub fn settings(d: &mut DawState, prefs: &mut Settings, ui: &mut Ui) {
     ui.checkbox(&mut s.to_bin, "Put files that others share into the project bin").hint("In its folder “Shared”");
     ui.checkbox(&mut s.common_plugins, "Only add plugins that everyone in the session has").hint(COMMON_TIP);
     ui.checkbox(&mut s.pointer, "Let the others see my pointer in the arrangement");
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(dim("Largest file"));
         ui.add(egui::DragValue::new(&mut s.max_file_mb).range(1..=16384).suffix(" MB"));
         ui.label(dim("all of a session"));
         ui.add(egui::DragValue::new(&mut s.room_gb).range(1..=500).suffix(" GB"));
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(dim("Ask before getting files over"));
         ui.add(egui::DragValue::new(&mut s.ask_mb).range(1..=16384).suffix(" MB"));
     });
@@ -1401,7 +1458,9 @@ mod tests {
             frame(ctx, d, p, size, vec![]);
         }
         let texts = frame(ctx, d, p, size, vec![]).1;
-        let pos = texts.iter().find(|t| t.0 == text).unwrap_or_else(|| panic!("no {text:?} in {texts:?}")).1.center();
+        // (a heading may say the same as the button under it)
+        let mut same = texts.iter().filter(|t| t.0 == text);
+        let pos = if text == "Invite" { same.next_back() } else { same.next() }.unwrap_or_else(|| panic!("no {text:?} in {texts:?}")).1.center();
         frame(ctx, d, p, size, vec![Event::PointerMoved(pos)]);
         [true, false].into_iter().find_map(|pressed| frame(ctx, d, p, size, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }]).0)
     }
@@ -1418,6 +1477,12 @@ mod tests {
             p.nostr.current = "aa".into();
             d.share.unlock_for_test("aa", k);
             assert_eq!(click(&ctx, &mut d, &mut p, vec2(size.x, 900.0), "Host this song"), Some(Act::Host));
+            // the box for an invitation as text is folded away until it is wanted
+            assert!(!frame(&ctx, &mut d, &mut p, vec2(size.x, 900.0), vec![]).1.iter().any(|t| t.0 == "Open"));
+            click(&ctx, &mut d, &mut p, vec2(size.x, 900.0), "Didn't get it? Paste an invitation");
+            d.multi.code = "hello".into();
+            click(&ctx, &mut d, &mut p, vec2(size.x, 900.0), "Open");
+            assert!(d.multi.error.take().is_some());
             let addr = iroh::SecretKey::from_bytes(&[5; 32]).public().into();
             let from = Keys::generate().unwrap().pubkey_hex();
             add_letter(&mut d.multi, from.clone(), Invite { v: 1, secret: String::new(), title: "summer collab".into(), name: "Mika".into(), addr, until: u64::MAX, post: String::new(), relays: Vec::new() });
@@ -1560,6 +1625,29 @@ mod tests {
         click(&ctx, &mut a, &mut p, size, "Send");
         until(&mut [&mut h, &mut a], "chat", |x| crate::collab::live::tests::said(x[0]).len() == 1);
         assert!(frame(&ctx, &mut h, &mut p, size, vec![]).1.iter().any(|t| t.0 == "on it"));
+        // someone else is asked in by their nprofile: where they are found is kept for the next time
+        let known = "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mgpz4mhxue69uhkg6nzv9ejuumpv34kytnrdaksjlyr9p";
+        (h.multi.npub, h.multi.nick) = (format!("nostr:{known}"), "Kim".into());
+        assert_eq!(click(&ctx, &mut h, &mut p, size, "Invite"), Some(Act::Save));
+        let kim = person::read(known).unwrap();
+        assert!(h.multi.npub.is_empty() && h.multi.error.is_none());
+        assert!(p.multiplayer.contacts.iter().any(|k| k.name == "Kim" && k.npub == nostr::npub_of(&kim.key) && k.relays == kim.relays));
+        assert!(h.collab.as_ref().unwrap().guestlist.iter().any(|g| g.npub == kim.key));
+        // a name is looked up first (here: by hand)
+        let mut look = |r: Result<Person, String>| {
+            let (tx, rx) = channel();
+            h.multi.looking = Some(Looking { rx, nick: "mika".into(), role: Role::Viewer });
+            assert!(!looked_up(&mut h.multi, h.collab.as_mut().unwrap(), &mut p) && h.multi.looking.is_some());
+            tx.send(r).unwrap();
+            let saved = looked_up(&mut h.multi, h.collab.as_mut().unwrap(), &mut p);
+            assert!(h.multi.looking.is_none());
+            (saved, h.multi.error.take())
+        };
+        let mika = Keys::generate().unwrap().pubkey_hex();
+        assert_eq!(look(Ok(Person { key: mika.clone(), relays: vec![] })), (true, None));
+        assert_eq!(look(Err("x.com: nobody".into())), (false, Some("x.com: nobody".into())));
+        let c = h.collab.as_ref().unwrap();
+        assert!(c.guestlist.iter().any(|g| g.npub == mika && g.role == Role::Viewer));
         // nothing to undo of the host's while the guest works; then out they go
         assert!(!h.can_undo());
         click(&ctx, &mut h, &mut p, size, "Remove");

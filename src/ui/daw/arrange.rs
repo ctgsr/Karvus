@@ -11,10 +11,21 @@ use egui::{pos2, vec2, Align2, Color32, Rect, RichText, Sense, Stroke, Ui};
 use std::path::PathBuf;
 
 const HEADER_W: f32 = 210.0;
+
+/// How wide the track names are: on a phone only the name, mute and solo (the rest is in the
+/// mixer and on the Track page).
+fn header_w() -> f32 {
+    if crate::ui::phone::on() { 96.0 } else { HEADER_W }
+}
 const RULER_H: f32 = 26.0;
 const SCENE_H: f32 = 20.0;
 const TEMPO_H: f32 = 28.0;
 const EDGE: f32 = 9.0;
+
+/// How near a clip's end takes hold of it (a finger is wider than a pointer).
+fn edge() -> f32 {
+    if crate::ui::phone::on() { 18.0 } else { EDGE }
+}
 /// Height of an automation lane under its track, and of the "+ Lane" row.
 const AUTO_H: f32 = 72.0;
 const ADD_LANE_H: f32 = 24.0;
@@ -25,7 +36,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let full = ui.available_rect_before_wrap();
     // the track names are on the left, or on the right of the lanes
     let right = app.prefs.layout.headers == crate::ui::layouts::Side::Right;
-    let (lane_x0, lane_x1) = if right { (full.left(), full.right() - HEADER_W) } else { (full.left() + HEADER_W, full.right()) };
+    let (lane_x0, lane_x1) = if right { (full.left(), full.right() - header_w()) } else { (full.left() + header_w(), full.right()) };
     let head_x = if right { lane_x1 } else { full.left() };
     let ruler = Rect::from_min_max(pos2(lane_x0, full.top()), pos2(lane_x1, full.top() + RULER_H));
     // the scene lane (cues as blocks) shows once the project has scenes
@@ -35,7 +46,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let scene_h = if app.daw.project.video.scenes.is_empty() { 0.0 } else { SCENE_H };
     let scene_rect = Rect::from_min_max(pos2(lane_x0, tempo_rect.bottom()), pos2(lane_x1, tempo_rect.bottom() + scene_h));
     let lanes = Rect::from_min_max(pos2(lane_x0, scene_rect.bottom()), pos2(lane_x1, full.bottom()));
-    let headers = Rect::from_min_max(pos2(head_x, scene_rect.bottom()), pos2(head_x + HEADER_W, full.bottom()));
+    let headers = Rect::from_min_max(pos2(head_x, scene_rect.bottom()), pos2(head_x + header_w(), full.bottom()));
 
     // ---------------------------------------------------------------- scroll / zoom
     let hover = ui.rect_contains_pointer(Rect::from_min_max(pos2(full.left(), full.top()), full.max));
@@ -48,6 +59,10 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             // zooming out stops once the whole song fits (and never past 2 px a beat for a short one)
             let fit = ((lane_x1 - lane_x0) / (d.project.song_end().max(16.0) * 1.05) as f32).min(2.0);
             zoom_time_at(&mut d.view_beat, &mut d.px_per_beat, zoom, px - lane_x0, fit.max(0.02), 600.0);
+        } else if crate::ui::touch::used(ui.ctx()) && !shift {
+            // a finger moves it any way, also aslant
+            d.view_beat = (d.view_beat - (scroll.x / d.px_per_beat) as f64).max(0.0);
+            d.scroll_y = (d.scroll_y - scroll.y).max(0.0);
         } else if shift || scroll.x.abs() > scroll.y.abs() {
             let dx = if shift { scroll.y + scroll.x } else { scroll.x };
             d.view_beat = (d.view_beat - (dx / d.px_per_beat) as f64).max(0.0);
@@ -286,6 +301,20 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let pointer = resp.interact_pointer_pos().or_else(|| resp.hover_pos());
     let row_at = |y: f32| rows.iter().find(|(_, r)| y >= r.top() && y < r.bottom()).map(|(id, _)| *id);
     // Ctrl on an edge of an audio clip stretches it
+    if crate::ui::phone::on() {
+        // one finger moves the view, but for the clips tapped before: a full song could hardly
+        // be scrolled without moving something else
+        crate::ui::touch::canvas(lanes);
+        crate::ui::touch::list(headers);
+        for (id, row) in &rows {
+            for c in d.project.track(*id).into_iter().flat_map(|t| &t.clips).filter(|c| d.is_clip_selected(c.id)) {
+                crate::ui::touch::block(Rect::from_x_y_ranges(x_of(c.start)..=x_of(c.end()), row.y_range()));
+            }
+        }
+        for r in &auto_rows {
+            crate::ui::touch::block(r.rect);
+        }
+    }
     let ctrl_held = ui.input(|i| i.modifiers.command);
     let clip_at = |d: &crate::daw::DawState, p: egui::Pos2| -> Option<(u64, u64, ClipDragKind)> {
         let tid = row_at(p.y)?;
@@ -312,9 +341,9 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     continue;
                 }
                 let stretch = ctrl_held && !c.is_midi() && !d.project.is_film_sound(c.id);
-                let kind = if p.x > x1 - EDGE && x1 - x0 > EDGE * 2.5 {
+                let kind = if p.x > x1 - edge() && x1 - x0 > edge() * 2.5 {
                     if stretch { ClipDragKind::StretchRight } else { ClipDragKind::ResizeRight }
-                } else if p.x < x0 + EDGE && x1 - x0 > EDGE * 2.5 {
+                } else if p.x < x0 + edge() && x1 - x0 > edge() * 2.5 {
                     if stretch { ClipDragKind::StretchLeft } else { ClipDragKind::ResizeLeft }
                 } else {
                     ClipDragKind::Move
@@ -680,13 +709,13 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 if ui.button("Export as MPE MIDI file…").hint("With the exact pitch, curves and expression of each note, for programs and synths that know MPE").clicked() {
                     ui.close();
                     if let Some((bytes, shared, name)) = d.mpe_file(cid) {
-                        if let Some(f) = rfd::FileDialog::new().add_filter("MIDI file", &["mid"]).set_file_name(format!("{name}.mid")).save_file() {
-                            d.status = Some(match std::fs::write(&f, bytes) {
+                        crate::ui::dialog::FileDialog::new().add_filter("MIDI file", &["mid"]).set_file_name(format!("{name}.mid")).save_then(move |app, f| {
+                            app.daw.status = Some(match std::fs::write(&f, bytes) {
                                 Ok(()) if shared > 0 => format!("Wrote {} ({shared} notes share a channel: MPE has 15)", f.display()),
                                 Ok(()) => format!("Wrote {}", f.display()),
                                 Err(e) => format!("Can't write {}: {e}", f.display()),
                             });
-                        }
+                        });
                     }
                 }
                 if ui.button("Export as MIDI file…").clicked() {
@@ -695,15 +724,15 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                         if c.is_midi() {
                             let notes = c.played_notes();
                             let bytes = crate::daw::midi_import::write(&notes, d.project.bpm, 480);
-                            if let Some(f) = rfd::FileDialog::new().add_filter("MIDI file", &["mid"]).set_file_name(format!("{}.mid", c.name)).save_file() {
-                                d.status = Some(match std::fs::write(&f, bytes) {
+                            crate::ui::dialog::FileDialog::new().add_filter("MIDI file", &["mid"]).set_file_name(format!("{}.mid", c.name)).save_then(move |app, f| {
+                                app.daw.status = Some(match std::fs::write(&f, bytes) {
                                     Ok(()) => match crate::daw::midi_import::lost(&notes) {
                                         Some(l) => format!("Wrote {} ({l})", f.display()),
                                         None => format!("Wrote {}", f.display()),
                                     },
                                     Err(e) => format!("Couldn't write {}: {e}", f.display()),
                                 });
-                            }
+                            });
                         }
                     }
                 }
@@ -1284,7 +1313,7 @@ fn automation_rows(d: &mut crate::daw::DawState, ui: &mut Ui, auto_rows: &[AutoR
             continue;
         }
         let indent = row.depth as f32 * INDENT;
-        let header = Rect::from_min_max(pos2(head_x + indent + 14.0, row.rect.top() + 1.0), pos2(head_x + HEADER_W - 2.0, row.rect.bottom() - 1.0));
+        let header = Rect::from_min_max(pos2(head_x + indent + 14.0, row.rect.top() + 1.0), pos2(head_x + header_w() - 2.0, row.rect.bottom() - 1.0));
         // a thin line in the track's colour ties the lanes to their track
         let col = d.project.track(row.track).map(|t| track_color(t.color)).unwrap_or(pal::accent());
         c.painter().rect_filled(Rect::from_min_size(pos2(head_x + indent + 6.0, row.rect.top()), vec2(3.0, row.rect.height())), cr(1.0), col.gamma_multiply(0.6));
@@ -1828,6 +1857,9 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
                 t.solo = !t.solo;
                 d.snap_dirty = true;
             }
+            if crate::ui::phone::on() {
+                return;
+            }
             let tip = if n_lanes == 0 { "Automation: show a row under the track to add lanes".to_string() } else { format!("Automation: show this track's {n_lanes} lane(s) under it") };
             let label = if n_lanes == 0 { RichText::new("A").small() } else { RichText::new("A").small().color(pal::accent()) };
             if ui.add(egui::Button::new(label).selected(t.show_auto).min_size(vec2(20.0, 16.0))).hint(tip).clicked() {
@@ -1994,7 +2026,7 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
         // (wraps onto a second line in a narrow header column)
         let r = Rect::from_min_size(pos2(headers.left() + 8.0, y), vec2(headers.width() - 16.0, 52.0));
         let mut c = child.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true)));
-        if c.button("+ Instrument").hint("Sampler or VST/CLAP instrument track").clicked() {
+        if c.button(if crate::ui::phone::on() { "+ Instr." } else { "+ Instrument" }).hint("Sampler or VST/CLAP instrument track").clicked() {
             d.add_track(TrackKind::Instrument);
         }
         if c.button("+ Audio").clicked() {

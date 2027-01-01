@@ -41,7 +41,7 @@ cargo test --release
   is Windows-only).
 - Add tests for what you change. UI behaviour is tested headlessly with synthetic egui
   events (see `ui::daw::pianoroll::tests`); the `--daw-test`, `--video-test` and other CLIs in
-  `src/main.rs` check things end to end.
+  `src/lib.rs` check things end to end.
 - For UI changes, include a screenshot in the pull request.
 
 ## How the code is organised

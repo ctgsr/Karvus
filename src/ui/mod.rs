@@ -4,6 +4,7 @@ pub mod color;
 pub mod crab;
 pub mod daw;
 pub mod dialog;
+pub mod filepick;
 pub mod drums;
 pub mod effects;
 pub mod keyboard;
@@ -14,7 +15,9 @@ pub mod layout;
 pub mod debug;
 pub mod layouts;
 pub mod parts;
+pub mod phone;
 pub mod picker;
+pub mod playkeys;
 pub mod plugins;
 pub mod rawimport;
 pub mod improve;
@@ -33,6 +36,7 @@ pub mod stretch;
 pub mod theme;
 pub mod themes;
 pub mod tune;
+pub mod touch;
 pub mod tutorial;
 pub mod tune_clean;
 pub mod tune_export;
@@ -52,6 +56,10 @@ impl HintExt for egui::Response {
         let t = text.into();
         if self.hovered() {
             set_hint(&self.ctx, t.text());
+        }
+        if phone::on() {
+            // (the message over the bar says it; a tooltip would lie under the finger)
+            return self;
         }
         self.on_hover_text(t)
     }
@@ -107,6 +115,11 @@ pub fn status_text(ui: &mut egui::Ui, msg: &str) {
     });
 }
 
+/// `w`, or as much as a small screen has room for.
+pub fn fit(ui: &egui::Ui, w: f32) -> f32 {
+    w.min(ui.ctx().content_rect().width() - 28.0)
+}
+
 /// A folder for display: the home folder shown as `~`.
 pub fn home_short(p: &std::path::Path) -> String {
     match p.strip_prefix(crate::platform::home()) {
@@ -125,6 +138,9 @@ pub fn window_bounds(ctx: &egui::Context, id: egui::Id) -> egui::Rect {
     const KEEP_X: f32 = 80.0;
     const KEEP_Y: f32 = 34.0;
     let screen = ctx.content_rect();
+    if phone::on() {
+        return screen;
+    }
     let Some(r) = ctx.memory(|m| m.area_rect(id)) else { return screen };
     let out_x = (r.width() - KEEP_X).max(0.0);
     let out_y = (r.height() - KEEP_Y).max(0.0);

@@ -63,18 +63,20 @@ fn editor_layer(app: &App) -> Option<Layer> {
     Some(l)
 }
 
-fn file_layers() -> Vec<(String, Layer)> {
-    let Some(paths) = rfd::FileDialog::new().add_filter("Audio", &["wav", "flac", "mp3", "ogg", "aif", "aiff", "m4a"]).pick_files() else {
-        return Vec::new();
-    };
-    paths
-        .into_iter()
-        .filter_map(|p| {
-            let (buf, _) = load_file(&p).ok()?;
-            let n = file_name(&p);
-            Some((n.clone(), Layer::new(&n, Arc::new(buf), Some(p))))
-        })
-        .collect()
+/// Ask for files and give them to `f` as layers.
+fn file_layers(f: impl FnOnce(&mut App, Vec<(String, Layer)>) + 'static) {
+    crate::ui::dialog::FileDialog::new().add_filter("Audio", &["wav", "flac", "mp3", "ogg", "aif", "aiff", "m4a"]).files_then(|app, paths| {
+        let l = paths
+            .into_iter()
+            .filter_map(|p| {
+                let (buf, _) = load_file(&p).ok()?;
+                let n = file_name(&p);
+                Some((n.clone(), Layer::new(&n, Arc::new(buf), Some(p))))
+            })
+            .collect();
+        f(app, l);
+        app.drums.kit.checkpoint();
+    });
 }
 
 fn play(app: &mut App, buf: AudioBuf, looping: bool) {
@@ -174,33 +176,33 @@ fn toolbar(app: &mut App, ui: &mut Ui) {
             }
         }
         if ui.add_enabled(!full, egui::Button::new("+ Pads from files…")).hint("One pad per file").clicked() {
-            for (n, l) in file_layers() {
-                if app.drums.kit.add_pad(&n, l).is_none() {
-                    app.status = "A kit holds 16 pads.".into();
-                    break;
+            file_layers(|app, layers| {
+                for (n, l) in layers {
+                    if app.drums.kit.add_pad(&n, l).is_none() {
+                        app.status = "A kit holds 16 pads.".into();
+                        break;
+                    }
                 }
-            }
+            });
         }
         ui.separator();
         if ui.button("Open kit…").clicked() {
-            if let Some(p) = rfd::FileDialog::new().add_filter("Karvus kit", &["karvuskit"]).pick_file() {
-                match Kit::load(&p) {
-                    Ok(k) => {
-                        app.drums.kit = k;
-                        app.status = format!("Opened kit {}", p.display());
-                    }
-                    Err(e) => app.status = format!("Couldn't open the kit: {e:#}"),
+            crate::ui::dialog::FileDialog::new().add_filter("Karvus kit", &["karvuskit"]).file_then(|app, p| match Kit::load(&p) {
+                Ok(k) => {
+                    app.drums.kit = k;
+                    app.status = format!("Opened kit {}", p.display());
                 }
-            }
+                Err(e) => app.status = format!("Couldn't open the kit: {e:#}"),
+            });
         }
         if ui.add_enabled(!app.drums.kit.pads.is_empty(), egui::Button::new("Save kit…")).clicked() {
-            if let Some(p) = rfd::FileDialog::new().add_filter("Karvus kit", &["karvuskit"]).set_file_name("kit.karvuskit").save_file() {
+            crate::ui::dialog::FileDialog::new().add_filter("Karvus kit", &["karvuskit"]).set_file_name("kit.karvuskit").save_then(|app, p| {
                 let p = if p.extension().is_none() { p.with_extension("karvuskit") } else { p };
                 app.status = match app.drums.kit.save(&p) {
                     Ok(()) => format!("Saved kit {}", p.display()),
                     Err(e) => format!("Couldn't save the kit: {e:#}"),
                 };
-            }
+            });
         }
         ui.separator();
         let kit = &mut app.drums.kit;
@@ -401,23 +403,22 @@ fn run(app: &mut App, a: Action) {
         }
         Action::ClearReference => kit.reference = None,
         Action::LoadReference => {
-            if let Some(p) = rfd::FileDialog::new().add_filter("Audio", &["wav", "flac", "mp3", "ogg", "aif", "aiff"]).pick_file() {
-                match load_file(&p) {
-                    Ok((b, _)) => kit.reference = Some((file_name(&p), Arc::new(b))),
-                    Err(e) => app.status = format!("Couldn't open the reference: {e:#}"),
-                }
-            }
+            crate::ui::dialog::FileDialog::new().add_filter("Audio", &["wav", "flac", "mp3", "ogg", "aif", "aiff"]).file_then(|app, p| match load_file(&p) {
+                Ok((b, _)) => app.drums.kit.reference = Some((file_name(&p), Arc::new(b))),
+                Err(e) => app.status = format!("Couldn't open the reference: {e:#}"),
+            });
         }
         Action::ExportPad => {
             let name = safe_name(&kit.pads[si].name);
-            if let Some(path) = rfd::FileDialog::new().add_filter("WAV", &["wav"]).set_file_name(format!("{name}.wav")).save_file() {
+            let b = kit.export.prepare(&kit.pads[si].render(None, &mut kit.cache));
+            let format = kit.export.format;
+            crate::ui::dialog::FileDialog::new().add_filter("WAV", &["wav"]).set_file_name(format!("{name}.wav")).save_then(move |app, path| {
                 let path = path.with_extension("wav");
-                let b = kit.export.prepare(&kit.pads[si].render(None, &mut kit.cache));
-                app.status = match save_wav(&path, &b, kit.export.format, &SampleMeta::default()) {
+                app.status = match save_wav(&path, &b, format, &SampleMeta::default()) {
                     Ok(()) => format!("Saved {}", path.display()),
                     Err(e) => format!("Export failed: {e:#}"),
                 };
-            }
+            });
         }
         Action::QuickExport => {
             app.status = match kit.quick_export(si) {
@@ -466,9 +467,11 @@ fn run(app: &mut App, a: Action) {
             }
         }
         Action::LayerFromFiles => {
-            for (_, l) in file_layers() {
-                app.drums.kit.pads[si].layers.push(l);
-            }
+            file_layers(move |app, layers| {
+                if let Some(p) = app.drums.kit.pads.get_mut(si) {
+                    p.layers.extend(layers.into_iter().map(|l| l.1));
+                }
+            });
         }
         Action::Merge => {
             let pad = &kit.pads[si];
@@ -926,11 +929,10 @@ fn node_body(ui: &mut Ui, salt: impl Hash + std::fmt::Debug + Copy, node: &mut N
                         ui.label(RichText::new("Generated noise").small().color(pal::text_dim()));
                     }
                 }
-                if ui.small_button("Load impulse response…").hint("Convolve with a recorded room or texture instead of the generated noise").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("Audio", &["wav", "flac", "aif", "aiff", "ogg", "mp3"]).pick_file() {
-                        if let Ok((b, _)) = load_file(&p) {
-                            *ir = Some(IrFile { path: p, buf: Arc::new(b) });
-                        }
+                let ask = ui.small_button("Load impulse response…").hint("Convolve with a recorded room or texture instead of the generated noise").clicked();
+                if let Some(p) = crate::ui::dialog::FileDialog::new().add_filter("Audio", &["wav", "flac", "aif", "aiff", "ogg", "mp3"]).file_at(ui, ask) {
+                    if let Ok((b, _)) = load_file(&p) {
+                        *ir = Some(IrFile { path: p, buf: Arc::new(b) });
                     }
                 }
             });
@@ -1143,11 +1145,11 @@ fn export(app: &mut App, ui: &mut Ui) {
         ui.checkbox(&mut e.overwrite, "Replace files").hint("Off: existing files are kept and new ones numbered");
     });
     if ui.button("Export kit…").hint("One one-shot WAV per pad (muted pads too), named after the pads").clicked() {
-        if let Some(dir) = rfd::FileDialog::new().set_title("Folder for the kit").pick_folder() {
+        crate::ui::dialog::FileDialog::new().set_title("Folder for the kit").folder_then(|app, dir| {
             app.status = match app.drums.kit.export(&dir) {
                 Ok(f) => format!("Exported {} pads to {}", f.len(), dir.display()),
                 Err(e) => format!("Kit export failed: {e:#}"),
             };
-        }
+        });
     }
 }

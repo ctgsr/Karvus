@@ -271,7 +271,7 @@ pub static LESSONS: &[Lesson] = &[
         name: "Multiplayer",
         about: "Work on one song with others, live",
         steps: &[
-            panel(Win::Multiplayer, "Host or join", "Unlock a Nostr account, then host the song that is open and invite others by their npub. Invitations to you show here too. Everything between you is encrypted. Your picture and profile are in Settings, on the Nostr page."),
+            panel(Win::Multiplayer, "Host or join", "Unlock a Nostr account, then host the song that is open and invite others by their npub or Nostr address (name@domain). Invitations to you show here too. Everything between you is encrypted. Your picture and profile are in Settings, on the Nostr page."),
             panel(Win::Multiplayer, "Who may do what", "You let each person in yourself. Editors change the song, viewers watch and listen. In the arrangement you see what each of them has selected, and Undo only takes back your own changes. Solo and mute are only for your own ears. Follow keeps your view where someone is."),
             panel(Win::Multiplayer, "Profiles and plugins", "Click someone's picture to read their Nostr profile. Plugins that someone in the session doesn't have are gray in the plugin lists, so the song sounds the same for everyone."),
             panel(Win::Multiplayer, "Share files", "Drop files on this panel, or right-click them in the Files tab or the project bin: everyone gets a copy, in their project bin too. A shared folder lets them look for themselves, read-only, until the session ends. Nothing else on your computer can be seen. Settings, on the Sharing page, clears the files of old sessions."),

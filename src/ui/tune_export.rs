@@ -223,7 +223,11 @@ fn start(app: &mut App) {
     } else {
         None
     };
-    let Some(dir) = rfd::FileDialog::new().set_title("Folder for the multisample").pick_folder() else { return };
+    crate::ui::dialog::FileDialog::new().set_title("Folder for the multisample").folder_then(move |app, dir| render_into(app, dir, analysis, chain));
+}
+
+/// Render the multisample into `dir` on a thread.
+fn render_into(app: &mut App, dir: PathBuf, analysis: crate::dsp::tune::TuneAnalysis, chain: Option<crate::chain::BuiltinChain>) {
     let e = &app.tune.export;
     let stem = safe_name(&app.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "sample".into()));
     let job = multisample::Job {

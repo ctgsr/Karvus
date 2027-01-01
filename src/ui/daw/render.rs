@@ -209,10 +209,9 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             heading(ui, "File");
             let folder = s.folder.clone().unwrap_or_else(|| RenderSettings::default_folder(project_path.as_deref()));
             row(ui, "Folder", |ui| {
-                if ui.button("Choose…").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().set_directory(&folder).pick_folder() {
-                        s.folder = Some(p);
-                    }
+                let ask = ui.button("Choose…").clicked();
+                if let Some(p) = crate::ui::dialog::FileDialog::new().set_directory(&folder).folder_at(ui, ask) {
+                    s.folder = Some(p);
                 }
                 ui.add(egui::Label::new(RichText::new(folder.display().to_string()).small().color(pal::text_dim())).truncate()).hint(folder.display().to_string());
             });

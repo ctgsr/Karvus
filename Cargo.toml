@@ -18,7 +18,8 @@ asio = ["cpal/asio", "dep:asio-sys"]
 anyhow = "1.0.105"
 clap-sys = "0.6.0"
 cpal = "0.18.2"
-eframe = "0.38.0"
+# (each system's own parts of it are chosen below)
+eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "links", "wgpu"] }
 egui = "0.38.0"
 libloading = "0.9.1"
 miniz_oxide = "0.9.1"
@@ -31,7 +32,6 @@ tar = { version = "0.4", default-features = false }
 parking_lot = "0.13.0"
 realfft = "3.5.1"
 raw-window-handle = "0.6.2"
-rfd = "0.18.0"
 rustfft = "6.4.1"
 # WORLD vocoder (M. Morise, modified BSD), compiled from its vendored C++ sources
 rsworld-sys = "0.1.0"
@@ -80,11 +80,22 @@ effectcraft-project = { git = "https://github.com/storytold/effectcraft", rev = 
 effectcraft-raster = { git = "https://github.com/storytold/effectcraft", rev = "209f24eb7d8f9c735269ba8c1992654211c19e49" }
 effectcraft-track = { git = "https://github.com/storytold/effectcraft", rev = "209f24eb7d8f9c735269ba8c1992654211c19e49" }
 
+[target.'cfg(not(target_os = "android"))'.dependencies]
+eframe = "0.38.0"
+rfd = "0.18.0"
+
+# the app for phones and tablets (src/android.rs, android/)
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["android-native-activity"] }
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
+jni = "0.22.4"
+ndk-context = "0.1.1"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
 # plugin editor windows
-[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))'.dependencies]
 x11rb = "0.14.0"
 
 [target.'cfg(windows)'.dependencies]

@@ -526,18 +526,20 @@ pub fn outliner(d: &mut DawState, ui: &mut Ui, clip: u64) {
     let mut todo: Option<(u64, Act)> = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
+        let mut what = None;
         ui.menu_button("+ Object", |ui| {
-            if let Some(what) = what_menu(ui, d) {
-                let id = new_id(&s, d);
-                let v = space::view(&seen(&d.film_ui.space, &s), &Now { t: 0.0, beat, spb: 0.5, onsets: &HashMap::new() });
-                // where the camera looks, standing on the floor when it does
-                let at = [0, 1, 2].map(|k| v.eye[k] - v.back[k] * 6.0);
-                let mut n = Node::new(what.label(), what, Moves::of(&[(P3::X, at[0]), (P3::Y, at[1].max(s.world.floor_y)), (P3::Z, at[2])]));
-                n.id = id;
-                s.nodes.push(n);
-                (d.film_ui.space.sel, d.film_ui.space.tab) = (Some(id), Tab::Objects);
-            }
+            what = what_menu(ui, d, &ADD);
         });
+        if let Some(what) = what.or_else(|| what_chosen(&ADD)) {
+            let id = new_id(&s, d);
+            let v = space::view(&seen(&d.film_ui.space, &s), &Now { t: 0.0, beat, spb: 0.5, onsets: &HashMap::new() });
+            // where the camera looks, standing on the floor when it does
+            let at = [0, 1, 2].map(|k| v.eye[k] - v.back[k] * 6.0);
+            let mut n = Node::new(what.label(), what, Moves::of(&[(P3::X, at[0]), (P3::Y, at[1].max(s.world.floor_y)), (P3::Z, at[2])]));
+            n.id = id;
+            s.nodes.push(n);
+            (d.film_ui.space.sel, d.film_ui.space.tab) = (Some(id), Tab::Objects);
+        }
         ui.add_enabled_ui(sel.is_some(), |ui| {
             for (i, a, h) in [(Icon::Copy, Act::Duplicate, with_key("Duplicate, with everything that belongs to it", Cmd::Duplicate)), (Icon::Group, Act::Group, "Put it in a new group".into()), (Icon::Bin, Act::Delete, with_key("Delete, with everything that belongs to it", Cmd::Delete))] {
                 if icons::button(ui, i, false, h).clicked() {
@@ -939,7 +941,12 @@ pub fn props(d: &mut DawState, ui: &mut Ui, clip: u64) {
     }
 }
 
-fn what_menu(ui: &mut Ui, d: &DawState) -> Option<What> {
+/// What the files asked for in a `what_menu` are for: (a picture, a model).
+type Keys = (&'static str, &'static str);
+const ADD: Keys = ("new object: picture", "new object: model");
+const MAKE: Keys = ("make it: picture", "make it: model");
+
+fn what_menu(ui: &mut Ui, d: &DawState, keys: &Keys) -> Option<What> {
     let mut out = None;
     let video: Vec<u64> = d.picture_tracks().iter().map(|t| t.0).collect();
     let square = vec![[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
@@ -965,24 +972,31 @@ fn what_menu(ui: &mut Ui, d: &DawState) -> Option<What> {
             ui.close();
         }
     }
+    // (the menu closes: the answer is taken by `what_chosen`)
     if ui.button("Video or picture…").clicked() {
-        out = pick_picture();
+        picture_dialog().ask_for(keys.0);
         ui.close();
     }
     if ui.button("Model (.obj, .gltf, .glb)…").clicked() {
-        out = pick_model().map(|path| What::Model { path });
+        model_dialog().ask_for(keys.1);
         ui.close();
     }
     out
 }
 
-fn pick_model() -> Option<std::path::PathBuf> {
-    let ext: Vec<String> = space::model::EXT.iter().flat_map(|e| [e.to_string(), e.to_uppercase()]).collect();
-    rfd::FileDialog::new().add_filter("Model", &ext).pick_file()
+/// The file asked for in `what_menu`, once it was chosen.
+fn what_chosen(keys: &Keys) -> Option<What> {
+    let picture = super::dialog::answer(keys.0).map(|path| What::Picture { path, from: 0.0 });
+    picture.or_else(|| super::dialog::answer(keys.1).map(|path| What::Model { path }))
 }
 
-fn pick_picture() -> Option<What> {
-    rfd::FileDialog::new().add_filter("Video or picture", &crate::video::picture_ext()).pick_file().map(|path| What::Picture { path, from: 0.0 })
+fn model_dialog() -> super::dialog::FileDialog {
+    let ext: Vec<String> = space::model::EXT.iter().flat_map(|e| [e.to_string(), e.to_uppercase()]).collect();
+    crate::ui::dialog::FileDialog::new().add_filter("Model", &ext)
+}
+
+fn picture_dialog() -> super::dialog::FileDialog {
+    crate::ui::dialog::FileDialog::new().add_filter("Video or picture", &crate::video::picture_ext())
 }
 
 /// The objects in the order they are listed: each one before what belongs to it (unless
@@ -1091,10 +1105,9 @@ fn made_of(ui: &mut Ui, w: &mut What, video: &[(u64, String)], points: &mut Vec<
         }
         What::Picture { path, from } => {
             ui.horizontal(|ui| {
-                if ui.button("Other file…").hint(path.display().to_string()).clicked() {
-                    if let Some(What::Picture { path: p, .. }) = pick_picture() {
-                        *path = p;
-                    }
+                let ask = ui.button("Other file…").hint(path.display().to_string()).clicked();
+                if let Some(p) = picture_dialog().file_at(ui, ask) {
+                    *path = p;
                 }
                 ui.label("From");
                 ui.add(egui::DragValue::new(from).speed(0.05).suffix(" s").max_decimals(2)).hint("The part of the video it starts at");
@@ -1135,10 +1148,9 @@ fn made_of(ui: &mut Ui, w: &mut What, video: &[(u64, String)], points: &mut Vec<
             }
         }
         What::Model { path } => {
-            if ui.button("Other file…").hint(path.display().to_string()).clicked() {
-                if let Some(p) = pick_model() {
-                    *path = p;
-                }
+            let ask = ui.button("Other file…").hint(path.display().to_string()).clicked();
+            if let Some(p) = model_dialog().file_at(ui, ask) {
+                *path = p;
             }
         }
         What::Cube | What::Light | What::Group => {}
@@ -1329,12 +1341,14 @@ fn node(d: &mut DawState, ui: &mut Ui, n: &mut Node, beat: f64, tracks: &[(u64, 
         ui.add(egui::TextEdit::singleline(&mut n.name).hint_text(n.what.label()).desired_width(ui.available_width() - 4.0));
     });
     ui.horizontal(|ui| {
+        let mut what = None;
         ui.menu_button("Make it…", |ui| {
-            if let Some(w) = what_menu(ui, d) {
-                n.what = w;
-                n.sides.retain(|s| n.what.side(&s.side).is_some());
-            }
+            what = what_menu(ui, d, &MAKE);
         });
+        if let Some(w) = what.or_else(|| what_chosen(&MAKE)) {
+            n.what = w;
+            n.sides.retain(|s| n.what.side(&s.side).is_some());
+        }
         if n.what.is_solid() && !matches!(n.what, What::Mesh { .. }) && ui.button("To own shape").hint("Points and faces to change by hand").clicked() {
             d.film_ui.space.carve = Some(Carve::Own);
         }
@@ -1390,8 +1404,9 @@ fn node(d: &mut DawState, ui: &mut Ui, n: &mut Node, beat: f64, tracks: &[(u64, 
                 if ui.add_enabled(!video.is_empty(), egui::Button::new("Tracks").selected(matches!(n.skin, Some(What::Screens { .. })))).hint("The note-driven video of tracks, all over it").clicked() {
                     n.skin = Some(What::Screens { tracks: Vec::new(), voice: 0, dim: 0.4 });
                 }
-                if ui.add(egui::Button::new("File…").selected(matches!(n.skin, Some(What::Picture { .. })))).clicked() {
-                    n.skin = pick_picture().or(n.skin.take());
+                let ask = ui.add(egui::Button::new("File…").selected(matches!(n.skin, Some(What::Picture { .. })))).clicked();
+                if let Some(path) = picture_dialog().file_at(ui, ask) {
+                    n.skin = Some(What::Picture { path, from: 0.0 });
                 }
                 if ui.add(egui::Button::new("Text").selected(matches!(n.skin, Some(What::Text(_))))).clicked() {
                     n.skin = Some(What::Text(crate::video::text::TextSpec { text: "Text".into(), size: 0.3, ..Default::default() }));
@@ -1582,10 +1597,9 @@ fn sides(ui: &mut Ui, n: &mut Node, video: &[(u64, String)], u: &mut SpaceUi, be
         if ui.add_enabled(!video.is_empty(), egui::Button::new("Tracks").selected(tracks)).hint("A screen for the note-driven video of tracks").clicked() && !tracks {
             set = with(Some(What::Screens { tracks: Vec::new(), voice: 0, dim: 0.4 }), false);
         }
-        if ui.add(egui::Button::new("File…").selected(file)).hint("A video or a picture").clicked() {
-            if let Some(w) = pick_picture() {
-                set = with(Some(w), false);
-            }
+        let ask = ui.add(egui::Button::new("File…").selected(file)).hint("A video or a picture").clicked();
+        if let Some(path) = picture_dialog().file_at(ui, ask) {
+            set = with(Some(What::Picture { path, from: 0.0 }), false);
         }
         if ui.add(egui::Button::new("Text").selected(text)).clicked() && !text {
             set = with(Some(What::Text(crate::video::text::TextSpec { text: "Text".into(), size: 0.3, ..Default::default() })), false);

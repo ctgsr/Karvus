@@ -20,6 +20,12 @@ pub const STATUS_H: f32 = 22.0;
 
 /// Returns where the picture itself is.
 pub fn preview(app: &mut App, ui: &mut Ui) -> egui::Rect {
+    preview_with(app, ui, true)
+}
+
+/// `row`: with the status and the quality under it.
+pub fn preview_with(app: &mut App, ui: &mut Ui, row: bool) -> egui::Rect {
+    let row_h = if row { STATUS_H } else { 0.0 };
     let d = &mut app.daw;
     let p = crate::prof::scope("preview: snap");
     let mut snap = d.video_snap();
@@ -32,9 +38,9 @@ pub fn preview(app: &mut App, ui: &mut Ui) -> egui::Rect {
     // the window's size decides the picture's, never the other way round: the picture and
     // the status row share exactly the space there is
     let full = ui.available_rect_before_wrap();
-    let full = egui::Rect::from_min_size(full.min, full.size().max(vec2(32.0, 18.0 + STATUS_H)));
+    let full = egui::Rect::from_min_size(full.min, full.size().max(vec2(32.0, 18.0 + row_h)));
     ui.allocate_rect(full, egui::Sense::hover());
-    let pic_area = egui::Rect::from_min_max(full.min, egui::pos2(full.max.x, full.max.y - STATUS_H));
+    let pic_area = egui::Rect::from_min_max(full.min, egui::pos2(full.max.x, full.max.y - row_h));
     let avail = pic_area.size();
     let aspect = snap.width as f32 / snap.height as f32;
     let size = if avail.x / avail.y.max(1.0) > aspect { vec2(avail.y * aspect, avail.y) } else { vec2(avail.x, avail.x / aspect) };
@@ -110,6 +116,12 @@ pub fn preview(app: &mut App, ui: &mut Ui) -> egui::Rect {
     if snap.layers.is_empty() && snap.film.is_none() {
         status = "No video yet: load a video file into a sampler, or import one as an audio clip".into();
     }
+    if !row {
+        if busy {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        return pic_rect;
+    }
     let status_rect = egui::Rect::from_min_max(egui::pos2(full.min.x, full.max.y - STATUS_H), full.max);
     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(status_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
     row.set_clip_rect(status_rect.intersect(ui.clip_rect()));
@@ -156,6 +168,7 @@ pub fn quality_menu(ui: &mut Ui, q: &crate::settings::VideoPreview) -> Option<cr
             }
         }
         ui.separator();
+        ui.set_width(crate::ui::fit(ui, ts(460.0)));
         if let Some(n) = quality_controls(ui, q) {
             out = Some(n);
         }
@@ -169,38 +182,36 @@ pub fn quality_menu(ui: &mut Ui, q: &crate::settings::VideoPreview) -> Option<cr
 /// preview's menu). Returns the new values when one changed.
 pub fn quality_controls(ui: &mut Ui, q: &crate::settings::VideoPreview) -> Option<crate::settings::VideoPreview> {
     use crate::settings::VideoPreview;
+    use crate::ui::settings::row;
     let mut n = *q;
-    egui::Grid::new(ui.scope_id().with("vq")).num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-        ui.label("Decode height").hint("Sources are decoded at most this high (more is sharper, takes more memory and decoding time)");
-        ui.horizontal(|ui| {
-            for h in VideoPreview::HEIGHTS {
-                ui.selectable_value(&mut n.height, h, format!("{h}p"));
-            }
-        });
-        ui.end_row();
-        ui.label("Frame rate").hint("Sources are decoded at most this many frames per second");
-        ui.horizontal(|ui| {
-            for f in VideoPreview::FPS {
-                ui.selectable_value(&mut n.fps, f, f.to_string());
-            }
-        });
-        ui.end_row();
-        ui.label("Resolution").hint("The picture is drawn at this fraction of the window's pixels (lower draws faster)");
-        ui.add(egui::Slider::new(&mut n.scale, 0.25..=1.0).step_by(0.05).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
-        ui.end_row();
-        ui.label("Max width").hint("The picture is never drawn wider than this, however big the window");
-        ui.horizontal(|ui| {
-            for w in VideoPreview::WIDTHS {
-                ui.selectable_value(&mut n.max_width, w, w.to_string());
-            }
-        });
-        ui.end_row();
-        ui.label("Scaling");
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut n.smooth, true, "Smooth");
-            ui.selectable_value(&mut n.smooth, false, "Pixels");
-        });
-        ui.end_row();
+    // (rows that wrap, not a grid: wrapped lines overlap in one)
+    row(ui, "Decode height", |ui| {
+        for h in VideoPreview::HEIGHTS {
+            ui.selectable_value(&mut n.height, h, format!("{h}p"));
+        }
+    })
+    .response
+    .hint("Sources are decoded at most this high (more is sharper, takes more memory and decoding time)");
+    row(ui, "Frame rate", |ui| {
+        for f in VideoPreview::FPS {
+            ui.selectable_value(&mut n.fps, f, f.to_string());
+        }
+    })
+    .response
+    .hint("Sources are decoded at most this many frames per second");
+    row(ui, "Resolution", |ui| ui.add(egui::Slider::new(&mut n.scale, 0.25..=1.0).step_by(0.05).custom_formatter(|v, _| format!("{:.0} %", v * 100.0))))
+        .response
+        .hint("The picture is drawn at this fraction of the window's pixels (lower draws faster)");
+    row(ui, "Max width", |ui| {
+        for w in VideoPreview::WIDTHS {
+            ui.selectable_value(&mut n.max_width, w, w.to_string());
+        }
+    })
+    .response
+    .hint("The picture is never drawn wider than this, however big the window");
+    row(ui, "Scaling", |ui| {
+        ui.selectable_value(&mut n.smooth, true, "Smooth");
+        ui.selectable_value(&mut n.smooth, false, "Pixels");
     });
     (n != *q).then_some(n)
 }
@@ -243,8 +254,9 @@ fn dim(t: impl Into<String>) -> RichText {
     RichText::new(t.into()).color(pal::text_dim())
 }
 
-fn pick_video() -> Option<std::path::PathBuf> {
-    rfd::FileDialog::new().add_filter("Video or picture", &crate::video::picture_ext()).add_filter("Video", &crate::video::VIDEO_EXT).add_filter("Picture (still or GIF)", &crate::video::IMAGE_EXT).pick_file()
+#[track_caller]
+fn pick_video(ui: &Ui, ask: bool) -> Option<std::path::PathBuf> {
+    crate::ui::dialog::FileDialog::new().add_filter("Video or picture", &crate::video::picture_ext()).add_filter("Video", &crate::video::VIDEO_EXT).add_filter("Picture (still or GIF)", &crate::video::IMAGE_EXT).file_at(ui, ask)
 }
 
 /// "Colour…": make the instrument show a solid colour (returns the new source when picked).
@@ -307,10 +319,9 @@ pub fn text_style(ui: &mut Ui, salt: usize, s: &mut crate::video::text::TextSpec
         ui.label("Font");
         ui.horizontal(|ui| {
             let name = s.font.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or("Built-in".into());
-            if ui.button(name).hint("A .ttf or .otf file").clicked() {
-                if let Some(p) = rfd::FileDialog::new().add_filter("Font", &["ttf", "otf", "TTF", "OTF"]).pick_file() {
-                    s.font = Some(p);
-                }
+            let ask = ui.button(name).hint("A .ttf or .otf file").clicked();
+            if let Some(p) = crate::ui::dialog::FileDialog::new().add_filter("Font", &["ttf", "otf", "TTF", "OTF"]).file_at(ui, ask) {
+                s.font = Some(p);
             }
             if s.font.is_some() && ui.small_button("×").clicked() {
                 s.font = None;
@@ -395,11 +406,10 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
                                     ui.painter().rect_filled(r, cr(2.0), Color32::from_rgb(c[0], c[1], c[2]));
                                 }
                                 crate::ui::widgets::label_leaving(ui, 260.0, egui::Label::new(RichText::new(crate::video::source_label(v)).color(pal::wave()))).hint(v.display().to_string());
-                                if ui.small_button("Change…").hint("A video, a picture or a GIF").clicked() {
-                                    if let Some(p) = pick_video() {
-                                        slot.video = Some(p);
-                                        sources_changed = true;
-                                    }
+                                let ask = ui.small_button("Change…").hint("A video, a picture or a GIF").clicked();
+                                if let Some(p) = pick_video(ui, ask) {
+                                    slot.video = Some(p);
+                                    sources_changed = true;
                                 }
                                 let cur = slot.video.clone();
                                 if let Some(p) = colour_button(ui, cur.as_deref()) {
@@ -416,11 +426,10 @@ fn track_panel(d: &mut DawState, ui: &mut Ui) {
                                 }
                             }
                             None => {
-                                if ui.small_button("Set video…").hint("Pick a video, a picture or a GIF for the notes this instrument plays").clicked() {
-                                    if let Some(p) = pick_video() {
-                                        slot.video = Some(p);
-                                        sources_changed = true;
-                                    }
+                                let ask = ui.small_button("Set video…").hint("Pick a video, a picture or a GIF for the notes this instrument plays").clicked();
+                                if let Some(p) = pick_video(ui, ask) {
+                                    slot.video = Some(p);
+                                    sources_changed = true;
                                 }
                                 if let Some(p) = colour_button(ui, None) {
                                     slot.video = Some(p);
@@ -612,11 +621,10 @@ pub fn fx_file(ui: &mut Ui, fx: &mut crate::video::fx::VideoFx) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         let name = fx.file.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
-        if ui.button(if name.is_some() { "Change…" } else { "Load .cube…" }).clicked() {
-            if let Some(p) = rfd::FileDialog::new().add_filter("LUT", &["cube", "CUBE"]).pick_file() {
-                fx.file = Some(p);
-                changed = true;
-            }
+        let ask = ui.button(if name.is_some() { "Change…" } else { "Load .cube…" }).clicked();
+        if let Some(p) = crate::ui::dialog::FileDialog::new().add_filter("LUT", &["cube", "CUBE"]).file_at(ui, ask) {
+            fx.file = Some(p);
+            changed = true;
         }
         match (&fx.file, name) {
             (Some(p), Some(n)) => {

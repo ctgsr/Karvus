@@ -23,11 +23,11 @@ pub fn save(app: &mut App) {
         return;
     }
     let name = crate::collab::blobs::safe_stem(&app.daw.project.name, "Song");
-    if let Some(to) = ask("Save the project as an archive", &name) {
+    ask("Save the project as an archive", &name, |app, to| {
         if let Err(e) = start(&mut app.daw, &to) {
             app.daw.status = Some(format!("Save as archive failed: {e:#}"));
         }
-    }
+    });
 }
 
 pub fn start(d: &mut DawState, to: &Path) -> anyhow::Result<()> {
@@ -47,17 +47,19 @@ pub fn open(app: &mut App, p: &Path) {
         return;
     }
     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut d = rfd::FileDialog::new().set_title(format!("Unpack {name} into a new folder in…"));
+    let mut d = crate::ui::dialog::FileDialog::new().set_title(format!("Unpack {name} into a new folder in…"));
     if let Some(home) = p.parent().filter(|d| d.is_dir()) {
         d = d.set_directory(home);
     }
-    let Some(into) = d.pick_folder() else {
-        app.daw.status = Some("The project wasn't opened".into());
-        return;
-    };
     let from = p.to_path_buf();
-    app.daw.archive = Some(Job::start(p, move |p| pack::open(&from, &into, p).map(Done::Unpacked)));
-    app.daw.unpacking = true;
+    d.ask(crate::ui::dialog::Kind::Folder, move |app, v| {
+        let Some(into) = v.into_iter().next().filter(|_| app.daw.archive.is_none()) else {
+            app.daw.status = Some("The project wasn't opened".into());
+            return;
+        };
+        app.daw.archive = Some(Job::start(&from.clone(), move |p| pack::open(&from, &into, p).map(Done::Unpacked)));
+        app.daw.unpacking = true;
+    });
 }
 
 /// Take what is finished, else show how far it is.

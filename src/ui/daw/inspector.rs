@@ -239,7 +239,7 @@ fn track(app: &mut App, ui: &mut Ui, tid: u64) {
                     }
                     let r = ui.button("+ Insert");
                     egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                        ui.set_width(440.0);
+                        ui.set_width(crate::ui::fit(ui, 440.0));
                         ui.set_max_height(460.0);
                         if let Some(crate::ui::plugins::Pick::Plugin(r)) = crate::ui::plugins::picker(app, ui, crate::ui::plugins::PickerMode::Effects, "insp_fx") {
                             app.daw.add_fx(Some(tid), &r);
@@ -409,7 +409,7 @@ fn clip(app: &mut App, ui: &mut Ui, cid: u64) {
             remove = did.remove;
             let r = ui.button("+ Effect");
             egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                ui.set_width(440.0);
+                ui.set_width(crate::ui::fit(ui, 440.0));
                 ui.set_max_height(460.0);
                 if let Some(crate::ui::plugins::Pick::Plugin(r)) = crate::ui::plugins::picker(app, ui, crate::ui::plugins::PickerMode::Effects, "clip_fx") {
                     sel = app.daw.add_clip_fx(cid, &r);

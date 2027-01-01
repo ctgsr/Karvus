@@ -177,7 +177,7 @@ pub fn picker(app: &mut App, ui: &mut Ui, mode: PickerMode, id: &str) -> Option<
     let b = &mut app.browser;
     // ---- search row
     let search = ui.add(egui::TextEdit::singleline(&mut b.filter).hint_text("search name, vendor, type (reverb, synth, eq…)").desired_width(f32::INFINITY).id_salt(("plugin_search", id)));
-    if !search.has_focus() && ui.memory(|m| m.focused().is_none()) {
+    if !crate::ui::touch::used(ui.ctx()) && !search.has_focus() && ui.memory(|m| m.focused().is_none()) {
         search.request_focus();
     }
     if search.changed() {

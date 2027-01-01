@@ -80,10 +80,10 @@ pub fn picker(ui: &mut Ui) -> Option<VideoFxType> {
     let mut out = None;
     // never higher than the window
     let h = (ui.ctx().content_rect().height() * 0.6).clamp(160.0, 420.0);
-    ui.set_width(400.0);
+    ui.set_width(crate::ui::fit(ui, 400.0));
     let r = ui.add(egui::TextEdit::singleline(&mut p.find).hint_text("Search all effects…").desired_width(f32::INFINITY));
-    // (typing works at once)
-    if !r.has_focus() && ui.memory(|m| m.focused().is_none()) {
+    // (typing works at once; with fingers the keyboard would be in the way, and come back for ever)
+    if !crate::ui::touch::used(ui.ctx()) && !r.has_focus() && ui.memory(|m| m.focused().is_none()) {
         r.request_focus();
     }
     let find = p.find.trim().to_lowercase();
@@ -489,12 +489,11 @@ fn one(ui: &mut Ui, fx: &mut VideoFx, cx: &FxCx, l: &LibFx, p: &LibParam, did: &
             ui.horizontal(|ui| {
                 name(ui, p.name);
                 let n = fx.file_for(p.id).and_then(|f| f.file_name()).map_or("Load…".into(), |n| n.to_string_lossy().to_string());
-                if ui.button(n).clicked() {
-                    let ext: Vec<&str> = ext.iter().map(|e| e.trim_start_matches(['*', '.'])).collect();
-                    if let Some(f) = rfd::FileDialog::new().add_filter("File", &ext).pick_file() {
-                        fx.set_file(p.id, Some(f));
-                        did.changed = true;
-                    }
+                let ask = ui.button(n).clicked();
+                let ext: Vec<&str> = ext.iter().map(|e| e.trim_start_matches(['*', '.'])).collect();
+                if let Some(f) = crate::ui::dialog::FileDialog::new().add_filter("File", &ext).file_at(ui, ask) {
+                    fx.set_file(p.id, Some(f));
+                    did.changed = true;
                 }
                 if fx.file_for(p.id).is_some() && ui.small_button("×").hint("Without the file").clicked() {
                     fx.set_file(p.id, None);

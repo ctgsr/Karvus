@@ -67,13 +67,13 @@ impl Format {
 }
 
 /// Ask where to save an archive; the format of the settings comes first, the ending decides.
-pub fn ask(title: &str, name: &str) -> Option<PathBuf> {
+pub fn ask(title: &str, name: &str, then: impl FnOnce(&mut crate::app::App, PathBuf) + 'static) {
     let first = crate::settings::get().archive;
-    let mut d = rfd::FileDialog::new().set_title(title).set_file_name(format!("{name}.{}", first.ext()));
+    let mut d = crate::ui::dialog::FileDialog::new().set_title(title).set_file_name(format!("{name}.{}", first.ext()));
     for f in [first].into_iter().chain(Format::ALL.into_iter().filter(|f| *f != first)) {
         d = d.add_filter(f.label(), f.endings());
     }
-    Some(named(d.save_file()?, first))
+    d.save_then(move |app, p| then(app, named(p, first)));
 }
 
 /// `p` if it is named like an archive, else with the ending of `f` (a name nobody was asked

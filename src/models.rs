@@ -544,7 +544,7 @@ impl Helper {
     }
 }
 
-/// The argument that makes karvus run the built-in helper (main.rs).
+/// The argument that makes karvus run the built-in helper (lib.rs).
 pub const HELPER_ARG: &str = "--muscriptor-helper";
 
 /// The argument that makes karvus run the stem separation helper.

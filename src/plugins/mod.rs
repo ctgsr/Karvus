@@ -18,7 +18,7 @@ pub mod vst3;
 pub mod editor;
 #[cfg(windows)]
 pub mod win32win;
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 pub mod x11win;
 
 use crate::audio::AudioBuf;

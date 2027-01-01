@@ -261,6 +261,9 @@ impl Default for MultiplayerSettings {
 pub struct Contact {
     pub npub: String,
     pub name: String,
+    /// Where they are found besides one's own relays, as their address said.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]

@@ -91,8 +91,8 @@ pub fn window(app: &mut App, ui: &mut Ui) {
         .default_pos(ui.ctx().content_rect().center() - egui::vec2(260.0, 200.0))
         .collapsible(false)
         .resizable([true, false])
-        .default_width(680.0)
-        .min_width(520.0)
+        .default_width(crate::ui::fit(ui, 680.0))
+        .min_width(crate::ui::fit(ui, 520.0))
         .show(ui.ctx(), |ui| body(app, ui));
     app.daw.chorus.open = open;
 }

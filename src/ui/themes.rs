@@ -171,22 +171,20 @@ impl ThemesUi {
                 prefs.set_theme("Surprise", presets::surprise(seed));
             }
             ui.separator();
-            if ui.button("Import…").hint("Add a theme from a file").clicked() {
-                if let Some(f) = rfd::FileDialog::new().add_filter("Karvus theme", &["json"]).pick_file() {
-                    self.message = match self.import(prefs, &f, dir) {
-                        Ok(()) => format!("Added {}", prefs.theme),
-                        Err(e) => format!("Couldn't load the theme: {e}"),
-                    };
-                }
+            let ask = ui.button("Import…").hint("Add a theme from a file").clicked();
+            if let Some(f) = crate::ui::dialog::FileDialog::new().add_filter("Karvus theme", &["json"]).file_at(ui, ask) {
+                self.message = match self.import(prefs, &f, dir) {
+                    Ok(()) => format!("Added {}", prefs.theme),
+                    Err(e) => format!("Couldn't load the theme: {e}"),
+                };
             }
-            if ui.button("Export…").hint("Save this theme as one file to share, its fonts and all its pictures included").clicked() {
-                let file: String = prefs.theme.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).collect();
-                if let Some(f) = rfd::FileDialog::new().add_filter("Karvus theme", &["json"]).set_file_name(format!("{file}.json")).save_file() {
-                    self.message = match self.file(&prefs.theme, prefs).export(&f, dir) {
-                        Ok(()) => format!("Theme saved to {}", super::home_short(&f)),
-                        Err(e) => format!("Couldn't save the theme: {e}"),
-                    };
-                }
+            let ask = ui.button("Export…").hint("Save this theme as one file to share, its fonts and all its pictures included").clicked();
+            let file: String = prefs.theme.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).collect();
+            if let Some(f) = crate::ui::dialog::FileDialog::new().add_filter("Karvus theme", &["json"]).set_file_name(format!("{file}.json")).save_at(ui, ask) {
+                self.message = match self.file(&prefs.theme, prefs).export(&f, dir) {
+                    Ok(()) => format!("Theme saved to {}", super::home_short(&f)),
+                    Err(e) => format!("Couldn't save the theme: {e}"),
+                };
             }
             ui.checkbox(&mut self.with_layout, "With my layout").hint("Export and Save put the window's layout (the Layout page) into the theme as well. Whoever uses it is asked before anything moves.");
         });
@@ -414,15 +412,14 @@ impl ThemesUi {
                     for (f, name) in [(Face::Standard, "Standard"), (Face::Ubuntu, "Ubuntu Light"), (Face::Hack, "Hack")] {
                         ui.selectable_value(face, f, name);
                     }
-                    if ui.selectable_label(own, "Font file…").hint("Use a .ttf or .otf file. Karvus keeps a copy.").clicked() {
-                        if let Some(f) = rfd::FileDialog::new().add_filter("Font", &["ttf", "otf"]).pick_file() {
-                            match files::add_font(&f) {
-                                Ok(n) => {
-                                    *face = Face::File(n);
-                                    self.message.clear();
-                                }
-                                Err(e) => self.message = format!("Couldn't use the font: {e}"),
+                    let ask = ui.selectable_label(own, "Font file…").hint("Use a .ttf or .otf file. Karvus keeps a copy.").clicked();
+                    if let Some(f) = crate::ui::dialog::FileDialog::new().add_filter("Font", &["ttf", "otf"]).file_at(ui, ask) {
+                        match files::add_font(&f) {
+                            Ok(n) => {
+                                *face = Face::File(n);
+                                self.message.clear();
                             }
+                            Err(e) => self.message = format!("Couldn't use the font: {e}"),
                         }
                     }
                 });
@@ -479,15 +476,14 @@ impl ThemesUi {
                 Some(at) => look.pictures.get(at.id()).cloned().unwrap_or_else(|| Picture { file: String::new(), ..look.picture.clone() }),
             };
             ui.horizontal(|ui| {
-                if ui.button("Choose picture…").hint("PNG, JPEG or WebP. Karvus keeps a copy.").clicked() {
-                    if let Some(f) = rfd::FileDialog::new().add_filter("Picture", &["png", "jpg", "jpeg", "webp"]).pick_file() {
-                        match files::add_picture(&f) {
-                            Ok(n) => {
-                                p.file = n;
-                                self.message.clear();
-                            }
-                            Err(e) => self.message = format!("Couldn't use the picture: {e}"),
+                let ask = ui.button("Choose picture…").hint("PNG, JPEG or WebP. Karvus keeps a copy.").clicked();
+                if let Some(f) = crate::ui::dialog::FileDialog::new().add_filter("Picture", &["png", "jpg", "jpeg", "webp"]).file_at(ui, ask) {
+                    match files::add_picture(&f) {
+                        Ok(n) => {
+                            p.file = n;
+                            self.message.clear();
                         }
+                        Err(e) => self.message = format!("Couldn't use the picture: {e}"),
                     }
                 }
                 if ui.add_enabled(!p.file.is_empty(), egui::Button::new("Remove")).clicked() {

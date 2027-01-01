@@ -255,10 +255,37 @@ fn take(i: &mut InputState, k: &KeyboardShortcut) -> bool {
     hit
 }
 
+thread_local! {
+    /// Commands from buttons, with how many frames they have waited.
+    static ASKED: std::cell::RefCell<Vec<(Cmd, u8)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Do `c` as if its key was pressed: whatever the key would reach takes it in the next frame.
+pub fn ask(c: Cmd) {
+    ASKED.with(|a| a.borrow_mut().push((c, 0)));
+}
+
+/// Once a frame: drop the commands that nothing wanted.
+pub fn tick() {
+    ASKED.with(|a| {
+        a.borrow_mut().retain_mut(|x| {
+            x.1 += 1;
+            x.1 <= 2
+        })
+    });
+}
+
 /// Was `c` pressed this frame? Takes the key press, so it fires once.
 pub fn pressed(i: &mut InputState, c: Cmd) -> bool {
     if recording(i.time) {
         return false;
+    }
+    let asked = ASKED.with(|a| {
+        let mut a = a.borrow_mut();
+        a.iter().position(|x| x.0 == c).map(|n| a.remove(n)).is_some()
+    });
+    if asked {
+        return true;
     }
     let ks = keys(c);
     let mut hit = ks.iter().any(|k| take(i, k));
@@ -278,6 +305,9 @@ pub fn pressed(i: &mut InputState, c: Cmd) -> bool {
 pub fn on(ui: &egui::Ui, c: Cmd) -> bool {
     ui.input_mut(|i| pressed(i, c))
 }
+
+/// Narrower than this, a command's keys go under its name.
+const NARROW: f32 = 520.0;
 
 /// Settings > Shortcuts: every command with its keys; click one to change it (the next key
 /// pressed), × removes one, + adds one, Reset goes back to the default.
@@ -321,77 +351,86 @@ pub fn editor(ui: &mut egui::Ui, prefs: &mut crate::settings::Settings) {
     for scope in [Scope::Everywhere, Scope::Daw, Scope::Film, Scope::Editor, Scope::Kit, Scope::Picker] {
         ui.add_space(4.0);
         ui.label(egui::RichText::new(scope.label()).strong());
+        let mut keys = |ui: &mut egui::Ui, ci: usize, c: &Cmd| {
+            let ks = table.get(c.id()).cloned().unwrap_or_default();
+            let mut remove = None;
+            for (bi, k) in ks.iter().enumerate() {
+                let waiting = rec == Some((ci, bi));
+                let other = clash(*c, k);
+                let text = if waiting { "press a key…".to_string() } else { pretty(k) };
+                let col = if other.is_some() { pal::warn() } else { pal::text() };
+                let r = ui.add(egui::Button::new(egui::RichText::new(text).monospace().color(col)).selected(waiting));
+                let r = match other {
+                    Some(o) => r.hint(format!("Also {} ({})", o.label(), o.scope().label())),
+                    None => r.hint("Click, then press the new key"),
+                };
+                if r.clicked() {
+                    rec = Some((ci, bi));
+                }
+                if ui.small_button("×").hint("Remove this key").clicked() {
+                    remove = Some(bi);
+                }
+            }
+            let adding = rec == Some((ci, usize::MAX));
+            if ui.add(egui::Button::new(if adding { "press a key…" } else { "+" }).small().selected(adding)).hint("Add another key").clicked() {
+                rec = Some((ci, usize::MAX));
+            }
+            if let Some(bi) = remove {
+                let mut v = keys_in(prefs, *c);
+                if bi < v.len() {
+                    v.remove(bi);
+                }
+                set_keys(prefs, *c, v);
+            }
+            if prefs.shortcuts.contains_key(c.id()) && ui.small_button("Reset").clicked() {
+                prefs.shortcuts.remove(c.id());
+            }
+        };
+        let cmds = Cmd::ALL.iter().enumerate().filter(|(_, c)| c.scope() == scope);
+        if ui.available_width() < super::theme::ts(NARROW) {
+            // (a phone, the sample editor's side panel)
+            for (ci, c) in cmds {
+                ui.add(egui::Label::new(c.label()).wrap());
+                ui.horizontal_wrapped(|ui| keys(ui, ci, c));
+                ui.add_space(4.0);
+            }
+            continue;
+        }
         egui::Grid::new(ui.scope_id().with(scope.label())).num_columns(2).spacing([12.0, 2.0]).striped(true).show(ui, |ui| {
-            for (ci, c) in Cmd::ALL.iter().enumerate().filter(|(_, c)| c.scope() == scope) {
+            for (ci, c) in cmds {
                 ui.label(c.label());
-                ui.horizontal(|ui| {
-                    let ks = table.get(c.id()).cloned().unwrap_or_default();
-                    let mut remove = None;
-                    for (bi, k) in ks.iter().enumerate() {
-                        let waiting = rec == Some((ci, bi));
-                        let other = clash(*c, k);
-                        let text = if waiting { "press a key…".to_string() } else { pretty(k) };
-                        let col = if other.is_some() { pal::warn() } else { pal::text() };
-                        let r = ui.add(egui::Button::new(egui::RichText::new(text).monospace().color(col)).selected(waiting));
-                        let r = match other {
-                            Some(o) => r.hint(format!("Also {} ({})", o.label(), o.scope().label())),
-                            None => r.hint("Click, then press the new key"),
-                        };
-                        if r.clicked() {
-                            rec = Some((ci, bi));
-                        }
-                        if ui.small_button("×").hint("Remove this key").clicked() {
-                            remove = Some(bi);
-                        }
-                    }
-                    let adding = rec == Some((ci, usize::MAX));
-                    if ui.add(egui::Button::new(if adding { "press a key…" } else { "+" }).small().selected(adding)).hint("Add another key").clicked() {
-                        rec = Some((ci, usize::MAX));
-                    }
-                    if let Some(bi) = remove {
-                        let mut v = keys_in(prefs, *c);
-                        if bi < v.len() {
-                            v.remove(bi);
-                        }
-                        set_keys(prefs, *c, v);
-                    }
-                    if prefs.shortcuts.contains_key(c.id()) && ui.small_button("Reset").clicked() {
-                        prefs.shortcuts.remove(c.id());
-                    }
-                });
+                ui.horizontal(|ui| keys(ui, ci, c));
                 ui.end_row();
             }
         });
     }
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.add_enabled(!prefs.shortcuts.is_empty(), egui::Button::new("Reset all")).hint("Every command back to its default keys").clicked() {
             prefs.shortcuts.clear();
         }
-        if ui.button("Save…").hint("Save your shortcuts to a file (to share them or keep them for another computer)").clicked() {
-            if let Some(mut p) = rfd::FileDialog::new().add_filter("Karvus shortcuts", &["json"]).set_file_name("karvus-shortcuts.json").save_file() {
-                if p.extension().is_none() {
-                    p.set_extension("json");
-                }
-                let msg = match save_file(&p, &prefs.shortcuts) {
-                    Ok(()) => format!("Saved to {}", p.display()),
-                    Err(e) => format!("Couldn't save: {e:#}"),
-                };
-                ui.data_mut(|d| d.insert_temp(egui::Id::NULL.with("shortcut_file_msg"), msg));
+        let ask = ui.button("Save…").hint("Save your shortcuts to a file (to share them or keep them for another computer)").clicked();
+        if let Some(mut p) = crate::ui::dialog::FileDialog::new().add_filter("Karvus shortcuts", &["json"]).set_file_name("karvus-shortcuts.json").save_at(ui, ask) {
+            if p.extension().is_none() {
+                p.set_extension("json");
             }
+            let msg = match save_file(&p, &prefs.shortcuts) {
+                Ok(()) => format!("Saved to {}", p.display()),
+                Err(e) => format!("Couldn't save: {e:#}"),
+            };
+            ui.data_mut(|d| d.insert_temp(egui::Id::NULL.with("shortcut_file_msg"), msg));
         }
-        if ui.button("Load…").hint("Use the shortcuts saved in a file (the keys it doesn't name go back to their defaults)").clicked() {
-            if let Some(p) = rfd::FileDialog::new().add_filter("Karvus shortcuts", &["json"]).pick_file() {
-                let msg = match load_file(&p) {
-                    Ok(m) => {
-                        let n = m.len();
-                        prefs.shortcuts = m;
-                        format!("Loaded {n} changed command(s)")
-                    }
-                    Err(e) => format!("Couldn't load: {e:#}"),
-                };
-                ui.data_mut(|d| d.insert_temp(egui::Id::NULL.with("shortcut_file_msg"), msg));
-            }
+        let ask = ui.button("Load…").hint("Use the shortcuts saved in a file (the keys it doesn't name go back to their defaults)").clicked();
+        if let Some(p) = crate::ui::dialog::FileDialog::new().add_filter("Karvus shortcuts", &["json"]).file_at(ui, ask) {
+            let msg = match load_file(&p) {
+                Ok(m) => {
+                    let n = m.len();
+                    prefs.shortcuts = m;
+                    format!("Loaded {n} changed command(s)")
+                }
+                Err(e) => format!("Couldn't load: {e:#}"),
+            };
+            ui.data_mut(|d| d.insert_temp(egui::Id::NULL.with("shortcut_file_msg"), msg));
         }
         if let Some(m) = ui.data(|d| d.get_temp::<String>(egui::Id::NULL.with("shortcut_file_msg"))) {
             ui.label(egui::RichText::new(m).small().color(pal::text_dim()));
@@ -456,6 +495,23 @@ fn set_keys(prefs: &mut crate::settings::Settings, c: Cmd, v: Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The keys go under the names where there is no room beside them (a phone).
+    #[test]
+    fn the_list_fits_a_phone() {
+        for w in [280.0, 340.0, 700.0] {
+            let ctx = egui::Context::default();
+            let mut prefs = crate::settings::Settings::default();
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, 800.0))), ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| {
+                    let room = ui.available_width();
+                    let used = ui.scope(|ui| editor(ui, &mut prefs)).response.rect.width();
+                    assert!(used <= room + 1.0, "{used} in {room}");
+                });
+            }
+        }
+    }
 
     #[test]
     fn shortcut_table() {

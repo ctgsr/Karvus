@@ -306,10 +306,12 @@ pub fn menu(d: &mut DawState, ui: &mut Ui, cid: u64) {
         }
         None => {
             if ui.button("+ Picture…").hint("A picture behind the notes, to draw over or to look at").clicked() {
-                if let Some(f) = rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "webp"]).pick_file() {
-                    let start = d.project.clip(cid).map_or(0.0, |(_, c)| c.start);
+                let start = d.project.clip(cid).map_or(0.0, |(_, c)| c.start);
+                crate::ui::dialog::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "webp"]).file_then(move |app, f| {
+                    let mut b = app.daw.project.behind.clone();
                     b.picture = Some(Picture { path: f, start, ..Default::default() });
-                }
+                    app.daw.project.behind = b.clean();
+                });
                 ui.close();
             }
         }

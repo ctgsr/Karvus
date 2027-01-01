@@ -96,8 +96,9 @@ pub fn window(app: &mut App, ui: &mut Ui) {
     app.raw.open &= open;
 }
 
-fn pick() -> Option<PathBuf> {
-    rfd::FileDialog::new().add_filter("ROM / raw data", &["bin", "rom", "raw", "pcm", "dat", "u8", "s8", "ul", "al", "vox", "hex"]).add_filter("All files", &["*"]).pick_file()
+#[track_caller]
+fn pick(ui: &Ui, ask: bool) -> Option<PathBuf> {
+    crate::ui::dialog::FileDialog::new().add_filter("ROM / raw data", &["bin", "rom", "raw", "pcm", "dat", "u8", "s8", "ul", "al", "vox", "hex"]).add_filter("All files", &["*"]).file_at(ui, ask)
 }
 
 fn body(app: &mut App, ui: &mut Ui) {
@@ -106,10 +107,9 @@ fn body(app: &mut App, ui: &mut Ui) {
     egui::Grid::new("raw_files").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
         ui.label("File");
         ui.horizontal(|ui| {
-            if ui.button("Choose…").clicked() {
-                if let Some(p) = pick() {
-                    r.load(p, false);
-                }
+            let ask = ui.button("Choose…").clicked();
+            if let Some(p) = pick(ui, ask) {
+                r.load(p, false);
             }
             if let Some((p, b)) = &r.a {
                 ui.label(format!("{}  ·  {} bytes", p.file_name().unwrap_or_default().to_string_lossy(), b.len()));
@@ -118,10 +118,9 @@ fn body(app: &mut App, ui: &mut Ui) {
         ui.end_row();
         ui.label("Second chip").hint("16-bit sound ROMs are often dumped as two 8-bit chips: add the other one here");
         ui.horizontal(|ui| {
-            if ui.button("Choose…").clicked() {
-                if let Some(p) = pick() {
-                    r.load(p, true);
-                }
+            let ask = ui.button("Choose…").clicked();
+            if let Some(p) = pick(ui, ask) {
+                r.load(p, true);
             }
             if let Some((p, b)) = &r.b {
                 ui.label(format!("{}  ·  {} bytes", p.file_name().unwrap_or_default().to_string_lossy(), b.len()));
@@ -205,23 +204,22 @@ fn body(app: &mut App, ui: &mut Ui) {
         if ui.button("Open all in the editor").clicked() {
             open_range = Some((0, buf.len(), r.name()));
         }
-        if ui.add_enabled(!r.regions.is_empty(), egui::Button::new("Save each sound as WAV…")).clicked() {
-            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                let name = r.name();
-                let mut n = 0;
-                let mut err = None;
-                for (i, (s, e)) in r.regions.iter().enumerate() {
-                    let p = dir.join(format!("{name}_{:03}.wav", i + 1));
-                    match crate::audio::save_wav(&p, &buf.slice(*s, *e), crate::audio::WavFormat::Pcm16, &Default::default()) {
-                        Ok(()) => n += 1,
-                        Err(e) => err = Some(format!("{e:#}")),
-                    }
+        let ask = ui.add_enabled(!r.regions.is_empty(), egui::Button::new("Save each sound as WAV…")).clicked();
+        if let Some(dir) = crate::ui::dialog::FileDialog::new().folder_at(ui, ask) {
+            let name = r.name();
+            let mut n = 0;
+            let mut err = None;
+            for (i, (s, e)) in r.regions.iter().enumerate() {
+                let p = dir.join(format!("{name}_{:03}.wav", i + 1));
+                match crate::audio::save_wav(&p, &buf.slice(*s, *e), crate::audio::WavFormat::Pcm16, &Default::default()) {
+                    Ok(()) => n += 1,
+                    Err(e) => err = Some(format!("{e:#}")),
                 }
-                r.status = match err {
-                    None => format!("Saved {n} sounds to {}", dir.display()),
-                    Some(e) => format!("Saved {n} sounds; then: {e}"),
-                };
             }
+            r.status = match err {
+                None => format!("Saved {n} sounds to {}", dir.display()),
+                Some(e) => format!("Saved {n} sounds; then: {e}"),
+            };
         }
     });
     if !r.regions.is_empty() {

@@ -144,9 +144,11 @@ fn page(app: &mut App, ui: &mut Ui) {
     ui.label(RichText::new(t.name()).strong().size(ts(20.0)));
     ui.label(RichText::new(t.about()).color(pal::text_dim()));
     ui.add_space(6.0);
-    egui::ScrollArea::vertical().id_salt(("settings_page", t as usize)).auto_shrink([false, false]).show(ui, |ui| {
+    // (sideways too: whatever doesn't fit must not push the window off a phone's screen)
+    let w = ui.available_width();
+    egui::ScrollArea::both().id_salt(("settings_page", t as usize)).auto_shrink([false, false]).show(ui, |ui| {
         // (room for the scroll bar)
-        ui.set_max_width(ui.available_width() - 10.0);
+        ui.set_max_width(w - 10.0);
         match t {
             Tab::General => {
                 projects(app, ui);
@@ -208,7 +210,13 @@ pub(super) fn row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -
         let (r, _) = ui.allocate_exact_size(vec2(w, ui.spacing().interact_size.y), Sense::hover());
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
         c.add(egui::Label::new(RichText::new(label).color(pal::text())).truncate());
-        ui.horizontal_wrapped(|ui| add(ui)).inner
+        ui.horizontal_wrapped(|ui| {
+            // (a slider leaves room for its number)
+            let s = ui.available_width() - ts(64.0);
+            ui.spacing_mut().slider_width = ui.spacing().slider_width.min(s.max(30.0));
+            add(ui)
+        })
+        .inner
     })
 }
 
@@ -274,11 +282,9 @@ fn stem_models(app: &mut App, ui: &mut Ui) {
         }
         let busy = app.daw.transcribe.downloads.any_busy();
         ui.add_enabled_ui(!busy, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Choose folder…").hint("The folder of UVR, or its models folder (with MDX_Net_Models inside)").clicked() {
-                    if let Some(d) = rfd::FileDialog::new().set_directory(&dir).pick_folder() {
-                        app.prefs.uvr_dir = Some(separate::models_folder(&d));
-                    }
+                    crate::ui::dialog::FileDialog::new().set_directory(&dir).folder_then(|app, d| app.prefs.uvr_dir = Some(separate::models_folder(&d)));
                 }
                 if app.prefs.uvr_dir.is_some() && ui.button("Find it again").hint("Forget the folder: use UVR's own if it is installed").clicked() {
                     app.prefs.uvr_dir = None;
@@ -300,11 +306,9 @@ fn transcription(app: &mut App, ui: &mut Ui) {
             ui.add(egui::Label::new(RichText::new(cur.display().to_string()).monospace().small()).truncate()).hint(cur.display().to_string());
         });
         ui.add_enabled_ui(!busy, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Choose folder…").hint("Keep the models somewhere else (another disk, a shared folder)").clicked() {
-                    if let Some(dir) = rfd::FileDialog::new().set_directory(&cur).pick_folder() {
-                        app.models_change = Some(dir);
-                    }
+                    crate::ui::dialog::FileDialog::new().set_directory(&cur).folder_then(|app, dir| app.models_change = Some(dir));
                 }
                 if app.prefs.models_dir.is_some() && ui.button("Default folder").hint(crate::models::default_dir().display().to_string()).clicked() {
                     app.models_change = Some(crate::models::default_dir());
@@ -323,7 +327,7 @@ fn transcription(app: &mut App, ui: &mut Ui) {
             let installed = crate::models::ModelSize::ALL.iter().any(|s| s.installed());
             ui.separator();
             ui.label(format!("Use {} for the models?", to.display()));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if installed && ui.button("Move my models there").clicked() {
                     let (from, to2) = (cur.clone(), to.clone());
                     let slot = std::sync::Arc::new(parking_lot::Mutex::new(None));
@@ -348,7 +352,7 @@ fn transcription(app: &mut App, ui: &mut Ui) {
             let done = slot.lock().take();
             match done {
                 None => {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.spinner();
                         ui.label("Moving the models…");
                     });
@@ -377,11 +381,9 @@ fn transcription(app: &mut App, ui: &mut Ui) {
                 None => ui.label(RichText::new("not built in, karvus-muscriptor not found").small().color(pal::warn())),
             };
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Choose helper…").hint("Use a separate karvus-muscriptor program instead of the built-in one").clicked() {
-                if let Some(f) = rfd::FileDialog::new().pick_file() {
-                    app.prefs.helper = Some(f);
-                }
+                crate::ui::dialog::FileDialog::new().file_then(|app, f| app.prefs.helper = Some(f));
             }
             if app.prefs.helper.is_some() && ui.button("Use the built-in one").hint("The helper built into karvus (or a karvus-muscriptor next to it or on the PATH)").clicked() {
                 app.prefs.helper = None;
@@ -405,15 +407,13 @@ fn projects(app: &mut App, ui: &mut Ui) {
                 }
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Choose folder…").hint("Where the dialog starts when you save a project for the first time").clicked() {
-                let mut d = rfd::FileDialog::new().set_title("Folder for new projects");
+                let mut d = crate::ui::dialog::FileDialog::new().set_title("Folder for new projects");
                 if let Some(cur) = p.projects_folder() {
                     d = d.set_directory(cur);
                 }
-                if let Some(d) = d.pick_folder() {
-                    p.projects_dir = Some(d);
-                }
+                d.folder_then(|app, d| app.prefs.projects_dir = Some(d));
             }
             if p.projects_dir.is_some() && ui.button("Clear").hint("Let the system's file dialog decide where it starts").clicked() {
                 p.projects_dir = None;
@@ -423,7 +423,7 @@ fn projects(app: &mut App, ui: &mut Ui) {
             note(ui, "This folder isn't there now, so it is skipped until it is back.");
         }
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut p.autosave, "Autosave every").hint("While a project has unsaved changes, keep a copy for crash recovery");
             ui.add_enabled(p.autosave, egui::DragValue::new(&mut p.autosave_secs).range(10..=3600).speed(1.0).suffix(" s"));
         });
@@ -451,19 +451,17 @@ fn plugins(app: &mut App, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(label).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| if ui.small_button("Add folder…").clicked() {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        if let Some(v) = app.prefs.plugin_paths.get_mut(fmt) {
-                            if !v.contains(&dir) {
-                                v.push(dir);
-                                changed = true;
-                            }
+                    crate::ui::dialog::FileDialog::new().folder_then(move |app, dir| {
+                        if let Some(v) = app.prefs.plugin_paths.get_mut(fmt).filter(|v| !v.contains(&dir)) {
+                            v.push(dir);
+                            use_folders(app);
                         }
-                    }
+                    });
                 });
             });
             let mut remove = None;
             for (i, d) in app.prefs.plugin_paths.get(fmt).iter().enumerate() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.small_button("Remove").clicked() {
                         remove = Some(i);
                     }
@@ -478,10 +476,7 @@ fn plugins(app: &mut App, ui: &mut Ui) {
             ui.label(RichText::new("Also searched: standard folders").small().color(pal::text_dim())).hint(defaults.join("\n"));
         }
         if ui.button("Rescan plugins").clicked() || changed {
-            // the scan reads the folders from the saved settings
-            app.prefs.sanitize();
-            let _ = crate::settings::save(&app.prefs);
-            crate::ui::plugins::rescan(app, false);
+            use_folders(app);
         }
     });
     section(ui, "Safety");
@@ -492,6 +487,14 @@ fn plugins(app: &mut App, ui: &mut Ui) {
             ui.label(RichText::new("Only open projects you trust: loading a plugin runs its code, and a project from someone else could name any program.").small().color(pal::warn()));
         }
     });
+}
+
+/// Scan the plugin folders as they are set now.
+fn use_folders(app: &mut App) {
+    // (the scan reads them from the saved settings)
+    app.prefs.sanitize();
+    let _ = crate::settings::save(&app.prefs);
+    crate::ui::plugins::rescan(app, false);
 }
 
 /// Device lists of one backend, read once (enumerating can be slow) until "Refresh".
@@ -614,7 +617,7 @@ fn midi_inputs(app: &mut App, ui: &mut Ui) {
         }
         let open = app.midi.as_ref().map(|x| x.connected()).unwrap_or_default();
         for p in &ports {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let lit = app.midi.as_ref().is_some_and(|x| x.active(p));
                 let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
                 ui.painter().circle_filled(r.center(), 4.0, if lit { pal::accent() } else if open.contains(p) { pal::bg_raised() } else { pal::bg() });
@@ -633,16 +636,33 @@ fn midi_inputs(app: &mut App, ui: &mut Ui) {
         if ports.iter().any(|p| crate::midi2::is_port(p)) {
             note(ui, "A device with MIDI 2.0 is in the list twice: use one of the two.");
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut m.mpe, "MPE").hint("The keyboard has a channel for each note, with its own bend, pressure and slide (Seaboard, LinnStrument, Osmose…). One that says so itself is heard that way without this");
             ui.add_enabled(m.mpe, egui::DragValue::new(&mut m.mpe_range).range(1.0..=96.0).prefix("bend range ").suffix(" st")).hint("As set in the keyboard (48 as usual)");
         });
         let mut pull = m.pull * 100.0;
-        if ui.add(egui::Slider::new(&mut pull, 0.0..=100.0).suffix(" %").max_decimals(0).text("pull recorded notes into the key")).hint("Notes recorded with bends are written at the pitch they settle on; this moves it to the nearest note of the key, and leaves slides and vibrato").changed() {
-            m.pull = pull / 100.0;
-        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.add(egui::Slider::new(&mut pull, 0.0..=100.0).suffix(" %").max_decimals(0)).hint("Notes recorded with bends are written at the pitch they settle on; this moves it to the nearest note of the key, and leaves slides and vibrato").changed() {
+                m.pull = pull / 100.0;
+            }
+            ui.label("pull recorded notes into the key");
+        });
         note(ui, "Notes play the selected track, or the armed instrument tracks (R) and record into them. The sustain pedal works on every instrument.");
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    });
+}
+
+/// A choice in a `row`, cut short where its text would be wider than the page.
+fn choice<T: Copy + PartialEq>(ui: &mut Ui, id: &str, v: &mut T, all: &[T], label: fn(T) -> &'static str) {
+    let w = ui.available_width();
+    let mut c = egui::ComboBox::from_id_salt(id).selected_text(label(*v)).width(w.min(180.0));
+    if w < ts(300.0) {
+        c = c.width(w).truncate();
+    }
+    c.show_ui(ui, |ui| {
+        for x in all {
+            ui.selectable_value(v, *x, label(*x));
+        }
     });
 }
 
@@ -662,14 +682,13 @@ fn video(app: &mut App, ui: &mut Ui) {
     });
     section(ui, "New tracks");
     card(ui, |ui| {
-        use crate::ui::daw::video::enum_combo;
         use crate::video::model::{Fit, FlipMode, NoteEnd, Speed};
         let n = &mut app.prefs.new_track;
-        row(ui, "Flip", |ui| enum_combo(ui, "new_flip", &mut n.flip, &FlipMode::ALL, FlipMode::label));
+        row(ui, "Flip", |ui| choice(ui, "new_flip", &mut n.flip, &FlipMode::ALL, FlipMode::label));
         row(ui, "Chords", |ui| ui.checkbox(&mut n.flip_per_chord, "Flip once per chord").hint("Off: every note of a chord counts"));
-        row(ui, "Speed", |ui| enum_combo(ui, "new_speed", &mut n.speed, &Speed::ALL, Speed::label));
-        row(ui, "After a note", |ui| enum_combo(ui, "new_end", &mut n.end, &NoteEnd::ALL, NoteEnd::label));
-        row(ui, "Fit", |ui| enum_combo(ui, "new_fit", &mut n.fit, &Fit::ALL, Fit::label));
+        row(ui, "Speed", |ui| choice(ui, "new_speed", &mut n.speed, &Speed::ALL, Speed::label));
+        row(ui, "After a note", |ui| choice(ui, "new_end", &mut n.end, &NoteEnd::ALL, NoteEnd::label));
+        row(ui, "Fit", |ui| choice(ui, "new_fit", &mut n.fit, &Fit::ALL, Fit::label));
         let n = *n;
         ui.horizontal_wrapped(|ui| {
             if ui.button("Use on this song's tracks").hint("Gives every track of the open song these settings, too (Ctrl+Z takes it back)").clicked() {
@@ -695,7 +714,7 @@ fn video(app: &mut App, ui: &mut Ui) {
             "No usable GPU: drawing on the CPU.".to_string()
         };
         note(ui, gpu);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut app.prefs.video_proxies, "Keep preview copies (proxies)").hint("The preview's small frames of each video are kept in the cache folder, so the next time a project opens its videos show at once. Renders always read the originals");
             let mb = crate::video::media::proxy_bytes() as f64 / 1e6;
             if mb > 0.0 && ui.small_button(format!("Clear ({mb:.0} MB)")).clicked() {
@@ -763,7 +782,7 @@ fn editor(app: &mut App, ui: &mut Ui) {
         });
         ui.checkbox(&mut app.tune.write_root, "Embed root note + loop points (smpl chunk)");
         if let Some(r) = app.meta.root_note {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Current root note: {} ({:+.0}c)", app.convention.midi_to_name(r as i32), app.meta.fine_cents));
                 if ui.small_button("clear").clicked() {
                     app.meta.root_note = None;
@@ -821,7 +840,7 @@ fn editor_mouse(ui: &mut Ui) {
             ("Ctrl+O / Ctrl+S", "Open / save"),
             ("Esc", "Clear selection, stop"),
         ] {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add_sized([150.0, 16.0], egui::Label::new(RichText::new(k).monospace().color(pal::accent())));
                 ui.label(d);
             });
@@ -857,6 +876,34 @@ mod tests {
                     frame(&mut now, vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }]);
                 }
                 assert_eq!(now, tab);
+            }
+        }
+    }
+
+    /// Rows of choices wrap on a phone: one that didn't would widen the window past the screen.
+    #[test]
+    fn rows_fit_a_phone() {
+        use crate::video::model::NoteEnd;
+        for w in [280.0, 340.0, 700.0] {
+            let ctx = egui::Context::default();
+            for _ in 0..3 {
+                let input = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, 800.0))), ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| {
+                    let room = ui.available_width();
+                    let mut fits = |what: &str, add: &mut dyn FnMut(&mut Ui)| {
+                        let used = ui.scope(|ui| card(ui, |ui| add(ui))).response.rect.width();
+                        assert!(used <= room + 1.0, "{what}: {used} in {room}");
+                    };
+                    fits("preview", &mut |ui| {
+                        crate::ui::daw::video::quality_controls(ui, &Default::default());
+                    });
+                    for mut e in NoteEnd::ALL {
+                        fits("choice", &mut |ui| {
+                            row(ui, "After a note", |ui| choice(ui, "end", &mut e, &NoteEnd::ALL, NoteEnd::label));
+                        });
+                    }
+                    fits("mouse", &mut |ui| editor_mouse(ui));
+                });
             }
         }
     }

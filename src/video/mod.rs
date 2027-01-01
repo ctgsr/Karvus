@@ -212,7 +212,8 @@ impl Drop for TempFile {
 pub fn tool(name: &str) -> PathBuf {
     let dir = std::env::var("KARVUS_FFMPEG_DIR").ok().or_else(|| option_env!("KARVUS_FFMPEG_DIR").map(String::from)).filter(|d| !d.is_empty());
     if let Some(d) = dir {
-        let p = Path::new(&d).join(crate::platform::exe_name(name));
+        // (Android only starts programs that are packed as libraries)
+        let p = Path::new(&d).join(if cfg!(target_os = "android") { format!("lib{name}.so") } else { crate::platform::exe_name(name) });
         if p.exists() {
             return p;
         }

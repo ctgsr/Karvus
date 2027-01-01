@@ -41,7 +41,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         ui.label(RichText::new(if track.is_some() { "instruments, then inserts, left to right" } else { "master inserts (select a track for its chain)" }).small().color(pal::text_dim()));
         let add = ui.button("+ Effect").hint("Add an effect at the end of the chain");
         egui::Popup::menu(&add).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            ui.set_width(440.0);
+            ui.set_width(crate::ui::fit(ui, 440.0));
             ui.set_max_height(460.0);
             if let Some(crate::ui::plugins::Pick::Plugin(r)) = crate::ui::plugins::picker(app, ui, crate::ui::plugins::PickerMode::Effects, "devices_fx") {
                 act = Some(Act::Add(r));

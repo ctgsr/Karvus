@@ -309,7 +309,7 @@ pub fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64) {
         }
         _ => Vec::new(),
     };
-    ui.horizontal_wrapped(|ui| {
+    crate::ui::phone::row(ui, |ui| {
         ui.label(RichText::new("Pitch").strong().color(pal::pitch_line()));
         super::linetools::toolbar(d, ui);
         ui.separator();

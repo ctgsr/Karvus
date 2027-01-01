@@ -271,6 +271,23 @@ shell). By hand:
    `wine target/x86_64-pc-windows-gnu/release/karvus.exe --info some.wav`. Check the GUI,
    audio and plugins on real Windows.
 
+## Android (phones and tablets)
+
+Being made: songs, videos, renders and multiplayer are there; stem separation and MuScriptor are not. With Nix:
+
+```sh
+android/build.sh            # target/android/karvus.apk, 64-bit ARM, for Android 10 and newer
+android/check.sh            # only checks that it compiles
+```
+
+The first time Nix downloads Google's SDK and NDK, whose licence you accept by that, and builds ffmpeg for
+the phone (`nix/android-ffmpeg.nix`, about a quarter of an hour). Without Nix, give `KARVUS_ANDROID_PROGRAMS`
+a folder with `arm64-v8a/libffmpeg.so` and `libffprobe.so` (programs under the names Android wants).
+For the emulator: `android/build.sh x86_64`. Copy the APK to the
+phone and open it (Android asks to allow installing from there), or `adb install target/android/karvus.apk`.
+It is signed with a key made on your computer (`target/android/debug.keystore`): an APK signed with
+another key only installs after the old one is removed. Projects are in `Documents/Karvus` on the phone.
+
 ## After building
 
 ```sh

@@ -386,7 +386,12 @@ pub fn show_in_file_manager(path: &Path) -> std::io::Result<()> {
         }
         c.spawn().map(|_| ())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    {
+        let _ = path;
+        Err(std::io::Error::other("open it in your phone's Files app: Documents, then Karvus"))
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
     {
         let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
         std::process::Command::new("xdg-open").arg(dir).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map(|_| ())

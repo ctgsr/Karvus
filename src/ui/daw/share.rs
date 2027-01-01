@@ -268,7 +268,7 @@ pub fn settings_accounts(app: &mut App, ui: &mut Ui) {
 pub fn settings_posts(app: &mut App, ui: &mut Ui) {
     let n = &mut app.prefs.nostr;
     let mut changed = false;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(dim_label("Videos go out as"));
         changed |= ui.selectable_value(&mut n.post_kind, PostKind::Note, "Note").hint("A text note with the link: every Nostr app shows it").changed();
         changed |= ui.selectable_value(&mut n.post_kind, PostKind::Video, "Video event").hint("A NIP-71 video (vertical videos as shorts): shown by video apps").changed();
@@ -681,7 +681,7 @@ fn url_list(ui: &mut Ui, list: &mut Vec<String>, new: &mut String, hint: &str, c
         changed = true;
     }
     ui.horizontal(|ui| {
-        let r = ui.add(egui::TextEdit::singleline(new).hint_text(hint).desired_width(260.0));
+        let r = ui.add(egui::TextEdit::singleline(new).hint_text(hint).desired_width(260f32.min(ui.available_width() - ts(60.0))));
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if (ui.add_enabled(!new.trim().is_empty(), egui::Button::new("Add")).clicked() || enter) && !new.trim().is_empty() {
             let u = new.trim().trim_end_matches('/').to_string();

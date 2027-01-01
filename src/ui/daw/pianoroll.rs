@@ -310,6 +310,19 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
         ui.vertical_centered(|ui| {
             ui.label(RichText::new("No MIDI clip selected.").color(pal::text_dim()));
             ui.label(RichText::new("Double-click an empty spot on an instrument track to create one, or double-click a clip to edit it.").color(pal::text_dim()));
+            // on the selected instrument track, else the first, in the bar of the playhead
+            let inst = |t: &&crate::daw::project::Track| t.kind == crate::daw::project::TrackKind::Instrument;
+            let track = d.selected_track.and_then(|t| d.project.track(t)).filter(inst).or_else(|| d.project.tracks.iter().find(inst)).map(|t| (t.id, t.name.clone()));
+            if let Some((t, name)) = track {
+                ui.add_space(10.0);
+                if ui.add(egui::Button::new("New pattern").min_size(vec2(120.0, 36.0))).hint(format!("On {name}, in the bar where the playhead is")).clicked() {
+                    let tempo = d.project.tempo();
+                    let start = tempo.bar_at(d.position_beats()).1;
+                    if let Some(c) = d.add_midi_clip(t, start, tempo.bar_len(start)) {
+                        d.select_clips(vec![c]);
+                    }
+                }
+            }
         });
         return;
     };
@@ -336,11 +349,19 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
         d.pr.show = false;
     }
     let show = d.pr.show;
-    if !show {
+    if !show && crate::ui::phone::on() {
+        // (one row each that scrolls: wrapped, they would leave no room for the notes)
+        egui::ScrollArea::horizontal().id_salt("pr_toolbar").show(ui, |ui| {
+            toolbar(d, ui, cid, track_col, clip_len - offset);
+            if d.pr.pitch {
+                super::pitchlines::toolbar(d, ui, cid);
+            }
+        });
+    } else if !show {
         toolbar(d, ui, cid, track_col, clip_len - offset);
-    }
-    if d.pr.pitch && !show {
-        super::pitchlines::toolbar(d, ui, cid);
+        if d.pr.pitch {
+            super::pitchlines::toolbar(d, ui, cid);
+        }
     }
     if !show {
         super::chordbar::bar(d, ui, cid);
@@ -366,6 +387,10 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
     let grid = Rect::from_min_max(pos2(full.left() + KEYS_W, full.top() + RULER_H + strip_h), pos2(full.right(), full.bottom() - vel_h));
     let vel = Rect::from_min_max(pos2(full.left() + KEYS_W, full.bottom() - vel_h), full.max);
     ui.allocate_rect(full, Sense::hover());
+    crate::ui::touch::instant(keys);
+    if !d.pr.pitch {
+        crate::ui::touch::canvas(grid);
+    }
     #[cfg(test)]
     ui.ctx().data_mut(|m| {
         m.insert_temp(egui::Id::NULL.with("pr_test_grid_top"), grid.top());
@@ -398,6 +423,12 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
             let f = if zoom != 1.0 { zoom } else { (sy * 0.004).exp() };
             let py = ptr.map(|p| p.y).unwrap_or(grid.top());
             zoom_keys_at(d, f, py - grid.top());
+        } else if crate::ui::touch::used(ui.ctx()) && !shift {
+            // a finger moves it any way, also aslant
+            d.pr.view_beat = (d.pr.view_beat - (scroll.x / d.pr.px_per_beat) as f64).max(0.0);
+            if scroll.y != 0.0 {
+                d.pr.top_key = in_view(d, d.pr.top_key + scroll.y / d.pr.key_h);
+            }
         } else if shift || scroll.x.abs() > scroll.y.abs() {
             let dx = if shift { scroll.y + scroll.x } else { scroll.x };
             d.pr.view_beat = (d.pr.view_beat - (dx / d.pr.px_per_beat) as f64).max(0.0);
@@ -505,7 +536,7 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
             let r = note_rect(n);
             // the length (right) edge always gets a grab zone; short notes keep most of their
             // body for moving and only get a left edge once they're wide enough
-            let edge = (r.width() * 0.25).clamp(4.0, 9.0);
+            let edge = (r.width() * 0.25).clamp(4.0, if crate::ui::phone::on() { 18.0 } else { 9.0 });
             let zone = if p.x >= r.right() - edge { 2 } else if p.x <= r.left() + edge && r.width() > 28.0 { 1 } else { 0 };
             (i, zone)
         })
@@ -524,6 +555,9 @@ pub fn view_daw(d: &mut DawState, conv: crate::dsp::notes::OctaveConvention, ui:
         let r = note_rect(n);
         if !r.intersects(grid) {
             continue;
+        }
+        if crate::ui::phone::on() {
+            crate::ui::touch::block(r.expand2(vec2(4.0, 2.0)));
         }
         // pulses closer than the eye can tell apart: a plain body (their edges would be all one
         // sees), and not one on top of another
@@ -1059,7 +1093,7 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
         Some(ClipData::Midi(n)) => n.iter().filter(|n| n.selected).cloned().collect(),
         _ => Vec::new(),
     };
-    ui.horizontal_wrapped(|ui| {
+    crate::ui::phone::row(ui, |ui| {
         ui.label(RichText::new(d.project.clip(cid).map(|(_, c)| c.name.clone()).unwrap_or_default()).strong().color(track_col));
         ui.separator();
         ui.label("Snap");
@@ -1130,7 +1164,7 @@ fn toolbar(d: &mut DawState, ui: &mut Ui, cid: u64, track_col: Color32, clip_len
         });
     });
     // what is done to the notes, in a row of its own
-    ui.horizontal_wrapped(|ui| {
+    crate::ui::phone::row(ui, |ui| {
         let mut op: Option<&str> = None;
         let target = if sel.is_empty() { "all" } else { "selected" };
         if ui.button("Quantize").hint(format!("Snap {target} note starts to the grid")).clicked() {
@@ -1454,24 +1488,28 @@ fn retune_menu(d: &mut DawState, ui: &mut Ui) {
     if r != *d.project.retune {
         d.set_retune(r);
     }
-    let said = |d: &mut DawState, e: Result<String, String>| d.status = Some(e.unwrap_or_else(|e| format!("Scala file: {e}")));
+    fn said(d: &mut DawState, e: Result<String, String>) {
+        d.status = Some(e.unwrap_or_else(|e| format!("Scala file: {e}")));
+    }
     ui.horizontal(|ui| {
         if ui.button("Load scale…").hint("A Scala file (.scl), with a keyboard mapping (.kbm) if you pick both").clicked() {
-            if let Some(files) = rfd::FileDialog::new().add_filter("Scala scale", &["scl", "kbm"]).pick_files() {
+            crate::ui::dialog::FileDialog::new().add_filter("Scala scale", &["scl", "kbm"]).files_then(|app, files| {
+                let d = &mut app.daw;
                 let of = |e: &str| files.iter().find(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case(e)));
                 let e = match of("scl") {
                     Some(s) => d.load_scala(s, of("kbm").map(|p| p.as_path())).map(|_| "Scale loaded".to_string()),
                     None => Err("pick a .scl file (a .kbm goes with one)".into()),
                 };
                 said(d, e);
-            }
+            });
             ui.close();
         }
         if ui.button("Save scale…").hint("The song's tuning as a Scala file").clicked() {
-            if let Some(f) = rfd::FileDialog::new().add_filter("Scala scale", &["scl"]).set_file_name("tuning.scl").save_file() {
+            crate::ui::dialog::FileDialog::new().add_filter("Scala scale", &["scl"]).set_file_name("tuning.scl").save_then(|app, f| {
+                let d = &mut app.daw;
                 let e = std::fs::write(&f, write_scl(&d.project.retune, &d.project.key_scale)).map(|_| "Scale saved".to_string()).map_err(|e| e.to_string());
                 said(d, e);
-            }
+            });
             ui.close();
         }
     });
@@ -2012,6 +2050,34 @@ mod tests {
         fn notes(&mut self) -> Vec<Note> {
             self.d.selected_notes_mut().unwrap().clone()
         }
+    }
+
+    /// A finger moves the notes in any direction at once.
+    #[test]
+    fn fingers_move_the_view_aslant() {
+        let mut h = Harness::new();
+        let p = h.pos(2.0, 60);
+        h.frame(vec![Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase: egui::TouchPhase::Cancel, pos: p, force: None }]);
+        h.frame(vec![Event::PointerMoved(p)]);
+        let (beat, key) = (h.d.pr.view_beat, h.d.pr.top_key);
+        for _ in 0..4 {
+            h.frame(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(-20.0, -12.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Trackpad, modifiers: Default::default() }]);
+        }
+        h.frame(vec![]);
+        assert!(h.d.pr.view_beat > beat + 0.2 && h.d.pr.top_key < key - 1.0, "{beat} -> {}, {key} -> {}", h.d.pr.view_beat, h.d.pr.top_key);
+    }
+
+    /// With no pattern open, one tap makes one.
+    #[test]
+    fn a_pattern_from_nothing() {
+        let mut h = Harness::new();
+        h.d.selected_clip = None;
+        let had: usize = h.d.project.tracks.iter().map(|t| t.clips.len()).sum();
+        h.frame(vec![]);
+        h.click("New pattern");
+        assert_eq!(h.d.project.tracks.iter().map(|t| t.clips.len()).sum::<usize>(), had + 1);
+        let c = h.d.selected_clip.expect("it is open");
+        assert!(h.d.project.clip(c).unwrap().1.is_midi());
     }
 
     /// One note, C5 from beat 1 to 5, with Pitch on. `at` gives the screen place of a pitch.

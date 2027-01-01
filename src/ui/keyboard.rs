@@ -55,6 +55,7 @@ pub fn keyboard(app: &mut App, ui: &mut Ui) {
         let start = (kb_base - 12).max(0);
         let rect = Rect::from_min_size(avail.min, vec2(n_white as f32 * white_w, avail.height().min(78.0)));
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+        crate::ui::touch::instant(rect);
         let painter = ui.painter_at(rect);
         let is_black = |m: i32| matches!(m.rem_euclid(12), 1 | 3 | 6 | 8 | 10);
         let mut whites = Vec::new();

@@ -47,6 +47,10 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             t.sel_inst = first;
         }
     }
+    if ui.available_width() < 560.0 {
+        narrow(app, ui, tid);
+        return;
+    }
     let full = ui.available_rect_before_wrap();
     let rack_rect = Rect::from_min_size(full.min, vec2(RACK_W, full.height()));
     let edit_rect = Rect::from_min_max(pos2(full.left() + RACK_W + 10.0, full.top()), full.max);
@@ -58,11 +62,42 @@ pub fn view(app: &mut App, ui: &mut Ui) {
 
     let mut ed = ui.new_child(egui::UiBuilder::new().max_rect(edit_rect).layout(egui::Layout::top_down(egui::Align::Min)));
     ed.set_clip_rect(edit_rect);
+    editor(app, &mut ed, tid);
+}
+
+/// No room side by side: the rack or the chosen instrument, with a button between them.
+fn narrow(app: &mut App, ui: &mut Ui, tid: u64) {
+    let id = egui::Id::NULL.with("rack_or_editor");
+    let t = app.daw.project.track(tid);
+    let name = t.and_then(|t| t.instruments.iter().find(|s| Some(s.id) == t.sel_inst)).map(|s| s.name());
+    let n = t.map_or(0, |t| t.instruments.len());
+    // (an empty rack has nothing to edit)
+    let mut rack_open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) || name.is_none();
+    ui.horizontal(|ui| {
+        if ui.add(egui::Button::new(if n > 1 { format!("Rack ({n})") } else { "Rack".into() }).selected(rack_open)).hint("The track's instruments: add, layer, key ranges").clicked() {
+            rack_open = true;
+        }
+        if let Some(name) = name {
+            if ui.add(egui::Button::new(name).selected(!rack_open).truncate()).clicked() {
+                rack_open = false;
+            }
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, rack_open));
+    if rack_open {
+        rack(app, ui, tid);
+    } else {
+        editor(app, ui, tid);
+    }
+}
+
+/// The chosen instrument's settings.
+fn editor(app: &mut App, ed: &mut Ui, tid: u64) {
     let sel = app.daw.project.track(tid).and_then(|t| t.sel_inst);
     let is_sampler = app.daw.project.track(tid).and_then(|t| t.instruments.iter().find(|s| Some(s.id) == sel)).map(|s| s.sampler().is_some());
     match (sel, is_sampler) {
-        (Some(sid), Some(true)) => super::sampler::panel(app, &mut ed, tid, sid),
-        (Some(sid), Some(false)) => plugin_panel(app, &mut ed, tid, sid),
+        (Some(sid), Some(true)) => super::sampler::panel(app, ed, tid, sid),
+        (Some(sid), Some(false)) => plugin_panel(app, ed, tid, sid),
         _ => {
             ed.add_space(30.0);
             ed.vertical_centered(|ui| {
@@ -86,7 +121,7 @@ fn rack(app: &mut App, ui: &mut Ui, tid: u64) {
     });
     let add = ui.add(egui::Button::new(RichText::new("+ Add instrument").strong()).min_size(vec2(RACK_W - 8.0, 26.0)));
     egui::Popup::menu(&add).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-        ui.set_width(460.0);
+        ui.set_width(crate::ui::fit(ui, 460.0));
         ui.set_max_height(480.0);
         if let Some(p) = picker(app, ui, PickerMode::Instruments, "rack") {
             actions.push(RackAction::Add(p));
@@ -233,11 +268,10 @@ fn rack_cards(d: &mut crate::daw::DawState, conv: OctaveConvention, ui: &mut Ui,
                             }
                         }
                         None => {
-                            if ui.small_button("Set…").hint("Pick a video, a picture or a GIF for the notes this instrument plays (handy for plugin samplers)").clicked() {
-                                if let Some(p) = rfd::FileDialog::new().add_filter("Video or picture", &crate::video::picture_ext()).pick_file() {
-                                    slot.video = Some(p);
-                                    actions.push(RackAction::Changed);
-                                }
+                            let ask = ui.small_button("Set…").hint("Pick a video, a picture or a GIF for the notes this instrument plays (handy for plugin samplers)").clicked();
+                            if let Some(p) = crate::ui::dialog::FileDialog::new().add_filter("Video or picture", &crate::video::picture_ext()).file_at(ui, ask) {
+                                slot.video = Some(p);
+                                actions.push(RackAction::Changed);
                             }
                         }
                     }

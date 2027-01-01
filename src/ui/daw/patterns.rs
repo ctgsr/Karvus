@@ -110,9 +110,10 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 .response;
             if let Some((rid, name)) = d.pattern_rename.as_mut().filter(|(rid, _)| *rid == p.id) {
                 let r = ui.add(egui::TextEdit::singleline(name).desired_width(w - 90.0));
-                r.request_focus();
                 if r.lost_focus() {
                     rename_done = Some((*rid, name.clone()));
+                } else {
+                    r.request_focus();
                 }
             }
             if resp.clicked() {

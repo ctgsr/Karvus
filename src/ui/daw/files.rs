@@ -72,6 +72,11 @@ pub struct FilesUi {
     new_folder: Option<String>,
     /// The folder last saved to the settings (saved again when it changes).
     remembered: PathBuf,
+    /// On a phone: the filter's row is open.
+    find: bool,
+    /// Files from elsewhere on the phone are on their way (Android).
+    #[cfg(target_os = "android")]
+    adding: bool,
 }
 
 impl FilesUi {
@@ -79,7 +84,7 @@ impl FilesUi {
     pub fn new() -> Self {
         let home = Some(crate::platform::home()).filter(|h| h.is_dir()).unwrap_or_else(|| PathBuf::from("/"));
         let dir = crate::settings::get().browser_dir.filter(|d| d.is_dir()).unwrap_or(home);
-        Self { remembered: dir.clone(), dir, filter: String::new(), cache: None, back: Vec::new(), forward: Vec::new(), sort: Sort::Name, kind: Kind::All, hidden: false, selected: None, rename: None, new_folder: None }
+        Self { remembered: dir.clone(), dir, filter: String::new(), cache: None, back: Vec::new(), forward: Vec::new(), sort: Sort::Name, kind: Kind::All, hidden: false, selected: None, rename: None, new_folder: None, find: false, #[cfg(target_os = "android")] adding: false }
     }
 
     /// Go to `dir`, keeping the way back.
@@ -280,27 +285,66 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let mut act: Option<Act> = None;
     let f = &mut app.daw.files;
 
+    // a phone has no room for more than one row over the list
+    let phone = crate::ui::phone::on();
+    #[cfg(target_os = "android")]
+    if f.adding && !crate::android::picking() {
+        f.adding = false;
+        match crate::android::picked() {
+            Some(Ok(v)) if !v.is_empty() => {
+                if let Some(d) = v[0].parent() {
+                    act = Some(Act::Go(d.to_path_buf()));
+                }
+                f.cache = None;
+                f.selected = v.first().cloned();
+            }
+            Some(Err(e)) => app.daw.status = Some(format!("Not added: {e}")),
+            _ => {}
+        }
+    }
+
     // ---- navigation
     ui.horizontal(|ui| {
-        if ui.add_enabled(!f.back.is_empty(), egui::Button::new("Back").small()).hint("The folder before").clicked() {
+        if phone {
+            if ui.add_enabled(f.dir.parent().is_some(), egui::Button::new("Up")).clicked() {
+                if let Some(p) = f.dir.parent() {
+                    act = Some(Act::Go(p.to_path_buf()));
+                }
+            }
+            #[cfg(target_os = "android")]
+            if ui.add_enabled(!f.adding, egui::Button::new(if f.adding { "Adding…" } else { "+ Add" })).hint("Get sounds, videos and pictures from anywhere on the phone. Karvus keeps a copy in its Imported folder").clicked() {
+                f.adding = true;
+                crate::android::pick(true);
+            }
+            if ui.add(egui::Button::new("Find").selected(f.find || !f.filter.is_empty())).clicked() {
+                f.find = !(f.find || !f.filter.is_empty());
+                if !f.find {
+                    f.filter.clear();
+                }
+            }
+        } else if ui.add_enabled(!f.back.is_empty(), egui::Button::new("Back").small()).hint("The folder before").clicked() {
             if let Some(p) = f.back.pop() {
                 f.forward.push(std::mem::replace(&mut f.dir, p));
             }
         }
-        if ui.add_enabled(!f.forward.is_empty(), egui::Button::new("Fwd").small()).hint("Forward again").clicked() {
+        if !phone && ui.add_enabled(!f.forward.is_empty(), egui::Button::new("Fwd").small()).hint("Forward again").clicked() {
             if let Some(p) = f.forward.pop() {
                 f.back.push(std::mem::replace(&mut f.dir, p));
             }
         }
-        if ui.add_enabled(f.dir.parent().is_some(), egui::Button::new("Up").small()).hint("The folder this one is in").clicked() {
+        if !phone && ui.add_enabled(f.dir.parent().is_some(), egui::Button::new("Up").small()).hint("The folder this one is in").clicked() {
             if let Some(p) = f.dir.parent() {
                 act = Some(Act::Go(p.to_path_buf()));
             }
         }
-        if ui.small_button("Home").clicked() {
+        if !phone && ui.small_button("Home").clicked() {
             act = Some(Act::Go(crate::platform::home()));
         }
-        ui.menu_button(RichText::new("Places").small(), |ui| {
+        ui.menu_button(if phone { RichText::new("Places") } else { RichText::new("Places").small() }, |ui| {
+            if phone && ui.button("Home").clicked() {
+                act = Some(Act::Go(crate::platform::home()));
+                ui.close();
+            }
             if let Some(p) = app.daw.project.path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf) {
                 if ui.button("Project folder").hint(p.display().to_string()).clicked() {
                     act = Some(Act::Go(p));
@@ -328,59 +372,69 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 ui.close();
             }
             if ui.button("Pick a folder…").clicked() {
-                if let Some(p) = rfd::FileDialog::new().set_directory(&f.dir).pick_folder() {
-                    act = Some(Act::Go(p));
-                }
+                crate::ui::dialog::FileDialog::new().set_directory(&f.dir).folder_then(|app, p| app.daw.files.go(p));
                 ui.close();
             }
         });
+        if phone {
+            let name = if f.dir == crate::platform::home() { "Karvus".into() } else { f.dir.file_name().map_or("/".into(), |n| n.to_string_lossy().into_owned()) };
+            ui.add(egui::Label::new(RichText::new(name).color(pal::accent())).truncate());
+        }
     });
 
     // ---- the path, one button per folder
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        let home = crate::platform::home();
-        let mut parts: Vec<PathBuf> = f.dir.ancestors().map(Path::to_path_buf).collect();
-        parts.reverse();
-        // start at ~ when inside the home folder
-        if let Some(i) = parts.iter().position(|p| p == &home) {
-            parts.drain(..i);
-        }
-        let n = parts.len();
-        for (i, p) in parts.into_iter().enumerate() {
-            let name = if p == home { "~".to_string() } else { p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string()) };
-            let last = i + 1 == n;
-            let root = p.parent().is_none();
-            let t = RichText::new(name).small().color(if last { pal::accent() } else { pal::text_dim() });
-            if ui.add(egui::Label::new(t).sense(egui::Sense::click())).hint(p.display().to_string()).clicked() && !last {
-                act = Some(Act::Go(p));
+    if !phone {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let home = crate::platform::home();
+            let mut parts: Vec<PathBuf> = f.dir.ancestors().map(Path::to_path_buf).collect();
+            parts.reverse();
+            // start at ~ when inside the home folder
+            if let Some(i) = parts.iter().position(|p| p == &home) {
+                parts.drain(..i);
             }
-            if !last && !root {
-                ui.label(RichText::new(std::path::MAIN_SEPARATOR.to_string()).small().color(pal::text_dim()));
-            }
-        }
-    });
-
-    // ---- filter, type and order
-    ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut f.filter).hint_text("filter…").desired_width(ui.available_width() - 86.0));
-        let kind = Kind::ALL.iter().find(|k| k.0 == f.kind).map(|k| k.1).unwrap_or("All");
-        egui::ComboBox::from_id_salt("browser_kind").selected_text(RichText::new(kind).small()).width(78.0).show_ui(ui, |ui| {
-            for (k, name) in Kind::ALL {
-                ui.selectable_value(&mut f.kind, k, name);
+            let n = parts.len();
+            for (i, p) in parts.into_iter().enumerate() {
+                let name = if p == home { "~".to_string() } else { p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string()) };
+                let last = i + 1 == n;
+                let root = p.parent().is_none();
+                let t = RichText::new(name).small().color(if last { pal::accent() } else { pal::text_dim() });
+                if ui.add(egui::Label::new(t).sense(egui::Sense::click())).hint(p.display().to_string()).clicked() && !last {
+                    act = Some(Act::Go(p));
+                }
+                if !last && !root {
+                    ui.label(RichText::new(std::path::MAIN_SEPARATOR.to_string()).small().color(pal::text_dim()));
+                }
             }
         });
-    });
+    }
+
+    // ---- filter, type and order
+    if !phone || f.find || !f.filter.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut f.filter).hint_text("filter…").desired_width(ui.available_width() - 86.0));
+            let kind = Kind::ALL.iter().find(|k| k.0 == f.kind).map(|k| k.1).unwrap_or("All");
+            egui::ComboBox::from_id_salt("browser_kind").selected_text(RichText::new(kind).small()).width(78.0).show_ui(ui, |ui| {
+                for (k, name) in Kind::ALL {
+                    ui.selectable_value(&mut f.kind, k, name);
+                }
+            });
+        });
+    }
 
     let mut cancel = false;
     if let Some(name) = &mut f.new_folder {
         ui.horizontal(|ui| {
             let r = ui.add(egui::TextEdit::singleline(name).hint_text("New folder").desired_width(ui.available_width() - 60.0));
-            r.request_focus();
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            cancel = ui.small_button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+            // (asked before it takes the keyboard again, or it could never be left)
+            if !r.lost_focus() {
+                r.request_focus();
+            } else if name.trim().is_empty() {
+                cancel = true;
+            } else if !cancel {
                 act = Some(Act::NewFolder(name.clone()));
             }
-            cancel = ui.small_button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
         });
     }
     if cancel {
@@ -390,7 +444,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let entries = f.entries();
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if entries.is_empty() {
-            let why = if std::fs::read_dir(&f.dir).is_err() { "Can't read this folder." } else if f.filter.is_empty() && f.kind == Kind::All { "No folders, sounds, videos or projects here." } else { "Nothing matches." };
+            let why = if std::fs::read_dir(&f.dir).is_err() { "Can't read this folder." } else if f.filter.is_empty() && f.kind == Kind::All { if cfg!(target_os = "android") { "Nothing here yet. \"+ Add\" brings sounds, videos and pictures from anywhere on the phone." } else { "No folders, sounds, videos or projects here." } } else { "Nothing matches." };
             ui.label(RichText::new(why).small().color(pal::text_dim()));
         }
         for e in &entries {
@@ -399,13 +453,12 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             if let Some((rp, name)) = &mut f.rename {
                 if rp == path {
                     let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
-                    r.request_focus();
-                    if r.lost_focus() {
-                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            act = Some(Act::Rename(path.clone(), name.clone()));
-                        } else {
-                            f.rename = None;
-                        }
+                    if !r.lost_focus() {
+                        r.request_focus();
+                    } else if name.trim().is_empty() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        f.rename = None;
+                    } else {
+                        act = Some(Act::Rename(path.clone(), name.clone()));
                     }
                     continue;
                 }

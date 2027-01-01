@@ -27,6 +27,11 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 
 const HEAD_W: f32 = 186.0;
+
+/// How wide the tracks' names are.
+fn head_w() -> f32 {
+    if super::phone::on() { 118.0 } else { HEAD_W }
+}
 const RULER_H: f32 = 22.0;
 const SONG_H: f32 = 30.0;
 /// How tall the tracks are at first, and may be.
@@ -227,6 +232,11 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
 fn page(app: &mut App, ui: &mut Ui) {
     let_go(&mut app.daw);
     keys(app, ui);
+    if super::phone::on() {
+        phone_page(app, ui);
+        around(app, ui);
+        return;
+    }
     use super::layouts::{self, edge, side};
     let lay = app.prefs.layout.clone();
     let at = backdrop::Place::Video;
@@ -252,7 +262,7 @@ fn page(app: &mut App, ui: &mut Ui) {
     remember(app, ui);
     if app.daw.film_ui.graph.open {
         let p = edge("film_graph", lay.timeline).resizable(true).default_size((h * 0.3).max(180.0)).size_range(110.0..=(h * 0.6).max(140.0));
-        backdrop::panel(ui, p, at, pal::bg(), 6, |ui| super::graph::view(&mut app.daw, ui, HEAD_W));
+        backdrop::panel(ui, p, at, pal::bg(), 6, |ui| super::graph::view(&mut app.daw, ui, head_w()));
     }
     let song = app.daw.film_ui.song.map(|tab| {
         let p = edge("film_song", lay.timeline).resizable(true).default_size((h * 0.36).max(200.0)).size_range(120.0..=(h * 0.6).max(140.0));
@@ -271,6 +281,46 @@ fn page(app: &mut App, ui: &mut Ui) {
     });
     app.daw.project.video.film.enter(None);
     super::daw::windows(app, ui);
+    around(app, ui);
+}
+
+/// On a phone: the picture on top and the timeline under it, or in its place the media or the
+/// clip's settings; on its side these are to the right of the picture.
+fn phone_page(app: &mut App, ui: &mut Ui) {
+    use super::phone::FilmPage;
+    let at = backdrop::Place::Video;
+    let screen = ui.ctx().content_rect();
+    let wide = screen.width() > screen.height();
+    let page = super::phone::film_bar(ui, wide);
+    follow_selection(&mut app.daw);
+    let full = ui.available_size();
+    let side = |app: &mut App, ui: &mut Ui| match page {
+        FilmPage::Media => left(app, ui),
+        _ => properties(&mut app.daw, ui),
+    };
+    if wide && page != FilmPage::Timeline {
+        backdrop::panel(ui, egui::Panel::right("phone_film_pane").resizable(false).exact_size(full.x * 0.48), at, pal::bg(), 4, |ui| side(app, ui));
+    }
+    let h = if wide { full.y * 0.58 } else { full.y * 0.64 };
+    backdrop::panel(ui, egui::Panel::bottom("phone_film_lower").resizable(false).exact_size(h), at, pal::bg(), 4, |ui| {
+        if !wide && page != FilmPage::Timeline {
+            side(app, ui);
+        } else if app.daw.film_ui.graph.open {
+            super::graph::view(&mut app.daw, ui, head_w());
+        } else {
+            timeline(&mut app.daw, ui);
+        }
+    });
+    backdrop::central(ui, at, pal::bg_deep(), 0, |ui| {
+        let r = super::daw::video::preview_with(app, ui, false);
+        on_picture(&mut app.daw, ui, r);
+    });
+    super::phone::message(app, ui);
+}
+
+/// What can lie over the page, and files dropped on it.
+fn around(app: &mut App, ui: &mut Ui) {
+    app.daw.project.video.film.enter(None);
     super::daw::share::window(app, ui);
     super::daw::multiplayer::toasts(app, ui);
     super::daw::who::window(app, ui);
@@ -646,10 +696,10 @@ fn add_op(d: &mut DawState, v: serde_json::Value) {
 
 fn keys(app: &mut App, ui: &mut Ui) {
     if on(ui, Cmd::SaveAs) {
-        let _ = super::daw::save_project(app, true);
+        super::daw::save_project(app, true);
     }
     if on(ui, Cmd::Save) {
-        let _ = super::daw::save_project(app, false);
+        super::daw::save_project(app, false);
     }
     if on(ui, Cmd::Open) {
         super::daw::replace_project(app, Pending::OpenDialog);
@@ -871,9 +921,7 @@ fn toolbar(d: &mut DawState, ui: &mut Ui) {
 fn add_menu(d: &mut DawState, ui: &mut Ui, at: f64) {
     if ui.button("Footage…").hint("Videos or pictures at the playhead (or drag them here from the browser)").clicked() {
         ui.close();
-        if let Some(f) = rfd::FileDialog::new().add_filter("Video or picture", &crate::video::picture_ext()).pick_files() {
-            add_files(d, &f, None, at, false);
-        }
+        crate::ui::dialog::FileDialog::new().add_filter("Video or picture", &crate::video::picture_ext()).files_then(move |app, f| add_files(&mut app.daw, &f, None, at, false));
     }
     if ui.button("Text").hint("A title or caption").clicked() {
         add_op(d, serde_json::json!({ "op": "add", "text": "Text", "start": at, "len": 8.0 }));
@@ -881,12 +929,12 @@ fn add_menu(d: &mut DawState, ui: &mut Ui, at: f64) {
     }
     if ui.button("Subtitles…").hint("A .srt or .vtt file as text clips on a track of their own, from the playhead").clicked() {
         ui.close();
-        if let Some(f) = rfd::FileDialog::new().add_filter("Subtitles", &["srt", "vtt"]).pick_file() {
-            d.status = Some(match d.add_captions(&f, at) {
+        crate::ui::dialog::FileDialog::new().add_filter("Subtitles", &["srt", "vtt"]).file_then(move |app, f| {
+            app.daw.status = Some(match app.daw.add_captions(&f, at) {
                 Ok(v) => format!("Added {} subtitles", v.len()),
                 Err(e) => format!("{e:#}"),
             });
-        }
+        });
     }
     if ui.button("Colour").hint("A plain colour: a background, or with blending, a tint").clicked() {
         add_op(d, serde_json::json!({ "op": "add", "color": [40, 40, 60], "start": at, "len": 8.0 }));
@@ -1095,17 +1143,21 @@ fn shown_end(film: &Film, t: usize, i: usize, song_end: f64) -> f64 {
 }
 
 pub fn timeline(d: &mut DawState, ui: &mut Ui) {
-    toolbar(d, ui);
+    if super::phone::on() {
+        egui::ScrollArea::horizontal().id_salt("film_tools").show(ui, |ui| ui.horizontal(|ui| toolbar(d, ui)));
+    } else {
+        toolbar(d, ui);
+    }
     super::filmlayers::crumbs(d, ui);
     ui.add_space(4.0);
     let mut full = ui.available_rect_before_wrap();
-    if full.width() < HEAD_W + 40.0 || full.height() < RULER_H + SONG_H + FOOT_H {
+    if full.width() < head_w() + 40.0 || full.height() < RULER_H + SONG_H + FOOT_H {
         return;
     }
     full.max.y -= FOOT_H;
     let resp = ui.allocate_rect(full, Sense::click_and_drag());
     let painter = ui.painter_at(full);
-    let lanes = Rect::from_min_max(pos2(full.left() + HEAD_W, full.top()), full.max);
+    let lanes = Rect::from_min_max(pos2(full.left() + head_w(), full.top()), full.max);
     let rows_area = Rect::from_min_max(pos2(full.left(), full.top() + RULER_H + SONG_H), full.max);
     zooms(d, ui, Rect::from_min_max(full.left_bottom(), pos2(full.right(), full.bottom() + FOOT_H)), lanes, rows_area);
     wheel_zoom(d, ui, lanes, rows_area);
@@ -1113,6 +1165,18 @@ pub fn timeline(d: &mut DawState, ui: &mut Ui) {
     navigate(d, ui, lanes, rows_area, tall);
     let (mut v, mut keys) = lay_out(d, lanes, rows_area);
     let_go(d);
+    if super::phone::on() {
+        // (as in the arrangement: a clip moves once it was tapped)
+        super::touch::canvas(rows_area.intersect(lanes));
+        super::touch::list(Rect::from_min_max(rows_area.min, pos2(lanes.left(), rows_area.bottom())));
+        let end = d.project.song_end();
+        let film = &d.project.video.film;
+        for (t, tr) in film.tracks.iter().enumerate() {
+            for (i, c) in tr.clips.iter().enumerate().filter(|(_, c)| d.film_ui.sel.contains(&c.id)) {
+                super::touch::block(v.rect(t, c, shown_end(film, t, i, end)));
+            }
+        }
+    }
 
     // what a drag would do
     pointer(d, ui, &resp, &v);
@@ -1177,7 +1241,7 @@ pub fn timeline(d: &mut DawState, ui: &mut Ui) {
         }
     }
     if n == 0 {
-        cp.text(rows_area.center(), Align2::CENTER_CENTER, "Drag videos or pictures here from the browser, or use + Add above", fid(13.0), pal::text_dim());
+        cp.text(rows_area.center(), Align2::CENTER_CENTER, if super::phone::on() { "+ Add above: a video or picture" } else { "Drag videos or pictures here from the browser, or use + Add above" }, fid(13.0), pal::text_dim());
     }
     if let (Some(Drag { kind: DragKind::Box, pos, .. }), Some(p)) = (&d.film_ui.drag, pointer) {
         cp.rect(Rect::from_two_pos(*pos, p), 0.0, pal::sel().gamma_multiply(0.3), Stroke::new(lw(1.0), pal::accent()), StrokeKind::Inside);
@@ -1963,7 +2027,7 @@ fn drop_media(d: &mut DawState, ui: &Ui, resp: &egui::Response, v: &View, p: &eg
 
 /// The tracks' names and switches. Drag one up or down to change what is in front.
 fn heads(d: &mut DawState, ui: &mut Ui, v: &View, keys: &[Option<(FilmClip, Vec<KeyLane>)>], rows: Rect) {
-    let col = Rect::from_min_max(pos2(v.lanes.left() - HEAD_W, v.lanes.top()), pos2(v.lanes.left(), v.lanes.bottom()));
+    let col = Rect::from_min_max(pos2(v.lanes.left() - head_w(), v.lanes.top()), pos2(v.lanes.left(), v.lanes.bottom()));
     ui.painter().rect_filled(col, 0.0, pal::bg());
     ui.painter().text(pos2(col.left() + 6.0, col.top() + RULER_H + SONG_H / 2.0), Align2::LEFT_CENTER, "Song", fid(10.0), pal::text_dim());
     let clip = rows.intersect(ui.clip_rect());
@@ -1973,7 +2037,7 @@ fn heads(d: &mut DawState, ui: &mut Ui, v: &View, keys: &[Option<(FilmClip, Vec<
     let pointer = ui.input(|i| i.pointer.latest_pos());
     for (t, tr) in film.tracks.iter().enumerate() {
         let (top, tall) = v.at[t];
-        let r = Rect::from_min_size(pos2(col.left(), top), vec2(HEAD_W, v.row_h)).shrink2(vec2(1.0, 1.0));
+        let r = Rect::from_min_size(pos2(col.left(), top), vec2(head_w(), v.row_h)).shrink2(vec2(1.0, 1.0));
         if top + tall < rows.top() || top > rows.bottom() {
             continue;
         }
@@ -2084,7 +2148,7 @@ fn heads(d: &mut DawState, ui: &mut Ui, v: &View, keys: &[Option<(FilmClip, Vec<
         // the names of its keyframe rows
         if open {
             let lanes = keys.get(t).and_then(|k| k.as_ref()).map(|k| k.1.as_slice()).unwrap_or_default();
-            let line = |i: usize| Rect::from_min_size(pos2(col.left() + 1.0, top + v.row_h + i as f32 * KEY_H), vec2(HEAD_W - 2.0, KEY_H));
+            let line = |i: usize| Rect::from_min_size(pos2(col.left() + 1.0, top + v.row_h + i as f32 * KEY_H), vec2(head_w() - 2.0, KEY_H));
             if lanes.is_empty() {
                 p.text(line(0).left_center() + vec2(24.0, 0.0), Align2::LEFT_CENTER, "No keyframes yet", fid(10.0), pal::text_dim());
             }

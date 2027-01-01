@@ -109,13 +109,11 @@ fn start_scan(app: &mut App) {
 fn pick_file(app: &mut App) {
     let mut exts: Vec<&str> = crate::video::VIDEO_EXT.to_vec();
     exts.extend(["wav", "mp3", "flac", "ogg", "opus", "m4a", "aac", "aiff", "aif"]);
-    let mut dlg = rfd::FileDialog::new().add_filter("Video or sound", &exts);
+    let mut dlg = crate::ui::dialog::FileDialog::new().add_filter("Video or sound", &exts);
     if let Some(dir) = app.finder.path.as_ref().and_then(|p| p.parent()) {
         dlg = dlg.set_directory(dir);
     }
-    if let Some(p) = dlg.pick_file() {
-        open_file(app, p);
-    }
+    dlg.file_then(open_file);
 }
 
 // ---------------------------------------------------------------------------------- actions
@@ -707,7 +705,7 @@ fn results(app: &mut App, ui: &mut Ui) {
     let rows = rows(f, &scan, &filter);
     let (samplers, selected) = (sampler_spots(&app.daw), selected_sampler(&app.daw));
     let mut to: Option<(Found, SamplerTo)> = None;
-    let mut export: Option<(Vec<Found>, To)> = None;
+    let has_video = scan.has_video;
     let conv0 = app.convention;
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{} sounds", rows.len())).small().color(pal::text_dim()));
@@ -730,16 +728,14 @@ fn results(app: &mut App, ui: &mut Ui) {
                 let m = ui.menu_button("Download all", |ui| {
                     if ui.button("To a folder…").hint("A WAV file for each sound listed").clicked() {
                         ui.close();
-                        if let Some(dir) = rfd::FileDialog::new().set_title("Folder for the sounds").pick_folder() {
-                            export = Some((all(), To::Folder(dir)));
-                        }
+                        let l = all();
+                        crate::ui::dialog::FileDialog::new().set_title("Folder for the sounds").folder_then(move |app, dir| start_download(app, l, To::Folder(dir), has_video && app.prefs.finder_video));
                     }
                     if ui.button("Compressed…").hint("All the sounds listed in one .zip or .tar.gz file (Settings > General has the format)").clicked() {
                         ui.close();
                         let stem = scan.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                        if let Some(p) = crate::archive::ask("Download the sounds", &format!("{} sounds", crate::collab::blobs::safe_stem(&stem, "Found"))) {
-                            export = Some((all(), To::Archive(p)));
-                        }
+                        let l = all();
+                        crate::archive::ask("Download the sounds", &format!("{} sounds", crate::collab::blobs::safe_stem(&stem, "Found")), move |app, p| start_download(app, l, To::Archive(p), has_video && app.prefs.finder_video));
                     }
                 });
                 m.response.hint("Save the sounds listed here as WAV files (pitched ones with their root note), in a folder or as one compressed file");
@@ -839,23 +835,24 @@ fn results(app: &mut App, ui: &mut Ui) {
             }
             4 => {
                 let name = format!("{}.wav", file_name(&s.name));
-                if let Some(mut p) = rfd::FileDialog::new().set_title("Download the sound").add_filter("WAV", &["wav"]).set_file_name(name).save_file() {
+                crate::ui::dialog::FileDialog::new().set_title("Download the sound").add_filter("WAV", &["wav"]).set_file_name(name).save_then(move |app, mut p| {
                     if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
                         p = crate::archive::free(p.parent().unwrap_or(std::path::Path::new(".")), &format!("{}.wav", p.file_name().unwrap_or_default().to_string_lossy()));
                     }
-                    export = Some((vec![s], To::File(p)));
-                }
+                    start_download(app, vec![s], To::File(p), with_video);
+                });
                 Ok(())
             }
             _ => to_editor(app, &s),
         };
         app.finder.error = r.err().map(|e| format!("{e:#}"));
     }
-    if let Some((list, to)) = export {
-        app.finder.error = None;
-        let at = to.path().to_path_buf();
-        app.finder.export = Some(Job::start(&at, move |p| download(&list, &to, with_video, p)));
-    }
+}
+
+fn start_download(app: &mut App, list: Vec<Found>, to: To, with_video: bool) {
+    app.finder.error = None;
+    let at = to.path().to_path_buf();
+    app.finder.export = Some(Job::start(&at, move |p| download(&list, &to, with_video, p)));
 }
 
 fn preview(app: &mut App, s: &Found) -> anyhow::Result<()> {

@@ -978,15 +978,13 @@ impl App {
     }
 
     pub fn open_dialog(&mut self) {
-        let mut d = rfd::FileDialog::new()
+        let mut d = crate::ui::dialog::FileDialog::new()
             .add_filter("Audio", &["wav", "wave", "aif", "aiff", "flac", "mp3", "ogg", "oga", "m4a", "mp4", "caf", "mkv", "webm"])
             .add_filter("All files", &["*"]);
         if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
             d = d.set_directory(dir);
         }
-        if let Some(p) = d.pick_file() {
-            self.open(p);
-        }
+        d.file_then(|app, p| app.open(p));
     }
 
     /// Doing `p` would lose unsaved work: the DAW project, and for quitting also the sample
@@ -996,8 +994,14 @@ impl App {
     }
 
     pub fn save(&mut self, save_as: bool) {
-        let target = if save_as || self.path.as_ref().map(|p| !is_wav(p)).unwrap_or(true) {
-            let mut d = rfd::FileDialog::new().add_filter("WAV", &["wav"]);
+        self.save_or_ask(save_as, |_| ());
+    }
+
+    /// Save the sample, asking for a file when it has none, then call `then` (`dirty` says
+    /// whether it was saved).
+    pub fn save_or_ask(&mut self, save_as: bool, then: impl FnOnce(&mut App) + 'static) {
+        if save_as || self.path.as_ref().map(|p| !is_wav(p)).unwrap_or(true) {
+            let mut d = crate::ui::dialog::FileDialog::new().add_filter("WAV", &["wav"]);
             if let Some(p) = &self.path {
                 if let Some(dir) = p.parent() {
                     d = d.set_directory(dir);
@@ -1005,11 +1009,19 @@ impl App {
                 let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or("sample".into());
                 d = d.set_file_name(format!("{stem}.wav"));
             }
-            d.save_file()
-        } else {
-            self.path.clone()
-        };
-        let Some(mut path) = target else { return };
+            d.ask(ui::dialog::Kind::Save, |app, v| {
+                if let Some(p) = v.into_iter().next() {
+                    app.save_to(p);
+                }
+                then(app);
+            });
+        } else if let Some(p) = self.path.clone() {
+            self.save_to(p);
+            then(self);
+        }
+    }
+
+    fn save_to(&mut self, mut path: PathBuf) {
         if path.extension().is_none() {
             path.set_extension("wav");
         }
@@ -1029,14 +1041,13 @@ impl App {
             self.status = "Select a region first.".into();
             return;
         };
-        if let Some(path) = rfd::FileDialog::new().add_filter("WAV", &["wav"]).set_file_name("selection.wav").save_file() {
-            let meta = self.export_meta();
-            let r = save_wav(&path, &self.buf.slice(s, e), self.export_format, &SampleMeta { loop_points: None, ..meta });
-            self.status = match r {
+        let (part, meta) = (self.buf.slice(s, e), SampleMeta { loop_points: None, ..self.export_meta() });
+        crate::ui::dialog::FileDialog::new().add_filter("WAV", &["wav"]).set_file_name("selection.wav").save_then(move |app, path| {
+            app.status = match save_wav(&path, &part, app.export_format, &meta) {
                 Ok(()) => format!("Exported selection to {}", path.display()),
                 Err(e) => format!("Export failed: {e:#}"),
             };
-        }
+        });
     }
 
     fn export_meta(&self) -> SampleMeta {
@@ -1574,7 +1585,11 @@ impl eframe::App for App {
         if crate::prof::on() {
             ctx.request_repaint();
         }
+        #[cfg(not(target_os = "android"))]
         ui::dialog::set_parent(frame);
+        #[cfg(target_os = "android")]
+        let _ = &frame;
+        ui::dialog::tick(self, ctx);
         self.poll_job();
         ui::daw::poll_open(self);
         if self.daw.exchange_open.is_some() || self.daw.exchange_save.is_some() {
@@ -1641,6 +1656,13 @@ impl eframe::App for App {
         self.daw.commit_pending |= finished || ctx.egui_wants_keyboard_input();
         {
             let _p = crate::prof::scope("autosave tick");
+            // (Android may end the app any time once it is out of sight)
+            #[cfg(target_os = "android")]
+            if crate::android::leaving() {
+                self.daw.stop();
+                self.stop();
+                self.daw.autosave_soon();
+            }
             self.daw.tick_autosave(!pointer_down);
         }
         // GUI checks: KARVUS_MULTIPLAYER=DIR hosts for `--multiplayer-test join DIR`
@@ -1728,10 +1750,19 @@ impl eframe::App for App {
             ui::daw::relink::dialog(self, ui);
             ui::daw::archive::window(self, ui);
             ui::tutorial::show(self, ui.ctx());
+            ui::filepick::show(ui.ctx());
             ui::debug::times(ui);
             ui::theme::backdrop::finish(ui.ctx());
         }
         ui::debug::watch_status(self);
+        #[cfg(target_os = "android")]
+        crate::android::after(ui.ctx(), self.daw.engine.shared.is_playing() || self.is_playing());
         crate::prof::frame_end();
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        #[cfg(target_os = "android")]
+        crate::android::input(ctx, raw);
+        ui::phone::input(ctx, raw);
     }
 }
