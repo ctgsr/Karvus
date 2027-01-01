@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.app.NativeActivity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
@@ -16,6 +17,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.PersistableBundle;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.view.OrientationEventListener;
@@ -233,7 +235,14 @@ public class KarvusActivity extends NativeActivity {
         runOnUiThread(() -> {
             ClipboardManager c = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             try {
-                c.setPrimaryClip(ClipData.newPlainText("Karvus", text));
+                ClipData d = ClipData.newPlainText("Karvus", text);
+                if (text.contains("nsec1") || text.contains("ncryptsec1")) {
+                    // (a secret key: not shown in the clipboard's preview, nor kept by it)
+                    PersistableBundle b = new PersistableBundle();
+                    b.putBoolean("android.content.extra.IS_SENSITIVE", true);
+                    d.getDescription().setExtras(b);
+                }
+                c.setPrimaryClip(d);
             } catch (RuntimeException e) {
                 // (too much text for one message to the system)
             }
@@ -314,6 +323,11 @@ public class KarvusActivity extends NativeActivity {
         dir.mkdirs();
         File part = File.createTempFile(".copy", ".part", dir);
         try {
+            // (the answer comes from another app: it must not name files only Karvus can read)
+            String from = u.getAuthority();
+            if (!ContentResolver.SCHEME_CONTENT.equals(u.getScheme()) || from == null || from.contains(getPackageName())) {
+                throw new IOException("it isn't a file from another app");
+            }
             try (InputStream in = getContentResolver().openInputStream(u); OutputStream out = new FileOutputStream(part)) {
                 if (in == null) {
                     throw new IOException("it can't be opened");

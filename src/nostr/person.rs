@@ -34,13 +34,22 @@ impl Checksum for Long {
     const TARGET_RESIDUE: u32 = <bech32::Bech32 as Checksum>::TARGET_RESIDUE;
 }
 
+/// A relay out on the net, by its name. (Addresses in numbers are left out, and names that only mean
+/// something at home: whoever wrote it could have this computer knock on doors in its own network.)
+fn is_public(url: &str) -> bool {
+    let Some(Ok(u)) = check_relay(url).is_ok().then(|| url.parse::<tungstenite::http::Uri>()) else { return false };
+    let host = u.host().unwrap_or("").trim_end_matches('.').to_ascii_lowercase();
+    let last = host.rsplit('.').next().unwrap_or("");
+    u.scheme_str() == Some("wss") && host.contains('.') && last.starts_with(|c: char| c.is_ascii_alphabetic()) && !["localhost", "local", "internal", "lan", "home", "arpa"].contains(&last)
+}
+
 fn person(key: &[u8], relays: impl IntoIterator<Item = String>) -> Result<Person> {
     VerifyingKey::from_slice(key).map_err(|_| anyhow!("not a valid public key"))?;
     let mut l: Vec<String> = Vec::new();
     // (written by anyone: never one on this computer)
     for r in relays {
         let r = r.trim().trim_end_matches('/').to_string();
-        if l.len() < MAX_RELAYS && r.len() <= 200 && r.starts_with("wss://") && check_relay(&r).is_ok() && !l.contains(&r) {
+        if l.len() < MAX_RELAYS && r.len() <= 200 && is_public(&r) && !l.contains(&r) {
             l.push(r);
         }
     }
@@ -147,6 +156,17 @@ mod tests {
     const KEY: &str = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d";
     /// NIP-19's example.
     const NPROFILE: &str = "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mgpz4mhxue69uhkg6nzv9ejuumpv34kytnrdaksjlyr9p";
+
+    /// Relays named by others are out on the net, never in someone's own network.
+    #[test]
+    fn relays_of_strangers() {
+        for ok in ["wss://relay.damus.io", "wss://nos.lol:443/x"] {
+            assert!(is_public(ok), "{ok}");
+        }
+        for no in ["wss://localhost", "wss://127.0.0.1", "wss://127.1", "wss://2130706433", "wss://0x7f.0.0.0x1", "wss://[::1]", "wss://[fd00::1]:7", "wss://192.168.1.1", "wss://router.local", "wss://a.localhost.", "wss://printer", "ws://localhost", "ws://relay.damus.io"] {
+            assert!(!is_public(no), "{no}");
+        }
+    }
 
     fn encode(b: &[u8]) -> String {
         bech32::encode::<Long>(bech32::Hrp::parse_unchecked("nprofile"), b).unwrap()
