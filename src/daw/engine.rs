@@ -152,6 +152,8 @@ struct TrackRt {
     fed_by: u64,
     /// Stretches of patterns that keys started.
     runs: super::trigger::Runs,
+    /// Live events that wait for the next block (see `play_live`).
+    late: Vec<MidiEvent>,
     events: Vec<MidiEvent>,
     heard: Heard,
     l: Vec<f32>,
@@ -175,6 +177,39 @@ struct TrackRt {
     slot_delay: HashMap<u64, Delay>,
     /// Plugin parameters last set by automation: (plugin slot id, index, value).
     sent: Vec<(u64, u32, f32)>,
+}
+
+impl TrackRt {
+    /// What is played by hand, all at the block's start. Note offs are sorted before note ons
+    /// there, so a key that went down in this block comes up in the next one (else it would
+    /// hang), and whatever else is for that key waits behind it.
+    fn play_live(&mut self, t: &TrackSnap, live: &[(u64, MidiEvent)], beat: Option<f64>) {
+        let (mut down, mut waits) = (0u128, 0u128);
+        let mut late = std::mem::take(&mut self.late);
+        let before = late.len();
+        for i in 0..before + live.len() {
+            let e = match i.checked_sub(before) {
+                None => late[i],
+                Some(j) if live[j].0 == t.id => MidiEvent { offset: 0, ..live[j].1 },
+                _ => continue,
+            };
+            let of_key = e.is_note_on() || e.is_note_off() || e.is_tuning() || e.is_expr() || e.is_sampler_only();
+            let key = if of_key { 1u128 << (e.d1 & 127) } else { 0 };
+            if waits & key != 0 || (e.is_note_off() && down & key != 0) {
+                waits |= key;
+                late.push(e);
+                continue;
+            }
+            if e.is_note_on() {
+                down |= key;
+            }
+            if !t.trig.as_ref().is_some_and(|s| self.runs.press(s, &e, beat, &mut self.events)) {
+                self.events.push(e);
+            }
+        }
+        late.drain(..before);
+        self.late = late;
+    }
 }
 
 /// A stereo delay line for plugin delay compensation (`MAX_PDC` long, allocated the first
@@ -953,6 +988,10 @@ impl Rt {
         for t in self.tracks.values_mut() {
             t.flush = true;
             t.all_off |= hard;
+            // (all notes end: one that waits must not start after that)
+            if hard {
+                t.late.clear();
+            }
         }
     }
 
@@ -1088,6 +1127,7 @@ impl Rt {
                 trt.sent = Vec::with_capacity(256);
                 trt.runs.list.reserve(super::trigger::VOICES);
                 trt.runs.held.reserve(256);
+                trt.late.reserve(256);
             }
             trt.gl[..n].fill(0.0);
             trt.gr[..n].fill(0.0);
@@ -1105,11 +1145,7 @@ impl Rt {
                 trt.events.push(MidiEvent::all_notes_off(0));
                 trt.all_off = false;
             }
-            for (id, e) in live {
-                if *id == t.id && !t.trig.as_ref().is_some_and(|s| trt.runs.press(s, e, playing.then_some(b0), &mut trt.events)) {
-                    trt.events.push(MidiEvent { offset: 0, ..*e });
-                }
-            }
+            trt.play_live(t, live, playing.then_some(b0));
             if let Some(s) = t.trig.as_ref().filter(|_| !trt.runs.list.is_empty()) {
                 run_events(s, t, trt, ran, n, sr, bpm / 60.0);
             }
@@ -1940,6 +1976,40 @@ mod tests {
             // once through
             let ev = go(playing, &[(0, MidiEvent::note_on(0, 37, 100)), (1, MidiEvent::note_off(0, 37))]);
             assert_eq!(ev.iter().filter(|e| e.2).map(|e| (e.0, e.1)).collect::<Vec<_>>(), [(0, 60), (25, 61)]);
+        }
+    }
+
+    /// Keys swiped over so fast that they go down and up within one block end all the same, in
+    /// the order they were played; a key that is still down stays down.
+    #[test]
+    fn swiped_keys_end() {
+        let d = crate::daw::DawState::new();
+        let t = d.project.tracks.iter().find(|t| t.kind == super::super::project::TrackKind::Instrument).unwrap().id;
+        let snap = d.project.snapshot();
+        let (on, off) = (|k| (t, MidiEvent::note_on(0, k, 100)), |k| (t, MidiEvent::note_off(0, k)));
+        let live = [on(60), off(60), on(62), off(62), on(60), off(60), on(64)];
+        // (one sample is the shortest block there is, at the end of a loop)
+        for n in [1usize, 480] {
+            for playing in [false, true] {
+                let mut rt = Rt::new(48_000.0);
+                let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+                let mut heard = Vec::new();
+                for b in 0..6 {
+                    rt.block(&snap, playing, (b * n) as u64, if b == 0 { &live } else { &[] }, &mut l, &mut r);
+                    assert!(rt.tracks[&t].events.iter().all(|e| (e.offset as usize) < n));
+                    heard.extend(rt.tracks[&t].events.iter().filter(|e| e.is_note_on() || e.is_note_off()).map(|e| (e.d1, e.is_note_on())));
+                }
+                let of = |k: u8| heard.iter().filter(|e| e.0 == k).map(|e| e.1).collect::<Vec<_>>();
+                assert_eq!((of(60), of(62), of(64)), (vec![true, false, true, false], vec![true, false], vec![true]), "{heard:?}");
+                // a jump in the song doesn't lose what waits, and ending everything does
+                for hard in [false, true] {
+                    rt.block(&snap, playing, 0, &[on(70), off(70), on(70)], &mut l, &mut r);
+                    rt.release_all(hard);
+                    rt.block(&snap, playing, 0, &[], &mut l, &mut r);
+                    let ev: Vec<_> = rt.tracks[&t].events.iter().filter(|e| e.d1 == 70).map(|e| e.is_note_on()).collect();
+                    assert_eq!(ev, if hard { vec![] } else { vec![false, true] });
+                }
+            }
         }
     }
 
