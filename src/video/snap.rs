@@ -896,7 +896,7 @@ mod tests {
         let a = p.video.new_id();
         let b = p.video.new_id();
         p.video.scenes.push(Scene::auto(a, "A", &[t]));
-        p.video.scenes.push(Scene { id: b, name: "B".into(), grid: Grid { cols: 2, rows: 2, gap: 0.1, slots: vec![] }, bg: [0; 3], layers: vec![] });
+        p.video.scenes.push(Scene { id: b, name: "B".into(), grid: Grid { cols: 2, rows: 2, gap: 0.1, gap_each: true, sub: 1, slots: vec![] }, bg: [0; 3], layers: vec![] });
         p.video.cues.push(Cue { id: 5, beat: 8.0, scene: b, transition: Transition::Crossfade, len: 2.0, ease: Default::default(), lead: false });
         let s = VideoSnap::build(&p);
         assert_eq!(s.scene_at(1.0), (0, 0, Transition::Cut, 1.0));

@@ -1135,13 +1135,13 @@ fn video_test(args: &[String]) -> anyhow::Result<()> {
     let v = &mut d.project.video;
     let (a, b) = (v.new_id(), v.new_id());
     v.scenes.push(Scene::auto(a, "Both", &[tid, aud]));
-    v.scenes.push(Scene { id: b, name: "Solo".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(tid, 0, 0, 1, 1)] }, bg: [0, 0, 0], layers: vec![] });
+    v.scenes.push(Scene { id: b, name: "Solo".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, gap_each: true, sub: 1, slots: vec![Slot::new(tid, 0, 0, 1, 1)] }, bg: [0, 0, 0], layers: vec![] });
     let cid = v.new_id();
     v.cues.push(Cue { id: cid, beat: 4.0, scene: b, transition: Transition::Morph, len: 1.0, ease: Default::default(), lead: false });
     // not cued: a full-frame clip behind a 3×3 of the sampler, with a 4×4 of voice and
     // trail cells in the top-right quarter (for screenshots of the layer editor)
     let (c, l1, l2) = (v.new_id(), v.new_id(), v.new_id());
-    let mut sc = Scene { id: c, name: "Layers".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(aud, 0, 0, 1, 1)] }, bg: [0, 0, 0], layers: vec![] };
+    let mut sc = Scene { id: c, name: "Layers".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, gap_each: true, sub: 1, slots: vec![Slot::new(aud, 0, 0, 1, 1)] }, bg: [0, 0, 0], layers: vec![] };
     sc.add_layer(l1, 3, 3);
     for (col, row) in [(0, 0), (2, 0), (1, 1), (0, 2), (2, 2)] {
         sc.layers[0].grid.slots.push(Slot::new(tid, col, row, 1, 1));

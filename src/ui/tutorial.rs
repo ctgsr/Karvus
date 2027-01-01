@@ -261,7 +261,7 @@ pub static LESSONS: &[Lesson] = &[
         about: "How the picture follows the notes",
         steps: &[
             panel(Win::Video, "Track", "Here you choose what the selected track shows for its notes: its video, whether it flips on each note, and its effects. \"Set video…\" gives a picture to any instrument."),
-            todo("Scenes", "A scene is a grid that says where each track shows. On the Scenes page, click New to make one, then paint tracks into its cells.", Place::Panel(Win::Video), Spot::Panel(Win::Video), Watch::Scenes),
+            todo("Scenes", "A scene is a grid that says where each track shows. On the Scenes page, click New to make one, then drag its clips in the picture: move them, size them by their corners, turn them by the round grip.", Place::Panel(Win::Video), Spot::Panel(Win::Video), Watch::Scenes),
             panel(Win::Video, "Cues", "On the Cues page, add a cue at the playhead to change to another scene there, with a transition if you like."),
         ],
     },

@@ -1134,9 +1134,9 @@ mod tests {
         slots[2].lens.zoom = 1.6;
         slots[2].lens.x = 0.1;
         slots[2].lens.flip_v = true;
-        let sub = SubScene { id: 9, name: "L".into(), grid: Grid { cols: 3, rows: 3, gap: 0.0, slots: vec![Slot::new(2, 1, 1, 1, 1)] }, area: [0.0, 0.0, 1.0, 1.0], opacity: 0.7, visible: true, bg: None };
-        let a = Scene { id: 1, name: "A".into(), grid: Grid { cols: 2, rows: 2, gap: 0.02, slots }, bg: [20, 30, 40], layers: vec![sub] };
-        let b = Scene { id: 2, name: "B".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [90, 10, 10], layers: vec![] };
+        let sub = SubScene { id: 9, name: "L".into(), grid: Grid { cols: 3, rows: 3, gap: 0.0, gap_each: true, sub: 1, slots: vec![Slot::new(2, 1, 1, 1, 1)] }, area: [0.0, 0.0, 1.0, 1.0], opacity: 0.7, visible: true, bg: None };
+        let a = Scene { id: 1, name: "A".into(), grid: Grid { cols: 2, rows: 2, gap: 0.02, gap_each: true, sub: 1, slots }, bg: [20, 30, 40], layers: vec![sub] };
+        let b = Scene { id: 2, name: "B".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, gap_each: true, sub: 1, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [90, 10, 10], layers: vec![] };
         (vec![a, b], layers)
     }
 

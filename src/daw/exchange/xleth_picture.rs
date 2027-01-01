@@ -405,7 +405,7 @@ fn scenes(b: &mut Builder, g: &Value, all: &[Layout]) {
                 slot.lens = lens(x.t);
                 slot.roam = Roam { rotate: s.rotate, crop: s.crop, ..Default::default() };
                 let edge = |i: usize, side: f64| (s.mid[i] + s.size[i] * side) as f32;
-                SubScene { id: b.d.project.video.new_id(), name: label(b, x), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![slot] }, area: [edge(0, -0.5), edge(1, -0.5), edge(0, 0.5), edge(1, 0.5)], opacity: s.opacity as f32, visible: true, bg: None }
+                SubScene { id: b.d.project.video.new_id(), name: label(b, x), grid: Grid { cols: 1, rows: 1, gap: 0.0, gap_each: true, sub: 1, slots: vec![slot] }, area: [edge(0, -0.5), edge(1, -0.5), edge(0, 0.5), edge(1, 0.5)], opacity: s.opacity as f32, visible: true, bg: None }
             })
             .collect();
         let v = &mut b.d.project.video;

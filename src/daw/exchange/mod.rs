@@ -734,7 +734,7 @@ impl Builder<'_> {
             p.loop_start = 0.0;
             p.loop_end = p.song_end().max(4.0);
         }
-        d.selected_track = d.project.tracks.first().map(|t| t.id);
+        d.select_tracks(d.project.tracks.first().map(|t| t.id).into_iter().collect());
         d.selected_clip = None;
         d.clear_history();
         d.snap_dirty = true;

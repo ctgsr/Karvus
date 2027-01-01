@@ -121,6 +121,7 @@ fn track(app: &mut App, ui: &mut Ui, tid: u64) {
         match part {
             "track" => {
                 let d = &mut app.daw;
+                let (mut mute, mut solo) = (false, false);
                 heading("TRACK").show(ui, |ui| {
                     let Some(t) = d.project.track_mut(tid) else { return };
                     ui.horizontal_wrapped(|ui| {
@@ -149,25 +150,32 @@ fn track(app: &mut App, ui: &mut Ui, tid: u64) {
                     });
                     ui.horizontal(|ui| {
                         let armable = t.kind != TrackKind::Group;
-                        let mut list = vec![Chip("M", t.mute, ChipKind::Mute, "Mute"), Chip("S", t.solo, ChipKind::Solo, "Solo"), Chip("Ø", t.invert, ChipKind::Ghost, "Flip the polarity"), Chip("V", t.video_only, ChipKind::Accent, "Video only: no sound, only the track's video shows")];
+                        let mut list = vec![Chip("M", t.mute, ChipKind::Mute, "Mute (with every selected track, if this is one of them)"), Chip("S", t.solo, ChipKind::Solo, "Solo (with every selected track, if this is one of them)"), Chip("Ø", t.invert, ChipKind::Ghost, "Flip the polarity"), Chip("V", t.video_only, ChipKind::Accent, "Video only: no sound, only the track's video shows")];
                         if armable {
                             list.push(Chip("R", t.armed, ChipKind::Record, if t.kind == TrackKind::Audio { "Arm for recording: Record puts the audio input on this track" } else { "Arm for recording: MIDI inputs play this track, and Record puts their notes on it" }));
                         }
                         match chips(ui, &list) {
-                            Some(0) => t.mute = !t.mute,
-                            Some(1) => t.solo = !t.solo,
+                            Some(0) => mute = true,
+                            Some(1) => solo = true,
                             Some(2) => t.invert = !t.invert,
                             Some(3) => t.video_only = !t.video_only,
                             Some(_) => t.armed = !t.armed,
                             None => {}
                         }
-                        dirty |= (t.mute, t.solo, t.invert, t.video_only) != (list[0].1, list[1].1, list[2].1, list[3].1);
+                        dirty |= (t.invert, t.video_only) != (list[2].1, list[3].1);
                         ui.add_space(6.0);
                         if chips(ui, &[Chip("A", t.show_auto, ChipKind::Accent, "Show the track's automation lanes under it")]).is_some() {
                             t.show_auto = !t.show_auto;
                         }
                     });
                 });
+
+                if mute {
+                    d.toggle_mute(tid);
+                }
+                if solo {
+                    d.toggle_solo(tid);
+                }
 
                 // freeze (not groups)
                 let frozen = d.project.track(tid).filter(|t| t.kind != TrackKind::Group).map(|t| t.frozen.is_some());

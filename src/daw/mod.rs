@@ -778,6 +778,9 @@ pub struct DawState {
     /// More selected clips (Shift+click, Ctrl+drag a box, Ctrl+A); `selected_clip` is the one
     /// the piano roll and menus act on.
     pub clip_sel: Vec<u64>,
+    /// The selected tracks when there are several, `selected_track` first. Out of date once
+    /// that is another one: read it through `selected_tracks`.
+    track_sel: Vec<u64>,
     /// The arrangement scrolls so that this beat is in view.
     pub show_beat: Option<f64>,
     /// The track that was selected when clips were copied (another one since: they go there).
@@ -890,18 +893,20 @@ pub struct VideoUi {
     pub scene: Option<u64>,
     /// Track placed by dragging over the layout grid.
     pub paint: Option<u64>,
-    /// Dragging over the layout grid erases instead.
-    pub eraser: bool,
+    /// Clips dragged in a scene are caught by cells, edges and each other.
+    pub snap: bool,
     /// Page of the video editor when it is too narrow for its three columns.
     pub page: usize,
-    /// Layout grid drag: first cell.
-    pub grid_drag: Option<(u32, u32)>,
+    /// A clip of the scene being dragged in the picture.
+    pub drag: Option<crate::ui::daw::scenemove::Drag>,
+    /// The Scenes page's own picture.
+    pub stage: crate::ui::daw::scenes::Picture,
     /// Layer of the scene being edited: None = the base grid, Some(i) = sub-scene i.
     pub layer: Option<usize>,
     /// A copied scene or sub-scene.
     pub clipboard: Option<SceneCopy>,
-    /// Cell (index into the edited grid's slots) whose lens / roam settings are open.
-    pub cell_open: Option<usize>,
+    /// The selected clip (index into the edited grid's slots).
+    pub cell: Option<usize>,
     /// Scene lane: the cue being dragged and the offset from the pointer, in beats.
     pub cue_drag: Option<(u64, f64)>,
     /// Scene lane: the cue its right-click menu is for.
@@ -1076,12 +1081,13 @@ impl DawState {
             pattern_clipboard: None,
             clip_clipboard: Vec::new(),
             clip_sel: Vec::new(),
+            track_sel: Vec::new(),
             show_beat: None,
             copied_with: None,
             clip_box: None,
             pattern_filter: String::new(),
             pattern_rename: None,
-            video: VideoUi { tex: None, scope_tex: None, frame: None, scene: None, paint: None, eraser: false, page: 0, grid_drag: None, layer: None, clipboard: None, cell_open: None, cue_drag: None, cue_menu: None },
+            video: VideoUi { tex: None, scope_tex: None, frame: None, scene: None, paint: None, snap: true, page: 0, drag: None, stage: Default::default(), layer: None, clipboard: None, cell: None, cue_drag: None, cue_menu: None },
         };
         d.new_project();
         if let Some(names) = crate::settings::get().docked {
@@ -2107,6 +2113,77 @@ impl DawState {
             self.selected_track = Some(t.id);
         }
         self.clip_sel = ids;
+        self.track_sel.clear();
+    }
+
+    /// Every selected track, the main one (`selected_track`) first.
+    pub fn selected_tracks(&self) -> Vec<u64> {
+        let Some(main) = self.selected_track else { return Vec::new() };
+        if self.track_sel.first() != Some(&main) {
+            return vec![main];
+        }
+        self.track_sel.iter().copied().filter(|t| self.project.track(*t).is_some()).collect()
+    }
+
+    /// Select exactly these tracks (the first is the main one).
+    pub fn select_tracks(&mut self, ids: Vec<u64>) {
+        self.selected_track = ids.first().copied();
+        self.track_sel = ids;
+    }
+
+    /// A click on a track's header or strip: Ctrl adds it or takes it out, Shift selects all
+    /// from the main one to it, as they are listed.
+    pub fn click_track(&mut self, id: u64, mods: egui::Modifiers) {
+        let mut ids = self.selected_tracks();
+        if mods.shift {
+            let shown: Vec<u64> = self.project.tree(true).into_iter().map(|t| t.0).collect();
+            let at = |t: u64| shown.iter().position(|x| *x == t);
+            if let (Some(a), Some(b)) = (self.selected_track.and_then(at), at(id)) {
+                // (the main one stays first, so the next Shift+click starts there again)
+                ids = if a <= b { shown[a..=b].to_vec() } else { shown[b..=a].iter().rev().copied().collect() };
+            } else {
+                ids = vec![id];
+            }
+        } else if mods.command {
+            match ids.iter().position(|t| *t == id) {
+                Some(_) if ids.len() == 1 => {}
+                Some(i) => {
+                    ids.remove(i);
+                }
+                None => ids.push(id),
+            }
+        } else {
+            ids = vec![id];
+        }
+        self.select_tracks(ids);
+    }
+
+    /// The tracks a switch on this one is for: all selected ones if it is among them.
+    fn switched_with(&self, id: u64) -> Vec<u64> {
+        let ids = self.selected_tracks();
+        if ids.contains(&id) { ids } else { vec![id] }
+    }
+
+    /// M on a track: it and the tracks selected with it all become what it turns into.
+    pub fn toggle_mute(&mut self, id: u64) {
+        let Some(on) = self.project.track(id).map(|t| !t.mute) else { return };
+        for t in self.switched_with(id) {
+            if let Some(t) = self.project.track_mut(t) {
+                t.mute = on;
+            }
+        }
+        self.snap_dirty = true;
+    }
+
+    /// S on a track, like `toggle_mute`.
+    pub fn toggle_solo(&mut self, id: u64) {
+        let Some(on) = self.project.track(id).map(|t| !t.solo) else { return };
+        for t in self.switched_with(id) {
+            if let Some(t) = self.project.track_mut(t) {
+                t.solo = on;
+            }
+        }
+        self.snap_dirty = true;
     }
 
     /// Add or remove a clip from the selection (Shift+click).
@@ -2377,6 +2454,17 @@ impl DawState {
     pub fn select_all_clips(&mut self) {
         let ids: Vec<u64> = self.project.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.id)).collect();
         self.select_clips(ids);
+    }
+
+    /// Ctrl+A in the arrangement and mixer: every clip and every track.
+    pub fn select_everything(&mut self) {
+        self.select_all_clips();
+        let mut ids: Vec<u64> = self.project.tree(false).into_iter().map(|t| t.0).collect();
+        // the main track stays the main one
+        if let Some(i) = ids.iter().position(|t| Some(*t) == self.selected_track) {
+            ids[..=i].rotate_right(1);
+        }
+        self.select_tracks(ids);
     }
 
     /// Notes of the selected MIDI clip.
@@ -5202,7 +5290,7 @@ mod tests {
         let (a, b) = (d.project.tracks[0].id, d.project.tracks[1].id);
         let v = &mut d.project.video;
         let (s1, s2, l1) = (v.new_id(), v.new_id(), v.new_id());
-        let mut sc = Scene { id: s1, name: "One".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(a, 0, 0, 1, 1)] }, bg: [1, 2, 3], layers: vec![] };
+        let mut sc = Scene { id: s1, name: "One".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, gap_each: true, sub: 1, slots: vec![Slot::new(a, 0, 0, 1, 1)] }, bg: [1, 2, 3], layers: vec![] };
         sc.add_layer(l1, 3, 3);
         sc.layers[0].grid.place(b, 1, 1, 1, 1);
         sc.layers[0].area = [0.5, 0.5, 1.0, 1.0];

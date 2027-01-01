@@ -639,7 +639,7 @@ impl App {
                     app.daw.video.page = 1;
                     app.daw.video.scene = app.daw.project.video.scenes.first().map(|s| s.id);
                     app.daw.video.layer = app.daw.project.video.scenes.first().and_then(|s| s.layers.len().checked_sub(1));
-                    app.daw.video.cell_open = Some(0);
+                    app.daw.video.cell = Some(0);
                 }
                 // ... "Transcribe": Convert to MIDI on the first audio clip, MuScriptor picked
                 if std::env::var("KARVUS_WINDOWS").map(|w| w.to_lowercase().contains("transcribe")).unwrap_or(false) {

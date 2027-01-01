@@ -396,7 +396,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                     if d.is_clip_selected(cid) {
                         d.selected_clip = Some(cid);
                     }
-                    d.selected_track = Some(tid);
+                    d.select_tracks(vec![tid]);
                     let frozen = d.project.track(tid).is_some_and(|t| t.frozen.is_some());
                     if dragging && frozen {
                         d.status = Some("That track is frozen: unfreeze it (right-click its header) to move its clips".into());
@@ -435,8 +435,8 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 }
                 None => {
                     let tid = row_at(p.y);
-                    if tid.is_some() {
-                        d.selected_track = tid;
+                    if let Some(tid) = tid {
+                        d.select_tracks(vec![tid]);
                     }
                     // Ctrl+drag on empty space: box select (Shift+Ctrl adds to the selection)
                     if ctrl && resp.drag_started_by(egui::PointerButton::Primary) {
@@ -1230,7 +1230,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     }
 
     // ---------------------------------------------------------------- headers
-    headers_ui(app, ui, headers, &rows, content_bottom, full.top(), tempo_h, scene_h);
+    headers_ui(&mut app.daw, ui, headers, &rows, content_bottom, full.top(), tempo_h, scene_h);
 
     // ---------------------------------------------------------------- automation lanes
     // (after the headers: they draw over the header column, and their envelopes take the
@@ -1724,8 +1724,7 @@ fn scene_lane(d: &mut crate::daw::DawState, ui: &mut Ui, rect: Rect, view_beat: 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], content_bottom: f32, top: f32, tempo_h: f32, scene_h: f32) {
-    let d = &mut app.daw;
+fn headers_ui(d: &mut crate::daw::DawState, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], content_bottom: f32, top: f32, tempo_h: f32, scene_h: f32) {
     let p = ui.painter_at(headers);
     backdrop::beside(&p, headers, backdrop::Place::Arrangement, pal::bg());
     let corner = Rect::from_min_max(pos2(headers.left(), top), pos2(headers.right(), top + RULER_H));
@@ -1766,6 +1765,10 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
     let mut bounce_act: Option<u64> = None;
     let mut bounce_opts = d.bounce_opts;
     let others = super::multiplayer::others(d);
+    let chosen = d.selected_tracks();
+    let mods = ui.input(|i| i.modifiers);
+    let mut pick: Option<(u64, egui::Modifiers)> = None;
+    let (mut mute, mut solo) = (None, None);
     for (id, row) in rows {
         let r = Rect::from_min_max(pos2(headers.left(), row.top()), pos2(headers.right(), row.bottom()));
         if r.bottom() < headers.top() || r.top() > headers.bottom() {
@@ -1778,7 +1781,7 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
         let own: Vec<u64> = groups.iter().map(|g| g.0).filter(|g| d.project.contains(*id, *g)).collect();
         let auto_vol = d.automated_vol(crate::daw::automation::Target::TrackVolume(*id));
         let Some(t) = d.project.tracks.iter_mut().find(|t| t.id == *id) else { continue };
-        let selected = d.selected_track == Some(*id);
+        let selected = chosen.contains(id);
         let col = track_color(t.color);
         let indent = depth as f32 * INDENT;
         let r = Rect::from_min_max(pos2(r.left() + indent, r.top()), r.max);
@@ -1790,8 +1793,10 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
             p.circle_filled(r.right_top() + vec2(-6.0 - 8.0 * i as f32, 6.0), 3.0, o.color);
         }
         let resp = child.interact(r, child.scope_id().with(("track_hdr", *id)), Sense::click_and_drag());
-        if resp.clicked() || resp.drag_started() {
-            d.selected_track = Some(*id);
+        if resp.clicked() {
+            pick = Some((*id, mods));
+        } else if resp.drag_started() {
+            pick = Some((*id, Default::default()));
         }
         reorder.item(&resp);
         shown.push(*id);
@@ -1829,8 +1834,8 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
                 if lr.double_clicked() {
                     d.renaming = Some((*id, t.name.clone()));
                 } else if lr.clicked() {
-                    d.selected_track = Some(*id);
-                    if t.kind == TrackKind::Instrument {
+                    pick = Some((*id, mods));
+                    if t.kind == TrackKind::Instrument && !mods.shift && !mods.command {
                         d.windows.show(crate::daw::Win::Instrument);
                     }
                 }
@@ -1849,13 +1854,11 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
             inner.label(RichText::new("VIDEO ONLY").monospace().small().color(pal::wave())).hint("No sound: only its video shows (the inspector switches it back)");
         }
         inner.horizontal(|ui| {
-            if ui.add(egui::Button::new(RichText::new("M").small()).selected(t.mute).min_size(vec2(20.0, 16.0))).hint("Mute").clicked() {
-                t.mute = !t.mute;
-                d.snap_dirty = true;
+            if ui.add(egui::Button::new(RichText::new("M").small()).selected(t.mute).min_size(vec2(20.0, 16.0))).hint("Mute (with every selected track, if this is one of them)").clicked() {
+                mute = Some(*id);
             }
-            if ui.add(egui::Button::new(RichText::new("S").small()).selected(t.solo).min_size(vec2(20.0, 16.0))).hint("Solo").clicked() {
-                t.solo = !t.solo;
-                d.snap_dirty = true;
+            if ui.add(egui::Button::new(RichText::new("S").small()).selected(t.solo).min_size(vec2(20.0, 16.0))).hint("Solo (with every selected track, if this is one of them)").clicked() {
+                solo = Some(*id);
             }
             if crate::ui::phone::on() {
                 return;
@@ -1984,6 +1987,15 @@ fn headers_ui(app: &mut App, ui: &mut Ui, headers: Rect, rows: &[(u64, Rect)], c
                 ui.close();
             }
         });
+    }
+    if let Some((id, mods)) = pick {
+        d.click_track(id, mods);
+    }
+    if let Some(id) = mute {
+        d.toggle_mute(id);
+    }
+    if let Some(id) = solo {
+        d.toggle_solo(id);
     }
     d.auto_ui.filter = filter;
     d.bounce_opts = bounce_opts;
@@ -2151,6 +2163,83 @@ mod tests {
         let r = Rect::from_min_size(pos2(0.0, 10.0), vec2(800.0, SCENE_H));
         let _ = ctx.run_ui(input, |ui| scene_lane(d, ui, r, 0.0, 20.0));
         r
+    }
+
+    /// Tracks selected by their headers: M and S on one of them are for all of them.
+    #[test]
+    fn selected_tracks_switch_together() {
+        use egui::Modifiers;
+        let mut d = DawState::new();
+        while d.project.tracks.len() < 4 {
+            d.add_track(TrackKind::Audio);
+        }
+        let ids: Vec<u64> = d.project.tree(true).into_iter().map(|t| t.0).collect();
+        let rows: Vec<(u64, Rect)> = ids.iter().enumerate().map(|(i, id)| (*id, Rect::from_min_size(pos2(0.0, 40.0 + 60.0 * i as f32), vec2(800.0, 60.0)))).collect();
+        let headers = Rect::from_min_size(pos2(0.0, 40.0), vec2(HEADER_W, 500.0));
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        let mut step = |d: &mut DawState, events: Vec<Event>| {
+            t += 0.5;
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), time: Some(t), events, ..Default::default() };
+            let out = ctx.run_ui(input, |ui| headers_ui(d, ui, headers, &rows, 40.0 + 60.0 * rows.len() as f32, 0.0, 0.0, 0.0));
+            // where the switches are, from their painted letters
+            let mut at = Vec::new();
+            for s in &out.shapes {
+                if let egui::Shape::Text(x) = &s.shape {
+                    at.push((x.galley.text().to_string(), x.pos + x.galley.size() * 0.5));
+                }
+            }
+            at
+        };
+        step(&mut d, vec![]);
+        let at = step(&mut d, vec![]);
+        let button = |what: &str, row: usize| at.iter().filter(|x| x.0 == what).nth(row).unwrap().1;
+        let mut click = |d: &mut DawState, p: egui::Pos2, m: Modifiers| {
+            let press = |down: bool| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: down, modifiers: m };
+            step(d, vec![Event::ModifiersChanged(m), Event::PointerMoved(p)]);
+            step(d, vec![press(true)]);
+            step(d, vec![press(false)]);
+            step(d, vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        };
+        let card = |i: usize| pos2(HEADER_W - 4.0, 40.0 + 60.0 * i as f32 + 54.0);
+        let mutes = |d: &DawState| ids.iter().map(|t| d.project.track(*t).unwrap().mute).collect::<Vec<_>>();
+        let solos = |d: &DawState| ids.iter().map(|t| d.project.track(*t).unwrap().solo).collect::<Vec<_>>();
+        // one alone
+        click(&mut d, card(0), Modifiers::NONE);
+        click(&mut d, button("M", 0), Modifiers::NONE);
+        assert_eq!(mutes(&d), [true, false, false, false]);
+        // all: they become what the clicked one turns into
+        d.select_everything();
+        assert_eq!((d.selected_track, d.selected_tracks().len()), (Some(ids[0]), 4));
+        click(&mut d, button("M", 2), Modifiers::NONE);
+        assert_eq!(mutes(&d), [true; 4]);
+        click(&mut d, button("M", 1), Modifiers::NONE);
+        assert_eq!(mutes(&d), [false; 4]);
+        click(&mut d, button("S", 3), Modifiers::NONE);
+        assert_eq!(solos(&d), [true; 4]);
+        click(&mut d, button("S", 0), Modifiers::NONE);
+        assert_eq!(solos(&d), [false; 4]);
+        // Ctrl+click takes one out; a switch on it is then for itself
+        click(&mut d, card(1), Modifiers::COMMAND);
+        click(&mut d, button("M", 0), Modifiers::NONE);
+        assert_eq!(mutes(&d), [true, false, true, true]);
+        click(&mut d, button("M", 1), Modifiers::NONE);
+        assert_eq!(mutes(&d), [true; 4]);
+        // a range, from the main one; a shorter one; a plain click ends it
+        click(&mut d, card(3), Modifiers::NONE);
+        click(&mut d, card(1), Modifiers::SHIFT);
+        assert_eq!(d.selected_tracks(), [ids[3], ids[2], ids[1]]);
+        click(&mut d, card(2), Modifiers::SHIFT);
+        assert_eq!(d.selected_tracks(), [ids[3], ids[2]]);
+        click(&mut d, card(2), Modifiers::NONE);
+        assert_eq!(d.selected_tracks(), [ids[2]]);
+        // selecting a clip or another track elsewhere ends it, too
+        d.select_everything();
+        d.select_clips(Vec::new());
+        assert_eq!(d.selected_tracks().len(), 1);
+        d.select_everything();
+        d.selected_track = Some(ids[3]);
+        assert_eq!(d.selected_tracks(), [ids[3]]);
     }
 
     /// A lane under a track: a click on its envelope adds a point, and the arrangement

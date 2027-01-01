@@ -605,7 +605,7 @@ pub fn import(d: &mut DawState, path: &Path, mut db: Option<&mut PluginDb>) -> R
     if placed == 0 {
         warnings.push("the playlist is empty".into());
     }
-    d.selected_track = d.project.tracks.first().map(|t| t.id);
+    d.select_tracks(d.project.tracks.first().map(|t| t.id).into_iter().collect());
     d.selected_clip = None;
     d.clear_history();
     d.snap_dirty = true;

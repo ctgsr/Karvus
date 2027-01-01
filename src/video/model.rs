@@ -406,6 +406,17 @@ pub struct Slot {
     /// The cell itself: move, scale, turn, crop the source, drift around.
     #[serde(default, skip_serializing_if = "Roam::is_default")]
     pub roam: Roam,
+    /// Off the grid: where it sits instead (x0, y0, x1, y1), as fractions of its layer's area.
+    /// `None`: in its cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free: Option<[f32; 4]>,
+    /// In parts of cells: column, row, width and height in eighths of one. `None`: whole cells, as
+    /// `col`, `row`, `w` and `h` say (which are then the cells around it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eighths: Option<[u32; 4]>,
+    /// Its own gap instead of the grid's: the share of its size left empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<f32>,
 }
 
 fn one() -> f32 {
@@ -414,9 +425,43 @@ fn one() -> f32 {
 
 impl Slot {
     pub fn new(track: u64, col: u32, row: u32, w: u32, h: u32) -> Self {
-        Self { track, col, row, w, h, voice: 0, delay: 0.0, opacity: 1.0, lens: Lens::default(), roam: Roam::default() }
+        Self { track, col, row, w, h, voice: 0, delay: 0.0, opacity: 1.0, lens: Lens::default(), roam: Roam::default(), free: None, eighths: None, gap: None }
+    }
+
+    /// Its own box, if it is off the grid (kept to sizes that can be drawn: files can say anything).
+    pub fn free_box(&self) -> Option<[f32; 4]> {
+        let b = self.free.filter(|b| b.iter().all(|v| v.is_finite()))?;
+        let (x, y) = (b[0].min(b[2]).clamp(-8.0, 8.0), b[1].min(b[3]).clamp(-8.0, 8.0));
+        Some([x, y, x + (b[2] - b[0]).abs().clamp(MIN_BOX, 8.0), y + (b[3] - b[1]).abs().clamp(MIN_BOX, 8.0)])
+    }
+
+    /// Where it is in the grid (column, row, width, height in eighths of a cell), or None off it.
+    pub fn cells(&self) -> Option<[u32; 4]> {
+        // (files can say anything)
+        self.free.is_none().then(|| self.eighths.map_or([self.col, self.row, self.w, self.h].map(|v| v.saturating_mul(8)), |e| e.map(|v| v.min(4096))))
+    }
+
+    /// Put it at `b` (fractions of its layer's area, before the gap: `Grid::around`): what moved and
+    /// scaled it before is then part of that box.
+    pub fn set_free(&mut self, b: [f32; 4]) {
+        self.free = Some(b);
+        (self.roam.x, self.roam.y, self.roam.scale) = (0.0, 0.0, 1.0);
+    }
+
+    /// To this place in the grid (in eighths of a cell), and no longer moved or scaled (it stays
+    /// turned).
+    pub fn set_cells(&mut self, e: [u32; 4]) {
+        let [col, row, w, h] = e;
+        self.free = None;
+        self.eighths = e.iter().any(|v| v % 8 != 0).then_some(e);
+        (self.col, self.row) = (col / 8, row / 8);
+        (self.w, self.h) = ((col + w).div_ceil(8) - self.col, (row + h).div_ceil(8) - self.row);
+        (self.roam.x, self.roam.y, self.roam.scale) = (0.0, 0.0, 1.0);
     }
 }
+
+/// The smallest side of a free box, as a fraction of its layer's area.
+pub const MIN_BOX: f32 = 0.01;
 
 /// How a cell frames its picture; the cell stays where it is.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -505,29 +550,74 @@ impl Roam {
 pub struct Grid {
     pub cols: u32,
     pub rows: u32,
-    /// Space around cells, as a fraction of a cell.
+    /// Space around cells: see `gap_each`.
     pub gap: f32,
+    /// The gap is a share of each clip's own width and height. Off (files from before this was
+    /// so): one width all around, a share of a cell's shorter side.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gap_each: bool,
+    /// Into how many parts cells are divided for placing clips (1, 2, 4 or 8).
+    #[serde(default = "whole", skip_serializing_if = "is_whole")]
+    pub sub: u32,
     pub slots: Vec<Slot>,
+}
+
+fn whole() -> u32 {
+    1
+}
+
+fn is_whole(n: &u32) -> bool {
+    *n == 1
 }
 
 impl Default for Grid {
     fn default() -> Self {
-        Self { cols: 1, rows: 1, gap: 0.0, slots: Vec::new() }
+        Self { cols: 1, rows: 1, gap: 0.0, gap_each: true, sub: 1, slots: Vec::new() }
     }
 }
 
 impl Grid {
     pub fn new(cols: u32, rows: u32) -> Self {
-        Self { cols: cols.clamp(1, 16), rows: rows.clamp(1, 16), gap: 0.0, slots: Vec::new() }
+        Self { cols: cols.clamp(1, 16), rows: rows.clamp(1, 16), ..Default::default() }
     }
 
     /// Rectangle (x0, y0, x1, y1) of a slot when the grid covers `area` (x0, y0, x1, y1).
     pub fn slot_rect_in(&self, s: &Slot, area: [f32; 4]) -> [f32; 4] {
         let (w, h) = (area[2] - area[0], area[3] - area[1]);
+        let share = self.share(s);
+        let inset = |r: [f32; 4]| {
+            let (x, y) = ((r[2] - r[0]) * share.unwrap_or(0.0) * 0.5, (r[3] - r[1]) * share.unwrap_or(0.0) * 0.5);
+            [r[0] + x, r[1] + y, r[2] - x, r[3] - y]
+        };
+        if let Some(b) = s.free_box() {
+            return inset([area[0] + b[0] * w, area[1] + b[1] * h, area[0] + b[2] * w, area[1] + b[3] * h]);
+        }
         let cw = w / self.cols.max(1) as f32;
         let ch = h / self.rows.max(1) as f32;
+        if let Some(e) = s.cells().filter(|_| share.is_some() || s.eighths.is_some()) {
+            let [c, r, sw, sh] = e.map(|v| v as f32 / 8.0);
+            return inset([area[0] + c * cw, area[1] + r * ch, area[0] + (c + sw.max(0.125)) * cw, area[1] + (r + sh.max(0.125)) * ch]);
+        }
         let g = self.gap.clamp(0.0, 0.45) * cw.min(ch) * 0.5;
         [area[0] + s.col as f32 * cw + g, area[1] + s.row as f32 * ch + g, area[0] + (s.col + s.w) as f32 * cw - g, area[1] + (s.row + s.h) as f32 * ch - g]
+    }
+
+    /// The share of its size a clip leaves empty (None: the gap is one width for all).
+    fn share(&self, s: &Slot) -> Option<f32> {
+        let g = s.gap.or(self.gap_each.then_some(self.gap))?;
+        Some(if g.is_finite() { g.clamp(0.0, 0.95) } else { 0.0 })
+    }
+
+    /// The box whose clip shows at `r`: the gap around it added (in any unit).
+    pub fn around(&self, s: &Slot, r: [f32; 4]) -> [f32; 4] {
+        let k = self.share(s).map_or(0.0, |g| (1.0 / (1.0 - g) - 1.0) * 0.5);
+        let (x, y) = ((r[2] - r[0]) * k, (r[3] - r[1]) * k);
+        [r[0] - x, r[1] - y, r[2] + x, r[3] + y]
+    }
+
+    /// How many eighths of a cell one step is, with cells divided as they are.
+    pub fn step(&self) -> u32 {
+        8 / if matches!(self.sub, 2 | 4 | 8) { self.sub } else { 1 }
     }
 
     /// Rectangle of a slot on a `w`×`h` canvas the grid fills.
@@ -535,31 +625,49 @@ impl Grid {
         self.slot_rect_in(s, [0.0, 0.0, w, h])
     }
 
-    /// Topmost slot covering a cell.
+    /// Topmost slot covering a cell (those off the grid don't count).
     pub fn slot_at(&self, col: u32, row: u32) -> Option<usize> {
-        self.slots.iter().rposition(|s| col >= s.col && col < s.col + s.w && row >= s.row && row < s.row + s.h)
+        self.slots.iter().rposition(|s| s.cells().is_some_and(|[c, r, w, h]| (col + 1) * 8 > c && col * 8 < c + w && (row + 1) * 8 > r && row * 8 < r + h))
     }
 
-    /// Resize the grid, dropping slots that no longer fit.
+    /// Resize the grid, dropping slots that no longer fit (those off the grid stay).
     pub fn set_size(&mut self, cols: u32, rows: u32) {
         self.cols = cols.clamp(1, 16);
         self.rows = rows.clamp(1, 16);
         let (c, r) = (self.cols, self.rows);
-        self.slots.retain(|s| s.col < c && s.row < r);
+        self.slots.retain(|s| s.free.is_some() || (s.col < c && s.row < r));
         for s in self.slots.iter_mut() {
+            (s.col, s.row) = (s.col.min(c - 1), s.row.min(r - 1));
             s.w = s.w.min(c - s.col).max(1);
             s.h = s.h.min(r - s.row).max(1);
+            if let Some([x, y, sw, sh]) = s.eighths {
+                let one = |at: u32, size: u32, n: u32| {
+                    let size = size.clamp(1, n * 8);
+                    (at.min(n * 8 - size), size)
+                };
+                let ((x, sw), (y, sh)) = (one(x, sw, c), one(y, sh, r));
+                s.eighths = Some([x, y, sw, sh]);
+            }
         }
     }
 
     /// Put `track` on the cells from (c0, r0) to (c1, r1) inclusive, replacing whatever
     /// slots those cells were fully covering.
+    #[cfg(test)]
     pub fn place(&mut self, track: u64, c0: u32, r0: u32, c1: u32, r1: u32) {
         let (col, row) = (c0.min(c1).min(self.cols - 1), r0.min(r1).min(self.rows - 1));
         let w = (c0.max(c1).min(self.cols - 1) - col) + 1;
         let h = (r0.max(r1).min(self.rows - 1) - row) + 1;
-        self.slots.retain(|s| !(s.col >= col && s.row >= row && s.col + s.w <= col + w && s.row + s.h <= row + h));
-        self.slots.push(Slot::new(track, col, row, w, h));
+        self.place_at(track, [col, row, w, h].map(|v| v * 8));
+    }
+
+    /// `place` by eighths of a cell: column, row, width, height.
+    pub fn place_at(&mut self, track: u64, e: [u32; 4]) {
+        let [col, row, w, h] = e;
+        self.slots.retain(|s| s.cells().is_none_or(|c| !(c[0] >= col && c[1] >= row && c[0] + c[2] <= col + w && c[1] + c[3] <= row + h)));
+        let mut s = Slot::new(track, 0, 0, 1, 1);
+        s.set_cells(e);
+        self.slots.push(s);
     }
 
     /// Change each slot's track with `f`; slots it maps to None are dropped.
@@ -579,7 +687,7 @@ impl Grid {
         let cols = (n as f64).sqrt().ceil() as u32;
         let rows = n.div_ceil(cols);
         let slots = tracks.iter().enumerate().map(|(i, t)| Slot::new(*t, i as u32 % cols, i as u32 / cols, 1, 1)).collect();
-        Self { cols, rows, gap: 0.0, slots }
+        Self { cols, rows, slots, ..Default::default() }
     }
 }
 
@@ -939,6 +1047,69 @@ impl VideoSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The gap is a share of each clip's own size, unless the file is from before that; clips can
+    /// have one of their own, and sit on parts of cells.
+    #[test]
+    fn gaps_and_parts_of_cells() {
+        let near = |a: [f32; 4], b: [f32; 4]| assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3), "{a:?} is not {b:?}");
+        let old: Grid = serde_json::from_str(r#"{"cols":2,"rows":1,"gap":0.2,"slots":[{"track":1,"col":0,"row":0,"w":2,"h":1}]}"#).unwrap();
+        near(old.slot_rect(&old.slots[0], 400.0, 100.0), [10.0, 10.0, 390.0, 90.0]);
+        assert!(!serde_json::to_string(&old).unwrap().contains("gap_each"));
+        let mut g = Grid { gap_each: true, ..old };
+        near(g.slot_rect(&g.slots[0], 400.0, 100.0), [40.0, 10.0, 360.0, 90.0]);
+        g.slots[0].gap = Some(0.5);
+        near(g.slot_rect(&g.slots[0], 400.0, 100.0), [100.0, 25.0, 300.0, 75.0]);
+        near(g.around(&g.slots[0], [100.0, 25.0, 300.0, 75.0]), [0.0, 0.0, 400.0, 100.0]);
+        // half a cell to the right, a quarter down
+        g.slots[0].gap = None;
+        g.gap = 0.0;
+        g.slots[0].set_cells([4, 2, 8, 6]);
+        near(g.slot_rect(&g.slots[0], 400.0, 100.0), [100.0, 25.0, 300.0, 100.0]);
+        assert_eq!((g.slots[0].col, g.slots[0].w, g.slot_at(1, 0), g.slot_at(0, 0)), (0, 2, Some(0), Some(0)));
+        let back: Grid = serde_json::from_str(&serde_json::to_string(&g).unwrap()).unwrap();
+        assert_eq!(back, g);
+        g.set_size(1, 1);
+        assert_eq!(g.slots[0].cells(), Some([0, 2, 8, 6]));
+        g.slots[0].set_cells([0, 0, 8, 8]);
+        assert_eq!(g.slots[0].eighths, None, "whole cells are written as they always were");
+        // whatever a file says
+        g.slots[0].eighths = Some([u32::MAX; 4]);
+        g.slots[0].gap = Some(f32::NAN);
+        assert!(g.slot_rect(&g.slots[0], 100.0, 100.0).iter().all(|v| v.is_finite()));
+        g.slots[0].gap = Some(7.0);
+        g.set_size(3, 3);
+        let r = g.slot_rect(&g.slots[0], 100.0, 100.0);
+        assert!(r[2] > r[0] && r[2] <= 100.01);
+        g.sub = 5;
+        assert_eq!(g.step(), 8);
+    }
+
+    /// Files from before clips could leave the grid say nothing of it and are written the same;
+    /// whatever a file says, a free box can be drawn.
+    #[test]
+    fn free_boxes() {
+        let old = r#"{"track":3,"col":1,"row":0,"w":2,"h":1}"#;
+        let s: Slot = serde_json::from_str(old).unwrap();
+        assert_eq!(s, Slot::new(3, 1, 0, 2, 1));
+        assert!(!serde_json::to_string(&s).unwrap().contains("free"));
+        let mut g = Grid { cols: 4, rows: 2, gap: 0.2, gap_each: false, sub: 1, slots: vec![s, s] };
+        g.slots[1].set_free([0.1, 0.2, 0.4, 0.6]);
+        let back: Grid = serde_json::from_str(&serde_json::to_string(&g).unwrap()).unwrap();
+        assert_eq!(back, g);
+        let r = g.slot_rect_in(&g.slots[1], [100.0, 0.0, 300.0, 100.0]);
+        assert!(r.iter().zip([120.0, 20.0, 180.0, 60.0]).all(|(a, b)| (a - b).abs() < 1e-3), "{r:?}");
+        // off the grid it holds no cells, and a smaller grid or a new clip leaves it alone
+        g.slots.remove(0);
+        assert_eq!(g.slot_at(1, 0), None);
+        g.place(7, 0, 0, 3, 1);
+        g.set_size(1, 1);
+        assert_eq!(g.slots.len(), 2);
+        for b in [[f32::NAN; 4], [1e30, -1e30, 1e30, f32::INFINITY], [1e30, -1e30, -1e30, 1e30], [0.5; 4]] {
+            let r = g.slot_rect_in(&Slot { free: Some(b), ..s }, [0.0, 0.0, 100.0, 100.0]);
+            assert!(r.iter().all(|v| v.abs() <= 1600.0) && r[2] > r[0] && r[3] > r[1], "{b:?} {r:?}");
+        }
+    }
 
     #[test]
     fn place_and_resize() {

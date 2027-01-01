@@ -31,6 +31,8 @@ pub mod exprlane;
 pub mod relink;
 pub mod render;
 pub mod sampler;
+pub mod scenemove;
+pub mod scenes;
 pub mod session;
 pub mod share;
 pub mod strip;
@@ -208,7 +210,8 @@ pub fn panel_body(app: &mut App, ui: &mut Ui, w: Win) {
         Win::Automation => automation::view(&mut app.daw, ui),
         Win::Video => video::editor(app, ui),
         Win::Preview => {
-            video::preview(app, ui);
+            let r = video::preview(app, ui);
+            scenes::on_preview(&mut app.daw, ui, r);
         }
         Win::Render => render::view(app, ui),
         Win::Session => session::view(app, ui),
@@ -522,8 +525,8 @@ pub fn menus(app: &mut App, ui: &mut Ui) {
             ui.close();
         }
         ui.separator();
-        if ui.button(crate::ui::shortcuts::with_key("Select all clips", crate::ui::shortcuts::Cmd::SelectAll)).clicked() {
-            app.daw.select_all_clips();
+        if ui.button(crate::ui::shortcuts::with_key("Select all clips and tracks", crate::ui::shortcuts::Cmd::SelectAll)).clicked() {
+            app.daw.select_everything();
             ui.close();
         }
         ui.separator();
@@ -771,7 +774,7 @@ pub fn shortcuts(app: &mut App, ui: &mut Ui) {
             app.daw.paste_clips();
         }
         if on(ui, Cmd::SelectAll) {
-            app.daw.select_all_clips();
+            app.daw.select_everything();
         }
         if on(ui, Cmd::Deselect) {
             app.daw.select_clips(Vec::new());
@@ -799,7 +802,9 @@ pub fn shortcuts(app: &mut App, ui: &mut Ui) {
     if !pr_focus && on(ui, Cmd::Split) {
         split_at_playhead(app);
     }
-    if let Some(c) = auto.filter(|_| on(ui, Cmd::Delete)) {
+    if scenes::has_keys(&app.daw) && on(ui, Cmd::Delete) {
+        scenes::remove(&mut app.daw);
+    } else if let Some(c) = auto.filter(|_| on(ui, Cmd::Delete)) {
         app.daw.delete_auto_clip(c);
     } else if on(ui, Cmd::Delete) {
         let has_sel_notes = app.daw.selected_notes_mut().map(|n| n.iter().any(|n| n.selected)).unwrap_or(false);

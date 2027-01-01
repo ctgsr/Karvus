@@ -2616,7 +2616,7 @@ mod tests {
     }
 
     fn sub(id: u64, cols: u32, rows: u32, slots: Vec<Slot>, area: [f32; 4]) -> SubScene {
-        SubScene { id, name: "L".into(), grid: Grid { cols, rows, gap: 0.0, slots }, area, opacity: 1.0, visible: true, bg: None }
+        SubScene { id, name: "L".into(), grid: Grid { cols, rows, gap: 0.0, gap_each: true, sub: 1, slots }, area, opacity: 1.0, visible: true, bg: None }
     }
 
     /// A full-frame video behind a 3×3 with a 4×4 on top: each layer covers the ones below
@@ -2625,7 +2625,7 @@ mod tests {
     fn sub_scene_layers_stack() {
         let on = vec![ev(0.0, 10.0, 60)];
         let layers = vec![layer(1, "red", on.clone(), NoteEnd::Hold), layer(2, "green", on.clone(), NoteEnd::Hold), layer(3, "blue", on, NoteEnd::Hold)];
-        let mut sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+        let mut sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, gap_each: true, sub: 1, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
         // 3x3: green in the centre cell (40..80)
         sc.layers.push(sub(2, 3, 3, vec![Slot::new(2, 1, 1, 1, 1)], [0.0, 0.0, 1.0, 1.0]));
         // 4x4: blue in the top-left cell (0..30)
@@ -2670,7 +2670,7 @@ mod tests {
         let draw = |e: &Event, fx: Vec<VideoFx>, slot: Slot, t: f64| {
             let mut l = layer(1, "red", vec![e.clone()], NoteEnd::Hide);
             l.fx = fx;
-            let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![slot] }, bg: [0; 3], layers: vec![] };
+            let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, gap_each: true, sub: 1, slots: vec![slot] }, bg: [0; 3], layers: vec![] };
             let mut out = Image::new(40, 40);
             render(&snap(sc, vec![l]), t, &mut out, &colours());
             px(&out, 20, 20)
@@ -2696,7 +2696,7 @@ mod tests {
         v2.voice = 2;
         let mut trail = Slot::new(1, 2, 0, 1, 1);
         trail.delay = 2.0; // two beats = one second at spb 0.5
-        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 3, rows: 1, gap: 0.0, slots: vec![Slot { voice: 1, ..Slot::new(1, 0, 0, 1, 1) }, v2, trail] }, bg: [0; 3], layers: vec![] };
+        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 3, rows: 1, gap: 0.0, gap_each: true, sub: 1, slots: vec![Slot { voice: 1, ..Slot::new(1, 0, 0, 1, 1) }, v2, trail] }, bg: [0; 3], layers: vec![] };
         let s = snap(sc, vec![l]);
         let at = |t: f64| {
             let mut out = Image::new(120, 120);
@@ -2724,7 +2724,7 @@ mod tests {
         f.params[4] = 1.0;
         assert_eq!(rhythm_step(&f, &e, 4), 3, "repeats, from step 1");
         // on the picture: red | blue halves, flipped on the second note only
-        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, gap_each: true, sub: 1, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
         let mut evs = vec![ev(0.0, 1.0, 60), ev(1.0, 2.0, 62)];
         evs[1].index = 1;
         let mut l = layer(1, "halves", evs, NoteEnd::Hold);
@@ -2788,7 +2788,7 @@ mod tests {
     }
 
     fn one_cell(slot: Slot) -> (VideoSnap, Arc<Source>) {
-        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![slot] }, bg: [0; 3], layers: vec![] };
+        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, gap_each: true, sub: 1, slots: vec![slot] }, bg: [0; 3], layers: vec![] };
         (snap(sc, vec![layer(1, "halves", vec![ev(0.0, 10.0, 60)], NoteEnd::Hold)]), halves())
     }
 
@@ -2845,7 +2845,7 @@ mod tests {
     /// through the span shows at half strength.
     #[test]
     fn motion_blur_averages() {
-        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, gap_each: true, sub: 1, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
         let mut s = snap(sc, vec![layer(1, "red", vec![ev(1.0, 10.0, 60)], NoteEnd::Hide)]);
         s.blur = (4, 0.3);
         let mut out = Image::new(120, 120);
@@ -2861,7 +2861,7 @@ mod tests {
     /// The TV effect changes the picture (noise / bleed) but keeps it recognisable.
     #[test]
     fn tv_effect() {
-        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, gap_each: true, sub: 1, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
         let mut l = layer(1, "halves", vec![ev(0.0, 10.0, 60)], NoteEnd::Hold);
         l.fx.push(crate::video::fx::VideoFx::new(VideoFxType::Tv));
         let s = snap(sc, vec![l]);
@@ -2875,7 +2875,7 @@ mod tests {
     }
 
     fn with_fx(fx: &[(VideoFxType, &[(usize, f32)])], t: f64) -> Image {
-        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, gap_each: true, sub: 1, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
         let mut l = layer(1, "halves", vec![ev(0.0, 10.0, 60)], NoteEnd::Hold);
         for (kind, set) in fx {
             let mut f = crate::video::fx::VideoFx::new(*kind);
@@ -2949,7 +2949,7 @@ mod tests {
             let mut o = crate::video::fx::VideoFx::new(VideoFxType::Opacity);
             o.params = vec![opacity];
             top.fx.push(o);
-            let mut sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+            let mut sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, gap_each: true, sub: 1, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
             sc.layers.push(sub(5, 1, 1, vec![Slot::new(2, 0, 0, 1, 1)], [0.0, 0.0, 1.0, 1.0]));
             let s = snap(sc, vec![layer(1, "red", on.clone(), NoteEnd::Hold), top]);
             let mut out = Image::new(40, 40);
@@ -3065,7 +3065,7 @@ mod tests {
         let cube = crate::video::TempFile::new("karvus_lut_test", "cube").unwrap();
         std::fs::write(&cube.0, crate::video::lut::invert_cube(9)).unwrap();
         let draw = |file: &Path, amount: f32| {
-            let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+            let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, gap_each: true, sub: 1, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
             let mut l = layer(1, "halves", vec![ev(0.0, 10.0, 60)], NoteEnd::Hold);
             let mut f = crate::video::fx::VideoFx::new(VideoFxType::Lut);
             f.params = vec![amount];
@@ -3111,7 +3111,7 @@ mod tests {
         let on = vec![ev(0.0, 10.0, 60)];
         let mut top = layer(2, "x", on.clone(), NoteEnd::Hold);
         top.sources = vec![path];
-        let mut sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+        let mut sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, gap_each: true, sub: 1, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
         sc.layers.push(sub(5, 1, 1, vec![Slot::new(2, 0, 0, 1, 1)], [0.0, 0.0, 1.0, 1.0]));
         let s = VideoSnap { width: 160, height: 90, ..snap(sc, vec![layer(1, "red", on, NoteEnd::Hold), top]) };
         let mut out = Image::new(160, 90);
@@ -3146,8 +3146,8 @@ mod tests {
         let red = Source::still(8, 8, [255, 0, 0]);
         let frames = move |_: &Path| Some(red.clone());
         let on = vec![ev(0.0, 10.0, 60)];
-        let a = Scene { id: 1, name: "A".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![] }, bg: [0; 3], layers: vec![] };
-        let b = Scene { id: 2, name: "B".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+        let a = Scene { id: 1, name: "A".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, gap_each: true, sub: 1, slots: vec![] }, bg: [0; 3], layers: vec![] };
+        let b = Scene { id: 2, name: "B".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, gap_each: true, sub: 1, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
         let mut s = snap(a, vec![layer(1, "red", on, NoteEnd::Hold)]);
         s.scenes.push(b);
         s.cues = vec![crate::video::snap::CueSnap { start: 1.0, len: 2.0, scene: 1, transition: T::Grow, ease: Ease::Linear }];
@@ -3165,7 +3165,7 @@ mod tests {
 
     #[test]
     fn echo_copies_trail_behind() {
-        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
+        let sc = Scene { id: 1, name: "S".into(), grid: Grid { cols: 1, rows: 1, gap: 0.0, gap_each: true, sub: 1, slots: vec![Slot::new(1, 0, 0, 1, 1)] }, bg: [0; 3], layers: vec![] };
         let mut l = layer(1, "halves", vec![ev(0.0, 10.0, 60)], NoteEnd::Hold);
         let mut f = crate::video::fx::VideoFx::new(VideoFxType::Echo);
         f.params = vec![3.0, 0.5, 0.5, 1.0];

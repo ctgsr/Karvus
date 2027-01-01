@@ -151,7 +151,8 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         fx_panel(app, &mut pui, &mut action);
     }
     if let Some(s) = select {
-        app.daw.selected_track = Some(s);
+        let mods = ui.input(|i| i.modifiers);
+        app.daw.click_track(s, mods);
     }
     match action {
         Some(Action::AddFx(t, r)) => app.daw.add_fx(t, &r),
@@ -242,7 +243,7 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
     use super::strip::{balance, chips, db_text, fader, peak_box, vmeter_peak, Chip, ChipKind};
     use crate::daw::automation::Target;
     use crate::daw::engine::{MON_DIM, MON_MONO, MON_MUTE};
-    let selected = track.is_some() && app.daw.selected_track == track;
+    let selected = track.is_some_and(|t| app.daw.selected_tracks().contains(&t));
     let index = track.and_then(|id| app.daw.project.tracks.iter().position(|t| t.id == id));
     let (name, col, muted, frozen) = match track.and_then(|id| app.daw.project.track(id)) {
         Some(t) => (t.name.clone(), track_color(t.color), t.mute, t.frozen.is_some()),
@@ -561,9 +562,10 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
             let auto_on = d.lanes_on(&lanes);
             let auto_chip = auto_on.map(|on| Chip("A", on, ChipKind::Accent, "Volume and pan automation. On: the lanes move the fader and the balance. Moving one by hand turns its lane off; click to turn them on or off"));
             let mut toggle_auto = false;
+            let (mut mute, mut solo) = (false, false);
             if let Some(t) = track.and_then(|id| d.project.track_mut(id)) {
                 ui.vertical_centered(|ui| {
-                    let mut list = vec![Chip("M", t.mute, ChipKind::Mute, "Mute"), Chip("S", t.solo, ChipKind::Solo, "Solo"), Chip("Ø", t.invert, ChipKind::Ghost, "Flip the polarity"), Chip("V", t.video_only, ChipKind::Accent, "Video only: no sound, only its video")];
+                    let mut list = vec![Chip("M", t.mute, ChipKind::Mute, "Mute (with every selected track, if this is one of them)"), Chip("S", t.solo, ChipKind::Solo, "Solo (with every selected track, if this is one of them)"), Chip("Ø", t.invert, ChipKind::Ghost, "Flip the polarity"), Chip("V", t.video_only, ChipKind::Accent, "Video only: no sound, only its video")];
                     if t.kind != crate::daw::project::TrackKind::Group {
                         list.push(Chip("R", t.armed, ChipKind::Record, "Arm for recording"));
                     }
@@ -571,8 +573,8 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                     list.extend(auto_chip);
                     match chips(ui, &list) {
                         Some(i) if i == own => toggle_auto = true,
-                        Some(0) => t.mute = !t.mute,
-                        Some(1) => t.solo = !t.solo,
+                        Some(0) => mute = true,
+                        Some(1) => solo = true,
                         Some(2) => t.invert = !t.invert,
                         Some(3) => t.video_only = !t.video_only,
                         Some(_) => t.armed = !t.armed,
@@ -590,6 +592,12 @@ fn strip(app: &mut App, ui: &mut Ui, track: Option<u64>, action: &mut Option<Act
                     }
                     ui.label(RichText::new(txt).small().color(pal::text_dim())).hint("Plugin delay compensation: the plugins' look-ahead, lined up across tracks");
                 });
+            }
+            if let Some(id) = track.filter(|_| mute) {
+                d.toggle_mute(id);
+            }
+            if let Some(id) = track.filter(|_| solo) {
+                d.toggle_solo(id);
             }
             if toggle_auto {
                 d.set_lanes_on(&lanes, auto_on != Some(true));

@@ -1336,7 +1336,7 @@ fn read(d: &mut DawState, path: &Path, append: bool, found: &Found) -> Result<Ve
     load_frozen(d, &f, &ids, &own, sr, &mut warnings);
     d.video.scene = None;
     d.forget_unused_video();
-    d.selected_track = d.project.tracks.first().map(|t| t.id);
+    d.select_tracks(d.project.tracks.first().map(|t| t.id).into_iter().collect());
     d.selected_clip = None;
     d.snap_dirty = true;
     d.mark_saved();
