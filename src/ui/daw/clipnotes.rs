@@ -22,7 +22,7 @@ pub fn run(d: &mut DawState, take: Take, midi: bool) {
         let exts: Vec<&str> = super::MEDIA_EXT.to_vec();
         crate::ui::dialog::new().set_title("The sound the clips play").add_filter("Audio or video", &exts).add_filter("All files", &["*"]).file_then(move |app, path| {
             let d = &mut app.daw;
-            match DawState::load_audio(&path, d.engine.sample_rate()) {
+            match DawState::load_audio_heard(&path, d.engine.sample_rate(), crate::video::hear::of(&path)) {
                 Ok((buf, _)) => {
                     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                     said(d, |d| d.notes_to_clips(&take, Some(Sound { buf, name, path: Some(path) })).map(|_| ()));

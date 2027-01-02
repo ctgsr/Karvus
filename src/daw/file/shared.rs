@@ -1124,7 +1124,7 @@ pub(crate) mod tests {
         let ClipData::Audio(vox) = &d.project.tracks[1].clips[0].data else { panic!() };
         let (buf, video) = (vox.original().clone(), vox.video.clone());
         let id = d.project.new_id();
-        d.project.samples.push(Sample { id, name: "vox".into(), label: "Quote".into(), buf, video, root: Some((69, 0.0)), from: Some(samples::Source { path: dir.join("my film.mp4"), start: 1.0, len: 0.5 }) });
+        d.project.samples.push(Sample { id, name: "vox".into(), label: "Quote".into(), buf, video, root: Some((69, 0.0)), from: Some(samples::Source { path: dir.join("my film.mp4"), start: 1.0, len: 0.5, hear: Default::default() }) });
         d.project.tracks[0].video.add_fx(crate::video::fx::VideoFx::new(crate::video::fx::VideoFxType::Transform));
         let id = d.project.video.new_id();
         d.project.video.scenes.push(crate::video::model::Scene::auto(id, "S", &[s]));

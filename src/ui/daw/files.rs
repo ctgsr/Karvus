@@ -705,7 +705,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
 /// Load file `p` into sampler `slot` of track `tid` (sub-sampler `sub`, 0 = the main sample).
 /// `undo`: take an undo step first (off when the caller already took one for this action).
 fn load_into(d: &mut crate::daw::DawState, p: &Path, tid: u64, slot: u64, sub: usize, undo: bool) {
-    match crate::audio::load_file(p) {
+    match crate::audio::load_file_heard(p, crate::video::hear::of(p)) {
         Ok((buf, meta)) => {
             let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             let root = meta.root_note.map(|n| (n, meta.fine_cents));
@@ -761,7 +761,7 @@ fn run(app: &mut App, ui: &mut Ui, a: Act) {
         Act::ToSampler(p, tid, slot, sub) => load_into(&mut app.daw, &p, tid, slot, sub, true),
         Act::NewSub(p, tid, slot) => {
             let d = &mut app.daw;
-            if crate::audio::load_file(&p).is_err() {
+            if crate::audio::load_file_heard(&p, crate::video::hear::of(&p)).is_err() {
                 d.status = Some(format!("Could not open {}", p.display()));
                 return;
             }

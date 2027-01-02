@@ -4,6 +4,7 @@
 //! height and frame rate: long clips stay small in memory and seeking is free. Frames are
 //! turned back into RGBA on demand and kept in a small per-source LRU.
 
+use super::hear::{self, Hear, Track};
 use crate::audio::AudioBuf;
 use anyhow::{anyhow, Context, Result};
 use parking_lot::{Mutex, RwLock};
@@ -30,6 +31,8 @@ pub struct Info {
     /// Seconds from the start of the file to its first sound (a decoded sound track starts
     /// there).
     pub audio_offset: f64,
+    /// Its sound tracks.
+    pub tracks: Vec<Track>,
     /// A picture kept as several streams (see `grouped`).
     grouped: bool,
 }
@@ -41,6 +44,13 @@ fn parse_rate(s: &str) -> f64 {
             if b > 0.0 { a / b } else { 0.0 }
         }
         None => s.parse().unwrap_or(0.0),
+    }
+}
+
+impl Info {
+    /// `audio_offset` of what is heard.
+    pub fn offset_of(&self, h: Hear) -> f64 {
+        if h.is_plain() { self.audio_offset } else { self.tracks.get(h.index(&self.tracks)).map_or(0.0, |t| t.offset) }
     }
 }
 
@@ -122,7 +132,7 @@ pub fn probe(path: &Path) -> Result<Info> {
     let input = local_input(path)?;
     let out = Command::new(super::tool("ffprobe"))
         .args(LOCAL_ONLY)
-        .args(["-v", "error", "-show_entries", "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,start_time:format=duration,start_time", "-of", "json", "-i"])
+        .args(["-v", "error", "-show_entries", "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,start_time,channels,channel_layout:stream_tags=language,title:stream_disposition=default:format=duration,start_time", "-of", "json", "-i"])
         .arg(&input)
         .stdin(Stdio::null())
         .output()
@@ -132,7 +142,15 @@ pub fn probe(path: &Path) -> Result<Info> {
     }
     let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
     let mut info = Info { duration: v["format"]["duration"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0.0), ..Default::default() };
+    let secs = |v: &serde_json::Value| v["start_time"].as_str().and_then(|s| s.parse::<f64>().ok()).filter(|t| t.is_finite());
     for s in v["streams"].as_array().into_iter().flatten() {
+        if s["codec_type"] == "audio" {
+            let text = |v: &serde_json::Value| v.as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(60).collect::<String>();
+            let (n, layout) = (s["channels"].as_u64().unwrap_or(0).min(64) as usize, text(&s["channel_layout"]));
+            let language = Some(text(&s["tags"]["language"])).filter(|l| l != "und").unwrap_or_default();
+            let offset = secs(s).map_or(0.0, |a| (a - secs(&v["format"]).unwrap_or(0.0)).clamp(0.0, 10.0));
+            info.tracks.push(Track { channels: hear::layout(&layout, n), layout, language, title: text(&s["tags"]["title"]), default: s["disposition"]["default"] == 1, offset });
+        }
         match s["codec_type"].as_str() {
             Some("video") if !info.has_video => {
                 info.has_video = true;
@@ -143,10 +161,7 @@ pub fn probe(path: &Path) -> Result<Info> {
             }
             Some("audio") if !info.has_audio => {
                 info.has_audio = true;
-                let start = |v: &serde_json::Value| v["start_time"].as_str().and_then(|s| s.parse::<f64>().ok()).filter(|t| t.is_finite());
-                if let (Some(a), f) = (start(s), start(&v["format"]).unwrap_or(0.0)) {
-                    info.audio_offset = (a - f).clamp(0.0, 10.0);
-                }
+                info.audio_offset = info.tracks.last().map_or(0.0, |t| t.offset);
             }
             // (an icon has a picture for each size, and ffmpeg takes the largest)
             Some("video") if super::is_image(path) => {
@@ -166,7 +181,7 @@ pub fn probe(path: &Path) -> Result<Info> {
 
 /// The audio of a video file, at 48 kHz stereo. A file without audio gives silence of the
 /// video's length, so a silent clip can still be played as a (visual-only) sample.
-pub fn extract_audio(path: &Path, budget: Option<&mut crate::audio::Budget>) -> Result<AudioBuf> {
+pub fn extract_audio(path: &Path, hear: Hear, budget: Option<&mut crate::audio::Budget>) -> Result<AudioBuf> {
     const SR: u32 = 48_000;
     let info = probe(path)?;
     let mut limit = Vec::new();
@@ -187,6 +202,7 @@ pub fn extract_audio(path: &Path, budget: Option<&mut crate::audio::Budget>) -> 
         .arg("-i")
         .arg(&input)
         .args(&limit)
+        .args(hear.args(&info.tracks)?)
         .args(["-vn", "-ac", "2", "-ar", &SR.to_string(), "-f", "f32le", "-"])
         .stdin(Stdio::null())
         .output()
@@ -204,13 +220,14 @@ pub fn extract_audio(path: &Path, budget: Option<&mut crate::audio::Budget>) -> 
 }
 
 /// `dur` seconds of sound from `start` seconds into a file (video or audio), at 48 kHz stereo.
-pub fn extract_audio_range(path: &Path, start: f64, dur: f64) -> Result<AudioBuf> {
+pub fn extract_audio_range(path: &Path, start: f64, dur: f64, hear: Hear) -> Result<AudioBuf> {
     const SR: u32 = 48_000;
     let input = local_input(path)?;
     let out = Command::new(super::tool("ffmpeg"))
         .args(LOCAL_ONLY)
         .args(["-v", "error", "-nostdin", "-ss", &format!("{:.6}", start.max(0.0)), "-i"])
         .arg(&input)
+        .args(hear.args_for(path)?)
         .args(["-t", &format!("{:.6}", dur.max(0.001)), "-vn", "-ac", "2", "-ar", &SR.to_string(), "-f", "f32le", "-"])
         .stdin(Stdio::null())
         .output()

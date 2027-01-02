@@ -23,6 +23,7 @@ pub mod rawimport;
 pub mod improve;
 pub mod sandbox;
 pub mod finder;
+pub mod hear;
 pub mod film;
 pub mod filmdraw;
 pub mod filmlayers;

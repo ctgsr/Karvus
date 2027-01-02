@@ -713,7 +713,7 @@ fn cli(args: &[String]) -> anyhow::Result<()> {
                 _ => {}
             }
             let t0 = std::time::Instant::now();
-            let job = finder::start(path, finder::Detect::default());
+            let job = finder::start(path, finder::Detect::default(), Default::default());
             let r = loop {
                 if let Ok(r) = job.rx.recv_timeout(std::time::Duration::from_millis(500)) {
                     break r;

@@ -147,13 +147,31 @@ pub fn load_file(path: &Path) -> Result<(AudioBuf, SampleMeta)> {
     load_file_within(path, None)
 }
 
+/// `load_file`, of a file with surround sound or several sound tracks only what is asked for.
+pub fn load_file_heard(path: &Path, hear: crate::video::hear::Hear) -> Result<(AudioBuf, SampleMeta)> {
+    if hear.is_plain() {
+        return load_file(path);
+    }
+    // (it may have another rate than the file: loop points wouldn't fit)
+    let wav = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+    let meta = SampleMeta { loop_points: None, ..if wav { read_wav_smpl(path).unwrap_or_default() } else { Default::default() } };
+    Ok((crate::video::media::extract_audio(path, hear, None)?, meta))
+}
+
 /// `load_file`, stopping when `budget` is used up.
-pub fn load_file_within(path: &Path, budget: Option<&mut Budget>) -> Result<(AudioBuf, SampleMeta)> {
+pub fn load_file_within(path: &Path, mut budget: Option<&mut Budget>) -> Result<(AudioBuf, SampleMeta)> {
     if crate::video::is_video(path) {
-        return Ok((crate::video::media::extract_audio(path, budget)?, SampleMeta::default()));
+        return Ok((crate::video::media::extract_audio(path, Default::default(), budget)?, SampleMeta::default()));
     }
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let buf = decode(Box::new(file), path.extension().and_then(|e| e.to_str()), budget)?;
+    let buf = match decode(Box::new(file), path.extension().and_then(|e| e.to_str()), budget.as_deref_mut()) {
+        Ok(b) => b,
+        // (surround AAC, for one, is only known to ffmpeg)
+        Err(e) => match crate::video::media::probe(path) {
+            Ok(i) if i.has_audio => crate::video::media::extract_audio(path, Default::default(), budget).map_err(|_| e)?,
+            _ => return Err(e),
+        },
+    };
     let meta = if path.extension().map(|e| e.eq_ignore_ascii_case("wav")).unwrap_or(false) {
         read_wav_smpl(path).unwrap_or_default()
     } else {
@@ -197,6 +215,7 @@ fn decode(file: Box<dyn symphonia::core::io::MediaSource>, ext: Option<&str>, mu
 
     let mut sample_rate = params.sample_rate.unwrap_or(44100);
     let mut nch = 0usize;
+    let mut speakers = Vec::new();
     let mut channels: Vec<Vec<f32>> = Vec::new();
     let mut interleaved: Vec<f32> = Vec::new();
     loop {
@@ -220,6 +239,7 @@ fn decode(file: Box<dyn symphonia::core::io::MediaSource>, ext: Option<&str>, mu
         let ch = spec.channels().count().max(1);
         if nch == 0 {
             nch = ch;
+            speakers = speakers_of(spec.channels());
             channels = vec![Vec::new(); nch];
         }
         interleaved.clear();
@@ -236,7 +256,29 @@ fn decode(file: Box<dyn symphonia::core::io::MediaSource>, ext: Option<&str>, mu
     if channels.is_empty() {
         return Err(anyhow!("file contains no audio"));
     }
-    Ok(AudioBuf { channels, sample_rate })
+    // (everything plays two channels: the others have to be in them)
+    Ok(AudioBuf { channels: crate::video::hear::fold(channels, &speakers), sample_rate })
+}
+
+/// Where the channels of a decoded file are.
+fn speakers_of(c: &symphonia::core::audio::Channels) -> Vec<crate::video::hear::Ch> {
+    use crate::video::hear::{usual, Ch};
+    use symphonia::core::audio::{Channels, Position as P};
+    let Channels::Positioned(p) = c else { return usual(c.count()) };
+    p.iter()
+        .map(|p| match p {
+            P::FRONT_LEFT => Ch::Left,
+            P::FRONT_RIGHT => Ch::Right,
+            P::FRONT_CENTER => Ch::Centre,
+            P::LFE1 | P::LFE2 => Ch::Lfe,
+            P::REAR_LEFT | P::SIDE_LEFT | P::TOP_FRONT_LEFT | P::TOP_REAR_LEFT | P::TOP_SIDE_LEFT => Ch::BackLeft,
+            P::REAR_RIGHT | P::SIDE_RIGHT | P::TOP_FRONT_RIGHT | P::TOP_REAR_RIGHT | P::TOP_SIDE_RIGHT => Ch::BackRight,
+            P::REAR_CENTER | P::TOP_CENTER | P::TOP_FRONT_CENTER | P::TOP_REAR_CENTER => Ch::BackCentre,
+            P::FRONT_LEFT_CENTER | P::FRONT_LEFT_WIDE => Ch::WideLeft,
+            P::FRONT_RIGHT_CENTER | P::FRONT_RIGHT_WIDE => Ch::WideRight,
+            _ => Ch::Other,
+        })
+        .collect()
 }
 
 fn read_wav_smpl(path: &Path) -> Option<SampleMeta> {

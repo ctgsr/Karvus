@@ -180,7 +180,7 @@ fn bin(b: &mut Builder, s: &Song) {
         let name: String = word(r, "name").chars().filter(|c| !c.is_control()).take(120).collect();
         let name = if name.trim().is_empty() { b.d.project.next_sample_name(&label) } else { name };
         let from = int(r, "sourceId").and_then(|x| s.sources.get(&x)).filter(|_| !yes(r, "hasSwappedAudio")).and_then(|x| s.find.find(word(x, "filePath"))).zip(span(r));
-        let from = from.map(|(path, (start, len))| crate::daw::samples::Source { path, start, len });
+        let from = from.map(|(path, (start, len))| crate::daw::samples::Source { path, start, len, hear: Default::default() });
         // (60 is what it says when nobody has set one)
         let note = list(r, "slots").first().map_or(60.0, |x| num(x, "rootNote", 60.0)).round();
         let root = (label == "Pitch" && note != 60.0 && (0.0..=127.0).contains(&note)).then_some((note as u8, 0.0));

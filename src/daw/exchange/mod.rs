@@ -273,7 +273,7 @@ fn part(path: &Path, from: f64, secs: f64, sr: u32, budget: &mut Budget) -> Resu
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let bytes_at = |rate: u32| (secs * rate as f64) as u64 * 8;
     budget.take(bytes_at(48_000) + bytes_at(sr)).map_err(|e| format!("{e:#}"))?;
-    let buf = match crate::video::media::extract_audio_range(path, from, secs) {
+    let buf = match crate::video::media::extract_audio_range(path, from, secs, Default::default()) {
         Ok(b) => b,
         // (without ffmpeg: the whole file)
         Err(e) => match DawState::load_audio_within(path, sr, Some(budget)) {

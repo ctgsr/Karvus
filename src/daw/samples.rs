@@ -29,6 +29,9 @@ pub struct Source {
     /// Seconds.
     pub start: f64,
     pub len: f64,
+    /// Which sound track and speakers of it.
+    #[serde(default, skip_serializing_if = "crate::video::hear::Hear::is_plain")]
+    pub hear: crate::video::hear::Hear,
 }
 
 #[derive(Clone)]
@@ -543,7 +546,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("karvus_samples_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut d = song();
-        let k = d.add_sample(NewSample { label: "Quote".into(), name: "hello".into(), buf: tone(&d, 200.0, 0.3), root: Some((60, 5.0)), from: Some(Source { path: dir.join("film.mp4"), start: 2.0, len: 0.3 }) });
+        let k = d.add_sample(NewSample { label: "Quote".into(), name: "hello".into(), buf: tone(&d, 200.0, 0.3), root: Some((60, 5.0)), from: Some(Source { path: dir.join("film.mp4"), start: 2.0, len: 0.3, hear: Default::default() }) });
         let inst = d.project.tracks.iter().find(|t| t.kind == TrackKind::Instrument).unwrap().id;
         d.use_sample(k, None, 0.0);
         d.use_sample(k, None, 3.0);

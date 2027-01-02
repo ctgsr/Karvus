@@ -11,6 +11,7 @@ use crate::audio::AudioBuf;
 use crate::daw::samples::{self, NewSample, Source, LABELS, SILENCE};
 use crate::daw::{DawState, VideoTarget};
 use crate::finder::clock;
+use crate::video::hear::{self, Hear};
 use crate::video::media::Image;
 use crate::video::timemap::{Seg, TimeMap};
 use egui::{pos2, vec2, Align2, Key, Rect, RichText, Sense, Stroke, Ui};
@@ -52,6 +53,8 @@ type Shot = (f64, Option<Image>);
 pub struct Picker {
     pub open: bool,
     pub path: Option<PathBuf>,
+    /// What of it to hear.
+    hear: Hear,
     load: Option<Load>,
     done: bool,
     peaks: Vec<f32>,
@@ -127,7 +130,7 @@ fn parts(peaks: &[f32]) -> Vec<(f64, f64)> {
     out
 }
 
-fn read(path: &Path, peaks: &Mutex<Vec<f32>>, tx: &Sender<Result<Option<Info>, String>>, stop: &AtomicBool) -> anyhow::Result<()> {
+fn read(path: &Path, hear: Hear, peaks: &Mutex<Vec<f32>>, tx: &Sender<Result<Option<Info>, String>>, stop: &AtomicBool) -> anyhow::Result<()> {
     use crate::video::media;
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -139,6 +142,7 @@ fn read(path: &Path, peaks: &Mutex<Vec<f32>>, tx: &Sender<Result<Option<Info>, S
         .args(media::LOCAL_ONLY)
         .arg("-i")
         .arg(media::local_input(path)?)
+        .args(hear.args(&info.tracks)?)
         .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -146,7 +150,7 @@ fn read(path: &Path, peaks: &Mutex<Vec<f32>>, tx: &Sender<Result<Option<Info>, S
         .spawn()?;
     let mut out = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no output"))?;
     // (times are from the start of the file, not of its first sound)
-    peaks.lock().unwrap().resize((info.audio_offset.clamp(0.0, 3600.0) * COLS as f64) as usize, 0.0);
+    peaks.lock().unwrap().resize((info.offset_of(hear).clamp(0.0, 3600.0) * COLS as f64) as usize, 0.0);
     let col = 16000 / COLS * 4;
     let mut buf = vec![0u8; col * COLS];
     loop {
@@ -171,15 +175,21 @@ fn read(path: &Path, peaks: &Mutex<Vec<f32>>, tx: &Sender<Result<Option<Info>, S
 impl Picker {
     /// Show a file, with the part of a sample to mark again.
     pub fn show(&mut self, path: PathBuf, sample: Option<(u64, &samples::Sample)>) {
-        if self.path.as_ref() != Some(&path) {
+        let hear = sample.and_then(|s| s.1.from.as_ref()).map_or_else(|| hear::of(&path), |f| f.hear);
+        let same = self.path.as_ref() == Some(&path);
+        if !same {
+            super::hear::forget(&path);
+        }
+        if !same || self.hear != hear {
             let (tx, rx) = channel();
             let (peaks, stop) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+            let view = if same { self.view } else { (0.0, 0.0) };
             let (p, k, s) = (path.clone(), peaks.clone(), stop.clone());
             std::thread::spawn(move || {
-                let r = read(&p, &k, &tx, &s).map(|_| None).map_err(|e| format!("{e:#}"));
+                let r = read(&p, hear, &k, &tx, &s).map(|_| None).map_err(|e| format!("{e:#}"));
                 let _ = tx.send(r);
             });
-            *self = Self { path: Some(path), load: Some(Load { peaks, rx, stop }), label: std::mem::take(&mut self.label), keep_silence: self.keep_silence, ..Default::default() };
+            *self = Self { path: Some(path), hear, view, load: Some(Load { peaks, rx, stop }), label: std::mem::take(&mut self.label), keep_silence: self.keep_silence, ..Default::default() };
         }
         if self.label.is_empty() {
             self.label = LABELS[0].into();
@@ -194,11 +204,26 @@ impl Picker {
 
     fn edit(&mut self, id: u64, s: &samples::Sample) {
         let Some(f) = &s.from else { return };
+        if f.hear != self.hear {
+            return self.show(f.path.clone(), Some((id, s)));
+        }
         self.sel = Some((f.start, f.start + f.len));
         self.cursor = f.start;
         (self.label, self.name, self.editing) = (s.label.clone(), s.name.clone(), Some(id));
         let w = (f.len * 4.0).max(1.0);
         self.view = ((f.start - w * 0.4).max(0.0), (f.start - w * 0.4).max(0.0) + w);
+    }
+
+    /// Hear something else of the file; what is marked stays.
+    fn listen_to(&mut self, d: &DawState, h: Hear) {
+        let Some(path) = self.path.clone() else { return };
+        if self.position(d).is_some() {
+            d.engine.shared.stop_preview();
+        }
+        hear::choose(&path, h);
+        let kept = (self.sel, self.cursor, std::mem::take(&mut self.name), self.editing);
+        self.show(path, None);
+        (self.sel, self.cursor, self.name, self.editing) = kept;
     }
 
     fn poll(&mut self, d: &mut DawState, ctx: &egui::Context) {
@@ -311,9 +336,10 @@ impl Picker {
             Some((a, b)) => (a, (b - a).min(LONGEST)),
             None => (self.cursor, 30.0),
         };
+        let hear = self.hear;
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let _ = tx.send(crate::video::media::extract_audio_range(&path, at, len).map(|b| (b, at)).map_err(|e| format!("Can't play it: {e:#}")));
+            let _ = tx.send(crate::video::media::extract_audio_range(&path, at, len, hear).map(|b| (b, at)).map_err(|e| format!("Can't play it: {e:#}")));
         });
         self.fetch = Some(rx);
     }
@@ -354,7 +380,7 @@ impl Picker {
     fn add(&mut self, d: &mut DawState, again: bool) -> anyhow::Result<u64> {
         let path = self.path.clone().ok_or_else(|| anyhow::anyhow!("open a file first"))?;
         let (a, b) = self.sel.ok_or_else(|| anyhow::anyhow!("mark a part first: drag over the waveform"))?;
-        let from = Source { path, start: a, len: b - a };
+        let from = Source { path, start: a, len: b - a, hear: self.hear };
         let id = put(d, from, self.editing.filter(|_| again), &self.label, &self.name, !self.keep_silence)?;
         let s = d.project.sample(id);
         d.status = s.map(|s| format!("{} is in the project bin", s.name));
@@ -372,7 +398,7 @@ impl Picker {
 /// everywhere it plays.
 pub fn put(d: &mut DawState, mut from: Source, again: Option<u64>, label: &str, name: &str, trim: bool) -> anyhow::Result<u64> {
     anyhow::ensure!(from.len > 0.0 && from.len <= LONGEST && from.start >= 0.0, "a sample is up to {LONGEST:.0} seconds long");
-    let mut b = crate::video::media::extract_audio_range(&from.path, from.start, from.len)?;
+    let mut b = crate::video::media::extract_audio_range(&from.path, from.start, from.len, from.hear)?;
     let (s, e) = samples::sounding(&b).ok_or_else(|| anyhow::anyhow!("that part is silent"))?;
     if trim {
         let sr = b.sample_rate as f64;
@@ -498,6 +524,12 @@ pub fn body(p: &mut Picker, d: &mut DawState, own: &mut Vec<String>, ui: &mut Ui
             ui.add(egui::ProgressBar::new((p.peaks.len() as f64 / COLS as f64 / p.dur) as f32).desired_width(140.0).text("Reading"));
         }
     });
+    if let Some(f) = p.path.clone() {
+        let new = ui.horizontal_wrapped(|ui| super::hear::pick(ui, &f, p.hear)).inner;
+        if let Some(h) = new {
+            p.listen_to(d, h);
+        }
+    }
     if let Some(e) = &p.error {
         ui.label(RichText::new(e).color(pal::warn()));
     }
@@ -741,6 +773,43 @@ fn wave(p: &mut Picker, d: &DawState, size: egui::Vec2, ui: &mut Ui) {
 mod tests {
     use super::*;
     use egui::{Event, PointerButton, Pos2};
+
+    /// A film with surround sound: its centre by a click, with what is marked kept.
+    #[test]
+    fn the_centre_of_a_film() {
+        use crate::video::hear::{tests::level, Part};
+        let f = crate::video::TempFile::new("karvus_picker_hear", "mkv").unwrap();
+        if !crate::video::hear::tests::film(&f.0, true) {
+            return;
+        }
+        let mut b = Bench { ctx: egui::Context::default(), p: Picker::default(), d: DawState::new(), own: Vec::new(), t: 0.0, texts: Vec::new() };
+        b.p.show(f.0.clone(), None);
+        let read = |b: &mut Bench| {
+            for _ in 0..1000 {
+                b.frame(vec![]);
+                if b.p.done && b.texts.iter().any(|t| t.0.starts_with("2: 5.1")) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("not read: {:?} {:?}", b.p.error, b.texts);
+        };
+        read(&mut b);
+        b.p.sel = Some((0.2, 1.2));
+        b.click("Everything");
+        b.click("Centre (dialogue)");
+        assert!(b.p.hear.part == Part::Centre && b.p.sel == Some((0.2, 1.2)));
+        read(&mut b);
+        b.click("Add sample");
+        let s = b.d.project.samples.first().unwrap_or_else(|| panic!("{:?}", b.p.error)).clone();
+        let at = |hz| level(&s.buf.channels[0][4800..43_200], s.buf.sample_rate, hz);
+        assert!(at(500.0) > 0.2 && at(300.0) < 0.02, "{} {}", at(500.0), at(300.0));
+        // opened again, also by its sample: still the centre
+        b.p.show(f.0.clone(), None);
+        assert_eq!(b.p.hear.part, Part::Centre);
+        b.p.show(f.0.clone(), Some((s.id, &s)));
+        assert!(b.p.hear.part == Part::Centre && b.p.editing == Some(s.id));
+    }
 
     #[test]
     fn silence_parts() {

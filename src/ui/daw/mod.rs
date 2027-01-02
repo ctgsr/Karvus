@@ -1245,10 +1245,14 @@ fn plugin_browser(app: &mut App, ui: &mut Ui) {
 
 pub fn import_audio(app: &mut App, path: &std::path::Path, track: Option<u64>, beat: f64) {
     let sr = app.daw.engine.sample_rate();
-    match crate::daw::DawState::load_audio(path, sr) {
+    match crate::daw::DawState::load_audio_heard(path, sr, crate::video::hear::of(path)) {
         Ok((b, _)) => {
             let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             app.daw.add_audio_clip(track, beat, b, &name, Some(path.to_path_buf()));
+            use crate::video::hear::{self, Part};
+            if crate::video::is_video(path) && hear::of(path).is_plain() && crate::video::media::probe(path).is_ok_and(|i| i.tracks.iter().any(|t| t.parts().contains(&Part::Centre))) {
+                app.daw.status = Some(format!("{name} has surround sound: right-click the clip > Sound of the file > {} for the speech with less music and effects", Part::Centre.label()));
+            }
         }
         Err(e) => app.daw.status = Some(format!("Could not open {}: {e}", path.display())),
     }

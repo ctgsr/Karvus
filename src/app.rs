@@ -1,6 +1,6 @@
 //! Application state and top-level layout.
 
-use crate::audio::{load_file, save_wav, AudioBuf, SampleMeta, WavFormat};
+use crate::audio::{save_wav, AudioBuf, SampleMeta, WavFormat};
 use crate::chain::{self, Slot, SlotKind};
 use crate::dsp::effects::EffectType;
 use crate::dsp::notes::{OctaveConvention, Scale};
@@ -959,7 +959,7 @@ impl App {
     }
 
     pub fn open(&mut self, path: PathBuf) {
-        match load_file(&path) {
+        match crate::audio::load_file_heard(&path, crate::video::hear::of(&path)) {
             Ok((buf, meta)) => {
                 self.replace_sample(buf, meta, crate::video::is_video(&path).then(|| path.clone()));
                 self.status = format!(

@@ -666,7 +666,7 @@ fn add_files(d: &mut DawState, files: &[PathBuf], track: Option<u64>, at: f64, i
             continue;
         }
         if !crate::video::is_video(f) && !crate::video::is_image(f) && super::daw::is_audio(f) {
-            match DawState::load_audio(f, d.engine.sample_rate()) {
+            match DawState::load_audio_heard(f, d.engine.sample_rate(), crate::video::hear::of(f)) {
                 Ok((b, _)) => {
                     let name = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                     d.add_audio_clip(None, at, b, &name, Some(f.clone()));
@@ -2400,6 +2400,9 @@ fn clip_props_body(d: &mut DawState, ui: &mut Ui, c: &FilmClip) {
             let mut s = c.sound_on;
             if ui.checkbox(&mut s, "Its sound").hint("The clip's own sound, on an audio track of the DAW (mix it and add effects there)").changed() {
                 p.sound = Some(s);
+            }
+            if let Some(h) = c.path().filter(|_| c.sound_on).and_then(|f| super::hear::pick(ui, f, c.hear)) {
+                p.hear = Some(h);
             }
             if c.sound_on && c.keys.contains_key(&Prop::Time) {
                 egui::ComboBox::from_id_salt("film_bend_sound").width(90.0).selected_text(c.bend_sound.label()).show_ui(ui, |ui| {

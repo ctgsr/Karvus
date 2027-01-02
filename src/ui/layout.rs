@@ -215,6 +215,14 @@ pub fn menus(app: &mut App, ui: &mut Ui) {
         if ui.button("Import raw / ROM…").hint("Open headerless sample data: ROM dumps, game sound banks").clicked() {
             app.raw.open = true;
         }
+        // (the file is opened again: not over unsaved work)
+        if let Some(p) = app.path.clone().filter(|_| !app.dirty) {
+            if let Some(h) = super::hear::menu(ui, &p) {
+                crate::video::hear::choose(&p, h);
+                app.open(p);
+                ui.close();
+            }
+        }
         ui.separator();
         if app.video_src.is_some() {
             ui.checkbox(&mut app.send_video, "Send with the video").hint("Cut / reverse / stretch the video like the audio. Off: send the audio only");

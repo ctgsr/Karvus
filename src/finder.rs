@@ -20,6 +20,7 @@
 
 use crate::dsp::fft::{hann, Fft, C32};
 use crate::dsp::pitch_detect::{analyze, DetectAlgo, DetectSettings};
+use crate::video::hear::Hear;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -282,6 +283,8 @@ pub struct Scan {
     pub duration: f64,
     pub has_video: bool,
     pub detect: Detect,
+    /// What of the file was listened to.
+    pub hear: Hear,
     pub cands: Vec<Cand>,
 }
 
@@ -879,11 +882,11 @@ impl ScanJob {
 }
 
 /// Scan `path` in the background (cached).
-pub fn start(path: PathBuf, d: Detect) -> ScanJob {
-    start_with(path, d, true)
+pub fn start(path: PathBuf, d: Detect, hear: Hear) -> ScanJob {
+    start_with(path, d, hear, true)
 }
 
-fn start_with(path: PathBuf, mut d: Detect, use_cache: bool) -> ScanJob {
+fn start_with(path: PathBuf, mut d: Detect, hear: Hear, use_cache: bool) -> ScanJob {
     d.sanitize();
     let (tx, rx) = channel();
     let progress = Arc::new(AtomicU32::new(0));
@@ -891,29 +894,31 @@ fn start_with(path: PathBuf, mut d: Detect, use_cache: bool) -> ScanJob {
     let cancel = Arc::new(AtomicBool::new(false));
     let job = ScanJob { progress: progress.clone(), phase: phase.clone(), cancel: cancel.clone(), rx };
     std::thread::spawn(move || {
-        let r = run(&path, &d, use_cache, &progress, &phase, &cancel);
+        let r = run(&path, &d, hear, use_cache, &progress, &phase, &cancel);
         progress.store(1000, Ordering::Relaxed);
         let _ = tx.send(if cancel.load(Ordering::Relaxed) { Err(anyhow!("cancelled")) } else { r });
     });
     job
 }
 
-pub(crate) fn cache_file(path: &Path, d: &Detect) -> Option<PathBuf> {
+pub(crate) fn cache_file(path: &Path, d: &Detect, hear: Hear) -> Option<PathBuf> {
     use sha2::{Digest, Sha256};
     let meta = crate::platform::stat(path).ok()?;
     let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
     let canon = path.canonicalize().ok()?;
     let key = format!("{VERSION}|{}|{mtime}|{}|{}", canon.display(), meta.len(), serde_json::to_string(d).ok()?);
+    // (as before for all of it: scans kept so far stay good)
+    let key = if hear.is_plain() { key } else { format!("{key}|{}", serde_json::to_string(&hear).ok()?) };
     let h = Sha256::digest(key.as_bytes());
     let hex: String = h.iter().take(16).map(|b| format!("{b:02x}")).collect();
     let base = crate::platform::cache_base();
     Some(base.join("karvus").join("finder").join(format!("{hex}.json")))
 }
 
-fn run(path: &Path, d: &Detect, use_cache: bool, progress: &AtomicU32, phase: &Mutex<String>, cancel: &AtomicBool) -> Result<Scan> {
-    let cache = if use_cache { cache_file(path, d) } else { None };
+fn run(path: &Path, d: &Detect, hear: Hear, use_cache: bool, progress: &AtomicU32, phase: &Mutex<String>, cancel: &AtomicBool) -> Result<Scan> {
+    let cache = if use_cache { cache_file(path, d, hear) } else { None };
     if let Some(c) = cache.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Cached>(&b).ok()).filter(|c| c.version == VERSION) {
-        return Ok(Scan { path: path.to_path_buf(), duration: c.duration, has_video: c.has_video, detect: d.clone(), cands: c.cands });
+        return Ok(Scan { path: path.to_path_buf(), duration: c.duration, has_video: c.has_video, detect: d.clone(), hear, cands: c.cands });
     }
     *phase.lock().unwrap() = "Reading the file".into();
     let info = crate::video::media::probe(path)?;
@@ -926,6 +931,7 @@ fn run(path: &Path, d: &Detect, use_cache: bool, progress: &AtomicU32, phase: &M
         .args(crate::video::media::LOCAL_ONLY)
         .arg("-i")
         .arg(&input)
+        .args(hear.args(&info.tracks)?)
         .args(["-vn", "-ac", "1", "-ar", &SR.to_string(), "-f", "f32le", "-"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1067,9 +1073,9 @@ fn run(path: &Path, d: &Detect, use_cache: bool, progress: &AtomicU32, phase: &M
         if let Ok(b) = serde_json::to_vec(&c) {
             let _ = std::fs::write(p, b);
         }
-        return Ok(Scan { path: path.to_path_buf(), duration, has_video: info.has_video, detect: d.clone(), cands: c.cands });
+        return Ok(Scan { path: path.to_path_buf(), duration, has_video: info.has_video, detect: d.clone(), hear, cands: c.cands });
     }
-    Ok(Scan { path: path.to_path_buf(), duration, has_video: info.has_video, detect: d.clone(), cands })
+    Ok(Scan { path: path.to_path_buf(), duration, has_video: info.has_video, detect: d.clone(), hear, cands })
 }
 
 /// `h:mm:ss.s` (or `m:ss.s`).
@@ -1210,7 +1216,7 @@ pub(crate) mod tests {
         let buf = crate::audio::AudioBuf { channels: vec![x.clone()], sample_rate: SR };
         crate::audio::save_wav(&wav, &buf, crate::audio::WavFormat::Float32, &Default::default()).unwrap();
         let d = Detect::default();
-        let job = start_with(wav.clone(), d.clone(), false);
+        let job = start_with(wav.clone(), d.clone(), Default::default(), false);
         let scan = job.rx.recv_timeout(std::time::Duration::from_secs(120)).unwrap().unwrap();
         let mem = scan_buffer(&x, &d, CHUNK);
         assert!((scan.duration - 126.0).abs() < 0.1 && !scan.has_video);
@@ -1223,7 +1229,7 @@ pub(crate) mod tests {
         // a cut is the sound with its pre-roll and tail
         let c = scan.cands.iter().find(|c| (c.t - 31.0).abs() < 0.05).unwrap();
         let (a, len) = region(c, &Filter::default());
-        let cut = crate::video::media::extract_audio_range(&wav, a, len).unwrap();
+        let cut = crate::video::media::extract_audio_range(&wav, a, len, Default::default()).unwrap();
         assert!(((cut.len() as f64 / 48_000.0) - len).abs() < 0.01, "{} {len}", cut.len());
         let _ = std::fs::remove_dir_all(&dir);
     }

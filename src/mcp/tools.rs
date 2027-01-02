@@ -212,14 +212,14 @@ pub fn all() -> &'static [Tool] {
         Tool {
             name: "add_audio_clip",
             description: "Put an audio or video file on an audio track at a beat (a video's picture shows in the video too). Without a track, a new audio track is made.",
-            schema: || obj(json!({ "path": { "type": "string" }, "start": { "type": "number" }, "track": track_arg() }), &["path"]),
+            schema: || with_hear(obj(json!({ "path": { "type": "string" }, "start": { "type": "number" }, "track": track_arg() }), &["path"])),
             run: add_audio_clip,
             edits: true,
         },
         Tool {
             name: "load_sample",
             description: "Load an audio or video file into a track's sampler (the first one, or a new one). The video, if any, is what its notes show. sub: 0 (default) loads the main sample, 1.. replaces that sub-sampler's sample, \"new\" adds a sub-sampler (notes pick it with their sub). Returns the instrument and the sub.",
-            schema: || obj(json!({ "track": track_arg(), "path": { "type": "string" }, "sub": { "type": ["integer", "string"] } }), &["track", "path"]),
+            schema: || with_hear(obj(json!({ "track": track_arg(), "path": { "type": "string" }, "sub": { "type": ["integer", "string"] } }), &["track", "path"])),
             run: load_sample,
             edits: true,
         },
@@ -267,7 +267,7 @@ pub fn all() -> &'static [Tool] {
         },
         Tool {
             name: "edit_film",
-            description: "Edit the Video mode's film. edits is a list done in order as one undo step (one bad edit cancels all). Beats are quarter notes from the song start; clip and track ids come from get_film or from the answer, which lists the ids each edit made or changed. Tracks can be given by name, also ones made earlier in the list. If the song already has a picture, the first edit also puts it in as an until-the-end clip on a track called Song: footage on tracks below it shows behind the cells, on tracks above it covers them. Each edit is an object with an op:\n- add {start (beat), and one of path (video / picture file) | text | color [r,g,b] | song: true (the song's own scenes and note-driven cells, as one clip) | notes: a track of the song, by id or name (that track's note-driven video as a layer of its own: it keeps playing the track's notes in time, wherever the clip is; change the notes with the note tools) | space: a 3D scene, by name (Wall of screens, Tunnel, Temple, Forest, Planet, Empty; their screens start empty: give each screens object its tracks with set_node {set: {what: {screens: {tracks: [...]}}}}) or a whole one as get_film shows it, see below | adjust: true (an adjustment layer: its effects work on everything under it) | comp: a group made before, by id or name, once more; len (beats), src_in (seconds into the file), track (default: on top of everything), insert (push later clips along instead of covering them), set {...as in set}}\n- move {moves: [{clip, start, track?}], insert?} · duplicate {clips, start}\n- split {at, clips? (default: every track)}\n- trim {clip, edge: start | end, to (beat), ripple?} · roll {clip, to}: move the cut between it and the next clip · slip {clip, secs}: show another part of the file · slide {clip, to}: move it between its neighbours\n- speed {clip, speed? (0.1-10), reverse?, ripple?}\n- delete {clips, ripple? (close the gap)} · delete_range {from, to, tracks?, ripple?} · close_gap {track, at}\n- set {clip, set: {name, enabled, fit: Contain | Cover | Stretch, x, y (offset from the middle in frame widths / heights), scale (1 = fits the frame), rotate (degrees), w, h (its box, in frame widths / heights; the picture is fitted into it), zoom, inner_x, inner_y, inner_rotate (the picture inside the box), drift, drift_beats (wander), hits: [{track (of the song), prop, amount, secs?, alternate?}] (each note of that track pushes prop by amount, a share for sizes, and it settles back within secs; works on any clip), voice (0 = all, 1 = lowest note of chords…), delay (beats; both for notes clips), crop [left, top, right, bottom] (fractions), flip_h, flip_v, opacity (0-1), blend: Normal | Add | Screen | Multiply | Subtract | Lighten | Darken, fade_in, fade_out (beats), sound (use the file's own sound), bend_sound: keep | tape | plain (what keyframes of its time do to its sound: follow at its own pitch, follow like a tape, or play on), text, style {size (letter height / frame height), color, outline_w, outline, align (0 left, 1 middle, 2 right), font (a .ttf / .otf file), bg (a box behind it, or null)}, animate: a list of text animations, each a name (Typewriter, Fade up, Pop, Drop in, Spin in, Words slide in, Wave, Shiver, One letter a note, Bounce on notes, Fade out), {preset: name, …what to change} or a whole one {part: letters | words | lines | all, when: in | out | loop | notes (each note of track brings the next part in) | hits (each note pushes the next part), track? (of the song), order: forward | backward | middle | random, beats, stagger, delay, x, y (letter heights), scale, turn, opacity, color?, ease}: where parts come from or go to; several add up, color, until_end (song and notes clips)}}\n- unpack {clip}: replace the song clip by one notes clip for each cell of its scenes, looking the same (scene transitions become cuts), to move, animate and change each one by itself\n- set_key {clip, prop: x | y | w | h | scale | rotate | opacity | zoom | inner_x | inner_y | inner_rotate | time (seconds of the file shown: speed ramps, freezes, back and forth; its sound follows, see bend_sound), at (beat of the song), value? (default: what it is there), ease? (to the next keyframe: Auto | Linear | In | Out | InOut | Back | Bounce | Elastic | Steps | Hold | {Curve: [x1, y1, x2, y2]} (a cubic-bezier in thousandths))} · remove_key {clip, prop, at? (default: all)} · move_keys {clip, from, to, prop?}. A property with keyframes is changed with set_key, not set\n- add_fx {clip, kind, params? {name: value}, file? (a LUT), files? {name: path} (for effects with more than one, like Lumetri's Input LUT File and Look File)} · set_fx {clip, fx, params?, enabled?, file?, files?} · remove_fx {clip, fx} · move_fx {clip, fx, to (place, from 0)}: kinds and parameters from list_video_fx. Every number of an effect can have keyframes: set_fx_key {clip, fx, param (name), at, value?, ease?} · remove_fx_key {clip, fx, param, at?}\n- set_marks {clip, fx, marks: [...], add? (true: to what is there)}: what is drawn in the picture for an effect. A mark: {kind, points: [[x, y]…] (fractions of the clip's box), at?, until? (beats from the clip's start), size (box heights), amount (0-1), keys: [{at (beats from the clip's start), points, ease?}]}. Paint (ec.paint.paint): kind paint | erase | clone, points along the stroke, color [r,g,b] (0-1), hard (0-1), write (beats it takes to draw itself, from at), from [x, y] (clone: where the picture comes from, from the stroke). Puppet: kind pin | stiff | front, points: one, where it is at rest; keys: where it goes (pins that stay hold the picture; use two at least). Mesh Warp: one mark of kind mesh, points: how far each point of the grid moves, (columns + 1) x (rows + 1), row by row. Roto Brush (cuts out what is moving in front of the rest): kind keep (a line through the thing, at: the moment it is drawn on) | drop | edge (hair)\n- Warp Stabilizer, Object Matte (cuts out what is under its Object Point on its Reference Frame, a frame number from the clip's start) and Roto Brush look at the whole clip first, by themselves; video_frame says so until they are done\n- set_formula {clip, prop | fx + param (name), formula}: work a value out for every moment, over its keyframes and hits (\"\" takes it away; not for time). For example value + hit(\"Kick\") * 0.2 · value + wiggle(2, 0.05) · if(count(\"Snare\") % 2, 1, -1) * 0.2 · mix(0.5, 1, p). Values: value (without the formula), beat and time (of the song; seconds), b and t (the same from the clip's start), len (the clip's beats), p (0 to 1 through the clip), pi. Notes of a song track, by name: hit(\"Track\", secs = 0.25) (1 at a full note, down to 0), count, since, next (seconds). Another clip, by name: clip(\"Name\", prop) is that clip's x, y, scale, rotate, opacity… at the moment, to follow it (value + clip(\"Title\", x)). Maths: + - * / % ^, < <= > >= == !=, && || !, if(a, b, c), sin cos tan (radians) abs floor ceil round fract sqrt exp log pow min max clamp(x, lo, hi) mix(a, b, x) step(edge, x) smooth(lo, hi, x) tri saw square (one wave for each 1) random(n) noise(x) wiggle(times a beat, amount, seed?). Units are those of set\n- masks cut the clip before its effects: add_mask {clip, mask: rectangle | ellipse | star, or {name, mode: add | subtract | intersect | difference | path (hides nothing, for effects that follow a path), invert, closed, feather (box heights), opacity, points: [{x, y (fractions of the clip's box), ix, iy, ox, oy (curve handles, from the point)}]}} · set_mask {clip, mask (from 0), set?: fields, points?, at?, key? (the outline at beat at becomes a keyframe: it changes shape between them)} · remove_mask {clip, mask} · move_mask_key {clip, mask, at, to? (without: taken away), ease?}\n- set_matte {clip, matte?: {track (film track), luma?, invert?, show?}}: the clip only shows where that track does (or is bright)\n- group {clips, name?}: make them one clip (a comp), to move, mask and put effects on as one; answers [clip, comp] · ungroup {clip} · in {comp, edit: {…}}: an edit inside a comp that names no clip of it (add, add_track, split…); others find their clip by its id. A comp's beats are its own (those of the song where it was made)\n- 3D scenes: set_space {clip, set: {world?, worlds?: [{at (beat), ease?, world}] (it changes from each to the next: day to night), shots?, repeat?, nodes?}} (world merges, lists are replaced) · add_node {clip, node} · set_node {clip, node (id or name), set (merges, null takes a field out)} · remove_node {clip, node} · shape {clip, node, edit}: work on a solid's shape (it becomes a mesh): own (just make it one) | {bevel: {width, steps? (1-4, rounder), points? (edges between these points; default every sharp edge)}} | {loop: {edge: [point, point], at? (0-1)}} (a cut all the way round) | {mirror: true} (the left half mirrors the right, x above 0, from then on; false: ends that) | {join: other} | {cut_out: other} | {common: other} (with another solid where it is at the scene's start; that one is used up). y is up, a camera at yaw 0 looks along -z, 1 unit is a screen's height. world: {sky (false: see-through), top, bottom (sky colours), stars, sun, sun_color, light_yaw, light_pitch, ambient, fog, floor, floor_y, floor_color, mirror (0-1), grid (square size, 0 none), grid_color, floor_clear (the floor only shows shadows, for objects in footage), shadows (0-1), screen_light (0-4: screens light what is around them), motion_blur (0-1: shutter, share of a frame)}. A node: {name, visible, solo (while any is, only those, what belongs to them and the lights show), locked (left alone in the picture), parent (id or name; it moves and is copied with it), what, color, edge (a screen's frame), edge_width, edge_hue (each track's frame colour turned by this many degrees), copies: {n, layout: row | grid | wall | ring | tunnel | scatter, cols, gap [x,y,z], radius, seed, late (beats each copy lags)}, move}. what: {screens: {tracks: [song tracks, shared out over the copies], voice?, dim (brightness between notes)}} | {picture: {path, from?}} | {text: {text, size, color…}} | cube | {ball: {sides}} | {cylinder: {top (0 = cone), sides}} | {ring: {thick}} | {lathe: {points [[radius, height]…], sides, smooth}} | {extrude: {points [[x, y]…]}} | {mesh: {points [[x,y,z]…], faces [[point numbers from 0, counter-clockwise]…], smooth}} (any shape you like) | {model: {path (.obj, .gltf or .glb)}} | light (glow: strength, size: reach, color) | group. Solids also take skin (screens, picture or text as in what: a picture on their surface) and shine (0-1). sides: a list of the sides that differ from the rest: [{side (of a cube: front, back, left, right, top, bottom; of screens and pictures: front, back, rim; of a cylinder: around, top, bottom; of an extrude: front, back, around; of a mesh: the number of the face from 0; of a ball: front, back; of a ring: outside, front, inside, back; of a lathe: the band from 0, the lowest; of a model: the name of a material), skin? (screens, picture or text; without it the side is plain: {side: back} on a screen makes its video show on the front only), color?, hide? (leave the side out: an open box; a screen without its back is invisible from behind), fit?: Cover | Contain | Stretch, turn? (0, 90, 180, 270), flip?, lit? (default true: shines like a screen; false: the light falls on it), through? (shows from inside too), move? (like a node's: x, y move its picture and size zooms it, as shares of the side; opacity 0 opens the side; bright, glow, and red, green, blue (0-1) for its colour)}]. move (of nodes and shots): {at: {prop: value}, per_beat: {prop: change}, keys: {prop: [{at (beat of the scene; of the shot in shots), v, ease?}]}, hits: [{track? (none: the screen's own), prop, amount, secs?, alternate?}]}. set_scene_key {clip, node (id or name), side? (one of its sides) | shot (from 0), prop, at (beat of the song), value?, ease?} · remove_scene_key {clip, node, side? | shot, prop, at?}: one keyframe, without sending the whole move. Props of nodes: x y z yaw pitch roll size w h d spin tilt (each copy about itself) spread show (share of the copies) opacity bright glow edge, red green blue (0-1, instead of color); of cameras: x y z (what it looks at) dist yaw pitch (above) roll fov, blur (0-1: out of focus blur) focus (how far behind what it looks at it is sharp). shots: [{at (beat), glide (beats to get there, 0 = cut), move}], starting over every repeat beats\n- add_track {name?, index? (0 = bottom)} · set_track {track, name?, visible?, solo? (while any track is solo only those show), locked?, index?} · remove_track {track} · set_film {bg?, ripple_all? (ripples move every unlocked track)}\nTrims, slips and slides stop at the end of the media and at neighbouring clips. Look at the result with video_frame.",
+            description: "Edit the Video mode's film. edits is a list done in order as one undo step (one bad edit cancels all). Beats are quarter notes from the song start; clip and track ids come from get_film or from the answer, which lists the ids each edit made or changed. Tracks can be given by name, also ones made earlier in the list. If the song already has a picture, the first edit also puts it in as an until-the-end clip on a track called Song: footage on tracks below it shows behind the cells, on tracks above it covers them. Each edit is an object with an op:\n- add {start (beat), and one of path (video / picture file) | text | color [r,g,b] | song: true (the song's own scenes and note-driven cells, as one clip) | notes: a track of the song, by id or name (that track's note-driven video as a layer of its own: it keeps playing the track's notes in time, wherever the clip is; change the notes with the note tools) | space: a 3D scene, by name (Wall of screens, Tunnel, Temple, Forest, Planet, Empty; their screens start empty: give each screens object its tracks with set_node {set: {what: {screens: {tracks: [...]}}}}) or a whole one as get_film shows it, see below | adjust: true (an adjustment layer: its effects work on everything under it) | comp: a group made before, by id or name, once more; len (beats), src_in (seconds into the file), track (default: on top of everything), insert (push later clips along instead of covering them), set {...as in set}}\n- move {moves: [{clip, start, track?}], insert?} · duplicate {clips, start}\n- split {at, clips? (default: every track)}\n- trim {clip, edge: start | end, to (beat), ripple?} · roll {clip, to}: move the cut between it and the next clip · slip {clip, secs}: show another part of the file · slide {clip, to}: move it between its neighbours\n- speed {clip, speed? (0.1-10), reverse?, ripple?}\n- delete {clips, ripple? (close the gap)} · delete_range {from, to, tracks?, ripple?} · close_gap {track, at}\n- set {clip, set: {name, enabled, fit: Contain | Cover | Stretch, x, y (offset from the middle in frame widths / heights), scale (1 = fits the frame), rotate (degrees), w, h (its box, in frame widths / heights; the picture is fitted into it), zoom, inner_x, inner_y, inner_rotate (the picture inside the box), drift, drift_beats (wander), hits: [{track (of the song), prop, amount, secs?, alternate?}] (each note of that track pushes prop by amount, a share for sizes, and it settles back within secs; works on any clip), voice (0 = all, 1 = lowest note of chords…), delay (beats; both for notes clips), crop [left, top, right, bottom] (fractions), flip_h, flip_v, opacity (0-1), blend: Normal | Add | Screen | Multiply | Subtract | Lighten | Darken, fade_in, fade_out (beats), sound (use the file's own sound), hear: {track (its sound track, from 1; 0 = the usual one), part: all | centre | front | surround | lfe} (media_info says what a file has), bend_sound: keep | tape | plain (what keyframes of its time do to its sound: follow at its own pitch, follow like a tape, or play on), text, style {size (letter height / frame height), color, outline_w, outline, align (0 left, 1 middle, 2 right), font (a .ttf / .otf file), bg (a box behind it, or null)}, animate: a list of text animations, each a name (Typewriter, Fade up, Pop, Drop in, Spin in, Words slide in, Wave, Shiver, One letter a note, Bounce on notes, Fade out), {preset: name, …what to change} or a whole one {part: letters | words | lines | all, when: in | out | loop | notes (each note of track brings the next part in) | hits (each note pushes the next part), track? (of the song), order: forward | backward | middle | random, beats, stagger, delay, x, y (letter heights), scale, turn, opacity, color?, ease}: where parts come from or go to; several add up, color, until_end (song and notes clips)}}\n- unpack {clip}: replace the song clip by one notes clip for each cell of its scenes, looking the same (scene transitions become cuts), to move, animate and change each one by itself\n- set_key {clip, prop: x | y | w | h | scale | rotate | opacity | zoom | inner_x | inner_y | inner_rotate | time (seconds of the file shown: speed ramps, freezes, back and forth; its sound follows, see bend_sound), at (beat of the song), value? (default: what it is there), ease? (to the next keyframe: Auto | Linear | In | Out | InOut | Back | Bounce | Elastic | Steps | Hold | {Curve: [x1, y1, x2, y2]} (a cubic-bezier in thousandths))} · remove_key {clip, prop, at? (default: all)} · move_keys {clip, from, to, prop?}. A property with keyframes is changed with set_key, not set\n- add_fx {clip, kind, params? {name: value}, file? (a LUT), files? {name: path} (for effects with more than one, like Lumetri's Input LUT File and Look File)} · set_fx {clip, fx, params?, enabled?, file?, files?} · remove_fx {clip, fx} · move_fx {clip, fx, to (place, from 0)}: kinds and parameters from list_video_fx. Every number of an effect can have keyframes: set_fx_key {clip, fx, param (name), at, value?, ease?} · remove_fx_key {clip, fx, param, at?}\n- set_marks {clip, fx, marks: [...], add? (true: to what is there)}: what is drawn in the picture for an effect. A mark: {kind, points: [[x, y]…] (fractions of the clip's box), at?, until? (beats from the clip's start), size (box heights), amount (0-1), keys: [{at (beats from the clip's start), points, ease?}]}. Paint (ec.paint.paint): kind paint | erase | clone, points along the stroke, color [r,g,b] (0-1), hard (0-1), write (beats it takes to draw itself, from at), from [x, y] (clone: where the picture comes from, from the stroke). Puppet: kind pin | stiff | front, points: one, where it is at rest; keys: where it goes (pins that stay hold the picture; use two at least). Mesh Warp: one mark of kind mesh, points: how far each point of the grid moves, (columns + 1) x (rows + 1), row by row. Roto Brush (cuts out what is moving in front of the rest): kind keep (a line through the thing, at: the moment it is drawn on) | drop | edge (hair)\n- Warp Stabilizer, Object Matte (cuts out what is under its Object Point on its Reference Frame, a frame number from the clip's start) and Roto Brush look at the whole clip first, by themselves; video_frame says so until they are done\n- set_formula {clip, prop | fx + param (name), formula}: work a value out for every moment, over its keyframes and hits (\"\" takes it away; not for time). For example value + hit(\"Kick\") * 0.2 · value + wiggle(2, 0.05) · if(count(\"Snare\") % 2, 1, -1) * 0.2 · mix(0.5, 1, p). Values: value (without the formula), beat and time (of the song; seconds), b and t (the same from the clip's start), len (the clip's beats), p (0 to 1 through the clip), pi. Notes of a song track, by name: hit(\"Track\", secs = 0.25) (1 at a full note, down to 0), count, since, next (seconds). Another clip, by name: clip(\"Name\", prop) is that clip's x, y, scale, rotate, opacity… at the moment, to follow it (value + clip(\"Title\", x)). Maths: + - * / % ^, < <= > >= == !=, && || !, if(a, b, c), sin cos tan (radians) abs floor ceil round fract sqrt exp log pow min max clamp(x, lo, hi) mix(a, b, x) step(edge, x) smooth(lo, hi, x) tri saw square (one wave for each 1) random(n) noise(x) wiggle(times a beat, amount, seed?). Units are those of set\n- masks cut the clip before its effects: add_mask {clip, mask: rectangle | ellipse | star, or {name, mode: add | subtract | intersect | difference | path (hides nothing, for effects that follow a path), invert, closed, feather (box heights), opacity, points: [{x, y (fractions of the clip's box), ix, iy, ox, oy (curve handles, from the point)}]}} · set_mask {clip, mask (from 0), set?: fields, points?, at?, key? (the outline at beat at becomes a keyframe: it changes shape between them)} · remove_mask {clip, mask} · move_mask_key {clip, mask, at, to? (without: taken away), ease?}\n- set_matte {clip, matte?: {track (film track), luma?, invert?, show?}}: the clip only shows where that track does (or is bright)\n- group {clips, name?}: make them one clip (a comp), to move, mask and put effects on as one; answers [clip, comp] · ungroup {clip} · in {comp, edit: {…}}: an edit inside a comp that names no clip of it (add, add_track, split…); others find their clip by its id. A comp's beats are its own (those of the song where it was made)\n- 3D scenes: set_space {clip, set: {world?, worlds?: [{at (beat), ease?, world}] (it changes from each to the next: day to night), shots?, repeat?, nodes?}} (world merges, lists are replaced) · add_node {clip, node} · set_node {clip, node (id or name), set (merges, null takes a field out)} · remove_node {clip, node} · shape {clip, node, edit}: work on a solid's shape (it becomes a mesh): own (just make it one) | {bevel: {width, steps? (1-4, rounder), points? (edges between these points; default every sharp edge)}} | {loop: {edge: [point, point], at? (0-1)}} (a cut all the way round) | {mirror: true} (the left half mirrors the right, x above 0, from then on; false: ends that) | {join: other} | {cut_out: other} | {common: other} (with another solid where it is at the scene's start; that one is used up). y is up, a camera at yaw 0 looks along -z, 1 unit is a screen's height. world: {sky (false: see-through), top, bottom (sky colours), stars, sun, sun_color, light_yaw, light_pitch, ambient, fog, floor, floor_y, floor_color, mirror (0-1), grid (square size, 0 none), grid_color, floor_clear (the floor only shows shadows, for objects in footage), shadows (0-1), screen_light (0-4: screens light what is around them), motion_blur (0-1: shutter, share of a frame)}. A node: {name, visible, solo (while any is, only those, what belongs to them and the lights show), locked (left alone in the picture), parent (id or name; it moves and is copied with it), what, color, edge (a screen's frame), edge_width, edge_hue (each track's frame colour turned by this many degrees), copies: {n, layout: row | grid | wall | ring | tunnel | scatter, cols, gap [x,y,z], radius, seed, late (beats each copy lags)}, move}. what: {screens: {tracks: [song tracks, shared out over the copies], voice?, dim (brightness between notes)}} | {picture: {path, from?}} | {text: {text, size, color…}} | cube | {ball: {sides}} | {cylinder: {top (0 = cone), sides}} | {ring: {thick}} | {lathe: {points [[radius, height]…], sides, smooth}} | {extrude: {points [[x, y]…]}} | {mesh: {points [[x,y,z]…], faces [[point numbers from 0, counter-clockwise]…], smooth}} (any shape you like) | {model: {path (.obj, .gltf or .glb)}} | light (glow: strength, size: reach, color) | group. Solids also take skin (screens, picture or text as in what: a picture on their surface) and shine (0-1). sides: a list of the sides that differ from the rest: [{side (of a cube: front, back, left, right, top, bottom; of screens and pictures: front, back, rim; of a cylinder: around, top, bottom; of an extrude: front, back, around; of a mesh: the number of the face from 0; of a ball: front, back; of a ring: outside, front, inside, back; of a lathe: the band from 0, the lowest; of a model: the name of a material), skin? (screens, picture or text; without it the side is plain: {side: back} on a screen makes its video show on the front only), color?, hide? (leave the side out: an open box; a screen without its back is invisible from behind), fit?: Cover | Contain | Stretch, turn? (0, 90, 180, 270), flip?, lit? (default true: shines like a screen; false: the light falls on it), through? (shows from inside too), move? (like a node's: x, y move its picture and size zooms it, as shares of the side; opacity 0 opens the side; bright, glow, and red, green, blue (0-1) for its colour)}]. move (of nodes and shots): {at: {prop: value}, per_beat: {prop: change}, keys: {prop: [{at (beat of the scene; of the shot in shots), v, ease?}]}, hits: [{track? (none: the screen's own), prop, amount, secs?, alternate?}]}. set_scene_key {clip, node (id or name), side? (one of its sides) | shot (from 0), prop, at (beat of the song), value?, ease?} · remove_scene_key {clip, node, side? | shot, prop, at?}: one keyframe, without sending the whole move. Props of nodes: x y z yaw pitch roll size w h d spin tilt (each copy about itself) spread show (share of the copies) opacity bright glow edge, red green blue (0-1, instead of color); of cameras: x y z (what it looks at) dist yaw pitch (above) roll fov, blur (0-1: out of focus blur) focus (how far behind what it looks at it is sharp). shots: [{at (beat), glide (beats to get there, 0 = cut), move}], starting over every repeat beats\n- add_track {name?, index? (0 = bottom)} · set_track {track, name?, visible?, solo? (while any track is solo only those show), locked?, index?} · remove_track {track} · set_film {bg?, ripple_all? (ripples move every unlocked track)}\nTrims, slips and slides stop at the end of the media and at neighbouring clips. Look at the result with video_frame.",
             schema: || obj(json!({ "edits": { "type": "array", "items": { "type": "object", "properties": { "op": { "type": "string", "enum": ["add", "move", "duplicate", "split", "trim", "roll", "slip", "slide", "speed", "delete", "delete_range", "close_gap", "set", "add_fx", "set_fx", "remove_fx", "set_marks", "set_space", "add_node", "set_node", "remove_node", "move_fx", "set_fx_key", "remove_fx_key", "add_mask", "set_mask", "remove_mask", "move_mask_key", "set_matte", "group", "ungroup", "in", "unpack", "set_key", "remove_key", "move_keys", "set_formula", "add_track", "set_track", "remove_track", "set_film"] } }, "required": ["op"] } } }), &["edits"]),
             run: edit_film,
             edits: true,
@@ -295,7 +295,7 @@ pub fn all() -> &'static [Tool] {
         },
         Tool {
             name: "media_info",
-            description: "A video, picture or sound file's length, size, frame rate and sound; with at (seconds), also the picture there, to choose which part to use.",
+            description: "A video, picture or sound file's length, size, frame rate and sound tracks (language, channels, and which speakers can be heard by themselves: hear); with at (seconds), also the picture there, to choose which part to use.",
             schema: || obj(json!({ "path": { "type": "string" }, "at": { "type": "number", "description": "Seconds" } }), &["path"]),
             run: media_info,
             edits: false,
@@ -317,14 +317,14 @@ pub fn all() -> &'static [Tool] {
         Tool {
             name: "find_sounds",
             description: "Find sounds in a video or recording (Find sounds): drum hits, pitched notes, held notes, noises, by category. The scan runs in the background (cached per file): while it runs this answers with its progress, so call again until status is done. Returns per category the best sounds with start / length (seconds, the cut to use), pitch and level; pass them to use_sound. categories: Kick, Snare, Clap, Hat, Cymbal, Tom, Impact, Noise, Long note, Bass, High, Pluck, Mid, Held note (default all). strictness 0..1 (default: the Find sounds window's).",
-            schema: || obj(json!({ "path": { "type": "string" }, "categories": { "type": "array", "items": { "type": "string" } }, "count": { "type": "integer", "description": "Sounds per category (default 5)" }, "strictness": { "type": "number" } }), &["path"]),
+            schema: || with_hear(obj(json!({ "path": { "type": "string" }, "categories": { "type": "array", "items": { "type": "string" } }, "count": { "type": "integer", "description": "Sounds per category (default 5)" }, "strictness": { "type": "number" } }), &["path"])),
             run: find_sounds,
             edits: false,
         },
         Tool {
             name: "use_sound",
             description: "Cut a sound out of a video or recording (start / length in seconds, e.g. from find_sounds) and use it: into a track's sampler (as: sampler, the default; sub 0 / a number / \"new\" as in load_sample), or as an audio clip at a beat (as: clip). root: the MIDI key it plays at its own pitch (find_sounds gives it; default 60). A video source's picture is cut to match.",
-            schema: || obj(json!({ "path": { "type": "string" }, "start": { "type": "number" }, "length": { "type": "number" }, "as": { "type": "string", "enum": ["sampler", "clip"] }, "track": track_arg(), "sub": { "type": ["integer", "string"] }, "beat": { "type": "number" }, "root": { "type": "number" }, "name": { "type": "string" } }), &["path", "start", "length"]),
+            schema: || with_hear(obj(json!({ "path": { "type": "string" }, "start": { "type": "number" }, "length": { "type": "number" }, "as": { "type": "string", "enum": ["sampler", "clip"] }, "track": track_arg(), "sub": { "type": ["integer", "string"] }, "beat": { "type": "number" }, "root": { "type": "number" }, "name": { "type": "string" } }), &["path", "start", "length"])),
             run: use_sound,
             edits: true,
         },
@@ -338,14 +338,14 @@ pub fn all() -> &'static [Tool] {
         Tool {
             name: "add_sample",
             description: "Put a sample in the project bin under a category (label: Kick, Snare, Hi-hat, Crash, Pitch, Quote, or any other word): a part of a video or recording (path, start and length in seconds, up to 120), or the sound of an audio clip in the song (clip; its copies stay with the sample). Silence at both ends is cut off unless trim is false; a silent part is refused.",
-            schema: || obj(json!({ "label": { "type": "string" }, "name": { "type": "string" }, "path": { "type": "string" }, "start": { "type": "number" }, "length": { "type": "number" }, "trim": { "type": "boolean" }, "clip": { "type": "integer" } }), &["label"]),
+            schema: || with_hear(obj(json!({ "label": { "type": "string" }, "name": { "type": "string" }, "path": { "type": "string" }, "start": { "type": "number" }, "length": { "type": "number" }, "trim": { "type": "boolean" }, "clip": { "type": "integer" } }), &["label"])),
             run: add_sample,
             edits: true,
         },
         Tool {
             name: "change_sample",
             description: "Change a sample of the bin (sample: its id). name, label; path / start / length: another sound, for every clip and sampler that plays it (without path: another part of the file it came from). remove: true takes it out of the bin (what plays it keeps its sound).",
-            schema: || obj(json!({ "sample": { "type": "integer" }, "name": { "type": "string" }, "label": { "type": "string" }, "path": { "type": "string" }, "start": { "type": "number" }, "length": { "type": "number" }, "trim": { "type": "boolean" }, "remove": { "type": "boolean" } }), &["sample"]),
+            schema: || with_hear(obj(json!({ "sample": { "type": "integer" }, "name": { "type": "string" }, "label": { "type": "string" }, "path": { "type": "string" }, "start": { "type": "number" }, "length": { "type": "number" }, "trim": { "type": "boolean" }, "remove": { "type": "boolean" } }), &["sample"])),
             run: change_sample,
             edits: true,
         },
@@ -359,7 +359,7 @@ pub fn all() -> &'static [Tool] {
         Tool {
             name: "download_sounds",
             description: "Save sounds of a video or recording as WAV files with their root notes. path: the source; sounds: what to cut, e.g. from find_sounds (start / length in seconds, root: MIDI key, name). to: an existing folder (nothing in it is written over), a .zip or .tar.gz file, or a .wav for a single sound. video: true also saves the video of each sound (path must be a video): an .mp4 with picture and sound, named like its WAV.",
-            schema: || obj(json!({ "path": { "type": "string" }, "to": { "type": "string" }, "video": { "type": "boolean", "description": "The videos, too (default false)" }, "sounds": { "type": "array", "items": { "type": "object", "properties": { "start": { "type": "number" }, "length": { "type": "number" }, "root": { "type": "number" }, "name": { "type": "string" } }, "required": ["start", "length"] } } }), &["path", "to", "sounds"]),
+            schema: || with_hear(obj(json!({ "path": { "type": "string" }, "to": { "type": "string" }, "video": { "type": "boolean", "description": "The videos, too (default false)" }, "sounds": { "type": "array", "items": { "type": "object", "properties": { "start": { "type": "number" }, "length": { "type": "number" }, "root": { "type": "number" }, "name": { "type": "string" } }, "required": ["start", "length"] } } }), &["path", "to", "sounds"])),
             run: download_sounds,
             edits: false,
         },
@@ -1144,7 +1144,7 @@ fn add_audio_clip(c: &mut Ctx, a: &Value) -> Result<Value> {
         }
     }
     let sr = c.daw.sr() as u32;
-    let (buf, _) = DawState::load_audio(&path, sr).map_err(|e| anyhow!(e))?;
+    let (buf, _) = DawState::load_audio_heard(&path, sr, hear_arg(a)?).map_err(|e| anyhow!(e))?;
     let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let beat = num(a, "start").unwrap_or(0.0).max(0.0);
     let id = c.daw.add_audio_clip(track, beat, buf, &name, Some(path.clone()));
@@ -1161,7 +1161,7 @@ fn load_sample(c: &mut Ctx, a: &Value) -> Result<Value> {
     }
     let path = existing_path(a, "path")?;
     let sr = c.daw.sr() as u32;
-    let (buf, _) = DawState::load_audio(&path, sr).map_err(|e| anyhow!(e))?;
+    let (buf, _) = DawState::load_audio_heard(&path, sr, hear_arg(a)?).map_err(|e| anyhow!(e))?;
     let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let slot = first_sampler(c.daw, t);
     let sub = pick_sub(c.daw, t, slot, a)?;
@@ -1513,7 +1513,7 @@ enum ScanState {
     Running(crate::finder::ScanJob),
     Done(Arc<crate::finder::Scan>),
 }
-static SCANS: Mutex<Vec<(PathBuf, ScanState)>> = Mutex::new(Vec::new());
+static SCANS: Mutex<Vec<((PathBuf, crate::video::hear::Hear), ScanState)>> = Mutex::new(Vec::new());
 
 fn get_film(c: &mut Ctx, _: &Value) -> Result<Value> {
     use crate::video::film::FilmKind;
@@ -1612,6 +1612,7 @@ fn get_film(c: &mut Ctx, _: &Value) -> Result<Value> {
         if c.has_audio {
             o["sound"] = json!(c.sound_on);
             o["bend_sound"] = json!(c.bend_sound);
+            o["hear"] = json!(c.hear);
             o["sound_clip"] = json!(c.sound.map(|s| s.clip));
         }
         o["effects"] = c
@@ -1866,10 +1867,33 @@ fn import_captions(c: &mut Ctx, a: &Value) -> Result<Value> {
     Ok(json!({ "clips": c.daw.add_captions(&p, at)? }))
 }
 
+/// What to hear of a file: `hear` (speakers) and `audio_track`.
+fn hear_arg(a: &Value) -> Result<crate::video::hear::Hear> {
+    let part = match a.get("hear") {
+        None | Some(Value::Null) => Default::default(),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|_| anyhow!("hear is all, centre, front, surround or lfe"))?,
+    };
+    let track = match a.get("audio_track") {
+        None | Some(Value::Null) => 0,
+        Some(v) => v.as_u64().and_then(|k| u16::try_from(k).ok()).ok_or_else(|| anyhow!("audio_track is a number from 1 (media_info lists them)"))?,
+    };
+    Ok(crate::video::hear::Hear { track, part })
+}
+
+/// A schema with those two.
+fn with_hear(mut schema: Value) -> Value {
+    if let Some(p) = schema["properties"].as_object_mut() {
+        p.insert("hear".into(), json!({ "type": "string", "enum": ["all", "centre", "front", "surround", "lfe"], "description": "Which speakers of a surround source (default all, mixed to stereo). Speech in films and shows is mostly in the centre: much cleaner voice samples. media_info says what a file has" }));
+        p.insert("audio_track".into(), json!({ "type": "integer", "description": "Which of the file's sound tracks, from 1 (media_info lists them). Default: the one players take" }));
+    }
+    schema
+}
+
 fn media_info(_: &mut Ctx, a: &Value) -> Result<Value> {
     let p = existing_path(a, "path")?;
     let i = crate::video::media::probe(&p)?;
-    let info = json!({ "path": p, "seconds": i.duration, "has_video": i.has_video, "has_audio": i.has_audio, "width": i.width, "height": i.height, "fps": i.fps });
+    let tracks: Vec<Value> = i.tracks.iter().enumerate().map(|(k, t)| json!({ "audio_track": k + 1, "channels": t.channels.len(), "layout": t.layout, "language": t.language, "title": t.title, "default": t.default, "hear": t.parts() })).collect();
+    let info = json!({ "path": p, "seconds": i.duration, "has_video": i.has_video, "has_audio": i.has_audio, "audio_tracks": tracks, "width": i.width, "height": i.height, "fps": i.fps });
     let Some(at) = num(a, "at") else { return Ok(info) };
     if !i.has_video {
         bail!("{} has no picture", p.display());
@@ -1882,12 +1906,13 @@ fn media_info(_: &mut Ctx, a: &Value) -> Result<Value> {
 fn find_sounds(c: &mut Ctx, a: &Value) -> Result<Value> {
     use crate::finder::{self, Role};
     let path = existing_path(a, "path")?;
+    let hear = hear_arg(a)?;
     let settings = crate::settings::get();
     let mut scans = SCANS.lock().unwrap_or_else(|e| e.into_inner());
-    let i = match scans.iter().position(|(p, _)| *p == path) {
+    let i = match scans.iter().position(|(p, _)| p.0 == path && p.1 == hear) {
         Some(i) => i,
         None => {
-            scans.push((path.clone(), ScanState::Running(finder::start(path.clone(), settings.finder_detect.clone()))));
+            scans.push(((path.clone(), hear), ScanState::Running(finder::start(path.clone(), settings.finder_detect.clone(), hear))));
             scans.len() - 1
         }
     };
@@ -1961,6 +1986,7 @@ fn download_sounds(c: &mut Ctx, a: &Value) -> Result<Value> {
     use crate::ui::finder::{download, Found, To};
     let path = existing_path(a, "path")?;
     let f = crate::settings::get().finder_filter;
+    let hear = hear_arg(a)?;
     let video = a.get("video").and_then(Value::as_bool).unwrap_or(false);
     if video && !crate::video::media::probe(&path)?.has_video {
         bail!("{} has no picture: leave video out", path.display());
@@ -1977,7 +2003,7 @@ fn download_sounds(c: &mut Ctx, a: &Value) -> Result<Value> {
         }
         let root = num(s, "root").map(|r| r.clamp(0.0, 127.0)).map(|r| (r.round() as u8, ((r - r.round()) * 100.0) as f32));
         let name = str_arg(s, "name").map(str::to_string).unwrap_or_else(|| format!("{stem} {}", crate::finder::clock(start)));
-        Ok(Found { path: path.clone(), start, dur, name, root, video, fade_in_ms: f.pre_ms.clamp(0.5, 4.0), fade_out_ms: f.tail_ms, normalize: f.normalize, label: "" })
+        Ok(Found { path: path.clone(), start, dur, name, root, video, fade_in_ms: f.pre_ms.clamp(0.5, 4.0), fade_out_ms: f.tail_ms, normalize: f.normalize, label: "", hear })
     }).collect::<Result<_>>()?;
     let to = str_arg(a, "to").ok_or_else(|| anyhow!("to is missing"))?;
     let dir = std::path::absolute(to)?;
@@ -1999,7 +2025,7 @@ fn download_sounds(c: &mut Ctx, a: &Value) -> Result<Value> {
 }
 
 fn sample_json(d: &DawState, s: &crate::daw::samples::Sample) -> Value {
-    json!({ "id": s.id, "name": s.name, "label": s.label, "length": s.buf.duration_secs(), "uses": d.project.uses_of(&s.buf), "root": s.root.map(|r| r.0 as f64 + r.1 as f64 / 100.0), "video": s.video.is_some(), "from": s.from.as_ref().map(|f| json!({ "path": f.path, "start": f.start, "length": f.len })) })
+    json!({ "id": s.id, "name": s.name, "label": s.label, "length": s.buf.duration_secs(), "uses": d.project.uses_of(&s.buf), "root": s.root.map(|r| r.0 as f64 + r.1 as f64 / 100.0), "video": s.video.is_some(), "from": s.from.as_ref().map(|f| json!({ "path": f.path, "start": f.start, "length": f.len, "hear": f.hear.part, "audio_track": f.hear.track })) })
 }
 
 fn list_samples(c: &mut Ctx, _: &Value) -> Result<Value> {
@@ -2021,7 +2047,7 @@ fn add_sample(c: &mut Ctx, a: &Value) -> Result<Value> {
         }
         id
     } else {
-        let from = crate::daw::samples::Source { path: existing_path(a, "path")?, start: need_num(a, "start")?, len: need_num(a, "length")? };
+        let from = crate::daw::samples::Source { path: existing_path(a, "path")?, start: need_num(a, "start")?, len: need_num(a, "length")?, hear: hear_arg(a)? };
         crate::ui::picker::put(c.daw, from, None, label, name, a.get("trim").and_then(Value::as_bool).unwrap_or(true))?
     };
     let s = c.daw.project.sample(id).ok_or_else(|| anyhow!("it is gone"))?;
@@ -2036,13 +2062,23 @@ fn change_sample(c: &mut Ctx, a: &Value) -> Result<Value> {
     }
     let s = c.daw.project.sample(id).cloned().ok_or_else(|| anyhow!("it is gone"))?;
     let (name, label) = (str_arg(a, "name").unwrap_or(&s.name).trim(), str_arg(a, "label").unwrap_or(&s.label).trim());
-    if ["path", "start", "length"].iter().any(|k| a.get(*k).is_some()) {
+    if ["path", "start", "length", "hear", "audio_track"].iter().any(|k| a.get(*k).is_some()) {
         let path = match (a.get("path"), &s.from) {
             (Some(_), _) => existing_path(a, "path")?,
             (None, Some(f)) => f.path.clone(),
             _ => bail!("the sample came from no file: give a path"),
         };
-        let from = crate::daw::samples::Source { path, start: need_num(a, "start")?, len: need_num(a, "length")? };
+        // (another part of the same file: what was heard of it before)
+        let hear = match &s.from {
+            Some(f) if f.path == path && a.get("hear").is_none() && a.get("audio_track").is_none() => f.hear,
+            _ => hear_arg(a)?,
+        };
+        let from = crate::daw::samples::Source {
+            path,
+            start: num(a, "start").or(s.from.as_ref().filter(|_| a.get("path").is_none()).map(|f| f.start)).ok_or_else(|| anyhow!("start is missing"))?,
+            len: num(a, "length").or(s.from.as_ref().filter(|_| a.get("path").is_none()).map(|f| f.len)).ok_or_else(|| anyhow!("length is missing"))?,
+            hear,
+        };
         crate::ui::picker::put(c.daw, from, Some(id), label, name, a.get("trim").and_then(Value::as_bool).unwrap_or(true))?;
     } else if let Some(s) = c.daw.project.sample_mut(id) {
         if !name.is_empty() {
@@ -2070,7 +2106,7 @@ fn use_sound(c: &mut Ctx, a: &Value) -> Result<Value> {
         bail!("length is in seconds, above 0 and up to 60");
     }
     let f = crate::settings::get().finder_filter;
-    let mut buf = crate::video::media::extract_audio_range(&path, start, len)?;
+    let mut buf = crate::video::media::extract_audio_range(&path, start, len, hear_arg(a)?)?;
     crate::finder::finish_cut(&mut buf, f.pre_ms.clamp(0.5, 4.0), f.tail_ms, f.normalize);
     let (sr, n) = (buf.sample_rate, buf.len());
     let map = crate::video::timemap::TimeMap { segs: vec![crate::video::timemap::Seg { len: n, src: Some((start, start + n as f64 / sr.max(1) as f64)) }] };

@@ -335,7 +335,7 @@ pub static LESSONS: &[Lesson] = &[
         name: "Find sounds",
         about: "Search a long video for sounds to sample",
         steps: &[
-            todo("Choose a file", "Open a video or a recording. Karvus listens through it and sorts what it hears into drums, notes and noises.", Place::Finder, Spot::Window(Topic::Finder), Watch::FinderFile),
+            todo("Choose a file", "Open a video or a recording. Karvus listens through it and sorts what it hears into drums, notes and noises. For a film with surround sound you can choose the centre speaker, where speech is cleanest.", Place::Finder, Spot::Window(Topic::Finder), Watch::FinderFile),
             step("Sort the results", "Too many sounds, or too few? The sliders on the left say how strictly each kind has to fit.", Place::Finder, Spot::Window(Topic::Finder)),
             step("Use them", "Play a sound to hear it, then send it to a Sampler, a Clip or the Editor, or drag it onto a track. Its video comes along. Download saves it as a file, Download all the whole list.", Place::Finder, Spot::Window(Topic::Finder)),
         ],

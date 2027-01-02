@@ -83,7 +83,7 @@ pub fn needs(c: &FilmClip, t: &crate::daw::tempo::Tempo, p: &crate::daw::project
     let outside = ["x", "y", "scale", "rotate", "opacity"];
     let mut moving = false;
     if let Some(o) = v.as_object_mut() {
-        for k in outside.iter().chain(&["id", "name", "start", "blend", "fade_in", "fade_out", "sound", "sound_on", "sounds", "bend_sound", "has_audio", "matte", "enabled", "fx", "len", "since"]) {
+        for k in outside.iter().chain(&["id", "name", "start", "blend", "fade_in", "fade_out", "sound", "sound_on", "sounds", "bend_sound", "hear", "has_audio", "matte", "enabled", "fx", "len", "since"]) {
             o.remove(*k);
         }
         for k in ["keys", "formulas"] {

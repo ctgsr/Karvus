@@ -246,6 +246,11 @@ Everything Karvus does. See [README.md](README.md) for supported systems, buildi
 - Tempo-synced LFOs follow the song position, so renders match playback.
 - Presets: factory presets and your own user presets for the built-in devices.
 
+### Surround sound and several sound tracks
+- Files with 5.1 or 7.1 sound, several languages or a commentary: choose the sound track, and hear everything, the centre, front left and right, the surround speakers or the LFE alone. Speech in films and shows is mostly in the centre, so this gives much cleaner voice samples than a stereo mix.
+- The choice shows wherever such a file does: the preview panel under Files, Find sounds, Mark samples, Sound of the file in an audio clip's right-click menu and in the sample editor's File menu, and Its sound of a clip on the Video page. Made in the preview, Find sounds, Mark samples or the sample editor, it holds for everything taken out of that file until Karvus is closed; samples of the bin and clips on the Video page keep theirs in the project.
+- Karvus itself works in stereo: everything else is mixed down, with the centre and the surround speakers in it.
+
 ### Find sounds
 - Scans a long video or recording, even a whole film, for sounds to sample.
 - Sorts them into kick, snare, clap, hat, cymbal, tom, impact, noise, long note, bass, mid, high, pluck and held note.

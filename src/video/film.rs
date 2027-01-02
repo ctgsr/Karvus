@@ -25,6 +25,7 @@
 //!   OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 //!   DEALINGS IN THE SOFTWARE.
 
+use super::hear::Hear;
 use super::space::{Moves, Node, Space, SpaceSnap, P3};
 use super::fx::{BlendMode, VideoFx, VideoFxType};
 use super::model::{Ease, Fit, NoteEnd, Roam};
@@ -159,6 +160,9 @@ pub struct Sound {
     /// It was made for keyframes on the clip's time (their fingerprint): it starts with the clip.
     #[serde(default, skip_serializing_if = "is_none")]
     pub bent: u64,
+    /// What of the file it is.
+    #[serde(default, skip_serializing_if = "Hear::is_plain")]
+    pub hear: Hear,
 }
 
 fn is_none(v: &u64) -> bool {
@@ -252,6 +256,9 @@ pub struct FilmClip {
     pub sound_on: bool,
     pub sound: Option<Sound>,
     pub bend_sound: BendSound,
+    /// Which sound track and speakers of its file it plays.
+    #[serde(skip_serializing_if = "Hear::is_plain")]
+    pub hear: Hear,
     /// In a comp shown more than once: the audio clips of its other showings.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sounds: Vec<u64>,
@@ -307,6 +314,7 @@ impl Default for FilmClip {
             sound_on: true,
             sound: None,
             bend_sound: BendSound::Plain,
+            hear: Hear::default(),
             sounds: Vec::new(),
         }
     }
@@ -413,6 +421,8 @@ impl FilmClip {
 pub struct Media {
     pub len: Option<f64>,
     pub audio: bool,
+    /// What was chosen to hear of it.
+    pub hear: Hear,
 }
 
 /// What edits need from the project.
@@ -483,6 +493,8 @@ pub struct Patch {
     pub sound: Option<bool>,
     /// What keyframes on its time do to its sound.
     pub bend_sound: Option<BendSound>,
+    /// Which sound track and speakers of its file it plays.
+    pub hear: Option<Hear>,
     /// New text of a text clip (its style stays), or a colour clip's colour.
     pub text: Option<String>,
     /// Fields of a text clip's style: size, color, outline_w, outline, align, font, bg.
@@ -1338,6 +1350,7 @@ impl Film {
                         c.name = super::source_label(p);
                         c.media_len = m.len;
                         c.has_audio = m.audio;
+                        c.hear = m.hear;
                         if let Some(l) = m.len {
                             if !src_in.is_finite() || *src_in < 0.0 || *src_in >= l {
                                 bail!("src_in is outside the file ({l:.2} s)");
@@ -2250,7 +2263,7 @@ fn patch(c: &mut FilmClip, p: &Patch) -> Result<()> {
     if moves.iter().filter_map(|m| m.1.as_ref()).chain([&p.drift, &p.drift_beats].into_iter().flatten()).chain(p.crop.iter().flatten()).any(|v| !v.is_finite()) || [p.fade_in, p.fade_out, p.delay].iter().flatten().any(|v| !v.is_finite()) {
         bail!("not a number");
     }
-    take!(bend_sound, name, enabled, fit, crop, flip_h, flip_v, fade_in, fade_out, hits);
+    take!(bend_sound, hear, name, enabled, fit, crop, flip_h, flip_v, fade_in, fade_out, hits);
     for (prop, v) in moves {
         if let Some(v) = v {
             if prop == Prop::Time && c.media_len.is_none_or(|m| v < 0.0 || v as f64 >= m) {
@@ -2636,7 +2649,7 @@ mod tests {
                         *n += 1;
                         *n
                     },
-                    probe: &|_| Ok(Media { len: Some(10.0), audio: true }),
+                    probe: &|_| Ok(Media { len: Some(10.0), audio: true, ..Default::default() }),
                     project: None,
                 },
             )?;

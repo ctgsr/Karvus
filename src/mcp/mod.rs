@@ -1190,6 +1190,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Surround sound: the centre alone for a clip, a sample, a cut, the finder and a film clip;
+    /// what a file hasn't got is an error, and the choice is saved.
+    #[test]
+    fn speakers_and_tracks_of_a_film() {
+        use crate::daw::project::ClipData;
+        use crate::video::hear::{self, tests::level, Hear, Part};
+        let dir = std::env::temp_dir().join(format!("karvus_mcp_hear_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let film = dir.join("film.mkv");
+        if !hear::tests::film(&film, true) {
+            return;
+        }
+        let (mut daw, mut db) = (crate::daw::DawState::new(), crate::plugins::db::PluginDb::new());
+        // is it the centre (500 Hz), and nothing of the left (300 Hz)?
+        let speech = |b: &crate::audio::AudioBuf| {
+            let (a, n) = (b.len() / 8, b.len() / 2);
+            let x = &b.channels[0][a..a + n];
+            (level(x, b.sample_rate, 500.0) > 0.1, level(x, b.sample_rate, 300.0) > 0.05)
+        };
+        let sound = |d: &crate::daw::DawState, id: u64| match &d.project.clip(id).unwrap().1.data {
+            ClipData::Audio(a) => speech(a.original()),
+            _ => panic!("no sound"),
+        };
+        let (err, v) = tool(&mut daw, &mut db, "media_info", json!({ "path": film }));
+        assert!(!err && v["audio_tracks"][0]["language"] == "ger" && v["audio_tracks"][1]["hear"][1] == "centre", "{v}");
+        let (_, v) = tool(&mut daw, &mut db, "add_audio_clip", json!({ "path": film }));
+        let clip = v["clip"].as_u64().unwrap();
+        assert_eq!(sound(&daw, clip), (true, true));
+        // the clip's menu
+        daw.hear_clip(clip, Hear { track: 2, part: Part::Centre }).unwrap();
+        assert_eq!(sound(&daw, clip), (true, false));
+        assert!(daw.hear_clip(clip, Hear { track: 1, part: Part::Centre }).is_err());
+        assert_eq!(sound(&daw, clip), (true, false), "it keeps what it has");
+        daw.undo();
+        assert_eq!(sound(&daw, clip), (true, true));
+
+        for (args, good) in [(json!({ "hear": "centre" }), true), (json!({ "hear": "center", "audio_track": 2 }), true), (json!({ "hear": "centre", "audio_track": 1 }), false), (json!({ "audio_track": 7 }), false), (json!({ "hear": "left" }), false)] {
+            let mut a = json!({ "path": film, "start": 0, "length": 1.5, "as": "clip" });
+            a.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+            let (err, v) = tool(&mut daw, &mut db, "use_sound", a);
+            assert_eq!(err, !good, "{args} {v}");
+            if good {
+                assert_eq!(sound(&daw, v["clip"].as_u64().unwrap()), (true, false));
+            }
+        }
+        let (err, s) = tool(&mut daw, &mut db, "add_sample", json!({ "label": "Quote", "path": film, "start": 0, "length": 1 }));
+        assert!(!err, "{s}");
+        let (err, s) = tool(&mut daw, &mut db, "change_sample", json!({ "sample": s["id"], "hear": "centre" }));
+        assert!(!err && s["from"]["hear"] == "centre", "{s}");
+        // another part of it: still the centre
+        let (err, s) = tool(&mut daw, &mut db, "change_sample", json!({ "sample": s["id"], "start": 0.5, "length": 1 }));
+        assert!(!err && s["from"]["hear"] == "centre", "{s}");
+        assert_eq!(speech(&daw.project.samples[0].buf), (true, false));
+        for h in ["all", "centre"] {
+            let (err, v) = tool(&mut daw, &mut db, "find_sounds", json!({ "path": film, "hear": h }));
+            assert!(!err && v["status"] == "done", "{v}");
+        }
+
+        let (err, v) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [{ "op": "add", "path": film, "start": 0 }] }));
+        assert!(!err, "{v}");
+        let of_film = |d: &crate::daw::DawState| d.project.video.film.all_clips().find(|c| c.path().is_some()).cloned().unwrap();
+        let c = of_film(&daw);
+        assert_eq!(sound(&daw, c.sound.unwrap().clip), (true, true));
+        let (err, v) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [{ "op": "set", "clip": c.id, "set": { "hear": { "part": "centre" } } }] }));
+        assert!(!err, "{v}");
+        let c = of_film(&daw);
+        assert_eq!(sound(&daw, c.sound.unwrap().clip), (true, false));
+        // both halves of a cut one, also at another speed
+        let (err, v) = tool(&mut daw, &mut db, "edit_film", json!({ "edits": [{ "op": "split", "at": c.start + c.len / 2.0 }] }));
+        assert!(!err, "{v}");
+        for c in daw.project.video.film.all_clips().filter(|c| c.path().is_some()) {
+            assert!(c.hear.part == Part::Centre);
+            assert_eq!(sound(&daw, c.sound.unwrap().clip), (true, false));
+        }
+        let song = dir.join("song.karvus");
+        assert!(!tool(&mut daw, &mut db, "save", json!({ "path": song })).0);
+        crate::daw::file::load(&mut daw, &song).unwrap();
+        assert_eq!(of_film(&daw).hear.part, Part::Centre);
+        assert_eq!(daw.project.samples[0].from.as_ref().unwrap().hear.part, Part::Centre);
+        let d = crate::settings::get().finder_detect;
+        for h in [Hear::default(), Hear { track: 0, part: Part::Centre }] {
+            crate::finder::cache_file(&film, &d, h).map(std::fs::remove_file);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_cut_picture_is_saved() {
         let dir = std::env::temp_dir().join(format!("karvus_mcp_cut_{}", std::process::id()));
@@ -1307,7 +1393,7 @@ mod tests {
         let song = crate::daw::file::pack::open(&dir.join("Song.tar.gz"), &dir, &Default::default()).unwrap();
         assert!(crate::daw::file::missing(&song).unwrap().is_empty());
 
-        if let Some(cache) = crate::finder::cache_file(&wav, &crate::settings::get().finder_detect) {
+        if let Some(cache) = crate::finder::cache_file(&wav, &crate::settings::get().finder_detect, Default::default()) {
             let _ = std::fs::remove_file(cache);
         }
         let _ = std::fs::remove_dir_all(&dir);

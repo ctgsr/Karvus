@@ -10,6 +10,7 @@
 //! - `snap`: a plain-data snapshot of everything the compositor needs (Send, cheap).
 //! - `compose`: the CPU compositor (the reference), and the plan both compositors draw from.
 //! - `gpu`: the GPU compositor (wgpu), used when Settings allow it and an adapter works.
+//! - `hear`: which sound track and speakers of a file to take (5.1, several languages).
 //! - `hwenc`: hardware H.264 / H.265 encoders (NVENC, QSV, AMF, VA-API), probed once.
 //! - `film`: the Video mode's timeline (footage, text and the song's picture on tracks).
 //! - `stream`: long files decoded in pieces, as they are needed.
@@ -24,6 +25,7 @@ pub mod fx;
 pub mod fxgpu;
 pub mod fxlib;
 pub mod gpu;
+pub mod hear;
 pub mod hwenc;
 pub mod marks;
 pub mod mask;

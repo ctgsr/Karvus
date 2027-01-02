@@ -2362,7 +2362,7 @@ fn apply_deferred(app: &mut App, ui: &mut Ui, tid: u64, sid: u64, df: Deferred) 
         app.daw.sample_to_sampler(id, tid, Some(sid), df.sub);
     }
     if let Some(Dropped::File(p)) = df.load {
-        match crate::audio::load_file(&p) {
+        match crate::audio::load_file_heard(&p, crate::video::hear::of(&p)) {
             Ok((buf, meta)) => {
                 let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 let root = meta.root_note.map(|n| (n, meta.fine_cents));

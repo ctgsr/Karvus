@@ -938,7 +938,7 @@ impl DawState {
         if kind != TrackKind::Audio {
             return Err("Audio goes on audio tracks (drop it on an instrument track's header to load its sampler)".into());
         }
-        let (buf, _) = DawState::load_audio(path, self.engine.sample_rate())?;
+        let (buf, _) = DawState::load_audio_heard(path, self.engine.sample_rate(), crate::video::hear::of(path))?;
         let secs = buf.len() as f64 / buf.sample_rate.max(1) as f64;
         let len = self.project.tempo().add_secs(0.0, secs);
         let video = Some(path.to_path_buf()).filter(|p| crate::video::is_video(p));

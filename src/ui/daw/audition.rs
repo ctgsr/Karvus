@@ -8,6 +8,7 @@ use crate::daw::tempo::Tempo;
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::*;
 use crate::ui::HintExt as _;
+use crate::video::hear::{self, Hear};
 use egui::{pos2, Rect, RichText, Stroke, Ui};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -33,6 +34,8 @@ struct Item {
     path: PathBuf,
     /// Date and size when it was read: a file written again is read again.
     stamp: Option<(SystemTime, u64)>,
+    /// What of it was loaded.
+    hear: Hear,
     state: State,
     /// Play as soon as it is loaded.
     play: bool,
@@ -50,8 +53,8 @@ fn stamp(p: &Path) -> Option<(SystemTime, u64)> {
     Some((m.modified().ok()?, m.len()))
 }
 
-fn load(p: &Path) -> Result<Sound, String> {
-    let (buf, _) = crate::audio::load_file(p).map_err(|e| format!("{e:#}"))?;
+fn load(p: &Path, hear: Hear) -> Result<Sound, String> {
+    let (buf, _) = crate::audio::load_file_heard(p, hear).map_err(|e| format!("{e:#}"))?;
     if buf.is_empty() || buf.sample_rate == 0 {
         return Err("there is no sound in it".into());
     }
@@ -99,8 +102,8 @@ impl Audition {
 
     /// Show `path`, and play it from its start if `play`.
     pub fn open(&mut self, sh: &Shared, ctx: &egui::Context, path: &Path, play: bool) {
-        let stamp = stamp(path);
-        if let Some(i) = self.item.as_mut().filter(|i| i.path == path && i.stamp == stamp && !matches!(i.state, State::Failed(_))) {
+        let (stamp, hear) = (stamp(path), hear::of(path));
+        if let Some(i) = self.item.as_mut().filter(|i| i.path == path && i.stamp == stamp && i.hear == hear && !matches!(i.state, State::Failed(_))) {
             i.play = play;
             if play {
                 self.play_from(sh, 0.0);
@@ -109,13 +112,16 @@ impl Audition {
         }
         // the sound before ends now, not when this one is loaded
         sh.stop_preview();
+        if self.item.as_ref().is_none_or(|i| i.path != path || i.stamp != stamp) {
+            crate::ui::hear::forget(path);
+        }
         let (tx, rx) = channel();
         let (p, ctx) = (path.to_path_buf(), ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(load(&p));
+            let _ = tx.send(load(&p, hear));
             ctx.request_repaint();
         });
-        self.item = Some(Item { path: path.to_path_buf(), stamp, state: State::Loading(rx), play, from: 0.0 });
+        self.item = Some(Item { path: path.to_path_buf(), stamp, hear, state: State::Loading(rx), play, from: 0.0 });
     }
 
     /// A click on a file in the browser: the one that plays stops, any other is opened.
@@ -219,6 +225,17 @@ fn panel(a: &mut Audition, sh: &Shared, tempo: &Tempo, auto: &mut bool, ui: &mut
         }
     };
     ui.add(egui::Label::new(RichText::new(line).small().color(pal::text_dim())).truncate()).hint("Length, bars.beats.sixteenths at the song's tempo, sample rate and channels");
+
+    if let Some(i) = &a.item {
+        let (path, now) = (i.path.clone(), i.hear);
+        let new = ui.horizontal_wrapped(|ui| crate::ui::hear::pick(ui, &path, now)).inner;
+        if let Some(h) = new {
+            // (from now on, wherever the file is dropped)
+            hear::choose(&path, h);
+            let play = a.playing(sh).is_some() || *auto;
+            a.open(sh, ui.ctx(), &path, play);
+        }
+    }
 
     let now = a.playing(sh);
     let ready = a.sound().is_some();

@@ -6,6 +6,7 @@ use super::project::{AudioClip, Clip, ClipData, TrackKind};
 use super::DawState;
 use crate::audio::AudioBuf;
 use crate::daw::tempo::Tempo;
+use crate::video::hear::Hear;
 use crate::video::film::{BendSound, Cx, Film, FilmClip, Media, Op, Showing, Sound};
 use crate::video::media::{self, Image};
 use crate::video::sound::SongSound;
@@ -39,7 +40,7 @@ pub fn probe(p: &Path) -> Result<Media> {
     if i.duration <= 0.0 {
         bail!("{} has no length", p.display());
     }
-    Ok(Media { len: Some(i.duration), audio: i.has_audio })
+    Ok(Media { len: Some(i.duration), audio: i.has_audio, hear: crate::video::hear::of(p) })
 }
 
 /// The sound of `c`'s part of its file, sped up / reversed like the picture.
@@ -48,7 +49,7 @@ fn render_sound(c: &FilmClip, src_out: f64, sr: u32) -> Result<(Arc<AudioBuf>, S
     let total = c.media_len.unwrap_or(0.0);
     let full = total <= WHOLE;
     let (lo, hi) = if full { (0.0, total) } else { ((c.src_in - ROOM).max(0.0), (src_out + ROOM).min(total)) };
-    let mut buf = (*file_sound(p, lo, hi)?).clone();
+    let mut buf = (*file_sound(p, lo, hi, c.hear)?).clone();
     if c.reverse {
         buf.channels.iter_mut().for_each(|ch| ch.reverse());
     }
@@ -62,22 +63,26 @@ fn render_sound(c: &FilmClip, src_out: f64, sr: u32) -> Result<(Arc<AudioBuf>, S
         buf.sample_rate = sr;
     }
     buf.resize(len);
-    Ok((Arc::new(buf), Sound { clip: 0, at: if c.reverse { hi } else { lo }, rate: c.rate(), full, bent: 0 }))
+    Ok((Arc::new(buf), Sound { clip: 0, at: if c.reverse { hi } else { lo }, rate: c.rate(), full, bent: 0, hear: c.hear }))
 }
 
 /// The sound of a stretch of a file, silent where it has none. The last few are kept: a drag
 /// asks for the same one again and again.
-fn file_sound(p: &Path, lo: f64, hi: f64) -> Result<Arc<AudioBuf>> {
-    type Kept = Vec<((std::path::PathBuf, u64, u64, Option<std::time::SystemTime>), Arc<AudioBuf>)>;
+fn file_sound(p: &Path, lo: f64, hi: f64, hear: Hear) -> Result<Arc<AudioBuf>> {
+    type Kept = Vec<((std::path::PathBuf, u64, u64, Hear, Option<std::time::SystemTime>), Arc<AudioBuf>)>;
     static LAST: parking_lot::Mutex<Kept> = parking_lot::Mutex::new(Vec::new());
-    let key = (p.to_path_buf(), lo.to_bits(), hi.to_bits(), crate::platform::stat(p).and_then(|m| m.modified()).ok());
+    let key = (p.to_path_buf(), lo.to_bits(), hi.to_bits(), hear, crate::platform::stat(p).and_then(|m| m.modified()).ok());
     if let Some(x) = LAST.lock().iter().find(|x| x.0 == key) {
         return Ok(x.1.clone());
     }
     // the sound track may start after the picture
-    let lead = (media::probe(p)?.audio_offset - lo).clamp(0.0, hi - lo);
+    let info = media::probe(p)?;
+    if info.has_audio {
+        hear.of(&info.tracks)?;
+    }
+    let lead = (info.offset_of(hear) - lo).clamp(0.0, hi - lo);
     let n = ((hi - lo) * 48_000.0).round() as usize;
-    let mut buf = if lead < hi - lo { media::extract_audio_range(p, lo + lead, hi - lo - lead).unwrap_or_else(|_| AudioBuf::new(2, 0, 48_000)) } else { AudioBuf::new(2, 0, 48_000) };
+    let mut buf = if lead < hi - lo { media::extract_audio_range(p, lo + lead, hi - lo - lead, hear).unwrap_or_else(|_| AudioBuf::new(2, 0, 48_000)) } else { AudioBuf::new(2, 0, 48_000) };
     let pad = (lead * 48_000.0).round() as usize;
     for ch in buf.channels.iter_mut() {
         if pad > 0 {
@@ -146,9 +151,9 @@ fn render_bent(c: &FilmClip, t: &Tempo, sr: u32) -> Result<(Arc<AudioBuf>, Sound
     if hi - lo < 1e-3 {
         bail!("its keyframes are past the end of the file");
     }
-    let src = file_sound(p, lo, hi)?;
+    let src = file_sound(p, lo, hi, c.hear)?;
     let buf = crate::dsp::bend::bend(&src, sr, secs, c.bend_sound == BendSound::Keep, &|s| at(s) - lo);
-    Ok((Arc::new(buf), Sound { clip: 0, at: c.src_in, rate: c.rate(), full: false, bent: bent_print(c, t) }))
+    Ok((Arc::new(buf), Sound { clip: 0, at: c.src_in, rate: c.rate(), full: false, bent: bent_print(c, t), hear: c.hear }))
 }
 
 /// Something being followed through a video (`video::track`), and what for.
@@ -420,7 +425,7 @@ impl DawState {
         let none = Vec::new();
         let tempo = self.project.tempo();
         let sr = self.engine.sample_rate();
-        let timing = |c: &FilmClip| ((c.start, c.len, c.src_in, c.speed, c.reverse, c.sound_on, c.enabled), bent_print(c, &tempo));
+        let timing = |c: &FilmClip| ((c.start, c.len, c.src_in, c.speed, c.reverse, c.sound_on, c.enabled, c.hear), bent_print(c, &tempo));
         let mut used: HashSet<u64> = HashSet::new();
         let mut dirty = false;
         for t in film.all_tracks_mut() {
@@ -469,6 +474,9 @@ impl DawState {
                 let src_out = c.src_out(&tempo).min(c.media_len.unwrap_or(f64::MAX));
                 let bent = bent_print(c, &tempo);
                 let covers = c.sound.is_some_and(|s| {
+                    if s.hear != c.hear {
+                        return false;
+                    }
                     if bent != 0 || s.bent != 0 {
                         return s.bent == bent;
                     }

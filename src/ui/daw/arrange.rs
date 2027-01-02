@@ -873,6 +873,13 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 }
                 fade_menu(d, ui, cid);
                 strip_menu(d, ui, cid);
+                let file = d.project.clip(cid).and_then(|(_, c)| if let ClipData::Audio(a) = &c.data { a.path.clone() } else { None });
+                if let Some(h) = file.and_then(|f| crate::ui::hear::menu(ui, &f)) {
+                    if let Err(e) = d.hear_clip(cid, h) {
+                        d.status = Some(format!("The clip keeps its sound: {e}"));
+                    }
+                    ui.close();
+                }
                 if ui.button("Convert to MIDI…").hint("Write the clip's notes out as MIDI: a melody, or a whole mix (drums too) with MuScriptor").clicked() {
                     ui.close();
                     super::transcribe::open_clip(app, cid);
@@ -1039,7 +1046,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         if is_inst {
             // dropping on an instrument track loads the sampler
             let tid = tid.unwrap();
-            if let Ok((buf, meta)) = crate::audio::load_file(&path) {
+            if let Ok((buf, meta)) = crate::audio::load_file_heard(&path, crate::video::hear::of(&path)) {
                 let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 let root = meta.root_note.map(|n| (n, meta.fine_cents));
                 app.daw.load_sample_into(tid, None, std::sync::Arc::new(buf), &name, Some(path.clone()), root);

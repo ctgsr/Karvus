@@ -466,7 +466,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         Some(Act::ToSampler(p)) => {
             let Some(tid) = d.selected_track else { return };
             let slot = d.project.track(tid).and_then(|t| t.sel_inst.filter(|s| t.instruments.iter().any(|x| x.id == *s && x.sampler().is_some())).or_else(|| t.instruments.iter().find(|s| s.sampler().is_some()).map(|s| s.id)));
-            match crate::daw::DawState::load_audio(&p, d.engine.sample_rate()) {
+            match crate::daw::DawState::load_audio_heard(&p, d.engine.sample_rate(), crate::video::hear::of(&p)) {
                 Ok((b, _)) => {
                     let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                     d.push_undo();

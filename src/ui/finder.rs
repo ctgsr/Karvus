@@ -11,6 +11,7 @@ use crate::daw::{DawState, VideoTarget, Win};
 use crate::finder::{self, Cand, Detect, Filter, Pick, Role, Scan, ScanJob};
 use crate::ui::daw::files::{sampler_menu, sampler_spots, selected_sampler, SamplerTo};
 use crate::ui::theme::*;
+use crate::video::hear::{self, Hear};
 use crate::video::timemap::{Seg, TimeMap};
 use egui::{Color32, RichText, Ui};
 use std::collections::{HashMap, HashSet};
@@ -57,6 +58,8 @@ pub struct Found {
     pub normalize: bool,
     /// Its category in the project bin.
     pub label: &'static str,
+    /// Which sound track and speakers of the source.
+    pub hear: Hear,
 }
 
 pub struct FinderUi {
@@ -95,6 +98,7 @@ impl Default for FinderUi {
 pub fn open_file(app: &mut App, path: PathBuf) {
     let f = &mut app.finder;
     f.open = true;
+    crate::ui::hear::forget(&path);
     f.path = Some(path);
     start_scan(app);
 }
@@ -107,7 +111,8 @@ fn start_scan(app: &mut App) {
         j.cancel();
     }
     f.error = None;
-    f.job = Some(finder::start(path, detect));
+    let h = hear::of(&path);
+    f.job = Some(finder::start(path, detect, h));
 }
 
 fn pick_file(app: &mut App) {
@@ -136,7 +141,7 @@ impl Found {
             (None, Some((k, _))) => conv.midi_to_name(k as i32),
             (None, None) => "sound".into(),
         };
-        Found { path: scan.path.clone(), start, dur, name: format!("{what} {}", finder::clock(c.t)), root, video: scan.has_video, fade_in_ms: f.pre_ms.clamp(0.5, 4.0), fade_out_ms: f.tail_ms, normalize: f.normalize, label: role.map_or("", bin_label) }
+        Found { path: scan.path.clone(), start, dur, name: format!("{what} {}", finder::clock(c.t)), root, video: scan.has_video, fade_in_ms: f.pre_ms.clamp(0.5, 4.0), fade_out_ms: f.tail_ms, normalize: f.normalize, label: role.map_or("", bin_label), hear: scan.hear }
     }
 
     fn key(&self) -> (u64, u64) {
@@ -145,7 +150,7 @@ impl Found {
 
     /// The sound, cut out of the source.
     pub fn cut(&self) -> anyhow::Result<AudioBuf> {
-        let mut b = crate::video::media::extract_audio_range(&self.path, self.start, self.dur)?;
+        let mut b = crate::video::media::extract_audio_range(&self.path, self.start, self.dur, self.hear)?;
         finder::finish_cut(&mut b, self.fade_in_ms, self.fade_out_ms, self.normalize);
         Ok(b)
     }
@@ -172,7 +177,7 @@ fn bin_label(r: Role) -> &'static str {
 pub fn to_bin(d: &mut DawState, s: &Found) -> anyhow::Result<u64> {
     let buf = s.cut()?;
     let (sr, len) = (buf.sample_rate, buf.len());
-    let from = crate::daw::samples::Source { path: s.path.clone(), start: s.start, len: s.dur };
+    let from = crate::daw::samples::Source { path: s.path.clone(), start: s.start, len: s.dur, hear: s.hear };
     let id = d.add_sample(crate::daw::samples::NewSample { label: s.label.into(), name: s.name.clone(), buf: Arc::new(buf), root: s.root, from: Some(from) });
     if s.video {
         d.set_edited_video(VideoTarget::Sample(id), s.path.clone(), s.map(len, sr), sr);
@@ -496,16 +501,24 @@ fn body(app: &mut App, ui: &mut Ui) {
                     ui.add(scan_bar(j, 260.0));
                 }
             } else if f.path.is_some() {
-                let stale = f.scan.as_ref().is_some_and(|s| s.detect != app.prefs.finder_detect);
+                let stale = f.scan.as_ref().is_some_and(|s| s.detect != app.prefs.finder_detect || s.hear != hear::of(&s.path));
                 let label = if f.scan.is_none() { "Scan" } else { "Scan again" };
                 let b = egui::Button::new(RichText::new(label).strong().color(if stale { pal::primary_text() } else { ui.visuals().text_color() }));
                 let b = if stale { b.fill(pal::target()) } else { b };
-                if ui.add(b).hint(if stale { "The detection settings changed: scan again to use them" } else { "Listen through the file again" }).clicked() {
+                if ui.add(b).hint(if stale { "The settings changed: scan again to use them" } else { "Listen through the file again" }).clicked() {
                     start_scan(app);
                 }
             }
         });
     });
+    // what of it to listen to, for a film with surround sound or several languages
+    if let Some(p) = app.finder.path.clone() {
+        let new = ui.horizontal_wrapped(|ui| crate::ui::hear::pick(ui, &p, hear::of(&p))).inner;
+        if let Some(h) = new {
+            hear::choose(&p, h);
+            start_scan(app);
+        }
+    }
     if let Some(j) = app.finder.job.as_ref().filter(|_| phone) {
         ui.add(scan_bar(j, ui.available_width()));
     }
@@ -987,7 +1000,7 @@ mod tests {
         std::fs::create_dir_all(d.join("all")).unwrap();
         let src = d.join("film.wav");
         crate::audio::save_wav(&src, &AudioBuf::from_channels(vec![(0..44_100).map(|i| (i as f32 * 0.05).sin() * 0.5).collect()], 44_100), WavFormat::Float32, &Default::default()).unwrap();
-        let found = |name: &str, start: f64, root| Found { path: src.clone(), start, dur: 0.2, name: name.into(), root, video: false, fade_in_ms: 1.0, fade_out_ms: 1.0, normalize: false, label: "" };
+        let found = |name: &str, start: f64, root| Found { path: src.clone(), start, dur: 0.2, name: name.into(), root, video: false, fade_in_ms: 1.0, fade_out_ms: 1.0, normalize: false, label: "", hear: Default::default() };
         let list = [found("kick 0:01.5", 0.1, None), found("pluck F#4 0:02", 0.5, Some((64, 10.0)))];
         let p = Progress::default();
         assert_eq!(download(&list[1..], &To::File(d.join("one.wav")), true, &p).unwrap(), 1);
@@ -1032,7 +1045,7 @@ mod tests {
             .unwrap()
             .success();
         assert!(ok);
-        let found = |name: &str, start: f64| Found { path: src.clone(), start, dur: 0.4, name: name.into(), root: None, video: true, fade_in_ms: 1.0, fade_out_ms: 1.0, normalize: false, label: "" };
+        let found = |name: &str, start: f64| Found { path: src.clone(), start, dur: 0.4, name: name.into(), root: None, video: true, fade_in_ms: 1.0, fade_out_ms: 1.0, normalize: false, label: "", hear: Default::default() };
         let list = [found("a", 0.3), found("b", 1.3)];
         let names = |d: &std::path::Path| {
             let mut v: Vec<_> = std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
@@ -1041,7 +1054,7 @@ mod tests {
         };
         let blue = |p: &std::path::Path| {
             let i = crate::video::media::probe(p).unwrap();
-            let sound = crate::video::media::extract_audio_range(p, 0.0, 9.0).unwrap();
+            let sound = crate::video::media::extract_audio_range(p, 0.0, 9.0, Default::default()).unwrap();
             assert!(i.has_video && (sound.duration_secs() - 0.4).abs() < 0.06, "{} s", sound.duration_secs());
             assert!(sound.channels[0].iter().any(|x| x.abs() > 0.05), "silent");
             let px = crate::video::media::grab_frame(p, 0.2, 16, 9).unwrap().px;
@@ -1068,7 +1081,7 @@ mod tests {
     /// sub-sampler, a new track; each loads there, tuned, and is then the selected one.
     #[test]
     fn sounds_go_to_the_chosen_sampler() {
-        let found = |name: &str| Found { path: "x.wav".into(), start: 0.0, dur: 0.1, name: name.into(), root: Some((64, 10.0)), video: false, fade_in_ms: 0.0, fade_out_ms: 0.0, normalize: false, label: "" };
+        let found = |name: &str| Found { path: "x.wav".into(), start: 0.0, dur: 0.1, name: name.into(), root: Some((64, 10.0)), video: false, fade_in_ms: 0.0, fade_out_ms: 0.0, normalize: false, label: "", hear: Default::default() };
         let buf = || AudioBuf::from_channels(vec![vec![0.1; 4410]], 44100);
         let mut d = DawState::new();
         let t = d.project.tracks.iter().find(|t| t.kind == TrackKind::Instrument).unwrap().id;

@@ -1766,6 +1766,32 @@ impl DawState {
         Self::load_audio_within(path, sr, None)
     }
 
+    /// `load_audio` for a file someone picked: what they chose to hear of it.
+    pub fn load_audio_heard(path: &Path, sr: u32, hear: crate::video::hear::Hear) -> Result<(Arc<AudioBuf>, crate::audio::SampleMeta), String> {
+        let (buf, meta) = crate::audio::load_file_heard(path, hear).map_err(|e| format!("{e:#}"))?;
+        Self::to_rate(buf, sr, None).map(|b| (Arc::new(b), meta))
+    }
+
+    /// Give an audio clip another sound track, or other speakers, of the file it came from.
+    pub fn hear_clip(&mut self, clip: u64, hear: crate::video::hear::Hear) -> Result<(), String> {
+        let a = |d: &Self| match d.project.clip(clip).map(|c| &c.1.data) {
+            Some(ClipData::Audio(a)) => Some((a.path.clone()?, a.original().clone(), a.plain().0)),
+            _ => None,
+        };
+        let (path, was, offset) = a(self).ok_or("it came from no file")?;
+        let (buf, _) = Self::load_audio_heard(&path, self.engine.sample_rate(), hear)?;
+        // (tracks of a file end a little apart, a cut sound doesn't fit at all)
+        if (buf.duration_secs() - was.duration_secs()).abs() > 1.0 {
+            return Err("its sound was cut since it came from the file".into());
+        }
+        self.push_undo();
+        if let Some(ClipData::Audio(a)) = self.project.clip_mut(clip).map(|c| &mut c.data) {
+            a.set_original(buf, offset);
+        }
+        self.snap_dirty = true;
+        Ok(())
+    }
+
     /// `load_audio` for files of a project: no more than `budget`, and only real sample rates.
     pub fn load_audio_within(path: &Path, sr: u32, budget: Option<&mut crate::audio::Budget>) -> Result<(Arc<AudioBuf>, crate::audio::SampleMeta), String> {
         Self::load_audio_from(path, sr, budget).map(|(b, m, _)| (b, m))
@@ -1778,7 +1804,11 @@ impl DawState {
             return Err(format!("a sample rate of {} Hz", buf.sample_rate));
         }
         let rate = buf.sample_rate;
-        let buf = if buf.sample_rate != sr && buf.sample_rate > 0 {
+        Ok((Arc::new(Self::to_rate(buf, sr, budget)?), meta, rate))
+    }
+
+    fn to_rate(buf: AudioBuf, sr: u32, budget: Option<&mut crate::audio::Budget>) -> Result<AudioBuf, String> {
+        Ok(if buf.sample_rate != sr && buf.sample_rate > 0 {
             let ratio = sr as f64 / buf.sample_rate as f64;
             let n = (buf.len() as f64 * ratio).round() as usize;
             if let Some(b) = budget {
@@ -1788,8 +1818,7 @@ impl DawState {
             AudioBuf::from_channels(chans, sr)
         } else {
             buf
-        };
-        Ok((Arc::new(buf), meta, rate))
+        })
     }
 
     /// `buf` at the engine's sample rate (clips play their samples as they are).
